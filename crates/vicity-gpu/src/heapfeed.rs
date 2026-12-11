@@ -546,18 +546,43 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
 
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
-        if a > at {
-            out.push((at, a));
+    outside_each(from, to, skip).collect()
+}
+
+/// [`outside`] one range at a time, with nothing allocated: for the direct
+/// feed's writes, which the title's threads make thousands of times a frame.
+fn outside_each(from: usize, to: usize, skip: &[(usize, usize)]) -> Outside<'_> {
+    Outside { from, at: from, to, skip: skip.iter() }
+}
+
+struct Outside<'a> {
+    from: usize,
+    /// Where the ranges not yet given begin.
+    at: usize,
+    to: usize,
+    skip: std::slice::Iter<'a, (usize, usize)>,
+}
+
+impl Iterator for Outside<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<(usize, usize)> {
+        if self.at >= self.to {
+            return None;
         }
-        at = at.max(b);
+        for &(a, b) in self.skip.by_ref() {
+            if a >= self.to || b <= self.from {
+                continue;
+            }
+            let at = self.at;
+            self.at = at.max(b);
+            if a > at {
+                return Some((at, a));
+            }
+        }
+        let at = std::mem::replace(&mut self.at, self.to);
+        (at < self.to).then_some((at, self.to))
     }
-    if at < to {
-        out.push((at, to));
-    }
-    out
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -1849,35 +1874,74 @@ fn direct() -> Option<usize> {
 /// frame flips cannot transfer a range to the card while a write is active.
 static CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Striped locks over 64 KiB heap segments, acquired in ascending order so
-/// concurrent overlapping announcements never interleave.
-const STRIPE_COUNT: usize = 256;
-const STRIPE_SHIFT: u32 = 16;
-static STRIPES: [Mutex<()>; STRIPE_COUNT] = [const { Mutex::new(()) }; STRIPE_COUNT];
+/// Striped locks over 4 KiB pages of the heap, so that two announcements
+/// that overlap never interleave: a write takes the stripes of every page
+/// it touches before it reads title memory and holds them until its bytes
+/// are in the card buffer, so of two writes of the same bytes the one that
+/// writes last read last (a later announcement's bytes are never overwritten
+/// by an earlier one's). Every write takes its stripes in ascending order
+/// of their index ([`stripe_runs`]), so no two writes wait on each other in
+/// a circle. Page `p` has stripe `p % STRIPE_COUNT`: pages 16 MiB apart
+/// share one, which only makes a write wait, never lets two overlap.
+///
+/// (64 KiB stripes before: 1.3% of the CPU was waits on them in a profile
+/// of the spin scene, the title's threads writing beside each other in one
+/// 64 KiB segment.) Raw SRW locks, one to a cache line: a write takes up to
+/// all of them with no guard kept for each, and neighbouring pages' locks
+/// do not share a line.
+const STRIPE_COUNT: usize = 4096;
+const STRIPE_SHIFT: u32 = 12;
 
-fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
+#[repr(align(64))]
+struct Stripe(std::cell::UnsafeCell<windows_sys::Win32::System::Threading::SRWLOCK>);
+
+// SAFETY: an SRW lock is made to be taken and let go from any thread; only
+// its address is handed to the system's calls.
+unsafe impl Sync for Stripe {}
+
+static STRIPES: [Stripe; STRIPE_COUNT] = [const {
+    Stripe(std::cell::UnsafeCell::new(windows_sys::Win32::System::Threading::SRWLOCK_INIT))
+}; STRIPE_COUNT];
+
+/// The stripes heap offsets `[a, b)` (`a < b`) take, as two runs of stripe
+/// indices `[from, to)` in ascending order (the second may be empty, the
+/// first then holds them all): a range that wraps past the last stripe
+/// takes the low indices first.
+fn stripe_runs(a: usize, b: usize) -> [(usize, usize); 2] {
     let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
     if last - first + 1 >= STRIPE_COUNT {
-        return [!0; STRIPE_COUNT / 64];
+        return [(0, STRIPE_COUNT), (0, 0)];
     }
-    let mut set = [0u64; STRIPE_COUNT / 64];
-    for g in first..=last {
-        let i = g % STRIPE_COUNT;
-        set[i / 64] |= 1 << (i % 64);
-    }
-    set
+    let (i, j) = (first % STRIPE_COUNT, last % STRIPE_COUNT);
+    if i <= j { [(i, j + 1), (0, 0)] } else { [(0, j + 1), (i, STRIPE_COUNT)] }
 }
 
-fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
-    set.into_iter().enumerate().flat_map(|(w, mut bits)| {
-        std::iter::from_fn(move || {
-            (bits != 0).then(|| {
-                let i = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                w * 64 + i
-            })
-        })
-    })
+/// The stripes of [`stripe_runs`], held: let go when dropped (also if the
+/// write panics).
+struct Striped([(usize, usize); 2]);
+
+impl Striped {
+    fn take(a: usize, b: usize) -> Striped {
+        let runs = stripe_runs(a, b);
+        for &(from, to) in &runs {
+            for stripe in &STRIPES[from..to] {
+                // SAFETY: a static SRW lock, taken in ascending order.
+                unsafe { windows_sys::Win32::System::Threading::AcquireSRWLockExclusive(stripe.0.get()) };
+            }
+        }
+        Striped(runs)
+    }
+}
+
+impl Drop for Striped {
+    fn drop(&mut self) {
+        for &(from, to) in &self.0 {
+            for stripe in &STRIPES[from..to] {
+                // SAFETY: taken by this thread in `Striped::take`.
+                unsafe { windows_sys::Win32::System::Threading::ReleaseSRWLockExclusive(stripe.0.get()) };
+            }
+        }
+    }
 }
 
 /// Flushes write-combined CPU stores before releasing stripe locks so later
@@ -1894,14 +1958,10 @@ fn store_fence() {
 }
 
 fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
-    let set = stripes(a, b);
-    let mut guards = Vec::with_capacity(set.iter().map(|w| w.count_ones() as usize).sum());
-    for i in stripe_order(set) {
-        guards.push(STRIPES[i].lock().unwrap_or_else(|e| e.into_inner()));
-    }
+    let held = Striped::take(a, b);
     write((base + a) as *mut u8);
     store_fence();
-    drop(guards);
+    drop(held);
 }
 
 fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -> bool {
@@ -1951,7 +2011,7 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
     #[cfg(feature = "diagnostics")]
     let mut checked = if check_on() { Some(feed()) } else { None };
     let mut kept = 0;
-    for (a, b) in outside(from, to, &own) {
+    for (a, b) in outside_each(from, to, &own) {
         #[cfg(feature = "diagnostics")]
         if let Some(Feed { model: Some(model), follow, .. }) = checked.as_deref_mut() {
             let beside = &mut model[a - hs..b - hs];
@@ -1978,4 +2038,79 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
     #[cfg(feature = "diagnostics")]
     drop(checked);
     drop(own);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STRIPE_COUNT, STRIPE_SHIFT, outside_each, stripe_runs};
+
+    /// The ranges as `outside` made them before it was an iterator.
+    fn outside_before(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = from;
+        for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+        }
+        if at < to {
+            out.push((at, to));
+        }
+        out
+    }
+
+    #[test]
+    fn outside_each_gives_what_outside_gave() {
+        let skips: [&[(usize, usize)]; 5] = [
+            &[],
+            &[(10, 20)],
+            &[(0, 5), (10, 20), (30, 40)],
+            &[(0, 100)],
+            &[(5, 15), (15, 25), (90, 200)],
+        ];
+        for skip in skips {
+            for from in (0..110).step_by(5) {
+                for to in (from + 1..120).step_by(7) {
+                    let got: Vec<_> = outside_each(from, to, skip).collect();
+                    assert_eq!(got, outside_before(from, to, skip), "[{from}, {to}) without {skip:?}");
+                }
+            }
+        }
+    }
+
+    /// Every page of the range is covered by a stripe the runs take, and
+    /// the runs are in ascending order with none taken twice.
+    #[test]
+    fn stripe_runs_cover_the_range_in_ascending_order() {
+        let page = 1 << STRIPE_SHIFT;
+        let cases = [
+            (0, 1),
+            (0, page),
+            (page - 1, page + 1),
+            (5 * page + 3, 9 * page),
+            ((STRIPE_COUNT - 2) * page, (STRIPE_COUNT + 3) * page),
+            (3 * STRIPE_COUNT * page + 7, 3 * STRIPE_COUNT * page + 8),
+            (0, STRIPE_COUNT * page),
+            (1, STRIPE_COUNT * page + 1),
+            (0, 100 * STRIPE_COUNT * page),
+        ];
+        for (a, b) in cases {
+            let runs = stripe_runs(a, b);
+            let taken: Vec<usize> = runs.iter().flat_map(|&(f, t)| f..t).collect();
+            assert!(taken.windows(2).all(|w| w[0] < w[1]), "{a:#x}..{b:#x}: {runs:?}");
+            assert!(taken.iter().all(|&i| i < STRIPE_COUNT));
+            for p in (a >> STRIPE_SHIFT)..=((b - 1) >> STRIPE_SHIFT) {
+                assert!(taken.contains(&(p % STRIPE_COUNT)), "{a:#x}..{b:#x}: page {p} not taken ({runs:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_writes_take_a_common_stripe() {
+        let page = 1 << STRIPE_SHIFT;
+        let first: Vec<usize> = stripe_runs(10 * page + 100, 12 * page).iter().flat_map(|&(f, t)| f..t).collect();
+        let second: Vec<usize> = stripe_runs(11 * page + 4000, 11 * page + 4001).iter().flat_map(|&(f, t)| f..t).collect();
+        assert!(second.iter().all(|s| first.contains(s)));
+    }
 }
