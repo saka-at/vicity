@@ -2100,8 +2100,10 @@ mod tests {
             let taken: Vec<usize> = runs.iter().flat_map(|&(f, t)| f..t).collect();
             assert!(taken.windows(2).all(|w| w[0] < w[1]), "{a:#x}..{b:#x}: {runs:?}");
             assert!(taken.iter().all(|&i| i < STRIPE_COUNT));
+            let mut held = vec![false; STRIPE_COUNT];
+            taken.iter().for_each(|&i| held[i] = true);
             for p in (a >> STRIPE_SHIFT)..=((b - 1) >> STRIPE_SHIFT) {
-                assert!(taken.contains(&(p % STRIPE_COUNT)), "{a:#x}..{b:#x}: page {p} not taken ({runs:?})");
+                assert!(held[p % STRIPE_COUNT], "{a:#x}..{b:#x}: page {p} not taken ({runs:?})");
             }
         }
     }

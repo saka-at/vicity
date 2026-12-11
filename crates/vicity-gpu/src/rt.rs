@@ -5631,6 +5631,7 @@ mod one_read_tests {
             match describe(g, 0) {
                 Ok(x) => {
                     let f = before.expect("the fields read as well");
+                    assert_eq!(f[0] & 3, x.desc.Flags.0 as u64);
                     assert_eq!(f[1], x.transform);
                     assert_eq!([f[2], f[3], f[4], f[5]], [x.index_format, x.vertex_format, x.indices, x.vertices].map(u64::from));
                     assert_eq!([f[6], f[7]], [x.ib, x.vb]);
@@ -5638,7 +5639,7 @@ mod one_read_tests {
                 }
                 Err(Refusal::Procedural) => assert_eq!(before, Err(Refusal::Procedural)),
                 // Refusals of the values (formats, alignment) come after the reads.
-                Err(_) => assert!(before.is_ok()),
+                Err(e) => assert!(before.is_ok() && e != Refusal::Unreadable, "{e:?}"),
             }
         }
     }
@@ -5665,7 +5666,7 @@ mod one_read_tests {
             let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
             assert!(!base.is_null());
             let mut old = 0;
-            windows_sys::Win32::System::Memory::VirtualProtect(base.add(0x1000).cast(), 0x1000, PAGE_NOACCESS, &mut old);
+            assert_ne!(windows_sys::Win32::System::Memory::VirtualProtect(base.add(0x1000).cast(), 0x1000, PAGE_NOACCESS, &mut old), 0);
             // A description across the edge: first word readable.
             let g = base.add(0x1000 - 8);
             g.cast::<u32>().write_unaligned(0);
