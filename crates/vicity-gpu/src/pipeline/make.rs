@@ -1758,7 +1758,11 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// a batch of 10 or more.
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
-    if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+    let peak = PEAK.swap(0, Ordering::Relaxed);
+    if peak >= TRIM_AFTER {
+        trim_process_heaps(peak);
+    }
+    if peak >= 10 {
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -1784,6 +1788,59 @@ fn say_drained() {
             "host pipelines: all made"
         );
     }
+}
+
+/// The batch, in pipelines waiting at once, after which the process heaps are trimmed as the workers run out
+/// ([`trim_process_heaps`]): a start's compile (thousands), not a few made in play.
+const TRIM_AFTER: u64 = 200;
+
+/// The workers ran out of a batch of `peak` pipelines: the memory the batch's compiles freed is handed back to the
+/// system. A driver compile takes some 400-600 MB on its thread and the translations their own, several at once; once
+/// freed, the process's low-fragmentation heaps (ours and the driver's) keep it committed in segments that a live
+/// allocation made meanwhile pins, and a process that compiled at its start stayed 1.2-1.5 GB larger for its whole
+/// run than one that did not. `HeapOptimizeResources` with no heap named decommits what every such heap holds free
+/// (Windows 8.1 and later; elsewhere, and under Wine, the call fails and nothing changes). It walks the heaps under
+/// their locks: a few milliseconds that an allocating thread may wait, once a batch. `VICITY_HEAP_TRIM=0` turns it
+/// off.
+fn trim_process_heaps(peak: u64) {
+    use windows_sys::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        !std::env::var("VICITY_HEAP_TRIM").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+    }) {
+        return;
+    }
+    /// `HEAP_OPTIMIZE_RESOURCES_INFORMATION`: its version (1) and flags (none).
+    #[repr(C)]
+    struct Optimize {
+        version: u32,
+        flags: u32,
+    }
+    let mut info = Optimize { version: 1, flags: 0 };
+    let before = [crate::host::private_bytes(), crate::host::private_resident()];
+    let started = Instant::now();
+    // SAFETY: no heap named (all of the process's), and a whole structure of the size given.
+    let done = unsafe {
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            HeapOptimizeResources,
+            (&raw mut info).cast(),
+            std::mem::size_of::<Optimize>(),
+        )
+    } != 0;
+    let after = [crate::host::private_bytes(), crate::host::private_resident()];
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        done,
+        pipelines = peak,
+        ms = format_args!("{:.1}", started.elapsed().as_secs_f64() * 1000.0),
+        "process heaps: memory the compiles freed handed back as the workers ran out (VICITY_HEAP_TRIM): private {} -> {} \
+         MB, private resident {} -> {} MB",
+        mb(before[0]),
+        mb(after[0]),
+        mb(before[1]),
+        mb(after[1])
+    );
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
