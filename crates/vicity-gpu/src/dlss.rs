@@ -148,6 +148,25 @@ fn asked_for() -> u64 {
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
+    // XeSS is loaded only when asked for (its library maps about 100 MB): at the start's look at the upscalers
+    // when it is asked then, else here, at the ask that comes after that look (the settings menu's).
+    if which == XESS
+        && LOOKED.load(Relaxed)
+        && let Err(why) = crate::xess::prepare()
+    {
+        missing(XESS, &why);
+    }
+}
+
+/// The start's look at the upscalers has begun (`apps/vicity` `run`): XeSS asked from then on is loaded at the ask.
+static LOOKED: AtomicBool = AtomicBool::new(false);
+
+/// The start's look at the upscalers begins: from now on an ask for XeSS loads it ([`ask_upscaler`]). Whether XeSS
+/// is asked for now: the look loads it only then (or when no other upscaler is there). Marked before the question,
+/// so that an ask between the two is not missed (the load is once).
+pub fn looking_at_upscalers() -> bool {
+    LOOKED.store(true, Relaxed);
+    ASKED_UPSCALER.load(Relaxed) == XESS
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for

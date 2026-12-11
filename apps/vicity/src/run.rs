@@ -375,18 +375,27 @@ fn dlss(hash: &str, image: &vicity_loader::LoadedImage) -> Result<()> {
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
-    let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", vicity_hle::fsr::prepare()), (dlss::XESS, "XeSS", vicity_hle::xess::prepare())] {
-        match prepared {
-            Ok(line) => {
-                println!("dlss           {name}: {line}");
-                ready = true;
-            }
-            Err(why) => {
-                println!("dlss           {name} not there: {why}");
-                dlss::missing(upscaler, &why);
-            }
+    let said = |upscaler: u32, name: &str, prepared: Result<String, String>| match prepared {
+        Ok(line) => {
+            println!("dlss           {name}: {line}");
+            true
         }
+        Err(why) => {
+            println!("dlss           {name} not there: {why}");
+            dlss::missing(upscaler, &why);
+            false
+        }
+    };
+    let mut ready = said(dlss::DLSS, "DLSS", dlss::prepare());
+    ready |= said(dlss::FSR, "FSR", vicity_hle::fsr::prepare());
+    // XeSS's library (about 100 MB mapped) only when it is asked for, or when neither of the others is there (as
+    // before, the hooks are then placed for it); asked later in the settings menu, it is loaded then
+    // (`dlss::ask_upscaler`).
+    let xess_asked = dlss::looking_at_upscalers();
+    if xess_asked || !ready {
+        ready |= said(dlss::XESS, "XeSS", vicity_hle::xess::prepare());
+    } else {
+        println!("dlss           XeSS: not loaded, not asked for");
     }
     if !ready {
         not_used("neither DLSS nor FSR is there");

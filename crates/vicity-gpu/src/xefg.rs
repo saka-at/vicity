@@ -550,7 +550,10 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 /// Right before the present call: the frame's id handed to the swap chain.
 pub(crate) fn before_present() {
     let running = held();
-    let (Some(r), Some(api)) = (running.as_ref(), api()) else { return };
+    // `running` first: the library is loaded by the swap chain's making alone (`api` loads it at its first call),
+    // not at every run's first present.
+    let Some(r) = running.as_ref() else { return };
+    let Some(api) = api() else { return };
     // SAFETY: live contexts.
     unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
@@ -563,7 +566,8 @@ pub(crate) fn before_present() {
 /// Right after the present call: what the present showed. `shown`: the call returned S_OK (not occluded).
 pub(crate) fn after_present(shown: bool) {
     let mut running = held();
-    let (Some(r), Some(api)) = (running.as_mut(), api()) else { return };
+    let Some(r) = running.as_mut() else { return };
+    let Some(api) = api() else { return };
     WAITED[PRESENT].add(crate::host::now_us().saturating_sub(PRESENT_CALLED.load(Relaxed)));
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
