@@ -676,6 +676,9 @@ enum Job {
     Created,
     /// Release empty spare D3D12 buffer heaps that exceeded their idle timeout.
     TrimIdleHeaps,
+    /// The workers ran out of a batch of this many pipelines: the process heaps' free memory goes back
+    /// ([`super::make::trim_process_heaps`]).
+    TrimProcessHeaps(u64),
 }
 
 /// Hands `blob` to the writer.
@@ -737,6 +740,7 @@ fn send(job: Job) -> bool {
                         crate::heaps::release_idle(now, available);
                         TRIM_PENDING.store(false, Relaxed);
                     }
+                    Job::TrimProcessHeaps(peak) => super::make::trim_process_heaps(peak),
                 }
             }
         });
@@ -751,6 +755,11 @@ fn send(job: Job) -> bool {
     writer
         .as_ref()
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+}
+
+/// The process heaps are trimmed on the writer's thread, after what it was given before.
+pub(super) fn trim_process_heaps_soon(peak: u64) {
+    send(Job::TrimProcessHeaps(peak));
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
