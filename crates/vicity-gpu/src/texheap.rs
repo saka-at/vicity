@@ -47,6 +47,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -74,6 +75,57 @@ unsafe extern "C" {
     fn vicity_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn vicity_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn vicity_d3d12ma_pool_detail(heaps: *mut c_void, pool: i32, out: *mut u64);
+    fn vicity_d3d12ma_trim_idle(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+}
+
+/// How often the pools' idle empty heaps are looked at ([`trim_idle`]): a pool's empty heap that stood empty from
+/// one look to the next goes back to the system, so one stays at most two of these.
+const TRIM_EVERY_MS: u64 = 10_000;
+/// When the last look was (`crate::host::now_ms`), and the heaps and bytes given back since the start.
+static TRIM_LAST: AtomicU64 = AtomicU64::new(0);
+static TRIMMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICITY_TEX_TRIM").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
+}
+
+/// Whether a look at the pools' idle empty heaps is due at `now` ([`trim_idle`]).
+pub(crate) fn trim_due(now: u64) -> bool {
+    ALLOCATOR.get().is_some_and(Option::is_some) && trim_on() && now >= TRIM_LAST.load(Relaxed) + TRIM_EVERY_MS
+}
+
+/// The pools' empty heaps that stood empty since the last look go back to the system. The allocator keeps one empty
+/// heap a pool so that textures coming and going at a heap's edge do not make and release a heap each time, and
+/// then keeps it for the run: up to 208 MB of the card's memory with heaps of 64 MiB, held while the card's use is
+/// under its budget (over it, the allocator gives an emptied heap back at once). Kept while a pool uses it again
+/// within a look; given back after it stood idle a whole one. On the pipeline blobs' writer thread
+/// (`crate::pipeline::blobs`), at most every [`TRIM_EVERY_MS`]; `VICITY_TEX_TRIM=0` turns it off.
+pub(crate) fn trim_idle(now: u64) {
+    if !trim_due(now) {
+        return;
+    }
+    TRIM_LAST.store(now, Relaxed);
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
+    let (mut count, mut bytes) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run and locks its pools itself; the out pointers are ours.
+    unsafe { vicity_d3d12ma_trim_idle(allocator.heaps, &mut count, &mut bytes) };
+    if count > 0 {
+        TRIMMED[0].fetch_add(count, Relaxed);
+        TRIMMED[1].fetch_add(bytes, Relaxed);
+        tracing::debug!(
+            count,
+            mb = bytes >> 20,
+            total = TRIMMED[0].load(Relaxed),
+            total_mb = TRIMMED[1].load(Relaxed) >> 20,
+            "placed textures: idle empty heaps given back (VICITY_TEX_TRIM)"
+        );
+    }
+}
+
+/// The idle empty heaps given back since the start ([`trim_idle`]): count and bytes.
+pub(crate) fn trimmed() -> [u64; 2] {
+    [TRIMMED[0].load(Relaxed), TRIMMED[1].load(Relaxed)]
 }
 
 /// The size of the pools' largest heaps from a budget of

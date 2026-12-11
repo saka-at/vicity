@@ -735,6 +735,7 @@ fn send(job: Job) -> bool {
                         let now = crate::host::now_ms();
                         let available = crate::host::available_physical_ram();
                         crate::heaps::release_idle(now, available);
+                        crate::texheap::trim_idle(now);
                         TRIM_PENDING.store(false, Relaxed);
                     }
                 }
@@ -798,7 +799,10 @@ pub(crate) fn save_soon() {
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
     // Host sweeps once per second; coalesce so at most one trim job is queued.
-    if crate::heaps::may_have_spare() && !TRIM_PENDING.swap(true, Relaxed) && !send(Job::TrimIdleHeaps) {
+    if (crate::heaps::may_have_spare() || crate::texheap::trim_due(now))
+        && !TRIM_PENDING.swap(true, Relaxed)
+        && !send(Job::TrimIdleHeaps)
+    {
         TRIM_PENDING.store(false, Relaxed);
     }
     if now < LAST.load(Relaxed) + 20_000 {

@@ -1013,6 +1013,11 @@ public:
     */
     void GetStatistics(Statistics* pStats);
 
+    /** \brief ViCity's addition: frees the pool's empty heap kept as hysteresis if it was already empty at the
+    previous call. Returns the bytes freed.
+    */
+    UINT64 FreeIdleEmptyBlocks();
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

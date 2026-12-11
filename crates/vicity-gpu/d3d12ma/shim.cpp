@@ -244,6 +244,21 @@ extern "C" void vicity_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes
     }
 }
 
+// Every pool's empty heap that stood empty since the last call goes back to the system (`Pool::FreeIdleEmptyBlocks`,
+// the layer's addition to the allocator): the allocator keeps one empty heap a pool for the run otherwise, up to 208
+// MB of the card over five pools of 64 MiB heaps. The heaps' count and bytes freed.
+extern "C" void vicity_d3d12ma_trim_idle(Heaps* heaps, UINT64* count, UINT64* bytes) {
+    *count = 0;
+    *bytes = 0;
+    for (int i = 0; i < heaps->count; ++i) {
+        UINT64 freed = heaps->pools[i]->FreeIdleEmptyBlocks();
+        if (freed) {
+            *count += 1;
+            *bytes += freed;
+        }
+    }
+}
+
 // Pool `pool`'s heaps, for a diagnostics line: their count and bytes, the bytes in pieces taken, the count of
 // free ranges and the largest of them (a heap wholly free shows as a free range of the pool's heap size; the
 // allocator keeps at most one such heap a pool). A pass over the pool's heaps: for a line, not a frame.

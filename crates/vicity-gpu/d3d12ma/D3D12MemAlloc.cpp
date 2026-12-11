@@ -5840,6 +5840,9 @@ public:
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
+    // ViCity: frees the empty blocks that were already empty at the last call (`Pool::FreeIdleEmptyBlocks`).
+    UINT64 FreeIdleEmptyBlocks();
+
 private:
     AllocatorPimpl* const m_hAllocator;
     const D3D12_HEAP_PROPERTIES m_HeapProps;
@@ -5858,6 +5861,8 @@ private:
     hysteresis to avoid pessimistic case of alternating creation and destruction
     of a ID3D12Heap. */
     bool m_HasEmptyBlock;
+    // ViCity: the empty block seen at the last `FreeIdleEmptyBlocks` (compared by address only, never followed).
+    NormalBlock* m_EmptyAtLastLook = NULL;
     D3D12MA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
     Vector<NormalBlock*> m_Blocks;
@@ -8871,6 +8876,41 @@ UINT64 BlockVector::CalcMaxBlockSize() const
     return result;
 }
 
+// ViCity: an empty block kept as the hysteresis above that stayed empty from one call to the next is freed, as
+// `Free` frees a second one; an empty block kept since the last call stays, for the next. So a pool's spare heap goes
+// back to the system once it stood idle a whole period of the caller's, instead of being kept for the run.
+UINT64 BlockVector::FreeIdleEmptyBlocks()
+{
+    NormalBlock* toDelete[8] = {};
+    size_t count = 0;
+    UINT64 bytes = 0;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        NormalBlock* stillEmpty = NULL;
+        for (size_t i = m_Blocks.size(); i-- > 0;)
+        {
+            NormalBlock* pBlock = m_Blocks[i];
+            if (!pBlock->m_pMetadata->IsEmpty())
+                continue;
+            if (pBlock == m_EmptyAtLastLook && count < 8 && m_Blocks.size() > m_MinBlockCount)
+            {
+                bytes += pBlock->m_pMetadata->GetSize();
+                m_Blocks.remove(i);
+                toDelete[count++] = pBlock;
+            }
+            else
+            {
+                stillEmpty = pBlock;
+            }
+        }
+        m_EmptyAtLastLook = stillEmpty;
+        m_HasEmptyBlock = stillEmpty != NULL;
+    }
+    for (size_t i = 0; i < count; ++i)
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), toDelete[i]);
+    return bytes;
+}
+
 void BlockVector::Remove(NormalBlock* pBlock)
 {
     for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
@@ -10148,6 +10188,12 @@ DefragmentationContext::~DefragmentationContext()
 POOL_DESC Pool::GetDesc() const
 {
     return m_Pimpl->GetDesc();
+}
+
+UINT64 Pool::FreeIdleEmptyBlocks()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->GetBlockVector()->FreeIdleEmptyBlocks();
 }
 
 void Pool::GetStatistics(Statistics* pStats)

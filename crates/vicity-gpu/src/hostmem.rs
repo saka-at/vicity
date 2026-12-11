@@ -461,7 +461,12 @@ fn free_line() -> String {
         })
         .collect::<Vec<_>>()
         .join("; ");
-    format!("free space of the layer's heaps: streamed textures' heaps: {tex}; buffers' heaps: {buf}")
+    let [trimmed, trimmed_bytes] = crate::texheap::trimmed();
+    format!(
+        "free space of the layer's heaps: streamed textures' heaps: {tex} (idle empty ones given back since the start: \
+         {trimmed}, {} MB); buffers' heaps: {buf}",
+        mb(trimmed_bytes)
+    )
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
