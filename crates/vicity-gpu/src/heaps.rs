@@ -552,6 +552,22 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
+/// Of each kind: heaps held, their free bytes, the heaps wholly free, the
+/// largest free piece. For a diagnostics line.
+pub(crate) fn free_detail() -> [[u64; 4]; 4] {
+    let pools = pools();
+    std::array::from_fn(|kind| {
+        let mut out = [0u64; 4];
+        for h in pools[kind].heaps.iter().flatten() {
+            out[0] += 1;
+            out[1] += h.free_bytes;
+            out[2] += u64::from(h.empty());
+            out[3] = out[3].max(h.free.values().copied().max().unwrap_or(0));
+        }
+        out
+    })
+}
+
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {

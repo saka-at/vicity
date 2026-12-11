@@ -301,7 +301,7 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     let mut asked = ASKED.load(Relaxed) & !0xFFFF;
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let physical = card_memory();
     // Managed (`VICITY_STREAM_AUTO`) with no budget asked: from its floor, the size that streams fastest (a bigger pool
     // cost about 3 fps by itself on a 16 GB card), grown only while the pool is full and the card has room.
     if asked == 0 && auto::on() && own != 0 {
@@ -362,6 +362,20 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// The card's own memory the pool is sized by: the adapter's, or less where `VICITY_CARD_PHYSICAL_MB` names less
+/// (testing: a large card run as a small one, with `VICITY_CARD_BUDGET_MB` for the small card's budget).
+fn card_memory() -> u64 {
+    let real = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let asked = std::env::var("VICITY_CARD_PHYSICAL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    match asked {
+        Some(mb) if mb > 0 && (real == 0 || mb << 20 < real) => {
+            tracing::info!(card_mb = real >> 20, as_mb = mb, "streamed memory: the card is taken as one of less memory (VICITY_CARD_PHYSICAL_MB, testing)");
+            mb << 20
+        }
+        _ => real,
+    }
 }
 
 fn is_small_card(physical: u64) -> bool {

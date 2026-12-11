@@ -434,7 +434,34 @@ pub(crate) fn second() {
         tracing::info!("{line}");
     } else {
         tracing::debug!("{line}");
+        tracing::debug!("{}", free_line());
     }
+}
+
+/// Where the free space of the layer's heaps lies, for a diagnostics line:
+/// of each pool of the streamed textures' heaps and each kind of the
+/// buffers' heaps, the heaps, their free space, and the largest free piece
+/// (a wholly free heap is one as large as the heap).
+fn free_line() -> String {
+    let mb = |b: u64| b >> 20;
+    let tex = crate::texheap::pool_details()
+        .iter()
+        .enumerate()
+        .map(|(i, [blocks, bytes, taken, ranges, largest])| {
+            format!("pool {i}: {blocks} heaps {} MB, free {} MB in {ranges} ranges, largest {} MB", mb(*bytes), mb(bytes - taken), mb(*largest))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let kinds = ["card", "upload", "read-back", "shared"];
+    let buf = crate::heaps::free_detail()
+        .iter()
+        .zip(kinds)
+        .map(|([heaps, free, empty, largest], kind)| {
+            format!("{kind}: {heaps} heaps, free {} MB, {empty} wholly free, largest {} MB", mb(*free), mb(*largest))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("free space of the layer's heaps: streamed textures' heaps: {tex}; buffers' heaps: {buf}")
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

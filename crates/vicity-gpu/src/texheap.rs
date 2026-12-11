@@ -73,6 +73,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn vicity_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn vicity_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn vicity_d3d12ma_pool_detail(heaps: *mut c_void, pool: i32, out: *mut u64);
 }
 
 /// The size of the pools' largest heaps from a budget of
@@ -257,6 +258,23 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         vicity_d3d12ma_bytes(allocator.heaps, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// Of each pool: its heaps' count and bytes, the bytes in pieces taken, the
+/// count of free ranges and the largest (a heap wholly free shows as a free
+/// range of the pool's heap size). A pass over the heaps: for a
+/// diagnostics line, not a frame. Empty before the first texture.
+pub(crate) fn pool_details() -> Vec<[u64; 5]> {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return Vec::new() };
+    (0..allocator.pools)
+        .map(|pool| {
+            let mut out = [0u64; 5];
+            // SAFETY: the allocator is live for the run; `out` holds the five
+            // figures the shim writes.
+            unsafe { vicity_d3d12ma_pool_detail(allocator.heaps, pool, out.as_mut_ptr()) };
+            out
+        })
+        .collect()
 }
 
 /// The size of the pools' largest heaps and the count of the pools;

@@ -243,3 +243,18 @@ extern "C" void vicity_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes
         *bytes += s.BlockBytes;
     }
 }
+
+// Pool `pool`'s heaps, for a diagnostics line: their count and bytes, the bytes in pieces taken, the count of
+// free ranges and the largest of them (a heap wholly free shows as a free range of the pool's heap size; the
+// allocator keeps at most one such heap a pool). A pass over the pool's heaps: for a line, not a frame.
+extern "C" void vicity_d3d12ma_pool_detail(Heaps* heaps, int pool, UINT64* out) {
+    for (int i = 0; i < 5; ++i) out[i] = 0;
+    if (pool < 0 || pool >= heaps->count) return;
+    D3D12MA::DetailedStatistics s = {};
+    heaps->pools[pool]->CalculateStatistics(&s);
+    out[0] = s.Stats.BlockCount;
+    out[1] = s.Stats.BlockBytes;
+    out[2] = s.Stats.AllocationBytes;
+    out[3] = s.UnusedRangeCount;
+    out[4] = s.UnusedRangeCount ? s.UnusedRangeSizeMax : 0;
+}
