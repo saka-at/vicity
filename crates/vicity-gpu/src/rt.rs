@@ -2594,11 +2594,14 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
+    // The 24 bytes in one read (each read of the title's heaps is a call
+    // into the kernel, `crate::safecopy`): every byte is a field, so it
+    // fails where a read of any one field would.
+    let Some(w) = read::<[u32; 6]>(at) else {
         return Err(Refusal::Unreadable);
     };
+    let [kind, flags, count, layout] = [w[0], w[1], w[2], w[3]];
+    let descs = u64::from(w[4]) | u64::from(w[5]) << 32;
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
@@ -2634,17 +2637,27 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+    // The 56 bytes in one read, not a read a field (each read of the
+    // title's heaps is a call into the kernel, `crate::safecopy`). Every
+    // byte is a field; where the whole is not readable, the answer is the
+    // one the fields read in turn gave: procedural if the first is readable
+    // and not 0, else unreadable.
+    let Some(w) = read::<[u32; 14]>(g) else {
+        return Err(match read::<u32>(g) {
+            Some(kind) if kind != 0 => Refusal::Procedural,
+            _ => Refusal::Unreadable,
+        });
+    };
+    if w[0] != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let r64 = |i: usize| u64::from(w[i]) | u64::from(w[i + 1]) << 32;
+    let flags = w[1];
+    let transform = r64(2);
+    let (index_format, vertex_format) = (w[4], w[5]);
+    let (indices, vertices) = (w[6], w[7]);
+    let (ib, vb) = (r64(8), r64(10));
+    let stride_word = r64(12);
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -5576,5 +5589,93 @@ mod hazard_tests {
         assert!(!meets((0, 16), (16, 1)));
         assert!(!meets((16, 1), (0, 16)));
         assert!(meets((u64::MAX - 4, 16), (u64::MAX - 1, 1)));
+    }
+}
+
+#[cfg(test)]
+mod one_read_tests {
+    use super::{Refusal, describe, header, read};
+
+    /// The fields as `describe` read them before, one read each.
+    fn fields_before(g: u64) -> Result<[u64; 10], Refusal> {
+        let r = |at: u64| read::<u32>(at).map(u64::from).ok_or(Refusal::Unreadable);
+        let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
+        if r(g)? != 0 {
+            return Err(Refusal::Procedural);
+        }
+        Ok([r(g + 4)?, r64(g + 8)?, r(g + 16)?, r(g + 20)?, r(g + 24)?, r(g + 28)?, r64(g + 32)?, r64(g + 40)?, r64(g + 48)?, 0])
+    }
+
+    fn description(kind: u32, index_format: u32, vertex_format: u32, stride_word: u64) -> [u8; 56] {
+        let mut d = [0u8; 56];
+        let mut put = |at: usize, bytes: &[u8]| d[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &kind.to_le_bytes());
+        put(4, &0x3u32.to_le_bytes());
+        put(8, &0x1122_3344_5566_7788u64.to_le_bytes());
+        put(16, &index_format.to_le_bytes());
+        put(20, &vertex_format.to_le_bytes());
+        put(24, &300u32.to_le_bytes());
+        put(28, &77u32.to_le_bytes());
+        put(32, &0x0000_0012_3456_7000u64.to_le_bytes());
+        put(40, &0x0000_0023_4567_8000u64.to_le_bytes());
+        put(48, &stride_word.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn a_description_read_whole_says_what_its_fields_said() {
+        for (kind, ifmt, vfmt, stride) in [(0, 57, 6, 12), (0, 53, 16, 8 | 0x8000), (0, 0, 10, 8), (1, 57, 6, 12), (0, 99, 6, 12)] {
+            let d = description(kind, ifmt, vfmt, stride);
+            let g = d.as_ptr() as u64;
+            let before = fields_before(g);
+            match describe(g, 0) {
+                Ok(x) => {
+                    let f = before.expect("the fields read as well");
+                    assert_eq!(f[1], x.transform);
+                    assert_eq!([f[2], f[3], f[4], f[5]], [x.index_format, x.vertex_format, x.indices, x.vertices].map(u64::from));
+                    assert_eq!([f[6], f[7]], [x.ib, x.vb]);
+                    assert_eq!((f[8] & 0x7FFF, f[8] & 0x8000 != 0), (x.stride, x.swap));
+                }
+                Err(Refusal::Procedural) => assert_eq!(before, Err(Refusal::Procedural)),
+                // Refusals of the values (formats, alignment) come after the reads.
+                Err(_) => assert!(before.is_ok()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_read_whole_says_what_its_fields_said() {
+        let mut h = [0u8; 24];
+        h[0..4].copy_from_slice(&1u32.to_le_bytes());
+        h[4..8].copy_from_slice(&0x7Fu32.to_le_bytes());
+        h[8..12].copy_from_slice(&5u32.to_le_bytes());
+        h[16..24].copy_from_slice(&0x0000_00AB_CDEF_0120u64.to_le_bytes());
+        let x = header(h.as_ptr() as u64).ok().expect("readable");
+        assert!(!x.top);
+        assert_eq!((x.flags, x.count, x.descs), (0x3F, 5, 0x0000_00AB_CDEF_0120));
+        h[12] = 1;
+        assert_eq!(header(h.as_ptr() as u64).err(), Some(Refusal::Layout));
+    }
+
+    #[test]
+    fn unreadable_memory_is_refused_as_before() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: two fresh pages of our own; the second made unreadable.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            let mut old = 0;
+            windows_sys::Win32::System::Memory::VirtualProtect(base.add(0x1000).cast(), 0x1000, PAGE_NOACCESS, &mut old);
+            // A description across the edge: first word readable.
+            let g = base.add(0x1000 - 8);
+            g.cast::<u32>().write_unaligned(0);
+            assert_eq!(describe(g as u64, 0).err(), Some(Refusal::Unreadable));
+            assert_eq!(fields_before(g as u64), Err(Refusal::Unreadable));
+            g.cast::<u32>().write_unaligned(1);
+            assert_eq!(describe(g as u64, 0).err(), Some(Refusal::Procedural));
+            assert_eq!(fields_before(g as u64), Err(Refusal::Procedural));
+            assert_eq!(header(g as u64).err(), Some(Refusal::Unreadable));
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
     }
 }
