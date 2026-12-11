@@ -113,7 +113,9 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+/// The heaps by [`Kind`], and a fifth set ([`RT_SLOT`]) of the card's for ray tracing's pieces alone.
+static POOLS: Mutex<[Pool; SLOTS]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false, spare: None },
     Pool { heaps: Vec::new(), refused: false, spare: None },
     Pool { heaps: Vec::new(), refused: false, spare: None },
     Pool { heaps: Vec::new(), refused: false, spare: None },
@@ -124,8 +126,35 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; SLOTS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The sets of heaps: one a [`Kind`], and [`RT_SLOT`].
+const SLOTS: usize = 5;
+/// The card's heaps that hold ray tracing's pieces (`crate::hostmem::Pool::RayTracing`): its structures, scratch and
+/// the positions' pool come and go with the place the player is at (700 MB here, 1,100 MB there, in a city run),
+/// while the streamed geometry's pieces beside them in the same heaps stayed; the heaps the ray tracing left were
+/// then held part empty (up to 900 MB free in 21 heaps of the card, none of them wholly free). Apart, what ray
+/// tracing gives back empties its own heaps, which go back as empty heaps do. `VICITY_RT_OWN_HEAPS=0`: shared, as
+/// before.
+const RT_SLOT: usize = 4;
+
+fn rt_own_heaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICITY_RT_OWN_HEAPS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// The set of heaps a piece of `kind` for `pool` is cut from.
+fn slot_of(kind: Kind, pool: crate::hostmem::Pool) -> usize {
+    if kind == Kind::Card && pool == crate::hostmem::Pool::RayTracing && rt_own_heaps() { RT_SLOT } else { kind as usize }
+}
+
+/// Whether the heaps of set `slot` lie on the card.
+fn on_card(slot: usize) -> bool {
+    slot == Kind::Card as usize || slot == RT_SLOT
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -142,10 +171,10 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, slot: usize, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
         let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let pool = &mut pools[slot];
         let fullest = pool
             .heaps
             .iter()
@@ -195,7 +224,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let pool = &mut pools[slot];
         if !pool.refused {
             pool.refused = true;
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
@@ -216,7 +245,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
     let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let pool = &mut pools[slot];
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             RECREATED.fetch_add(1, Ordering::Relaxed);
@@ -232,18 +261,18 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
-fn give(kind: usize, heap: usize, at: u64, len: u64) {
-    put_back(kind, heap, at, len);
+fn give(slot: usize, heap: usize, at: u64, len: u64) {
+    put_back(slot, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(slot: usize, heap: usize, mut at: u64, mut len: u64) {
     let released = {
         let mut pools = pools();
-        let pool = &mut pools[kind];
+        let pool = &mut pools[slot];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
@@ -270,7 +299,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        release(kind, h);
+        release(slot, h);
     }
 }
 
@@ -301,8 +330,8 @@ pub(crate) fn trim_empty() -> (usize, u64) {
     (count, count as u64 * HEAP)
 }
 
-fn release(kind: usize, heap: Heap) {
-    let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+fn release(slot: usize, heap: Heap) {
+    let place = if on_card(slot) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
     crate::hostmem::heap_of_pieces_gone(place, HEAP);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     drop(heap);
@@ -346,10 +375,10 @@ pub(crate) fn release_idle(now: u64, available: Option<u64>) {
     let ram_ms = ram_spare_ms(available);
     let released = {
         let mut pools = pools();
-        std::array::from_fn::<_, 4, _>(|kind| {
-            let pool = &mut pools[kind];
+        std::array::from_fn::<_, SLOTS, _>(|slot| {
+            let pool = &mut pools[slot];
             let (index, since) = pool.spare?;
-            let timeout = if kind == Kind::Card as usize { NORMAL_SPARE_MS } else { ram_ms };
+            let timeout = if on_card(slot) { NORMAL_SPARE_MS } else { ram_ms };
             if now.saturating_sub(since) < timeout {
                 return None;
             }
@@ -375,6 +404,8 @@ struct Piece {
     refs: AtomicU32,
     pool: crate::hostmem::Pool,
     kind: Kind,
+    /// The set of heaps it was cut from ([`slot_of`]).
+    slot: usize,
     heap: usize,
     at: u64,
     len: u64,
@@ -421,7 +452,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            give(piece.slot, piece.heap, piece.at, piece.len);
         }
         left
     }
@@ -444,7 +475,8 @@ pub(crate) fn buffer(
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let slot = slot_of(kind, pool);
+    let (heap, number, at) = take(device, kind, slot, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -460,7 +492,7 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        give(slot, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -477,6 +509,7 @@ pub(crate) fn buffer(
         refs: AtomicU32::new(1),
         pool,
         kind,
+        slot,
         heap: number,
         at,
         len,
@@ -513,6 +546,7 @@ pub(crate) struct Tiles {
     at: u64,
     len: u64,
     kind: Kind,
+    slot: usize,
     pool: crate::hostmem::Pool,
 }
 
@@ -536,7 +570,7 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.kind as usize, self.number, self.at, self.len);
+        put_back(self.slot, self.number, self.at, self.len);
     }
 }
 
@@ -547,14 +581,16 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let slot = slot_of(kind, pool);
+    let (heap, number, at) = take(device, kind, slot, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    Some(Tiles { heap, number, at, len, kind, slot, pool })
 }
 
-/// Of each kind: heaps held, their free bytes, the heaps wholly free, the
-/// largest free piece. For a diagnostics line.
-pub(crate) fn free_detail() -> [[u64; 4]; 4] {
+/// Of each set of heaps (the kinds', then ray tracing's on the card): heaps
+/// held, their free bytes, the heaps wholly free, the largest free piece. For
+/// a diagnostics line.
+pub(crate) fn free_detail() -> [[u64; 4]; SLOTS] {
     let pools = pools();
     std::array::from_fn(|kind| {
         let mut out = [0u64; 4];

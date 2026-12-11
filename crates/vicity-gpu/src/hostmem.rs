@@ -452,7 +452,7 @@ fn free_line() -> String {
         })
         .collect::<Vec<_>>()
         .join("; ");
-    let kinds = ["card", "upload", "read-back", "shared"];
+    let kinds = ["card", "upload", "read-back", "shared", "card, ray tracing's"];
     let buf = crate::heaps::free_detail()
         .iter()
         .zip(kinds)
