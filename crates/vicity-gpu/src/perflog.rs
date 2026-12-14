@@ -90,8 +90,12 @@ pub(crate) const COMPUTE_OWN_MOVES: usize = 5;
 /// whose buffer's transitions leave out the pixel shaders' read
 /// (`crate::host` `HostList::card_constants_at`).
 pub(crate) const COMPUTE_CARD_CONSTANTS: usize = 6;
+/// A compute list's prelude, whose copies' buffers go to the reads a
+/// compute list may name rather than GENERIC_READ (`crate::host`
+/// `HostList::prelude`).
+pub(crate) const COMPUTE_PRELUDE_READS: usize = 7;
 /// How many places there are.
-const PLACES: usize = 7;
+const PLACES: usize = 8;
 
 /// The counts of each place since the last row.
 static COUNTS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
@@ -167,7 +171,7 @@ ram_private_mb,ram_commit_mb,pc_free_mb,vram_used_mb,vram_budget_mb,shared_used_
 pipelines_making,shader_cache_hits,shader_cache_misses,\
 card_busy_pct,card_idle_ms,card_idle_behind_vicity_ms,card_idle_title_ms,submit_stood_ms,card_both_queues_ms,\
 graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,card_copies_barriers,compute_queue_compares,\
-compute_copybacks_held,compute_twins_refused,compute_own_moves,compute_card_constants,presents_us";
+compute_copybacks_held,compute_twins_refused,compute_own_moves,compute_card_constants,compute_prelude_reads,presents_us";
 
 struct Log {
     out: std::io::BufWriter<std::fs::File>,
@@ -198,14 +202,15 @@ pub(crate) fn second(s: &Second) {
     let counted = COUNTS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
     let per_frame = |site: usize| counted[site] as f64 / frames;
     let counts = format!(
-        ",{:.2},{:.2},{:.2},{},{},{},{}",
+        ",{:.2},{:.2},{:.2},{},{},{},{},{}",
         per_frame(BARRIER_COPY_BACK),
         per_frame(BARRIER_CARD_COPIES),
         per_frame(COMPUTE_QUEUE_COMPARES),
         counted[COMPUTE_COPYBACKS_HELD],
         counted[COMPUTE_TWINS_REFUSED],
         counted[COMPUTE_OWN_MOVES],
-        counted[COMPUTE_CARD_CONSTANTS]
+        counted[COMPUTE_CARD_CONSTANTS],
+        counted[COMPUTE_PRELUDE_READS]
     );
     times.sort_unstable();
     let at = |q: f64| times.get(((times.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&t| f64::from(t) / 1000.0);

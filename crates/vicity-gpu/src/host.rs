@@ -12066,10 +12066,22 @@ impl HostList {
                         chunks.push(chunk);
                     }
                 }
-                let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                    .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
-                    .collect();
+                // Every read a list's commands make of a buffer; on a compute
+                // list, which may not name the index buffer's or the pixel
+                // shaders' read, every read it may (constants, shader
+                // views, indirect arguments, copies; counted,
+                // `compute_prelude_reads`).
+                let reads = if self.kind == crate::allocators::COMPUTE {
+                    crate::perflog::count(crate::perflog::COMPUTE_PRELUDE_READS);
+                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                        | D3D12_RESOURCE_STATE_COPY_SOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_GENERIC_READ
+                };
+                let read: Vec<D3D12_RESOURCE_BARRIER> =
+                    chunks.iter().map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, reads)).collect();
                 list.ResourceBarrier(&read);
                 crate::cardzones::layer_close(list);
                 list.Close()
