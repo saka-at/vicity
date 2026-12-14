@@ -905,6 +905,7 @@ pub(crate) fn end() {
         "pipeline blobs: the writer's queue written before the end"
     );
     say("the end");
+    super::make::say_counts("the end");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -951,6 +952,53 @@ fn say(at: &str) {
          thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
          with a blob and without by kind, and the MB of the blobs created with by kind"
     );
+}
+
+/// The counts of [`say`] that the release log's info line of the preload
+/// carries (`super::make::say_counts`): the debug line is not in a release
+/// log, so how many pipelines came from their blob and how many the driver
+/// compiled could not be read there.
+pub(super) struct Brief {
+    pub(super) loaded: u64,
+    pub(super) made: u64,
+    pub(super) refused: String,
+    pub(super) passed_over: u64,
+    pub(super) absent: u64,
+    pub(super) damaged: u64,
+    pub(super) reads: String,
+    pub(super) load_by_kind: String,
+    pub(super) make_by_kind: String,
+}
+
+/// [`Brief`] now.
+pub(super) fn brief() -> Brief {
+    let refused = {
+        let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        let n: u64 = refused.values().sum();
+        let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#x}", *code as u32)).collect();
+        if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }
+    };
+    let by_kind = |timed: &[Timed; 3]| {
+        KINDS.iter().zip(timed).map(|(kind, t)| format!("{kind} {}", t.text())).collect::<Vec<_>>().join("; ")
+    };
+    Brief {
+        loaded: LOADED.load(Relaxed),
+        made: MADE.load(Relaxed),
+        refused,
+        passed_over: PASSED_OVER.load(Relaxed),
+        absent: COUNTS.absent.load(Relaxed),
+        damaged: COUNTS.damaged.load(Relaxed),
+        reads: COUNTS.read.text(),
+        load_by_kind: by_kind(&COUNTS.with_blob),
+        make_by_kind: by_kind(&COUNTS.without),
+    }
+}
+
+/// The driver sample's verdict ([`observe_load`]): `None` while fewer than
+/// [`DRIVER_LOADS`] compute pipelines were loaded from their blob, then
+/// whether their mean load said the driver's own cache is cold.
+pub(super) fn driver_state() -> Option<bool> {
+    DRIVER_COLD.get().copied()
 }
 
 /// The diagnostics report's line (`copystat`).

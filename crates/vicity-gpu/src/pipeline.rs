@@ -1035,6 +1035,19 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Whether the title's menu is held to 60 frames a second while pipelines
+/// are made (`make::menu_limited`): while input is held, and after a warm
+/// start's early end of the hold until the queue is empty.
+pub fn menu_limited() -> bool {
+    make::menu_limited()
+}
+
+/// The hook of the title's routine that builds its render phases is placed,
+/// so its world waits in `wait_until_all_made` (`make::phases_gate_placed`).
+pub fn phases_gate_placed() {
+    make::phases_gate_placed();
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {

@@ -92,7 +92,9 @@ fn last_tick() -> u64 {
 
 /// A long shader preload can otherwise run the input-locked menu at several
 /// hundred frames a second alongside the compiler workers. Leave startup alone
-/// and release this limit as soon as the menu accepts input. Keep the requested
+/// and release this limit as soon as the menu accepts input (after a warm start's
+/// early end of the hold, `VICITY_WARM_NO_HOLD=1`, once the queue is empty:
+/// `crate::pipeline::menu_limited`). Keep the requested
 /// interval intact so an uncapped game goes back to it on the very next tick.
 fn menu_interval(asked: Duration, loading: bool, frame: u64) -> Duration {
     if loading && frame >= 240 { asked.max(SIXTIETH) } else { asked }
@@ -101,7 +103,7 @@ fn menu_interval(asked: Duration, loading: bool, frame: u64) -> Duration {
 /// When the compilation hold or display cap changes, start a new clock after
 /// the last tick handed out, as at a new interval of the title's.
 fn follow(c: &mut Clock) {
-    let menu = menu_interval(c.asked, crate::pipeline::holding_input(), current());
+    let menu = menu_interval(c.asked, crate::pipeline::menu_limited(), current());
     let interval = under_cap(menu, crate::fgrate::cap());
     let held = interval > menu;
     if held != HELD.load(Ordering::Relaxed) {
@@ -145,7 +147,7 @@ pub(crate) extern "system" fn set_interval(
     // 30 worked). The cap asked for (VICITY_FRAME_RATE) is the frame's interval ([`under_player_cap`]).
     let capped = under_player_cap(asked, cap_interval());
     // Frame generation's cap for the display's refresh on top ([`follow`]).
-    let menu = menu_interval(capped, crate::pipeline::holding_input(), current());
+    let menu = menu_interval(capped, crate::pipeline::menu_limited(), current());
     let interval = under_cap(menu, crate::fgrate::cap());
     HELD.store(interval > menu, Ordering::Relaxed);
     tracing::info!(?asked, ?interval, "frame interval: asked by the title");

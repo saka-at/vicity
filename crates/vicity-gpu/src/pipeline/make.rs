@@ -189,7 +189,8 @@ impl Pending {
                 // the worker's result and ask the driver for it again.
                 if self.base.is_none()
                     && LISTED_QUEUED.load(Ordering::Acquire)
-                    && !holding_input()
+                    // (Also not while a warm start's early end of the hold has the list still being made.)
+                    && !menu_limited()
                     && !self.replayed.load(Ordering::Relaxed)
                 {
                     resident::admit_late()
@@ -1134,13 +1135,17 @@ fn preload() -> bool {
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
 fn listed(with_variant: HashSet<String>) {
+    let _ = PRELOAD_BEGAN.set(Instant::now());
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("vicity-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
         used::begin(&with_variant);
+        let hints_read = began.elapsed();
         let list = super::created::list();
         let bytes = super::created::container_bytes();
+        let files_read = began.elapsed();
         let mut stored = super::created::ListedShaders::new(&bytes);
+        let containers_hashed = began.elapsed();
         // Discover the fading targets as we go. The key already computed
         // by Pending::new includes a complete description of the graphics
         // state. Rebuilding it once per record before queueing held up
@@ -1201,8 +1206,14 @@ fn listed(with_variant: HashSet<String>) {
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
+            hints_read_ms = hints_read.as_millis() as u64,
+            files_read_ms = (files_read - hints_read).as_millis() as u64,
+            containers_hashed_ms = (containers_hashed - files_read).as_millis() as u64,
+            records_queued_ms = began.elapsed().saturating_sub(containers_hashed).as_millis() as u64,
+            since_preload_began_ms = since_preload_began_ms(),
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        LISTED_RECORDS.store(list.len() as u64, Ordering::Relaxed);
         LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
@@ -1227,11 +1238,219 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// more coming before a button is pressed. Held once: the pipelines the title creates
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
+///
+/// With a list, the hold ends sooner: once the queue is empty and the title's
+/// creations have not moved for [`QUIET`], [`HOLD_EMPTY`] being the most
+/// ([`release_now`]; `VICITY_HOLD_EMPTY_MS=3000` keeps the fixed wait). With
+/// `VICITY_WARM_NO_HOLD=1` a warm start ends it with pipelines still queued
+/// ([`known_warm`]).
 pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// Whether the title's menu runs at no more than 60 frames a second
+/// (`crate::frame`): while it is held ([`holding_input`]), and after a warm
+/// start's early end of the hold ([`HoldRule::warm_no_hold`]) until the queue
+/// is first empty, so the menu does not take the processors from the workers
+/// meanwhile. Without `VICITY_WARM_NO_HOLD=1` it is [`holding_input`].
+pub fn menu_limited() -> bool {
+    HOLD.load(Ordering::Relaxed) || EARLY.load(Ordering::Relaxed)
+}
+
+/// The hold was ended early on a warm start ([`HoldRule::warm_no_hold`]) and
+/// the queue has not been empty since.
+static EARLY: AtomicBool = AtomicBool::new(false);
+
+/// When [`listed`] began (the title's first creation of a pipeline).
+static PRELOAD_BEGAN: OnceLock<Instant> = OnceLock::new();
+
+/// Milliseconds since [`PRELOAD_BEGAN`], 0 before it.
+fn since_preload_began_ms() -> u64 {
+    PRELOAD_BEGAN.get().map_or(0, |at| at.elapsed().as_millis() as u64)
+}
+
+/// The records the list of earlier runs had ([`listed`]): 0 on a first run.
+static LISTED_RECORDS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's wait in [`wait_until_all_made`] is in place (the hook
+/// of its routine that builds its render phases was placed): only then can
+/// the hold end before the queue is empty ([`HoldRule::warm_no_hold`]).
+static PHASES_GATE: AtomicBool = AtomicBool::new(false);
+
+/// The hook of the title's routine that builds its render phases is placed:
+/// it calls [`wait_until_all_made`] before its world starts.
+pub fn phases_gate_placed() {
+    PHASES_GATE.store(true, Ordering::Relaxed);
+}
+
+/// The title's creations have not moved for this long with the queue empty
+/// and the list queued: nothing more comes before a button is pressed
+/// ([`release_now`]).
+const QUIET: Duration = Duration::from_millis(500);
+
+/// At most this many pipelines compiled by the driver (not loaded from their
+/// blob) for a start to count as warm ([`known_warm`]).
+const WARM_COMPILES: u64 = 8;
+
+/// How the menu's hold ends ([`progress`]), from `VICITY_HOLD_EMPTY_MS` and
+/// `VICITY_WARM_NO_HOLD`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HoldRule {
+    /// `VICITY_HOLD_EMPTY_MS`: the queue empty for this long with the list
+    /// queued, looked at every 250 ms, as before 2026-12-14 (3000). `None`:
+    /// [`QUIET`], at most [`HOLD_EMPTY`].
+    fixed: Option<Duration>,
+    /// `VICITY_WARM_NO_HOLD=1`: the hold ends as soon as the start is known
+    /// warm ([`known_warm`]), with pipelines still queued; the title's render
+    /// phases wait for them ([`wait_until_all_made`]).
+    warm_no_hold: bool,
+}
+
+impl HoldRule {
+    fn from_env() -> HoldRule {
+        let fixed = std::env::var("VICITY_HOLD_EMPTY_MS").ok().and_then(|v| match v.trim().parse::<u64>() {
+            Ok(ms) => Some(Duration::from_millis(ms)),
+            Err(_) => {
+                tracing::warn!(value = %v, "pipelines: VICITY_HOLD_EMPTY_MS is not a number of milliseconds, ignored");
+                None
+            }
+        });
+        let warm_no_hold = std::env::var_os("VICITY_WARM_NO_HOLD").is_some_and(|v| v == "1");
+        HoldRule { fixed, warm_no_hold }
+    }
+
+    /// How long the progress thread sleeps between looks: 50 ms while it
+    /// holds the title under the quiet rule, else 250 ms.
+    fn poll(&self, holding: bool) -> Duration {
+        if holding && self.fixed.is_none() { Duration::from_millis(50) } else { Duration::from_millis(250) }
+    }
+}
+
+/// What the progress thread sees at a look while it holds the title.
+#[derive(Clone, Copy, Debug)]
+struct HoldSeen {
+    waiting: u64,
+    listed_queued: bool,
+    /// Records the list had ([`LISTED_RECORDS`]).
+    listed: u64,
+    /// How long the queue has been empty (`None`: it is not).
+    empty_for: Option<Duration>,
+    /// How long the title's creations ([`CREATED`]) have not moved.
+    quiet_for: Duration,
+}
+
+/// Why the hold ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release {
+    /// `VICITY_HOLD_EMPTY_MS`: the queue empty that long.
+    Fixed,
+    /// The queue empty and the title's creations quiet for [`QUIET`].
+    Quiet,
+    /// The queue empty for [`HOLD_EMPTY`] (a run without a list, or creations
+    /// that kept coming).
+    Cap,
+    /// A warm start, with pipelines still queued ([`known_warm`]).
+    Warm,
+}
+
+impl Release {
+    fn word(self) -> &'static str {
+        match self {
+            Release::Fixed => "fixed",
+            Release::Quiet => "quiet",
+            Release::Cap => "cap",
+            Release::Warm => "warm",
+        }
+    }
+}
+
+/// Whether the hold ends at this look, by the queue's rule (not the warm
+/// one, [`known_warm`]). Nothing before the list is queued and the queue is
+/// empty. With a fixed time, when the queue has been empty that long. Else
+/// when the list had records and the title's creations have been quiet for
+/// [`QUIET`], and in any case after [`HOLD_EMPTY`] of an empty queue.
+fn release_now(rule: &HoldRule, seen: &HoldSeen) -> Option<Release> {
+    if !seen.listed_queued || seen.waiting > 0 {
+        return None;
+    }
+    let empty_for = seen.empty_for?;
+    if let Some(fixed) = rule.fixed {
+        return (empty_for >= fixed).then_some(Release::Fixed);
+    }
+    if seen.listed > 0 && seen.quiet_for >= QUIET {
+        return Some(Release::Quiet);
+    }
+    (empty_for >= HOLD_EMPTY).then_some(Release::Cap)
+}
+
+/// What says whether a start is warm ([`known_warm`]).
+#[derive(Clone, Copy, Debug)]
+struct WarmSigns {
+    /// The title's wait for every queued pipeline is in place ([`PHASES_GATE`]).
+    gate: bool,
+    listed_queued: bool,
+    /// Records the list had ([`LISTED_RECORDS`]).
+    listed: u64,
+    /// `super::blobs::driver_state`: `None` while not sampled.
+    driver_cold: Option<bool>,
+    /// Shaders translated since the start (not found in the cache).
+    translated: u64,
+    /// Pipelines the driver compiled since the start (`super::blobs::MADE`).
+    compiled: u64,
+}
+
+/// Whether the start is known warm, so the menu's hold can end with
+/// pipelines still queued (`VICITY_WARM_NO_HOLD=1`): the title's wait in its
+/// render phases is in place, the list had records and is queued, the
+/// driver's sample says its cache is warm, no shader was translated and the
+/// driver compiled at most [`WARM_COMPILES`]. A start without a list, or one
+/// whose driver cache is cold or not sampled yet, keeps the hold.
+fn known_warm(s: &WarmSigns) -> bool {
+    s.gate
+        && s.listed_queued
+        && s.listed > 0
+        && s.driver_cold == Some(false)
+        && s.translated == 0
+        && s.compiled <= WARM_COMPILES
+}
+
+/// The info line of the preload's counts (`at` the queue's first empty or the
+/// end): the blobs' counts by result and their times by kind, what the
+/// workers did, the title's creations, and the shader containers and
+/// translations kept in memory.
+pub(super) fn say_counts(at: &str) {
+    let b = super::blobs::brief();
+    let (hits, misses) = crate::shader_cache::counts();
+    let kept = super::kept();
+    tracing::info!(
+        at,
+        loaded_from_blob = b.loaded,
+        compiled_by_driver = b.made,
+        refused_by_code = %b.refused,
+        passed_over_blob_on_disk = b.passed_over,
+        absent = b.absent,
+        damaged = b.damaged,
+        blob_reads = %b.reads,
+        load_by_kind = %b.load_by_kind,
+        compile_by_kind = %b.make_by_kind,
+        made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
+        released_unasked = RELEASED.load(Ordering::Relaxed),
+        kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+        created_graphics = CREATED[0].load(Ordering::Relaxed),
+        created_compute = CREATED[1].load(Ordering::Relaxed),
+        translations_from_cache = hits,
+        translated = misses,
+        driver_cold = ?super::blobs::driver_state(),
+        containers_kept = kept[0],
+        containers_mb = kept[1] / 1_000_000,
+        translations_kept = kept[2],
+        translations_mb = kept[3] / 1_000_000,
+        since_preload_began_ms = since_preload_began_ms(),
+        "pipelines: preload counts"
+    );
+}
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -1343,7 +1562,20 @@ fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
+    /// The card and the time left are taken anew at most this often, also
+    /// while the thread looks every 50 ms ([`HoldRule::poll`]).
+    const LOOK: Duration = Duration::from_millis(250);
     let spawned = std::thread::Builder::new().name("vicity-pipelines-progress".into()).spawn(|| {
+        let rule = HoldRule::from_env();
+        tracing::info!(
+            hold_empty_ms = ?rule.fixed.map(|d| d.as_millis() as u64),
+            quiet_ms = QUIET.as_millis() as u64,
+            cap_ms = HOLD_EMPTY.as_millis() as u64,
+            warm_no_hold = rule.warm_no_hold,
+            "pipelines: the menu's hold ends by this rule (VICITY_HOLD_EMPTY_MS: the queue empty that long; else \
+             the title's creations quiet that long with the list queued, at most the cap; VICITY_WARM_NO_HOLD=1: \
+             at once on a warm start)"
+        );
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
@@ -1351,8 +1583,17 @@ fn progress() {
         let mut pace = Pace::default();
         let mut stuck = (FINISHED.load(Ordering::Relaxed), Instant::now());
         let mut recorded = false;
+        // The title's creations at the last look, and since when they stand.
+        let created_now = || CREATED[0].load(Ordering::Relaxed) + CREATED[1].load(Ordering::Relaxed);
+        let mut created = (created_now(), Instant::now());
+        let mut counts_said = false;
+        let mut last_look: Option<Instant> = None;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(rule.poll(HOLD.load(Ordering::Relaxed)));
+            let c = created_now();
+            if c != created.0 {
+                created = (c, Instant::now());
+            }
             // Snapshot dispatched compute PSOs 600 frames (~10 s at 60 fps) after entering the world.
             if !recorded
                 && crate::capture::first_world_frame()
@@ -1373,7 +1614,7 @@ fn progress() {
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
-            let hold = HOLD.load(Ordering::Relaxed);
+            let mut hold = HOLD.load(Ordering::Relaxed);
             // Stuck on a last few the driver takes minutes over: the hold ends after 60 s without one finished.
             let finished_now = FINISHED.load(Ordering::Relaxed);
             if finished_now != stuck.0 {
@@ -1382,12 +1623,63 @@ fn progress() {
                 HOLD.store(false, Ordering::Relaxed);
                 tracing::warn!(left = waiting, "pipelines: none finished for 60 s; the title gets its input, the last few are made later");
             }
+            let listed_queued = LISTED_QUEUED.load(Ordering::Acquire);
+            // VICITY_WARM_NO_HOLD=1: a warm start ends the hold with pipelines still queued.
+            if hold
+                && rule.warm_no_hold
+                && waiting > 0
+                && HOLD.load(Ordering::Relaxed)
+                && known_warm(&WarmSigns {
+                    gate: PHASES_GATE.load(Ordering::Relaxed),
+                    listed_queued,
+                    listed: LISTED_RECORDS.load(Ordering::Relaxed),
+                    driver_cold: super::blobs::driver_state(),
+                    translated: crate::shader_cache::counts().1,
+                    compiled: super::blobs::MADE.load(Ordering::Relaxed),
+                })
+            {
+                EARLY.store(true, Ordering::Relaxed);
+                HOLD.store(false, Ordering::Relaxed);
+                hold = false;
+                tracing::info!(
+                    made,
+                    left = waiting,
+                    rule = Release::Warm.word(),
+                    compiled_by_driver = super::blobs::MADE.load(Ordering::Relaxed),
+                    since_preload_began_ms = since_preload_began_ms(),
+                    "pipelines: the start is warm, the title gets its input while the rest are made; its render \
+                     phases wait for them (VICITY_WARM_NO_HOLD=1)"
+                );
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if listed_queued && !counts_said {
+                    counts_said = true;
+                    say_counts("the queue first emptied");
+                }
+                // The queue was empty once since the warm start's early end of the hold.
+                EARLY.store(false, Ordering::Relaxed);
+                let seen = HoldSeen {
+                    waiting,
+                    listed_queued,
+                    listed: LISTED_RECORDS.load(Ordering::Relaxed),
+                    empty_for: Some(since.elapsed()),
+                    quiet_for: created.1.elapsed(),
+                };
+                if hold && let Some(why) = release_now(&rule, &seen) {
                     HOLD.store(false, Ordering::Relaxed);
                     if let Some(host) = crate::host::host() { host.pipeline_roots.report(); }
-                    tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
+                    let empty_ms = seen.empty_for.unwrap_or_default().as_millis() as u64;
+                    let since_began = since_preload_began_ms();
+                    tracing::info!(
+                        made,
+                        rule = why.word(),
+                        queue_emptied_ms_after_preload_began = since_began.saturating_sub(empty_ms),
+                        queue_empty_ms = empty_ms,
+                        creations_quiet_ms = seen.quiet_for.as_millis() as u64,
+                        since_preload_began_ms = since_began,
+                        "pipelines: every queued one is made, the title gets its input"
+                    );
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1400,6 +1692,11 @@ fn progress() {
             } else {
                 empty_since = None;
             }
+            // Under the fixed rule every look is one, as before; at 50 ms the card is taken every 250 ms.
+            if rule.fixed.is_none() && last_look.is_some_and(|at| at.elapsed() < LOOK) {
+                continue;
+            }
+            last_look = Some(Instant::now());
             let left = pace.left(Instant::now(), made, waiting);
             if hold || of >= SHOWN_FROM {
                 let card = progress_card(made, of, hold, left);
@@ -1486,6 +1783,86 @@ fn time_left_text(seconds: Option<f64>) -> String {
 /// background).
 fn progress_card(made: u64, of: u64, held: bool, left: Option<f64>) -> crate::overlay::card::Card {
     crate::overlay::card::shader_progress(made, of, held, time_left_text(left))
+}
+
+#[cfg(test)]
+mod hold_rule_tests {
+    use super::*;
+
+    const QUIET_RULE: HoldRule = HoldRule { fixed: None, warm_no_hold: false };
+    const TODAY: HoldRule = HoldRule { fixed: Some(Duration::from_millis(3000)), warm_no_hold: false };
+
+    fn seen(waiting: u64, listed_queued: bool, listed: u64, empty_ms: Option<u64>, quiet_ms: u64) -> HoldSeen {
+        HoldSeen {
+            waiting,
+            listed_queued,
+            listed,
+            empty_for: empty_ms.map(Duration::from_millis),
+            quiet_for: Duration::from_millis(quiet_ms),
+        }
+    }
+
+    #[test]
+    fn nothing_ends_the_hold_before_the_list_is_queued_and_the_queue_empty() {
+        for rule in [QUIET_RULE, TODAY] {
+            assert_eq!(release_now(&rule, &seen(1, true, 99_019, None, 10_000)), None);
+            assert_eq!(release_now(&rule, &seen(0, false, 0, Some(10_000), 10_000)), None);
+            assert_eq!(release_now(&rule, &seen(0, true, 99_019, None, 10_000)), None);
+        }
+    }
+
+    #[test]
+    fn the_fixed_rule_waits_its_time_whatever_the_creations() {
+        assert_eq!(release_now(&TODAY, &seen(0, true, 99_019, Some(2_999), 60_000)), None);
+        assert_eq!(release_now(&TODAY, &seen(0, true, 99_019, Some(3_000), 0)), Some(Release::Fixed));
+        assert_eq!(release_now(&TODAY, &seen(0, true, 0, Some(3_000), 0)), Some(Release::Fixed));
+    }
+
+    #[test]
+    fn with_a_list_quiet_creations_end_the_hold_at_once() {
+        assert_eq!(release_now(&QUIET_RULE, &seen(0, true, 99_019, Some(0), 499)), None);
+        assert_eq!(release_now(&QUIET_RULE, &seen(0, true, 99_019, Some(0), 500)), Some(Release::Quiet));
+        // Creations that keep coming: the cap.
+        assert_eq!(release_now(&QUIET_RULE, &seen(0, true, 99_019, Some(2_999), 100)), None);
+        assert_eq!(release_now(&QUIET_RULE, &seen(0, true, 99_019, Some(3_000), 100)), Some(Release::Cap));
+    }
+
+    #[test]
+    fn without_a_list_the_hold_is_the_fixed_three_seconds() {
+        assert_eq!(release_now(&QUIET_RULE, &seen(0, true, 0, Some(2_999), 60_000)), None);
+        assert_eq!(release_now(&QUIET_RULE, &seen(0, true, 0, Some(3_000), 60_000)), Some(Release::Cap));
+    }
+
+    #[test]
+    fn the_fixed_rule_looks_every_250_ms_and_the_quiet_one_every_50_while_holding() {
+        assert_eq!(TODAY.poll(true), Duration::from_millis(250));
+        assert_eq!(TODAY.poll(false), Duration::from_millis(250));
+        assert_eq!(QUIET_RULE.poll(true), Duration::from_millis(50));
+        assert_eq!(QUIET_RULE.poll(false), Duration::from_millis(250));
+    }
+
+    fn warm() -> WarmSigns {
+        WarmSigns { gate: true, listed_queued: true, listed: 99_019, driver_cold: Some(false), translated: 0, compiled: 0 }
+    }
+
+    #[test]
+    fn a_warm_start_is_known_only_with_every_sign() {
+        assert!(known_warm(&warm()));
+        assert!(known_warm(&WarmSigns { compiled: WARM_COMPILES, ..warm() }));
+        assert!(!known_warm(&WarmSigns { compiled: WARM_COMPILES + 1, ..warm() }));
+        assert!(!known_warm(&WarmSigns { gate: false, ..warm() }));
+        assert!(!known_warm(&WarmSigns { listed_queued: false, ..warm() }));
+        assert!(!known_warm(&WarmSigns { translated: 1, ..warm() }));
+    }
+
+    #[test]
+    fn a_cold_start_or_a_cold_driver_keeps_the_hold() {
+        // A first run: no list.
+        assert!(!known_warm(&WarmSigns { listed: 0, ..warm() }));
+        // The driver's cache cold, or not sampled yet.
+        assert!(!known_warm(&WarmSigns { driver_cold: Some(true), ..warm() }));
+        assert!(!known_warm(&WarmSigns { driver_cold: None, ..warm() }));
+    }
 }
 
 #[cfg(test)]
