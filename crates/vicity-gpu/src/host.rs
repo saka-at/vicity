@@ -11832,7 +11832,10 @@ impl HostList {
     /// is about to be used in this list in a way that needs legacy state
     /// `wanted`: moved there from the state the list has it in, its resting
     /// state where that holds the use. [`HostList::own_back`] brings it
-    /// back before the list closes, so every list finds it resting.
+    /// back before the list closes, so every list finds it resting. On a
+    /// compute list a move that names a state such a list may not (the
+    /// resting state's PIXEL_SHADER_RESOURCE) is recorded all the same,
+    /// counted and said once ([`HostList::own_on_compute`]).
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
@@ -11850,9 +11853,38 @@ impl HostList {
             }
             from
         };
+        self.own_on_compute(from, to);
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
+    }
+
+    /// A move of a texture of the layer's own between legacy states `from`
+    /// and `to` ([`HostList::own_use`], [`HostList::own_back`]), about to
+    /// be recorded: on a compute list, where either names a state such a
+    /// list may not ([`NOT_ON_COMPUTE`]), counted (`compute_own_moves`,
+    /// `crate::perflog`) and said once. It is recorded as it is: nothing
+    /// legal takes its place in a compute list. A legacy StateBefore must be the state the texture is in, its
+    /// resting one (`crate::texevents`' shader read, with the pixel
+    /// shaders'); an enhanced barrier may name a texture in a legacy state
+    /// only once a legacy transition has taken it to COMMON, which would
+    /// name that state too. A resting state a compute list may name is a
+    /// change to every list's use of these textures.
+    fn own_on_compute(&self, from: u32, to: u32) {
+        if self.kind != crate::allocators::COMPUTE || (from | to) & NOT_ON_COMPUTE == 0 {
+            return;
+        }
+        crate::perflog::count(crate::perflog::COMPUTE_OWN_MOVES);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                from = format_args!("{from:#x}"),
+                to = format_args!("{to:#x}"),
+                "a compute-queue list moves a texture of the layer's own (an object at a loaded handle) out of or \
+                 into a resting state with the pixel shaders' read, which a compute list may not name; recorded \
+                 as it is (said once; counted: compute_own_moves)"
+            );
+        });
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -11863,6 +11895,7 @@ impl HostList {
             .iter()
             .filter_map(|(copy, state)| {
                 let rest = copy.rest()?;
+                self.own_on_compute(*state, rest);
                 Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
             })
             .collect();
@@ -15927,6 +15960,14 @@ pub(crate) const TEXTURE_READ: u32 = 0x20 | 0x40 | 0x80;
 pub(crate) fn use_class(state: u32) -> u32 {
     if state & WRITE_STATES != 0 { state } else { TEXTURE_READ }
 }
+
+/// The legacy states a compute list may not name in a transition: index
+/// buffer, render target, depth write and read, pixel shader resource,
+/// stream out, resolve destination and source, shading rate source (it
+/// may name COMMON, vertex and constant buffer, unordered access, non-pixel
+/// shader resource, indirect argument, copy destination and source, and
+/// the acceleration structure's).
+const NOT_ON_COMPUTE: u32 = 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x1000 | 0x2000 | 0x100_0000;
 
 /// `state` without the bits a host texture's flags `flags` forbid: the
 /// console lets the title name states its own resources allow (unordered
