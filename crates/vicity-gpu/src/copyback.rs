@@ -240,7 +240,11 @@ pub(crate) fn mapped(
 /// they leave in layouts they may name, so another subresource is in one
 /// they may not) goes into `moved` where it is copied, barriers or none,
 /// until its copy is recorded: the order between the host queues reads
-/// `moved` and puts the copy behind that run's flight.
+/// `moved` and puts the copy behind that run's flight. On a direct list, a
+/// texture with a subresource in a compute queue layout (24-29), which
+/// `bracket` takes from and back to there and a direct list may not name,
+/// is counted (`graphics_copybacks_compute_layouts`) and said once, and
+/// copied as before.
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
@@ -285,6 +289,21 @@ pub(crate) fn behind(
         }
         if buffers::was_held_after_write(k) {
             moved.push(Arc::as_ptr(copy) as usize);
+        }
+    }
+    if last.kind != crate::allocators::COMPUTE {
+        let compute_only = sources
+            .iter()
+            .filter(|copy| copy.layouts().iter().any(|&(_, layout)| crate::barriers::compute_queue_layout(layout)))
+            .count();
+        if compute_only != 0 {
+            crate::perflog::count_by(crate::perflog::GRAPHICS_COPYBACKS_COMPUTE_LAYOUTS, compute_only as u64);
+            once!(
+                textures = compute_only,
+                "copy back: textures in a compute queue layout (24-29) are taken from it and back in a \
+                 graphics-queue list, which may not name it; recorded as before (said once; counted: \
+                 graphics_copybacks_compute_layouts)"
+            );
         }
     }
     // Behind the runs' lists each is in the layouts they leave it in

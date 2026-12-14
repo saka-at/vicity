@@ -19,7 +19,8 @@
 //! copies a frame in hardware compute queue submissions ([`count`]), how
 //! many times in the second (whole counts) a compute list's work took a
 //! path that keeps graphics-only barriers and commands out of it (the
-//! `compute_` columns), and
+//! `compute_` columns) and a graphics list's copy back met compute-only
+//! layouts, and
 //! last every time between the second's presents, in
 //! microseconds apart by spaces (`presents_us`): the frames themselves, of
 //! which a bench takes its 1% and 0.1% lows (tools/vicity-gate, board.rs).
@@ -71,8 +72,9 @@ pub(crate) const BARRIER_CARD_COPIES: usize = 1;
 /// queue.
 pub(crate) const COMPUTE_QUEUE_COMPARES: usize = 2;
 /// The places above are written per frame; those below as whole counts of
-/// the second, each a path of a compute list's work (a submission to the
-/// hardware compute queue) kept to what a compute list may record.
+/// the second: paths of a compute list's work (a submission to the
+/// hardware compute queue) kept to what a compute list may record, and
+/// one of a graphics list's.
 ///
 /// A texture read back not copied behind a compute-queue submission, for
 /// its layouts (`crate::copyback::behind`), owed to a graphics-queue one.
@@ -98,14 +100,18 @@ pub(crate) const COMPUTE_PRELUDE_READS: usize = 7;
 /// or layout a compute list may not (`crate::barriers`
 /// `graphics_bits_on_compute`): not changed, only counted.
 pub(crate) const COMPUTE_TITLE_GRAPHICS_BITS: usize = 8;
+/// A texture a graphics-queue submission's copy back takes from a compute
+/// queue layout (24-29) and back, which a direct list may not name
+/// (`crate::copyback::behind`): not changed, only counted.
+pub(crate) const GRAPHICS_COPYBACKS_COMPUTE_LAYOUTS: usize = 9;
 /// How many places there are.
-const PLACES: usize = 9;
+const PLACES: usize = 10;
 
 /// The counts of each place since the last row.
 static COUNTS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 
-/// One of `site` (a `BARRIER_` or `COMPUTE_` place); counted while the
-/// log is on (its column).
+/// One of `site` (a `BARRIER_`, `COMPUTE_` or `GRAPHICS_` place); counted
+/// while the log is on (its column).
 pub(crate) fn count(site: usize) {
     count_by(site, 1);
 }
@@ -175,7 +181,8 @@ ram_private_mb,ram_commit_mb,pc_free_mb,vram_used_mb,vram_budget_mb,shared_used_
 pipelines_making,shader_cache_hits,shader_cache_misses,\
 card_busy_pct,card_idle_ms,card_idle_behind_vicity_ms,card_idle_title_ms,submit_stood_ms,card_both_queues_ms,\
 graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,card_copies_barriers,compute_queue_compares,\
-compute_copybacks_held,compute_twins_refused,compute_own_moves,compute_card_constants,compute_prelude_reads,compute_title_graphics_bits,presents_us";
+compute_copybacks_held,compute_twins_refused,compute_own_moves,compute_card_constants,compute_prelude_reads,compute_title_graphics_bits,\
+graphics_copybacks_compute_layouts,presents_us";
 
 struct Log {
     out: std::io::BufWriter<std::fs::File>,
@@ -206,7 +213,7 @@ pub(crate) fn second(s: &Second) {
     let counted = COUNTS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
     let per_frame = |site: usize| counted[site] as f64 / frames;
     let counts = format!(
-        ",{:.2},{:.2},{:.2},{},{},{},{},{},{}",
+        ",{:.2},{:.2},{:.2},{},{},{},{},{},{},{}",
         per_frame(BARRIER_COPY_BACK),
         per_frame(BARRIER_CARD_COPIES),
         per_frame(COMPUTE_QUEUE_COMPARES),
@@ -215,7 +222,8 @@ pub(crate) fn second(s: &Second) {
         counted[COMPUTE_OWN_MOVES],
         counted[COMPUTE_CARD_CONSTANTS],
         counted[COMPUTE_PRELUDE_READS],
-        counted[COMPUTE_TITLE_GRAPHICS_BITS]
+        counted[COMPUTE_TITLE_GRAPHICS_BITS],
+        counted[GRAPHICS_COPYBACKS_COMPUTE_LAYOUTS]
     );
     times.sort_unstable();
     let at = |q: f64| times.get(((times.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&t| f64::from(t) / 1000.0);
@@ -352,13 +360,29 @@ mod tests {
 
     #[test]
     fn each_counted_place_has_its_column_before_the_presents() {
-        let columns: Vec<&str> = super::HEADER.split(',').collect();
+        use super::*;
+        let columns: Vec<&str> = HEADER.split(',').collect();
         let (last, rest) = columns.split_last().unwrap();
         assert_eq!(*last, "presents_us");
-        let places = &rest[rest.len() - super::PLACES..];
-        assert_eq!(places[super::BARRIER_COPY_BACK], "copyback_barriers");
-        assert_eq!(places[super::COMPUTE_COPYBACKS_HELD], "compute_copybacks_held");
-        assert_eq!(places[super::COMPUTE_TITLE_GRAPHICS_BITS], "compute_title_graphics_bits");
-        assert!(places[super::COMPUTE_COPYBACKS_HELD..].iter().all(|c| c.starts_with("compute_")));
+        let places = &rest[rest.len() - PLACES..];
+        for (site, column) in [
+            (BARRIER_COPY_BACK, "copyback_barriers"),
+            (BARRIER_CARD_COPIES, "card_copies_barriers"),
+            (COMPUTE_QUEUE_COMPARES, "compute_queue_compares"),
+            (COMPUTE_COPYBACKS_HELD, "compute_copybacks_held"),
+            (COMPUTE_TWINS_REFUSED, "compute_twins_refused"),
+            (COMPUTE_OWN_MOVES, "compute_own_moves"),
+            (COMPUTE_CARD_CONSTANTS, "compute_card_constants"),
+            (COMPUTE_PRELUDE_READS, "compute_prelude_reads"),
+            (COMPUTE_TITLE_GRAPHICS_BITS, "compute_title_graphics_bits"),
+            (GRAPHICS_COPYBACKS_COMPUTE_LAYOUTS, "graphics_copybacks_compute_layouts"),
+        ] {
+            assert_eq!(places[site], column);
+        }
+        // Every column once.
+        let mut unique = columns.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), columns.len());
     }
 }

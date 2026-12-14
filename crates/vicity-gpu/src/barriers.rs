@@ -306,6 +306,12 @@ pub(crate) fn compute_legal(layout: u32) -> bool {
     matches!(layout, LAYOUT_UNDEFINED | 0 | 1 | 3 | 6 | 7 | 8 | 24..=29)
 }
 
+/// Whether host layout `layout` is one of the compute queue's own
+/// (COMPUTE_QUEUE_*, 24-29), which a direct list may not name.
+pub(crate) fn compute_queue_layout(layout: u32) -> bool {
+    (24..=29).contains(&layout)
+}
+
 /// The sync bits a compute list may not name (the specification's
 /// "Command Queue Sync Compatibility"): DRAW, INDEX_INPUT, VERTEX_SHADING,
 /// PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET, RESOLVE and the video
@@ -1887,6 +1893,10 @@ mod tests {
             assert!(holds(layout, ACCESS_COPY_SOURCE) && !compute_legal(layout));
         }
         assert!(!compute_legal(LAYOUT_DIRECT_GENERIC_READ));
+        // The compute queue's own, which a direct list may not name.
+        let compute_only: Vec<u32> = (0..=31).filter(|&layout| compute_queue_layout(layout)).collect();
+        assert_eq!(compute_only, [24, 25, 26, 27, 28, 29]);
+        assert!(!compute_queue_layout(LAYOUT_UNDEFINED));
     }
 
     #[test]
