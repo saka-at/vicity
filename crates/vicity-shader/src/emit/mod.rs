@@ -320,8 +320,8 @@ pub fn lowering_key() -> u32 {
 ///   [`OPT_SCRUBBED_LEGACY_MUL`] (512), [`OPT_MINMAX_CONST`] (1024),
 ///   [`OPT_PLAIN_MINMAX`] (2048), [`OPT_MINMAX_EQUAL`] (4096),
 ///   [`OPT_WRAP_MAX`] (8192), [`OPT_LEGACY_ZERO_MIN`] (16384),
-///   [`OPT_CLAMP_BOUNDS`] (262144). `0xff`: every pass and native 16-bit
-///   rounding.
+///   [`OPT_CLAMP_BOUNDS`] (262144), [`OPT_PLACE`] (524288). `0xff`: every
+///   pass and native 16-bit rounding.
 ///
 /// Part of the translation: the shader cache keys on it (`vicity-gpu`'s
 /// does), so a run with an extra bit keeps translations of its own.
@@ -453,6 +453,26 @@ pub const OPT_LEGACY_ZERO_MIN: u32 = 16384;
 /// `((x + k) >> 5) << 2`, which is below 2^29.
 pub const OPT_CLAMP_BOUNDS: u32 = 262144;
 
+/// A bit of `VICITY_SHADER_OPT` ([`shader_opt`]), exact, with the passes 1 (dead code) and 4
+/// (one instruction for one value): the copies of one pure computation that the console's
+/// compiler left under each side of a branch, and that a join then takes, are computed once
+/// above the branch (`bitcode::opt` [`bitcode::opt::PLACE`]). Such a set goes to the lowest
+/// block of its operands, if that block is above each copy and in the same innermost loop;
+/// the copies become one and the join's choice between them folds away; the one value then
+/// goes down towards its uses, into no loop it was not in. Every other instruction goes back
+/// where it was. Moved are only instructions whose result is a function of their operands
+/// (integer and float arithmetic but integer division and remainder and shifts by anything
+/// but a constant below the width, compares, selects, casts but float to integer, field
+/// reads, one lane's DXIL math), and none that an operation of other lanes reads
+/// (derivatives, quad and wave operations but the first-lane read), though a join such an
+/// operation reads may still fold to the one value above; every place is below their operands
+/// and above their uses, where the same operands give the same value. Exact for every lane
+/// that runs a read of other lanes; what lanes out of EXEC hold is the host's, as before. A
+/// program of thousands of branches with the same index arithmetic under each (the title's
+/// heaviest compute program) otherwise holds every copy in a host register of its own and
+/// runs out of them.
+pub const OPT_PLACE: u32 = 524288;
+
 /// A bit of `VICITY_SHADER_OPT` ([`shader_opt`]), with [`OPT_NATIVE_F16`]: an
 /// f16's bits widened to f32 (`legacyF16ToF32`) as a native `half` extended
 /// (`fpext`). Every half is exact in f32 either way; the host's compiler sees
@@ -528,7 +548,8 @@ const OPT_EXTRA: u32 =
         | OPT_F16_OPS
         | OPT_WRAP_MAX
         | OPT_LEGACY_ZERO_MIN
-        | OPT_CLAMP_BOUNDS;
+        | OPT_CLAMP_BOUNDS
+        | OPT_PLACE;
 
 /// Whether the host device runs native 16-bit operations: not told (the
 /// offline translator: taken as yes), yes, no.
@@ -1572,8 +1593,9 @@ mod opt_bits_tests {
             parse_shader_opt(Some("0x46000")),
             OPT_WRAP_MAX | OPT_LEGACY_ZERO_MIN | OPT_CLAMP_BOUNDS
         );
+        assert_eq!(parse_shader_opt(Some("0x80000")), OPT_PLACE);
         // Bits above them are no switch.
-        assert_eq!(parse_shader_opt(Some("0x80000")), 0);
+        assert_eq!(parse_shader_opt(Some("0x100000")), 0);
         assert_eq!(bitcode::opt::ALL & OPT_EXTRA, 0);
     }
 
