@@ -7028,7 +7028,7 @@ static GROUPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::A
 fn boundaries_line() {
     let frames = PRESENTED.load(Ordering::Relaxed).max(1) as f64;
     let groups: [f64; 4] = std::array::from_fn(|i| GROUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    let folds: [f64; 4] = std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let folds: [f64; 5] = std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if !(back_in_group() || sends_in_lists() || crate::cardzones::times()) {
         return;
     }
@@ -7037,7 +7037,8 @@ fn boundaries_line() {
          bottom-of-pipe write; {:.2} submissions whose last group closed at the title's last list with the layer's \
          lists behind it in a group of their own, {:.2} of them with a compare of card copies behind; {:.2} copies \
          back joined the title's last group (VICITY_BACK_IN_GROUP {}); uploads into texture objects: {:.2} sent at \
-         the head of their submission's lists (VICITY_SENDS_IN_LISTS {}), on their own as before {:.2} as a compute \
+         the head of their submission's lists (VICITY_SENDS_IN_LISTS {}), {:.2} of them in a submission with no group \
+         end, behind all of which the compute queue then goes; on their own as before {:.2} as a compute \
          queue submission brought them, {:.2} as something else of the layer's went to the graphics queue first or the \
          landing thread was waited for, {:.2} as their submission was waited for at once or was the layer's own",
         groups[0],
@@ -7047,6 +7048,7 @@ fn boundaries_line() {
         if back_in_group() { "on" } else { "off" },
         folds[FOLD_HELD],
         if sends_in_lists() { "on" } else { "off" },
+        folds[FOLD_WHOLE],
         folds[FOLD_COMPUTE],
         folds[FOLD_GUARD],
         folds[FOLD_OTHER],
@@ -7120,12 +7122,16 @@ fn sends_in_lists() -> bool {
 /// compute queue submission brought them, because something else of the
 /// layer's went to the graphics queue first or this thread waited for the
 /// thread that lands flights ([`Host::unfold_send`]), or because their
-/// submission was waited for at once or was the layer's own.
-static FOLDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// submission was waited for at once or was the layer's own; and of those
+/// held, those whose submission had no group end, so that every compute
+/// queue submission after it goes behind the whole submission, not the
+/// upload alone (`Host::submit`'s `sends_at`).
+static FOLDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 const FOLD_HELD: usize = 0;
 const FOLD_COMPUTE: usize = 1;
 const FOLD_GUARD: usize = 2;
 const FOLD_OTHER: usize = 3;
+const FOLD_WHOLE: usize = 4;
 
 /// Whether [`Host::object_send`]'s upload in a submission to host queue
 /// `queue` (sent ahead: `late`; the layer's own: `own`) is held for the
@@ -7161,129 +7167,186 @@ thread_local! {
     static HELD_UPLOAD: std::cell::Cell<Option<ID3D12GraphicsCommandList>> = const { std::cell::Cell::new(None) };
 }
 
+/// The guard's step ([`Host::unfold_send`]) on `slot` ([`HELD_UPLOAD`]):
+/// the upload held there, if any, goes to `send` (to the queue on its own,
+/// ahead of what the caller sends next) and leaves the slot, so that the
+/// lists' send ([`Host::submit`]) finds none and it goes to the queue once.
+fn unfold_from<T: 'static>(slot: &'static std::thread::LocalKey<std::cell::Cell<Option<T>>>, send: impl FnOnce(T)) {
+    if let Some(list) = slot.take() {
+        send(list);
+    }
+}
+
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
 
-    #[test]
-    fn group_cut_today_keeps_an_end_at_the_title_last_list() {
-        // Lists 0..3 the title's, 3 the copy back; lists 0 and 2 end at a write.
-        let mut ends = vec![1, 3];
-        let cut = cut_groups(&mut ends, 3, 4, false);
-        assert_eq!(ends, vec![1, 3]);
-        assert_eq!(cut, GroupCut { joined: false, back_alone: true });
-    }
-
-    #[test]
-    fn group_cut_joins_the_copy_back_to_the_title_last_group() {
-        let mut ends = vec![1, 3];
-        let cut = cut_groups(&mut ends, 3, 4, true);
-        assert_eq!(ends, vec![1]);
-        assert_eq!(cut, GroupCut { joined: true, back_alone: false });
-        // The runs of the dropped group find no mark of theirs: they take
-        // the submission's fence, as `submit` reads `marks.get(group)`.
-        let marks: Vec<u64> = ends.iter().map(|&e| e as u64 * 10).collect();
-        assert_eq!(marks.get(1).copied().unwrap_or(99), 99);
-        assert_eq!(marks.get(0).copied().unwrap_or(99), 10);
-    }
-
-    #[test]
-    fn group_cut_leaves_earlier_ends_and_a_submission_with_no_tail() {
-        // No list behind the title's: today's cut, whatever the switch.
-        for join in [false, true] {
-            let mut ends = vec![1, 2, 4];
-            let cut = cut_groups(&mut ends, 4, 4, join);
-            assert_eq!(ends, vec![1, 2]);
-            assert_eq!(cut, GroupCut { joined: false, back_alone: false });
+    /// A submission's places as `Host::submit` makes them: per run the
+    /// lists it pushes (none for a list given back unrecorded) and whether
+    /// it ends at a bottom-of-pipe write, then `tail` lists of the layer's
+    /// behind the title's (the copy back, a compare). The group ends, each
+    /// run's group, each run's last list, the title's end and the count.
+    fn places(runs: &[(usize, bool)], tail: usize) -> (Vec<usize>, Vec<usize>, Vec<Option<usize>>, usize, usize) {
+        let (mut ends, mut groups_of, mut lasts, mut len) = (Vec::new(), Vec::new(), Vec::new(), 0);
+        for &(pushed, at_write) in runs {
+            len += pushed;
+            lasts.push(len.checked_sub(1).filter(|_| pushed > 0));
+            groups_of.push(ends.len());
+            if at_write {
+                ends.push(len);
+            }
         }
-        // The last end before the title's last list: nothing to join.
-        let mut ends = vec![2];
-        let cut = cut_groups(&mut ends, 3, 4, true);
-        assert_eq!(ends, vec![2]);
-        assert_eq!(cut, GroupCut { joined: false, back_alone: false });
+        (ends, groups_of, lasts, len, len + tail)
+    }
+
+    /// Every run of up to four runs of 0 to 2 lists each, ending at a write
+    /// or not.
+    fn all_runs() -> Vec<Vec<(usize, bool)>> {
+        let one: Vec<(usize, bool)> = (0..3).flat_map(|n| [(n, false), (n, true)]).collect();
+        let mut all = vec![Vec::new()];
+        let mut last = vec![Vec::new()];
+        for _ in 0..4 {
+            last = last.iter().flat_map(|r: &Vec<(usize, bool)>| one.iter().map(move |&x| [r.clone(), vec![x]].concat())).collect();
+            all.extend(last.iter().cloned());
+        }
+        all
+    }
+
+    /// The place in the submission's lists after which the signal a run's
+    /// writes count from is reached ([`Host::send_groups`]'s marks, the
+    /// submission's own fence where the run's group was cut off): the
+    /// queue reaches a later place later, whatever the values are numbered.
+    fn mark_at(ends: &[usize], group: usize, len: usize) -> usize {
+        ends.get(group).copied().unwrap_or(len)
     }
 
     #[test]
-    fn group_cut_drops_repeated_ends_at_the_title_last_list() {
-        // A released list that ends at a write repeats the end before it.
-        let mut ends = vec![1, 3, 3];
-        let cut = cut_groups(&mut ends, 3, 5, true);
-        assert_eq!(ends, vec![1]);
-        assert!(cut.joined);
-        let mut ends = vec![1, 3, 3];
-        let cut = cut_groups(&mut ends, 3, 5, false);
-        assert_eq!(ends, vec![1, 3, 3]);
-        assert!(cut.back_alone);
-    }
-
-    /// The groups `Host::send_groups` sends: `lists` up to each end, then the rest.
-    fn groups<T: Clone>(lists: &[T], ends: &[usize]) -> Vec<Vec<T>> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        for &end in ends {
-            out.push(lists[start..end].to_vec());
-            start = end;
+    fn a_waiter_never_goes_earlier_and_never_before_its_list() {
+        let mut cases = 0;
+        for runs in all_runs() {
+            for tail in 0..3 {
+                for held in [false, true] {
+                    let (ends, groups_of, lasts, title_end, len) = places(&runs, tail);
+                    let head = usize::from(held);
+                    let mut today = ends.clone();
+                    let cut = cut_groups(&mut today, title_end, len, false);
+                    assert!(!cut.joined);
+                    let mut joined = ends.clone();
+                    cut_groups(&mut joined, title_end, len, true);
+                    // The lists by number, the held upload as 0 in front.
+                    let mut lists: Vec<usize> = (1..=len).collect();
+                    let mut joined_lists = lists.clone();
+                    if held {
+                        put_head(&mut lists, &mut today, 0);
+                        put_head(&mut joined_lists, &mut joined, 0);
+                    }
+                    let total = len + head;
+                    for (lists, ends) in [(&lists, &today), (&joined_lists, &joined)] {
+                        // The queue gets every list once and in order, the
+                        // upload first, in groups split at the ends.
+                        let (mut sent, mut start) = (Vec::new(), 0);
+                        for &end in ends.iter() {
+                            sent.extend_from_slice(&lists[start..end]);
+                            start = end;
+                        }
+                        sent.extend_from_slice(&lists[start..]);
+                        assert_eq!(sent, (1 - head..=len).collect::<Vec<_>>());
+                    }
+                    for (run, &group) in groups_of.iter().enumerate() {
+                        let (was, now) = (mark_at(&today, group, total), mark_at(&joined, group, total));
+                        // Joining the copy back moves no mark earlier.
+                        assert!(now >= was, "{runs:?} tail {tail} held {held}: run {run} from {was} to {now}");
+                        // A mark is never reached before the run's own list has run.
+                        if let Some(last) = lasts[run] {
+                            assert!(was > last + head && now > last + head, "{runs:?} tail {tail}: run {run}");
+                        }
+                    }
+                    for ends in [&today, &joined] {
+                        // Rising, inside the lists, and the send order is the lists' order.
+                        assert!(ends.windows(2).all(|w| w[0] <= w[1]) && ends.iter().all(|&e| e < total));
+                        if held {
+                            // The upload runs in the first group, and the
+                            // compute queue's wait (`sends_at`) is behind it.
+                            assert!(ends.first().copied().unwrap_or(total) >= 1);
+                        }
+                    }
+                    // Only an end at the title's last list goes, and only with lists behind it.
+                    let gone: Vec<usize> = today.iter().filter(|e| !joined.contains(e)).copied().collect();
+                    assert!(gone.iter().all(|&e| e == title_end + head && title_end < len));
+                    cases += 1;
+                }
+            }
         }
-        out.push(lists[start..].to_vec());
-        out
+        assert!(cases > 5000);
     }
 
     #[test]
     fn upload_held_only_in_a_graphics_submission_sent_ahead() {
         use crate::queues::{COMPUTE, GRAPHICS};
-        assert_eq!(upload_held(true, GRAPHICS, true, false), Ok(()));
-        assert_eq!(upload_held(true, COMPUTE, true, false), Err(Some(FOLD_COMPUTE)));
-        // Waited for at once (its queue is the graphics queue then), or the layer's own.
-        assert_eq!(upload_held(true, GRAPHICS, false, false), Err(Some(FOLD_OTHER)));
-        assert_eq!(upload_held(true, GRAPHICS, true, true), Err(Some(FOLD_OTHER)));
-        assert_eq!(upload_held(true, COMPUTE, true, true), Err(Some(FOLD_OTHER)));
-        for queue in [GRAPHICS, COMPUTE] {
-            for late in [false, true] {
-                for own in [false, true] {
-                    assert_eq!(upload_held(false, queue, late, own), Err(None));
+        for on in [false, true] {
+            for queue in [GRAPHICS, COMPUTE] {
+                for late in [false, true] {
+                    for own in [false, true] {
+                        let held = upload_held(on, queue, late, own);
+                        assert_eq!(held.is_ok(), on && late && !own && queue == GRAPHICS);
+                        // Counted only with the switch on, a compute
+                        // submission's apart from the rest.
+                        if let Err(why) = held {
+                            assert_eq!(why.is_some(), on);
+                            if why == Some(FOLD_COMPUTE) {
+                                assert!(late && !own && queue == COMPUTE);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    #[test]
-    fn put_head_puts_the_upload_in_the_first_group_and_moves_no_other() {
-        // Title lists a b c, the copy back k; a and c end at a write.
-        let mut lists = vec!['a', 'b', 'c', 'k'];
-        let mut ends = vec![1, 3];
-        let before = groups(&lists, &ends);
-        put_head(&mut lists, &mut ends, 'u');
-        assert_eq!(lists, vec!['u', 'a', 'b', 'c', 'k']);
-        assert_eq!(ends, vec![2, 4]);
-        let after = groups(&lists, &ends);
-        assert_eq!(after.len(), before.len());
-        assert_eq!(after[0], vec!['u', 'a']);
-        assert_eq!(after[1..], before[1..]);
-        // No group end: the upload goes in the one group, the submission.
-        let mut lists = vec!['a', 'b'];
-        let mut ends: Vec<usize> = Vec::new();
-        put_head(&mut lists, &mut ends, 'u');
-        assert_eq!(groups(&lists, &ends), vec![vec!['u', 'a', 'b']]);
+    thread_local! {
+        static SLOT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     }
 
     #[test]
-    fn group_cut_then_put_head_as_submit_does() {
-        // The cut is made on the places without the upload, then the upload
-        // goes in front: with both switches the copy back joins the title's
-        // last group and the upload the first.
-        let mut lists = vec!['a', 'b', 'c', 'k'];
-        let mut ends = vec![1, 3];
-        let cut = cut_groups(&mut ends, 3, lists.len(), true);
-        assert!(cut.joined);
-        put_head(&mut lists, &mut ends, 'u');
-        assert_eq!(groups(&lists, &ends), vec![vec!['u', 'a'], vec!['b', 'c', 'k']]);
-        // A lone end at the title's last list with the copy back joined:
-        // one group holds everything, the upload first.
-        let mut lists = vec!['a', 'k'];
-        let mut ends = vec![1];
-        cut_groups(&mut ends, 1, lists.len(), true);
-        put_head(&mut lists, &mut ends, 'u');
-        assert_eq!(groups(&lists, &ends), vec![vec!['u', 'a', 'k']]);
+    fn the_held_upload_goes_once_and_before_any_other_send() {
+        // Every sequence of up to five steps of the layer's on the thread
+        // after the hold, then the send of the submission's lists, which
+        // takes what is still held for their head. A step is a send to the
+        // graphics queue (title bytes, textures, tile mappings, copies on
+        // the card: each calls the guard first, through
+        // `Host::graphics_send`, `Host::tiles_send` and `Host::card_before`),
+        // a wait for the landing thread (the guard first as well, in
+        // `Host::submit`), or neither (recording, a compute send).
+        for n in 0..=5u32 {
+            for steps in 0..3u32.pow(n) {
+                SLOT.set(Some("upload"));
+                let mut queue: Vec<String> = Vec::new();
+                for i in 0..n {
+                    match steps / 3u32.pow(i) % 3 {
+                        0 => queue.push(format!("other {i}")),
+                        step => {
+                            unfold_from(&SLOT, |list| queue.push(list.to_owned()));
+                            queue.push(format!("{} {i}", if step == 1 { "send" } else { "block" }));
+                        }
+                    }
+                }
+                let mut lists = vec!["title"];
+                if let Some(head) = SLOT.take() {
+                    put_head(&mut lists, &mut [], head);
+                }
+                queue.extend(lists.iter().map(|l| (*l).to_owned()));
+                let at: Vec<usize> = queue.iter().enumerate().filter(|(_, q)| *q == "upload").map(|(i, _)| i).collect();
+                assert_eq!(at.len(), 1, "{queue:?}");
+                match queue.iter().position(|q| q.starts_with("send") || q.starts_with("block")) {
+                    // On the queue before the layer's next send, and before
+                    // the landing thread is waited for.
+                    Some(first) => assert_eq!(at[0] + 1, first, "{queue:?}"),
+                    // Nothing else of the layer's: the upload heads the lists.
+                    None => assert_eq!(&queue[queue.len() - 2..], ["upload", "title"]),
+                }
+                assert!(SLOT.take().is_none());
+            }
+        }
     }
 }
 
@@ -8644,6 +8707,18 @@ impl Host {
                     }
                 }
                 crate::barriers::record_textures(&list, &back);
+                // Held, the list runs in one `ExecuteCommandLists` call with
+                // the title's first lists, and D3D12 orders work across calls,
+                // not across the lists of one call. `bracket` records nothing
+                // for a subresource whose layout holds the copy's write
+                // (COMMON, COPY_DEST and the direct queue's: a texture the
+                // title never moves, as the video planes its CPU writes), so
+                // one global barrier orders every copy here before everything
+                // after it on the queue, the layouts as they are. (Sent on its
+                // own, the call's end does that.)
+                if hold {
+                    crate::barriers::wait_on(&list, crate::barriers::Wait::CopyAfter);
+                }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -10247,22 +10322,21 @@ impl Host {
     /// in the same order; only the waits put on it since the upload was held
     /// stand ahead of it.
     fn unfold_send(&self) {
-        let Some(list) = HELD_UPLOAD.take() else {
-            return;
-        };
-        FOLDS[FOLD_GUARD].fetch_add(1, Ordering::Relaxed);
-        self.sends_made.store(true, Ordering::Relaxed);
-        crate::cardzones::layer_ahead(&list);
-        // SAFETY: a closed list of ours, kept until its submission has
-        // finished ([`keep_small`]), and our queue.
-        let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
-            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]) };
-            Ok(())
+        unfold_from(&HELD_UPLOAD, |list| {
+            FOLDS[FOLD_GUARD].fetch_add(1, Ordering::Relaxed);
+            self.sends_made.store(true, Ordering::Relaxed);
+            crate::cardzones::layer_ahead(&list);
+            // SAFETY: a closed list of ours, kept until its submission has
+            // finished ([`keep_small`]), and our queue.
+            let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
+                unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]) };
+                Ok(())
+            });
+            if let Err(e) = sent {
+                fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
+            }
+            self.card_sent(crate::queues::GRAPHICS);
         });
-        if let Err(e) = sent {
-            fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
-        }
-        self.card_sent(crate::queues::GRAPHICS);
     }
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
@@ -10959,9 +11033,13 @@ impl Host {
         let title_end = lists.len();
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
-        // host texture's layouts are as the lists leave them.
+        // host texture's layouts are as the lists leave them. Where it may
+        // join the title's last group (`VICITY_BACK_IN_GROUP` and the last
+        // list ends at a write, [`cut_groups`]; a compare decided later may
+        // still keep it apart), it begins with a barrier of its own.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            let joins = late && back_in_group() && ends.last() == Some(&title_end);
+            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves, joins) {
                 lists.push(Some(behind));
             }
         }
@@ -11161,6 +11239,10 @@ impl Host {
             if folded {
                 self.sends_at.store(marks.first().copied().unwrap_or(fence), Ordering::Release);
                 FOLDS[FOLD_HELD].fetch_add(1, Ordering::Relaxed);
+                // No group end: that signal is the whole submission's.
+                if marks.is_empty() {
+                    FOLDS[FOLD_WHOLE].fetch_add(1, Ordering::Relaxed);
+                }
             }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);

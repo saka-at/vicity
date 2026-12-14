@@ -1104,6 +1104,16 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Records the wait `wait` into `list`, a list of the layer's own (not a
+/// title list, so nothing is noted or counted): its global barrier
+/// ([`Wait::global`]), as [`record_textures`] records texture barriers.
+pub(crate) fn wait_on(list: &ID3D12GraphicsCommandList, wait: Wait) {
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record(&list7, &[wait.global()], &[]),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {

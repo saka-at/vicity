@@ -218,12 +218,21 @@ pub(crate) fn mapped(
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. With `joins` the list may run in one
+/// `ExecuteCommandLists` call with the last run's list
+/// (`VICITY_BACK_IN_GROUP`, `crate::host` `cut_groups`), which ends at a
+/// bottom-of-pipe write: D3D12 orders work across calls, not across the
+/// lists of one call, and `bracket` records nothing for a subresource whose
+/// layout holds the copy's read, nor do the buffer copies get more than a
+/// UAV barrier; so the list begins with one global barrier that orders
+/// everything before it on the queue before its copies, the layouts as they
+/// are.
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
+    joins: bool,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
@@ -255,6 +264,9 @@ pub(crate) fn behind(
         from.extend(back);
     }
     let list = last.record_behind(|list| {
+        if joins {
+            crate::barriers::wait_on(list, crate::barriers::Wait::CopyBefore);
+        }
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);
