@@ -274,7 +274,9 @@ pub(crate) fn state_layout(state: u32) -> u32 {
         0x2000 => LAYOUT_RESOLVE_SOURCE,
         0x100_0000 => LAYOUT_SHADING_RATE_SOURCE,
         // Several read states together: with the depth read, the direct
-        // queue's (every host queue is one), which holds it.
+        // queue's, which holds it. (Not one a compute list may name: a
+        // texture in it is copied back behind a graphics-queue submission
+        // only, `crate::copyback::behind`.)
         state if state & 0x20 != 0 => LAYOUT_DIRECT_GENERIC_READ,
         _ => LAYOUT_GENERIC_READ,
     }
@@ -291,6 +293,17 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether a compute list may name host layout `layout` in a texture
+/// barrier, before or after, and use a texture in it: UNDEFINED, COMMON,
+/// GENERIC_READ, UNORDERED_ACCESS, SHADER_RESOURCE, COPY_SOURCE, COPY_DEST
+/// and the compute queue's own (24-29). Not the targets', depth's,
+/// resolve's, the shading rate's, video's or the direct queue's (18-23,
+/// which [`holds`] counts as holding reads and copies: on a direct list
+/// they do).
+pub(crate) fn compute_legal(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNDEFINED | 0 | 1 | 3 | 6 | 7 | 8 | 24..=29)
 }
 
 /// Whether the barrier range `sub` (a `D3D12_BARRIER_SUBRESOURCE_RANGE`)
@@ -1802,6 +1815,19 @@ mod tests {
         assert_eq!(resolve_subresource_layout(shape, 0, entries, 11), Some(6));
         assert_eq!(resolve_subresource_layout(shape, 0, entries, 12), None);
         assert!(!holds(3, ACCESS_COPY_SOURCE) && holds(7, ACCESS_COPY_SOURCE));
+    }
+
+    #[test]
+    fn a_compute_list_names_no_graphics_or_direct_queue_layout() {
+        let legal: Vec<u32> = (0..=31).filter(|&layout| compute_legal(layout)).collect();
+        assert_eq!(legal, [0, 1, 3, 6, 7, 8, 24, 25, 26, 27, 28, 29]);
+        assert!(compute_legal(LAYOUT_UNDEFINED));
+        // The direct queue's hold a copy's read (on a direct list): no
+        // barrier would be recorded, so the copy back must not take them.
+        for layout in [18, 19, 22] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE) && !compute_legal(layout));
+        }
+        assert!(!compute_legal(LAYOUT_DIRECT_GENERIC_READ));
     }
 
     #[test]

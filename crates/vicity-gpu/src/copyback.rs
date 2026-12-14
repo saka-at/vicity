@@ -226,7 +226,17 @@ pub(crate) fn mapped(
 /// than a UAV barrier; so the list begins with one global barrier that
 /// orders everything before it on the queue before its copies, the layouts
 /// as they are, in the `Barrier` call of the bracket's texture barriers
-/// (counted, `crate::perflog`).
+/// (counted, `crate::perflog`). On a compute list (a submission to the
+/// hardware compute queue) a texture with a subresource in a layout a
+/// compute list may not name ([`crate::barriers::compute_legal`]: a
+/// target's, depth's, the direct queue's, which `bracket` would leave in
+/// place or take to the copy's) is not copied: it is owed behind the next
+/// submission, copied behind the first graphics-queue one (counted,
+/// `compute_copybacks_held`). A texture written in a graphics-queue
+/// submission and asked for since is such, in the layouts the graphics
+/// lists left it in; the title's reader takes what the buffer holds, so
+/// the copy lands a submission later, as if it had asked a submission
+/// later.
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
@@ -236,7 +246,22 @@ pub(crate) fn behind(
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    let mut kept = buffers::written(runs);
+    if last.kind == crate::allocators::COMPUTE {
+        let (legal, held): (Vec<_>, Vec<_>) = kept
+            .into_iter()
+            .partition(|(_, copy)| copy.layouts().iter().all(|&(_, layout)| crate::barriers::compute_legal(layout)));
+        kept = legal;
+        if !held.is_empty() {
+            buffers::held_for_graphics(&held);
+            crate::perflog::count_by(crate::perflog::COMPUTE_COPYBACKS_HELD, held.len() as u64);
+            once!(
+                held = held.len(),
+                "copy back: textures in layouts a compute list may not name, asked for behind a compute-queue \
+                 submission, are copied behind the next graphics-queue one (counted: compute_copybacks_held)"
+            );
+        }
+    }
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {

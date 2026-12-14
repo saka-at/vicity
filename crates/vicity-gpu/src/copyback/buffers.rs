@@ -506,6 +506,19 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
 /// behind the next submission, while its texture lives.
 pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     add(NOT_RECORDED, work.len() as u64);
+    owe(work);
+}
+
+/// The copies of `work` are not for a compute list (`super::behind`: their
+/// textures are in layouts it may not name): each is owed behind the next
+/// submission, while its texture lives, until a graphics-queue one.
+pub(super) fn held_for_graphics(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+    owe(work);
+}
+
+/// Each copy of `work` is owed behind the next submission, while its
+/// texture lives.
+fn owe(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     let mut kepts = kept_mut();
     for (k, copy) in work {
         if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {

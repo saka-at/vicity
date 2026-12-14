@@ -16,7 +16,10 @@
 //! were dropped so far (Ctrl+F3, [`mark`]), so that a bench run can say
 //! where it began, the layer's barriers a frame that order its lists
 //! behind others in one `ExecuteCommandLists` call and its compares of card
-//! copies a frame in hardware compute queue submissions ([`count`]), and
+//! copies a frame in hardware compute queue submissions ([`count`]), how
+//! many times in the second (whole counts) a compute list's work took a
+//! path that keeps graphics-only barriers and commands out of it (the
+//! `compute_` columns), and
 //! last every time between the second's presents, in
 //! microseconds apart by spaces (`presents_us`): the frames themselves, of
 //! which a bench takes its 1% and 0.1% lows (tools/vicity-gate, board.rs).
@@ -67,16 +70,29 @@ pub(crate) const BARRIER_CARD_COPIES: usize = 1;
 /// submission queue's type, each was a direct list sent to a compute
 /// queue.
 pub(crate) const COMPUTE_QUEUE_COMPARES: usize = 2;
+/// The places above are written per frame; those below as whole counts of
+/// the second, each a path of a compute list's work (a submission to the
+/// hardware compute queue) kept to what a compute list may record.
+///
+/// A texture read back not copied behind a compute-queue submission, for
+/// its layouts (`crate::copyback::behind`), owed to a graphics-queue one.
+pub(crate) const COMPUTE_COPYBACKS_HELD: usize = 3;
+/// How many places there are.
+const PLACES: usize = 4;
 
 /// The counts of each place since the last row.
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static COUNTS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 
-/// One of `site` (a `BARRIER_` place or [`COMPUTE_QUEUE_COMPARES`]);
-/// counted while the log is on (`copyback_barriers`,
-/// `card_copies_barriers`, `compute_queue_compares`, a frame).
+/// One of `site` (a `BARRIER_` or `COMPUTE_` place); counted while the
+/// log is on (its column).
 pub(crate) fn count(site: usize) {
-    if on() {
-        COUNTS[site].fetch_add(1, Ordering::Relaxed);
+    count_by(site, 1);
+}
+
+/// `n` of `site` ([`count`]).
+pub(crate) fn count_by(site: usize, n: u64) {
+    if on() && n != 0 {
+        COUNTS[site].fetch_add(n, Ordering::Relaxed);
     }
 }
 
@@ -137,7 +153,8 @@ process_cpu_pct,thread1,thread1_pct,thread2,thread2_pct,thread3,thread3_pct,subm
 ram_private_mb,ram_commit_mb,pc_free_mb,vram_used_mb,vram_budget_mb,shared_used_mb,\
 pipelines_making,shader_cache_hits,shader_cache_misses,\
 card_busy_pct,card_idle_ms,card_idle_behind_vicity_ms,card_idle_title_ms,submit_stood_ms,card_both_queues_ms,\
-graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,card_copies_barriers,compute_queue_compares,presents_us";
+graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,card_copies_barriers,compute_queue_compares,\
+compute_copybacks_held,presents_us";
 
 struct Log {
     out: std::io::BufWriter<std::fs::File>,
@@ -165,10 +182,14 @@ pub(crate) fn second(s: &Second) {
     let mut times = std::mem::take(&mut *PRESENTS.lock().unwrap_or_else(|e| e.into_inner()));
     let each = presents_us(&times);
     let frames = times.len().max(1) as f64;
-    let counts = COUNTS.each_ref().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames);
+    let counted = COUNTS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
+    let per_frame = |site: usize| counted[site] as f64 / frames;
     let counts = format!(
-        ",{:.2},{:.2},{:.2}",
-        counts[BARRIER_COPY_BACK], counts[BARRIER_CARD_COPIES], counts[COMPUTE_QUEUE_COMPARES]
+        ",{:.2},{:.2},{:.2},{}",
+        per_frame(BARRIER_COPY_BACK),
+        per_frame(BARRIER_CARD_COPIES),
+        per_frame(COMPUTE_QUEUE_COMPARES),
+        counted[COMPUTE_COPYBACKS_HELD]
     );
     times.sort_unstable();
     let at = |q: f64| times.get(((times.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&t| f64::from(t) / 1000.0);
