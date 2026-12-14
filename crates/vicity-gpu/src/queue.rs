@@ -950,74 +950,6 @@ fn before_present(q: &Queue, timeout: std::time::Duration) -> bool {
     }
 }
 
-/// `VICITY_PRESENT_SETTLE=after`: the flights are settled after the
-/// host's Present instead of before it, so that the card runs the frame's
-/// last lists while the present's copy is recorded and sent and the swap
-/// chain's Present runs. Unset or `before`: settled before, as always.
-/// Read once.
-fn settle_after_asked() -> bool {
-    static AFTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AFTER.get_or_init(|| {
-        let asked = std::env::var("VICITY_PRESENT_SETTLE").unwrap_or_default();
-        let after = match asked.trim().to_ascii_lowercase().as_str() {
-            "after" => true,
-            "" | "before" => false,
-            _ => {
-                tracing::warn!(value = %asked, "present: VICITY_PRESENT_SETTLE is before or after; settled before");
-                false
-            }
-        };
-        if after {
-            tracing::info!(
-                "present: the flights are settled after the swap chain's Present (VICITY_PRESENT_SETTLE=after); \
-                 before it where frame generation, Reflex or Anti-Lag 2 may act or the frame is read back at once"
-            );
-        } else {
-            tracing::info!("present: the flights are settled before the swap chain's Present (VICITY_PRESENT_SETTLE unset or before)");
-        }
-        after
-    })
-}
-
-/// Whether frame `frame`'s flights are settled after the host's Present
-/// ([`settle_after_asked`]). Where frame generation, Reflex's markers or
-/// Anti-Lag 2 may act around the present, or the frame is read back at
-/// once (a saved or listed frame, and the diagnostics dumps of one), they
-/// are settled before it as always; said once for each reason.
-fn settle_after_present(frame: u64) -> bool {
-    if !settle_after_asked() {
-        return false;
-    }
-    // Reflex is told nothing while its status names why it is not on (no
-    // NVIDIA driver, refused); empty, it is on or asked off, and a change
-    // waits for the next frame: either may mark this present.
-    let reflex = || {
-        let status = crate::reflex::status();
-        status.is_empty() || status == vicity_core::i18n::text("status.reflex_next_frame")
-    };
-    let kept = if crate::capture::wanted(frame) || crate::capture::listed(frame) {
-        Some((0, "the frame is read back at once (a saved or listed frame)"))
-    } else if crate::xefg::on() || crate::xefg::presents() {
-        Some((1, "XeSS frame generation is asked for"))
-    } else if crate::dlssfg::generated_each() != 0 || !crate::dlssfg::status().is_empty() {
-        Some((2, "DLSS, FSR or MV frame generation is asked for or runs"))
-    } else if crate::antilag::status().0 {
-        Some((3, "Anti-Lag 2 is asked for"))
-    } else if reflex() {
-        Some((4, "Reflex's low latency mode may be on or asked off"))
-    } else {
-        None
-    };
-    let Some((at, why)) = kept else {
-        return true;
-    };
-    static SAID: [std::sync::Once; 5] = [const { std::sync::Once::new() }; 5];
-    SAID[at].call_once(|| {
-        tracing::info!(frame, why, "present: the flights are settled before the swap chain's Present here as always (said once for each reason)")
-    });
-    false
-}
-
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///
@@ -1044,12 +976,9 @@ extern "system" fn present(
         tracing::error!("present refused: unresolved queue dependencies after 10 seconds");
         return 0x8000_4004_u32 as HRESULT; // E_ABORT
     }
-    let settle_after = settle_after_present(presented() + 1);
-    if !settle_after {
-        // A submitted flight may still be in progress even after the marker.
-        crate::host::settle_for_fence();
-        crate::rt::audit_present();
-    }
+    // A submitted flight may still be in progress even after the marker.
+    crate::host::settle_for_fence();
+    crate::rt::audit_present();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1118,12 +1047,6 @@ extern "system" fn present(
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
-    }
-    if settle_after {
-        // Every flight has landed when the title's Present returns, the
-        // present's copy with them, as when they are settled before it.
-        crate::host::settle_for_fence();
-        crate::rt::audit_present();
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
