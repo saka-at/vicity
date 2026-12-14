@@ -6892,9 +6892,54 @@ fn back_shares(late: bool, ends: &[usize], title_end: usize, timed_from: Option<
     start < title_end
 }
 
+/// The lists of a submission [`Host::send_groups`] sends ahead of each of
+/// the ends `ends` (places in its lists), in order: those from the end
+/// before (from the first) up to it, none where it is not past the end
+/// before. [`Host::submit`] makes the ends rise strictly from 1: an end is
+/// put behind its run's own list, and a list given back unrecorded never
+/// ends at a bottom-of-pipe write ([`HostList::release`] clears that).
+fn group_spans(ends: &[usize]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    ends.iter().scan(0, |start, &end| {
+        let span = *start..end.max(*start);
+        *start = span.end;
+        Some(span)
+    })
+}
+
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
+
+    #[test]
+    fn groups_send_every_list_once_in_order_and_a_signal_per_end() {
+        // Every vector of up to four ends in 0..=4, rising or not.
+        let mut all: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut last: Vec<Vec<usize>> = vec![Vec::new()];
+        for _ in 0..4 {
+            last = last.iter().flat_map(|e| (0..5).map(move |x| [e.clone(), vec![x]].concat())).collect();
+            all.extend(last.iter().cloned());
+        }
+        for ends in &all {
+            let spans: Vec<_> = group_spans(ends).collect();
+            // One signal per end.
+            assert_eq!(spans.len(), ends.len(), "{ends:?}");
+            // Each group from where the one before ended, none sent twice,
+            // and empty exactly where its end is not past the furthest one
+            // before (where `send_groups` sends only the signal).
+            let mut at = 0;
+            for (span, &end) in spans.iter().zip(ends) {
+                assert_eq!(span.start, at, "{ends:?}");
+                assert_eq!(span.is_empty(), end <= at, "{ends:?}");
+                at = span.end;
+            }
+            assert_eq!(at, ends.iter().copied().max().unwrap_or(0), "{ends:?}");
+        }
+        // Ends as `Host::submit` makes them, strictly rising from 1: no
+        // group is empty.
+        for ends in all.iter().filter(|e| e.first().is_none_or(|&f| f >= 1) && e.windows(2).all(|w| w[0] < w[1])) {
+            assert!(group_spans(ends).all(|span| !span.is_empty()), "{ends:?}");
+        }
+    }
 
     /// Every run of up to four runs of 0 to 2 lists each (none for a list
     /// given back unrecorded; a sync list or a prelude ahead of the title's
@@ -9899,13 +9944,17 @@ impl Host {
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
-        for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+        for span in group_spans(ends) {
+            // (None empty as `Host::submit` makes the ends; one would send
+            // only its signal, as `send_lists` does for no list.)
+            if !span.is_empty() {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[span.clone()]) };
+            }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
-            start = end;
+            start = span.end;
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
         Ok((marks, last))
