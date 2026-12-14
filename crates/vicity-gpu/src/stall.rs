@@ -418,4 +418,7 @@ pub(crate) fn say(why: &str) {
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
     }
+    // Where the queues and the unfinished flights' lists stood
+    // (`crate::blackbox`).
+    crate::host::say_stall_state();
 }

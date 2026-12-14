@@ -476,6 +476,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut geometry_any = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
+    // Per class, the chunks mapped and unmapped, for the ring of sends ([`SENDS`]).
+    let mut counts = [[0u32; CLASSES]; 2];
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -497,6 +499,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             });
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
+            counts[0][e.class as usize] += 1;
         }
         while let Some(&(at, id, c)) = idle.front() {
             if at + IDLE_US > now {
@@ -516,6 +519,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            counts[1][class] += 1;
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -527,6 +531,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
                 HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+                counts[1][class] += 1;
             }
             RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
@@ -543,6 +548,15 @@ pub(crate) fn send(host: &crate::host::Host) {
     if geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
         host.tiles_behind_copies();
     }
+    if !unmaps.is_empty() || !maps.is_empty() {
+        SENDS.lock().unwrap_or_else(|e| e.into_inner()).push(Sent {
+            at_us: now,
+            submission: crate::host::submissions().0,
+            behind: host.signalled_value(crate::queues::GRAPHICS),
+            maps: counts[0],
+            unmaps: counts[1],
+        });
+    }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
@@ -556,6 +570,53 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+/// A [`send`] that put mappings on the graphics queue, for a hang's report: when
+/// (`crate::host::now_us`), the submission being prepared (its number among those started),
+/// the graphics queue's fence value it went behind, and per [`Class`] the chunks it mapped and
+/// unmapped.
+#[derive(Clone, Copy)]
+struct Sent {
+    at_us: u64,
+    submission: u64,
+    behind: u64,
+    maps: [u32; CLASSES],
+    unmaps: [u32; CLASSES],
+}
+
+/// The last 32 [`send`]s with mappings (under the submission lock, as `send` is: this lock is
+/// not contended).
+static SENDS: Mutex<crate::blackbox::Ring<Sent, 32>> =
+    Mutex::new(crate::blackbox::Ring::new(Sent { at_us: 0, submission: 0, behind: 0, maps: [0; CLASSES], unmaps: [0; CLASSES] }));
+
+/// The last sends of tile mappings, oldest first, as a line (`crate::host`'s report of a hang
+/// or a removal).
+pub(crate) fn sends_text() -> String {
+    let Ok(ring) = SENDS.try_lock() else {
+        return "the last tile mapping sends: held by another thread, not said".to_owned();
+    };
+    let now = crate::host::now_us();
+    let sends: Vec<String> = ring.iter().map(|s| send_text(s, now)).collect();
+    format!(
+        "the last {} tile mapping sends of {} since the start, oldest first: {}",
+        sends.len(),
+        ring.pushed(),
+        if sends.is_empty() { "none".to_owned() } else { sends.join("; ") }
+    )
+}
+
+/// One send of [`sends_text`], `now_us` the time now.
+fn send_text(s: &Sent, now_us: u64) -> String {
+    let classes = |c: &[u32; CLASSES]| format!("positions {}, structures {}, geometry {}", c[0], c[1], c[2]);
+    format!(
+        "{:.1} ms before, submission {}, behind graphics fence {}: mapped {}; unmapped {}",
+        now_us.saturating_sub(s.at_us) as f64 / 1e3,
+        s.submission,
+        s.behind,
+        classes(&s.maps),
+        classes(&s.unmaps)
+    )
 }
 
 /// Whether the pieces' mappings go behind the copy queue's writes ([`send`]): on unless
@@ -717,4 +778,15 @@ mod whole_tests {
             assert!(!reserved_at(class, 0, true));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn blackbox_tile_send_line() {
+    let s = Sent { at_us: 1_000, submission: 7, behind: 99, maps: [1, 0, 2], unmaps: [0, 3, 0] };
+    assert_eq!(
+        send_text(&s, 3_000),
+        "2.0 ms before, submission 7, behind graphics fence 99: mapped positions 1, structures 0, geometry 2; unmapped \
+         positions 0, structures 3, geometry 0"
+    );
 }

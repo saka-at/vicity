@@ -114,7 +114,7 @@ use crate::sparse::{Class, Span, Sparse};
 #[cfg(feature = "diagnostics")]
 mod race;
 #[cfg(feature = "diagnostics")]
-pub(crate) use race::{at_fault as race_at_fault, mark as race_mark};
+pub(crate) use race::{at_fault as race_at_fault, at_hang as race_at_hang, mark as race_mark};
 
 /// The pool's size, `VICITY_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
@@ -3567,6 +3567,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                        crate::blackbox::rt_built(l, crate::blackbox::RT_IN_PLACE);
                         Some((s.3, s.4, s.5))
                     }
                     None => Lease::take(info.ResultDataMaxSizeInBytes)
@@ -3718,13 +3719,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 instance_descs,
                 race_tops.get(&k).map(|t| t.0.clone()),
             );
-            let counter = match (rehydrate, job.top, updating) {
-                (true, ..) => C_REHYDRATES,
-                (_, true, _) => C_TOPS,
-                (_, _, true) => C_UPDATES,
-                _ => C_BUILDS,
+            let (counter, kind) = match (rehydrate, job.top, updating) {
+                (true, ..) => (C_REHYDRATES, crate::blackbox::RT_REHYDRATES),
+                (_, true, _) => (C_TOPS, crate::blackbox::RT_TOPS),
+                (_, _, true) => (C_UPDATES, crate::blackbox::RT_UPDATES),
+                _ => (C_BUILDS, crate::blackbox::RT_BUILDS),
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            // Per list, for a hang's report of the flights (`crate::blackbox`).
+            crate::blackbox::rt_built(l, kind);
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));

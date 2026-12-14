@@ -1751,7 +1751,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
+    // (The slot a buffer view left null is logged with.)
+    super::host::view_slot(heap.base + slot);
+    let made = super::host::make(&view, at);
+    super::host::view_made();
+    let resource = match made {
         Some((resource, shift)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
@@ -1996,7 +2000,10 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        super::host::view_slot(heap.base + slot);
+        let made = super::host::make(&view, cpu(heap, slot));
+        super::host::view_made();
+        let Some((resource, shift)) = made else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));

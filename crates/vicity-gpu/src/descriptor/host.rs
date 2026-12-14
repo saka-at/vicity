@@ -88,6 +88,11 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+    /// With the black box on (`crate::blackbox`): one bit per title slot,
+    /// set while the slot shows a buffer view left null
+    /// ([`HostHeap::note_null`]), for the draws that read it
+    /// ([`HostHeap::mirror_by`]). Made at the first such view.
+    nulls: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64]>>,
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -485,6 +490,7 @@ impl HostHeap {
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
+            nulls: std::sync::OnceLock::new(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1593,7 +1599,45 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        let view = self.make_from(index, handle, by, false);
+        // With the black box on: a draw that reads a buffer view left null
+        // names its program (`crate::blackbox::null_read`). Off, one branch.
+        if crate::blackbox::on() && by == By::Draw {
+            self.null_read(index);
+        }
+        view
+    }
+
+    /// With the black box on: title slot `index` shows a buffer view left
+    /// null (`null`) or not, for the draws that read it.
+    fn note_null(&self, index: u32, null: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if index >= self.count {
+            return;
+        }
+        let bits = match self.nulls.get() {
+            Some(bits) => bits,
+            None if !null => return,
+            None => self.nulls.get_or_init(|| (0..self.count.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()),
+        };
+        let (word, bit) = ((index / 64) as usize, 1u64 << (index % 64));
+        if null {
+            bits[word].fetch_or(bit, Relaxed);
+        } else if bits[word].load(Relaxed) & bit != 0 {
+            bits[word].fetch_and(!bit, Relaxed);
+        }
+    }
+
+    /// A draw on this thread read title slot `index`: if it shows a buffer
+    /// view left null, its program is named ([`HostHeap::note_null`]).
+    fn null_read(&self, index: u32) {
+        let Some(bits) = self.nulls.get() else { return };
+        let set = bits
+            .get((index / 64) as usize)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & 1u64 << (index % 64) != 0);
+        if set {
+            crate::blackbox::null_read(index);
+        }
     }
 
     /// Fast sampler mirror: when `made_fast` matches the title descriptor record,
@@ -1776,6 +1820,9 @@ impl HostHeap {
                 }
                 made[index as usize] = 0;
                 self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                if crate::blackbox::on() {
+                    self.note_null(index, false);
+                }
                 self.make_null(index);
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
@@ -1919,8 +1966,14 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
+                view_slot(index);
                 make(&view, self.cpu(index))
             };
+            // (Whether it is a buffer view left null; ended for every making.)
+            let left_null = view_made();
+            if crate::blackbox::on() && !self.sampler {
+                self.note_null(index, left_null);
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
             }
@@ -2499,6 +2552,71 @@ fn null_buffer(_why: u8) {
     crate::nullviews::made_null(_why);
 }
 
+thread_local! {
+    /// The host view heap slot the view being made goes to (`u32::MAX`: not
+    /// known), set by the callers of [`make`] that know it ([`view_slot`]).
+    static MAKING: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    /// The view being made is a buffer view [`buffer_srv_on`] or
+    /// [`buffer_uav`] left null ([`said_left_null`]).
+    static LEFT_NULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A view is made at host view heap slot `slot` on this thread from here on
+/// ([`view_made`] ends it): the slot a view left null is logged with.
+pub(super) fn view_slot(slot: u32) {
+    MAKING.set(slot);
+    LEFT_NULL.set(false);
+}
+
+/// The view [`view_slot`] began is made: whether it is a buffer view left
+/// null.
+pub(super) fn view_made() -> bool {
+    MAKING.set(u32::MAX);
+    LEFT_NULL.replace(false)
+}
+
+/// The words for a buffer view's null reason (one of [`buffer_null`]).
+fn null_reason(why: u8) -> &'static str {
+    use buffer_null as w;
+    match why {
+        w::OFF_ELEMENT => "not on an element of its host copy (a buffer of its own)",
+        w::OFF_ELEMENT_NO_ALIAS => "not on an element of its host copy, and no buffer of its bytes on the element's grid",
+        w::REFUSED => "no element size",
+        _ => "another reason",
+    }
+}
+
+/// A buffer view `offset` bytes into its host copy, of elements of
+/// `element` bytes, at title address `address`, is left null for `why` (one
+/// of [`buffer_null`]): marked for [`view_made`], and each distinct (offset,
+/// element, reason, kind) logged once with the slot it was made for, the
+/// first 64 of them. (Each was logged once a run before: one view, its
+/// slot not named.)
+fn said_left_null(unordered: bool, offset: u64, element: u64, why: u8, address: u64) {
+    LEFT_NULL.set(true);
+    static SEEN: Mutex<Vec<(u64, u64, u8, bool)>> = Mutex::new(Vec::new());
+    let key = (offset, element, why, unordered);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 64 || seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    let n = seen.len();
+    drop(seen);
+    let slot = MAKING.get();
+    let slot = if slot == u32::MAX { "not known".to_owned() } else { slot.to_string() };
+    tracing::warn!(
+        offset,
+        element,
+        address = format_args!("{address:#x}"),
+        slot = %slot,
+        distinct = n,
+        "{} buffer view: {}, left null",
+        if unordered { "unordered" } else { "shader" },
+        null_reason(why)
+    );
+}
+
 /// Whether a structured view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) is left structured by
 /// [`raw_window`] for its start alone: whole dwords, but not starting on
@@ -2714,16 +2832,12 @@ fn buffer_srv_on(
         if element == 0 || offset % element != 0 {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
-                once!(
-                    offset,
-                    element,
-                    "buffer view: not on an element of its host copy, left null"
-                );
                 let why = match () {
                     () if element == 0 => w::REFUSED,
                     () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
                     () => w::OFF_ELEMENT,
                 };
+                said_left_null(false, offset, element, why, address);
                 left_null(why, false, address, len, element, buffer.FirstElement);
                 null_buffer(why);
                 return None;
@@ -2747,6 +2861,7 @@ fn buffer_srv_on(
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
+        LEFT_NULL.set(true);
         left_null(why, false, address, len, element, first);
         null_buffer(why);
         once!(
@@ -2839,7 +2954,7 @@ fn buffer_uav(
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
         if element == 0 || offset % element != 0 {
-            once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
+            said_left_null(true, offset, element, w::OFF_ELEMENT, address);
             left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
             null_buffer(w::OFF_ELEMENT);
             return None;
@@ -2860,6 +2975,7 @@ fn buffer_uav(
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
+        LEFT_NULL.set(true);
         left_null(why, true, address, len, element, first);
         null_buffer(why);
         once!(

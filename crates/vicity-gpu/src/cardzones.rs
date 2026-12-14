@@ -266,6 +266,28 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
+    // The black box (`crate::blackbox`) takes the same marks, timestamps or
+    // not.
+    if crate::blackbox::on() {
+        return mark_both(list, what, name);
+    }
+    zones_mark(list, what, name);
+}
+
+/// [`mark`] with the black box on: one name for both.
+#[inline(never)]
+fn mark_both(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
+    let mut name = Some(name);
+    let mut named: Option<Cow<'static, str>> = None;
+    let mut take = || named.get_or_insert_with(|| (name.take().expect("named once"))()).clone();
+    crate::blackbox::mark(list, what, &mut take);
+    zones_mark(list, what, take);
+}
+
+/// [`mark`] of the timestamps alone: for the draws, whose black box marks
+/// are by pipeline whatever the zones are by (`crate::blackbox::bind`).
+#[inline(always)]
+pub(crate) fn zones_mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
     if !on() {
         return;
     }

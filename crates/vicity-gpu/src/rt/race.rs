@@ -354,10 +354,29 @@ fn read_back_text() -> String {
 
 // ---- at a fault ----
 
+/// Said by [`at_fault`] or [`at_hang`] already: a hang's report is said once a run, and not
+/// after a fault's.
+static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// At a page fault at `va`: the read-back's counts and the order of the events kept, read for
 /// races (said), and the events written to a file.
 pub(crate) fn at_fault(va: u64) {
-    tracing::error!("host ray tracing (S3 read-back) at the fault: {}", read_back_text());
+    SAID.store(true, Ordering::Relaxed);
+    order(Some(va));
+}
+
+/// At a hang (a wait for the card of 10 s) or a removal without a page fault's report: as
+/// [`at_fault`], with no fault address, once a run.
+pub(crate) fn at_hang() {
+    if !SAID.swap(true, Ordering::Relaxed) {
+        order(None);
+    }
+}
+
+/// [`at_fault`] at `fault`, or at a hang (`None`).
+fn order(fault: Option<u64>) {
+    let at = fault.map_or_else(|| "at the hang".to_owned(), |va| format!("at the fault {va:#x}"));
+    tracing::error!("host ray tracing (S3 read-back) {at}: {}", read_back_text());
     let mut events: Vec<(u64, u64, usize)> = Vec::new();
     let guard = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
     for (i, e) in guard.iter().enumerate() {
@@ -462,7 +481,7 @@ pub(crate) fn at_fault(va: u64) {
         }
     }
     tracing::error!(
-        "host ray tracing (S3 order) at the fault {va:#x}: {} events kept, in the card's order: {traces} traces of a host top level \
+        "host ray tracing (S3 order) {at}: {} events kept, in the card's order: {traces} traces of a host top level \
          ({traced_unsubmitted} in lists not submitted, {traced_unbuilt} of a top level with no build in the ring); top levels naming a bottom level \
          whose newest build recorded before them runs after them {stale_bottoms}; traces with a bottom level of their top level built again between that \
          top level's build and the trace {rebuilt_between}; builds not submitted {unsubmitted_builds}",
@@ -476,7 +495,7 @@ pub(crate) fn at_fault(va: u64) {
     let mut lines: Vec<String> = Vec::new();
     for &&(seq, _, i) in last.iter().rev() {
         let e = ev(i);
-        let text = line(e, seq, va);
+        let text = line(e, seq, fault);
         if let Some(t) = text {
             lines.push(t);
         }
@@ -487,7 +506,10 @@ pub(crate) fn at_fault(va: u64) {
     // Every event to a file, for a second reading.
     let path = std::env::temp_dir().join(format!("vicity-s3-order-{}.txt", std::process::id()));
     let mut text = String::with_capacity(guard.len() * 80);
-    text.push_str(&format!("fault {va:#x}\n"));
+    text.push_str(&match fault {
+        Some(va) => format!("fault {va:#x}\n"),
+        None => "hang\n".to_owned(),
+    });
     for &(seq, _, i) in &events {
         let e = ev(i);
         let named = match &e.kind {
@@ -515,14 +537,18 @@ fn line_all(e: &Event, seq: u64) -> String {
     format!("seq={seq}\trec={}\tframe={}\tlist={:#x}/{}\tgpu={:#x}\t{what}", e.rec, e.frame, e.list.0, e.list.1, e.gpu)
 }
 
-/// An event for the log near the fault: top-level builds, traces, marks (not bottom levels).
-fn line(e: &Event, seq: u64, va: u64) -> Option<String> {
+/// An event for the log near the fault (`None`: at a hang): top-level builds, traces, marks
+/// (not bottom levels).
+fn line(e: &Event, seq: u64, fault: Option<u64>) -> Option<String> {
     match &e.kind {
         Kind::Bottom => None,
-        Kind::Top { .. } | Kind::Trace { .. } => {
-            let rel = va as i64 - e.gpu as i64;
-            Some(format!("{} (fault at {rel:+#x})", line_all(e, seq)))
-        }
+        Kind::Top { .. } | Kind::Trace { .. } => Some(match fault {
+            Some(va) => {
+                let rel = va as i64 - e.gpu as i64;
+                format!("{} (fault at {rel:+#x})", line_all(e, seq))
+            }
+            None => line_all(e, seq),
+        }),
         Kind::Mark(_) => Some(line_all(e, seq)),
     }
 }
