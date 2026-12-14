@@ -1884,10 +1884,10 @@ pub fn on_hang(report: fn(&str)) {
     let _ = ON_HANG.set(report);
 }
 
-/// Says the card's hang once a run ([`ON_HANG`]): `what` waited 10 s.
-/// Whether this call said it (its wait's end is then said too,
-/// [`say_answered`]).
-fn say_hang(host: &Host, what: &str) -> bool {
+/// Says the card's hang once a run ([`ON_HANG`]): `what` waited 10 s, for
+/// the lists `held` if it is a submission waited for at once. Whether this
+/// call said it (its wait's end is then said too, [`say_answered`]).
+fn say_hang(host: &Host, what: &str, held: &[&HostList]) -> bool {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SAID.swap(true, Ordering::Relaxed) {
         return false;
@@ -1902,7 +1902,7 @@ fn say_hang(host: &Host, what: &str) -> bool {
     // and in diagnostics builds the order of the structure builds and the
     // traces of them (`crate::rt`'s `race`), until now said only at a page
     // fault.
-    say_state(what, &[], false);
+    say_state(what, &[], held, false);
     #[cfg(feature = "diagnostics")]
     crate::rt::race_at_hang();
     true
@@ -1948,6 +1948,29 @@ fn hang_text_says_both_queues() {
     for line in [hang_text("the relay", [0; 2], [0; 2], ""), answered_text("the relay", 1)] {
         assert!(!line.contains("device removed") && !line.contains("unhandled exception") && !line.contains("panicked"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn blackbox_wait_ends_without_failing_at_a_removal() {
+    let asked = std::cell::Cell::new(0);
+    let removed = |is: bool| {
+        let asked = &asked;
+        move || {
+            asked.set(asked.get() + 1);
+            is
+        }
+    };
+    // A wait that ends in its first slice asks nothing.
+    assert_eq!(wait_next(true, 0, removed(true)), WaitNext::Ended);
+    assert_eq!(asked.get(), 0);
+    // A longer one asks: a removal ends it for the caller to say, never as "ended after all".
+    assert_eq!(wait_next(true, 3, removed(true)), WaitNext::Removed);
+    assert_eq!(wait_next(true, 3, removed(false)), WaitNext::Ended);
+    // Removed with the event not come: one more slice for it.
+    assert_eq!(wait_next(false, 0, removed(true)), WaitNext::Grace);
+    assert_eq!(wait_next(false, 5, removed(false)), WaitNext::Wait);
+    assert_eq!(asked.get(), 4);
 }
 
 /// How the host device's making went ([`create`]): the time from the device to
@@ -2138,7 +2161,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             // Where the queues and the line's lists stood (`crate::blackbox`),
             // unless the thread that lands flights said it with the flights
             // it had in hand.
-            say_removal_state(&[]);
+            say_removal_state(&[], &[]);
             // A device removed when it was made, or before or at the first submission: not this run's work.
             let since_ms = DEVICE_MADE_AT.get().map_or(0, |at| at.elapsed().as_millis() as u64);
             if let Some(note) = start_note(STARTED.load(Ordering::Relaxed), DEVICE_MADE.get().copied(), since_ms) {
@@ -6524,7 +6547,9 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        // (A removal is said when the flights land, `relay_land`:
+                        // a removed device's fences read as reached.)
+                        let _ = wait_card(event, "the relay", &[]);
                     })
                 };
                 if waited.is_err() {
@@ -9739,7 +9764,7 @@ impl Host {
                     let data = self.removal_data(&runs);
                     // Where the queues and these flights' lists stood
                     // (`crate::blackbox`), and the line's after them.
-                    say_removal_state(&flights);
+                    say_removal_state(&flights, &[]);
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
                         flights.len(),
@@ -9882,6 +9907,7 @@ impl Host {
     /// submissions settled together name the same ones).
     fn card_back(
         &self,
+        runs: &[&HostList],
         plan: &CardPlan,
         submitted: &mut [u64; 2],
         seen: &mut std::collections::HashSet<(usize, usize, usize)>,
@@ -9941,7 +9967,9 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    if wait_card(self.event, "a submission waited for at once", runs) {
+                        self.fail_removed_after(runs);
+                    }
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -9978,6 +10006,29 @@ impl Host {
             crate::copystat::compared(from, to - from, written);
             let _ = (from, to);
         }
+    }
+
+    /// Ends the run for a host device removed by the time a submission of
+    /// `runs`, waited for at once, was: its lists' pipelines, the
+    /// device-removed data, where the queues and these lists stood
+    /// (`crate::blackbox`) and the lists' last commands. Flights sent ahead
+    /// were settled before this submission was sent: the card stood in one
+    /// of these lists.
+    fn fail_removed_after(&self, runs: &[&HostList]) -> ! {
+        for (n, run) in runs.iter().enumerate() {
+            let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
+        }
+        // (Read first: a page fault's report says the order of the
+        // structure builds, which the state then leaves out.)
+        let data = self.removal_data(runs);
+        say_removal_state(&[], runs);
+        fail(format_args!(
+            "host GPU device removed after a submission of {} lists{}{}",
+            runs.len(),
+            data,
+            last_notes(runs)
+        ));
     }
 
     /// Runs closed lists and waits for them, and with [`late`] for
@@ -11199,14 +11250,17 @@ impl Host {
                                     tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
                                 }
                             }
-                            wait_long(self.event, "a host submission", started);
-                            fail_if_removed("a host submission", started);
+                            if wait_long(self.event, "a host submission", started) {
+                                self.fail_removed_after(runs);
+                            }
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            wait_card(self.event, "a host submission");
+                            if wait_card(self.event, "a host submission", runs) {
+                                self.fail_removed_after(runs);
+                            }
                         }
                         stood(started);
                         working(true);
@@ -11277,18 +11331,7 @@ impl Host {
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            // Flights sent ahead were settled before this submission was
-            // sent: the card stood in one of these lists.
-            for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
-            }
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
+            self.fail_removed_after(runs);
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -11300,7 +11343,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(runs, card, &mut submitted, &mut std::collections::HashSet::new());
         }
         let back = declared_writes(runs);
         hand_back(&back);
@@ -13823,11 +13866,13 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
 /// mapping sends (`crate::sparse`); and with the black box on, for each
 /// unfinished flight and each of its lists as they run, the stretch of work
 /// the card stood in. `taken`: flights taken out of the line to be landed
-/// (the relay's, at a removal), said before the line's. With `removal` every
+/// (the relay's, at a removal), said before the line's; `held`: the lists
+/// of a submission waited for at once, said first. With `removal` every
 /// fence reads complete, so every flight is said and the waits are judged
 /// by the fence values read last before it; else only the flights whose
-/// fence has not been reached. Waits for no lock (the line is tried).
-fn say_state(what: &str, taken: &[&Flight], removal: bool) {
+/// fence has not been reached. Waits for no lock (the line is tried), and
+/// makes no device ([`existing`]: a stall can be said before there is one).
+fn say_state(what: &str, taken: &[&Flight], held: &[&HostList], removal: bool) {
     macro_rules! say {
         ($($t:tt)*) => {
             if removal { tracing::error!($($t)*) } else { tracing::warn!($($t)*) }
@@ -13836,7 +13881,7 @@ fn say_state(what: &str, taken: &[&Flight], removal: bool) {
     if let Some(text) = crate::blackbox::sampled_text() {
         say!("{what}: {text}");
     }
-    let done = if removal { crate::blackbox::sampled_done() } else { host().map(|h| fence_values(h).0) };
+    let done = if removal { crate::blackbox::sampled_done() } else { existing().map(|h| fence_values(h).0) };
     for line in crate::blackbox::waits_text(done.as_ref()) {
         say!("{what}: {line}");
     }
@@ -13863,6 +13908,13 @@ fn say_state(what: &str, taken: &[&Flight], removal: bool) {
             format!("submission {} ({}, fence {}): {}", f.number, crate::queues::name(f.queue), f.fence, crate::blackbox::rt_text(&rt))
         })
         .collect();
+    if !held.is_empty() {
+        say!(
+            "{what}: the structure builds of the {} lists of the submission waited for: {}",
+            held.len(),
+            crate::blackbox::rt_text(&crate::blackbox::rt_of(held.iter().copied()))
+        );
+    }
     say!(
         "{what}: the structure builds of the {} flights {}, oldest first: {}",
         builds.len(),
@@ -13872,6 +13924,10 @@ fn say_state(what: &str, taken: &[&Flight], removal: bool) {
     say!("{what}: {}", crate::blackbox::landed_text());
     say!("{what}: {}", crate::sparse::sends_text());
     if crate::blackbox::on() {
+        for (n, list) in held.iter().enumerate() {
+            let text = crate::blackbox::list_text(list).unwrap_or_default();
+            say!("{what}: the submission waited for, list {n} ({} of {}): {text}", n + 1, held.len());
+        }
         for f in &unfinished {
             for (k, &n) in f.order.iter().enumerate() {
                 let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
@@ -13896,13 +13952,14 @@ fn say_state(what: &str, taken: &[&Flight], removal: bool) {
 }
 
 /// [`say_state`] at a removal, once a run: `taken`, the flights taken out
-/// of the line to be landed. Then, in diagnostics builds, the order of the
+/// of the line to be landed; `held`, the lists of a submission waited for
+/// at once. Then, in diagnostics builds, the order of the
 /// structure builds and the traces of them (`crate::rt`'s `race`), unless a
 /// page fault's report said it.
-fn say_removal_state(taken: &[&Flight]) {
+fn say_removal_state(taken: &[&Flight], held: &[&HostList]) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
-        say_state("at the removal", taken, true);
+        say_state("at the removal", taken, held, true);
         #[cfg(feature = "diagnostics")]
         crate::rt::race_at_hang();
     }
@@ -13910,7 +13967,7 @@ fn say_removal_state(taken: &[&Flight]) {
 
 /// [`say_state`] for a stall of the title's (`crate::stall::say`).
 pub(crate) fn say_stall_state() {
-    say_state("stall", &[], false);
+    say_state("stall", &[], &[], false);
 }
 
 /// Diagnostics: the flights the card has not finished, as the line holds
@@ -13930,45 +13987,94 @@ fn unfinished_flights() {
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices, the fences read at each ([`sample_fences`]); a removed host
-/// device ends the run here. With vkd3d-proton's fault report or
-/// breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's
-/// fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
+/// 1 s slices, the fences read at each ([`sample_fences`]). Whether the
+/// host device was removed ([`card_slice`]): the caller's removal report
+/// follows. With vkd3d-proton's fault report or breadcrumbs on
+/// (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's fences stay
+/// where they were (its `command.c`, `d3d12_device_removed_unblocks_fences`),
+/// so the wait would never end: that ends the run here.
 #[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str, started: std::time::Instant) {
+fn wait_long(event: HANDLE, what: &str, started: std::time::Instant) -> bool {
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        if let Some(removed) = card_slice(event, 1, what, started) {
+            return removed;
         }
-        if let Some(host) = host() {
+        if let Some(host) = existing() {
             sample_fences(host);
         }
-        fail_if_removed(what, started);
     }
 }
 
-/// Ends the run if the host device is removed: `what` waited for the card
-/// since `started`. A removed device completes every fence, so a wait that
-/// ends then has not seen the card answer.
-fn fail_if_removed(what: &str, started: std::time::Instant) {
+/// Whether the host device is removed (none made: not).
+fn device_removed() -> bool {
     // SAFETY: a plain query.
-    if let Some(host) = host()
-        && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-    {
-        fail(format_args!(
-            "host GPU device removed while {what} waited for the card ({} ms)",
-            started.elapsed().as_millis()
-        ));
+    existing().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+}
+
+/// What a wait for the card does after a slice of it ([`card_slice`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitNext {
+    /// The event came, the device there: the wait is over.
+    Ended,
+    /// The event came with the device removed (a removed device completes
+    /// every fence): the wait is over and the caller says the removal.
+    Removed,
+    /// The device is removed and the event has not come yet: one more
+    /// slice for it, then the run ends.
+    Grace,
+    /// Another slice.
+    Wait,
+}
+
+/// [`WaitNext`] for a slice whose event came (`signalled`) or not, after
+/// `slices` slices that did not end the wait; `removed` asks whether the
+/// device is removed. A wait that ends in its first slice asks nothing (the
+/// thread that lands flights asks at every landing, [`Host::relay_land`],
+/// and a synchronous submission after its wait).
+fn wait_next(signalled: bool, slices: u32, removed: impl FnOnce() -> bool) -> WaitNext {
+    if signalled && slices == 0 {
+        return WaitNext::Ended;
     }
+    match (signalled, removed()) {
+        (true, true) => WaitNext::Removed,
+        (true, false) => WaitNext::Ended,
+        (false, true) => WaitNext::Grace,
+        (false, false) => WaitNext::Wait,
+    }
+}
+
+/// One slice of up to 1 s of a wait for `event` by `what`, begun at
+/// `started`, after `slices` slices: `None` to wait on, else whether the
+/// device was removed. A removed device whose fences do not reach the value
+/// waited for in one more slice (vkd3d-proton with its fault report on)
+/// ends the run here; else the wait returns, so that its caller says the
+/// removal with the lists it sent.
+fn card_slice(event: HANDLE, slices: u32, what: &str, started: std::time::Instant) -> Option<bool> {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    // SAFETY: an event of ours.
+    let signalled = unsafe { WaitForSingleObject(event, 1000) } != WAIT_TIMEOUT;
+    let removed = match wait_next(signalled, slices, device_removed) {
+        WaitNext::Ended => return Some(false),
+        WaitNext::Wait => return None,
+        WaitNext::Removed => true,
+        // SAFETY: an event of ours.
+        WaitNext::Grace => (unsafe { WaitForSingleObject(event, 1000) }) != WAIT_TIMEOUT,
+    };
+    let ms = started.elapsed().as_millis() as u64;
+    if !removed {
+        fail(format_args!("host GPU device removed while {what} waited for the card ({ms} ms); its fence did not reach the value waited for"));
+    }
+    tracing::error!(what, ms, "card wait: ended with the host GPU device removed; the removal follows");
+    Some(true)
 }
 
 /// Each fence's completed value and the value last signalled on it, as the
 /// black box's samples place them (`crate::blackbox::Sample`: graphics,
 /// compute, copy, tile mappings, the relay's fetch), and the relay fetch
 /// value the compute queue was last told to wait for. Waits for no lock:
-/// the relay's fetch mark is tried, and reads 0 if it is held.
+/// the relay's fetch mark is tried, and if it is held the relay's fetch
+/// values are the last sample's (`crate::blackbox::last_fetch`), or with
+/// none every bit set (not read; a wait for it is then not judged).
 fn fence_values(host: &Host) -> (crate::blackbox::Sample, crate::blackbox::Sample, u64) {
     // SAFETY: plain queries on this live host's fences.
     let (done, copy_done, tiles_done) = unsafe {
@@ -13979,12 +14085,17 @@ fn fence_values(host: &Host) -> (crate::blackbox::Sample, crate::blackbox::Sampl
         )
     };
     let mark = match RELAY_FETCH.try_lock() {
-        Ok(mark) => mark.as_ref().map(|m| (m.fence.clone(), m.value, m.told)),
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().as_ref().map(|m| (m.fence.clone(), m.value, m.told)),
+        Ok(mark) => Some(mark.as_ref().map(|m| (m.fence.clone(), m.value, m.told))),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().as_ref().map(|m| (m.fence.clone(), m.value, m.told))),
         Err(std::sync::TryLockError::WouldBlock) => None,
     };
-    // SAFETY: a plain query on the relay's fence.
-    let (fetch_done, fetch_sent, fetch_told) = mark.map_or((0, 0, 0), |(fence, value, told)| (unsafe { fence.GetCompletedValue() }, value, told));
+    let (fetch_done, fetch_sent, fetch_told) = match mark {
+        // SAFETY: a plain query on the relay's fence.
+        Some(Some((fence, value, told))) => (unsafe { fence.GetCompletedValue() }, value, told),
+        // No fetch yet.
+        Some(None) => (0, 0, 0),
+        None => crate::blackbox::last_fetch().unwrap_or((u64::MAX, u64::MAX, u64::MAX)),
+    };
     (
         [done[0], done[1], copy_done, tiles_done, fetch_done],
         [
@@ -14002,8 +14113,8 @@ fn fence_values(host: &Host) -> (crate::blackbox::Sample, crate::blackbox::Sampl
 /// values kept, to be said with a removal (after one every fence reads
 /// complete).
 fn sample_fences(host: &Host) {
-    let (done, sent, _) = fence_values(host);
-    crate::blackbox::sampled(done, sent);
+    let (done, sent, told) = fence_values(host);
+    crate::blackbox::sampled(done, sent, told);
 }
 
 /// The line of a wait for the card not ended after 10 s: each fence's
@@ -14035,67 +14146,63 @@ fn say_long_wait(host: &Host, what: &str) {
     );
 }
 
-/// Waits for `event`, which the card sets at a fence value, in 1 s slices.
-/// A wait that took a slice or more reads the fences at each
-/// ([`sample_fences`]), and ends the run if it ends with the host device
-/// removed ([`fail_if_removed`]): a removed device completes every fence.
-/// A wait of more than 10 s is said (once per wait, and again when it ends
-/// with the device still there): a title that stops making frames with no
-/// other line then shows whether the card is what it waits for (a shader
-/// that does not end, a fence nothing signals) or not. A wait that ends in
-/// the first slice is as before: the thread that lands flights asks for a
-/// removal at every landing ([`Host::relay_land`]).
+/// Waits for `event`, which the card sets at a fence value, in 1 s slices,
+/// for `what`: `held`, the lists of a submission waited for at once (none
+/// for the relay's). Whether the host device was removed: a wait that took
+/// a slice or more asks at its end ([`card_slice`]), and reads the fences at
+/// each ([`sample_fences`]). The caller then says the removal with what it
+/// sent, as it would after a wait that ended in the first slice. A wait of
+/// more than 10 s is said (once per wait, and again when it ends with the
+/// device still there): a title that stops making frames with no other line
+/// then shows whether the card is what it waits for (a shader that does not
+/// end, a fence nothing signals) or not.
 // (Diagnostics builds end the wait inside the first 10 s report.)
 #[cfg_attr(feature = "diagnostics", allow(unused_assignments))]
-fn wait_card(event: HANDLE, what: &'static str) {
+fn wait_card(event: HANDLE, what: &'static str, held: &[&HostList]) -> bool {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
     let mut slices = 0u32;
     let mut said = false;
     let mut hang_said = false;
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            if slices > 0 {
-                fail_if_removed(what, started);
-            }
-            if said {
+        if let Some(removed) = card_slice(event, slices, what, started) {
+            if said && !removed {
                 let ms = started.elapsed().as_millis() as u64;
                 tracing::warn!(what, ms, "card wait: ended after all");
                 if hang_said {
                     say_answered(what, ms);
                 }
             }
-            return;
+            return removed;
         }
         slices += 1;
-        let Some(host) = host() else {
+        let Some(host) = existing() else {
             continue;
         };
         sample_fences(host);
         if !said && started.elapsed() >= std::time::Duration::from_secs(10) {
             said = true;
             say_long_wait(host, what);
-            hang_said = say_hang(host, what);
+            hang_said = say_hang(host, what, held);
             if !hang_said {
                 // (The first wait of the run said it with the hang.)
-                say_state(what, &[], false);
+                say_state(what, &[], held, false);
             }
             #[cfg(feature = "diagnostics")]
             {
                 unfinished_flights();
                 // The rest in 1 s slices, as before.
-                wait_long(event, what, started);
-                fail_if_removed(what, started);
+                if wait_long(event, what, started) {
+                    return true;
+                }
                 let ms = started.elapsed().as_millis() as u64;
                 tracing::warn!(what, ms, "card wait: ended after all");
                 if hang_said {
                     say_answered(what, ms);
                 }
-                return;
+                return false;
             }
         }
-        fail_if_removed(what, started);
     }
 }
 

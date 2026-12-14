@@ -32,11 +32,13 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE, D3D12_COMMAND_LIST_SUPPORT_FLAG_COPY, D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT,
+    D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_WRITEBUFFERIMMEDIATE_MODE,
     D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource,
@@ -171,9 +173,10 @@ fn wait_text(queue: usize, w: &Wait, now_us: u64, done: Option<&[u64; 5]>) -> St
     };
     let why = if w.fence == FENCE_OTHER { format!(" ({})", why_name(w.why)) } else { String::new() };
     let reached = match done.map(|d| d[place]) {
+        // Not read (a lock held), or a removed device's value: not judged.
+        None | Some(u64::MAX) => String::new(),
         Some(d) if d >= w.value => format!(", reached ({d})"),
         Some(d) => format!(", NOT reached ({d})"),
-        None => String::new(),
     };
     format!(
         "{:.1} ms before: behind own fence {} for {fence} {}{why}{reached}",
@@ -212,57 +215,81 @@ pub(crate) fn waits_text(done: Option<&[u64; 5]>) -> Vec<String> {
 /// relay fetch fences.
 pub(crate) type Sample = [u64; 5];
 
-/// The last sample a long wait for the card took ([`sampled`]): when, then
-/// each fence's completed value, then the value last signalled on it.
-static SAMPLED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// The last sample a long wait for the card took ([`sampled`]).
+#[derive(Clone, Copy)]
+struct Sampled {
+    /// When (microseconds of `crate::host::now_us`; 0: none yet).
+    at_us: u64,
+    /// Each fence's completed value, then the value last signalled on it.
+    values: [u64; 10],
+    /// The relay fetch value the compute queue was last told to wait for.
+    fetch_told: u64,
+}
+
+/// [`Sampled`], under one lock so that two threads' long waits do not mix
+/// their values. Taken once a second by each long wait, and by the readers
+/// at a hang or removal; no one holds it over anything else.
+static SAMPLED: Mutex<Sampled> = Mutex::new(Sampled { at_us: 0, values: [0; 10], fetch_told: 0 });
+
+fn last_sample() -> Sampled {
+    *SAMPLED.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// A wait for the card that has gone on for a second or more read the
-/// fences: `done` completed, `sent` signalled. Kept unless a value reads
-/// as a removed device's (every bit set): those after a removal say
-/// nothing of where the queues stood.
-pub(crate) fn sampled(done: Sample, sent: Sample) {
-    if done.contains(&u64::MAX) {
+/// fences: `done` completed, `sent` signalled, and `fetch_told` the relay
+/// fetch value last waited for. Kept unless a host fence's value reads as a
+/// removed device's (every bit set): those after a removal say nothing of
+/// where the queues stood. (The relay's fetch values read so too when they
+/// could not be read, [`last_fetch`].)
+pub(crate) fn sampled(done: Sample, sent: Sample, fetch_told: u64) {
+    if done[..4].contains(&u64::MAX) {
         return;
     }
-    for (i, v) in done.iter().chain(&sent).enumerate() {
-        SAMPLED[1 + i].store(*v, Relaxed);
-    }
-    SAMPLED[0].store(crate::host::now_us().max(1), Relaxed);
+    let mut values = [0; 10];
+    values[..5].copy_from_slice(&done);
+    values[5..].copy_from_slice(&sent);
+    *SAMPLED.lock().unwrap_or_else(|e| e.into_inner()) = Sampled { at_us: crate::host::now_us().max(1), values, fetch_told };
+}
+
+/// The relay fetch fence's completed and signalled values and the value
+/// last waited for, as the last sample read them; for a reading that could
+/// not take the relay's fetch mark. `None` if there is no sample.
+pub(crate) fn last_fetch() -> Option<(u64, u64, u64)> {
+    let s = last_sample();
+    (s.at_us != 0).then_some((s.values[4], s.values[9], s.fetch_told))
 }
 
 /// The last sample [`sampled`] kept, as a line; `None` if there is none.
 pub(crate) fn sampled_text() -> Option<String> {
-    let at = SAMPLED[0].load(Relaxed);
-    if at == 0 {
-        return None;
-    }
-    let v: [u64; 10] = std::array::from_fn(|i| SAMPLED[1 + i].load(Relaxed));
-    Some(sample_text(crate::host::now_us().saturating_sub(at), &v))
+    let s = last_sample();
+    (s.at_us != 0).then(|| sample_text(crate::host::now_us().saturating_sub(s.at_us), &s.values))
 }
 
 /// [`sampled_text`]'s line: the sample's age, then each fence's completed
-/// value of the value signalled.
+/// value of the value signalled ("not read" where it could not be read).
 fn sample_text(age_us: u64, v: &[u64; 10]) -> String {
+    let at = |i: usize| if v[i] == u64::MAX { "not read".to_owned() } else { v[i].to_string() };
     format!(
         "the fence values a wait for the card last read, {:.1} s ago (completed of signalled): graphics {} of {}, \
          compute {} of {}, copy {} of {}, tile mappings {} of {}, the relay's fetch {} of {}",
         age_us as f64 / 1e6,
-        v[0],
-        v[5],
-        v[1],
-        v[6],
-        v[2],
-        v[7],
-        v[3],
-        v[8],
-        v[4],
-        v[9]
+        at(0),
+        at(5),
+        at(1),
+        at(6),
+        at(2),
+        at(7),
+        at(3),
+        at(8),
+        at(4),
+        at(9)
     )
 }
 
 /// The last sample's completed values, if any.
 pub(crate) fn sampled_done() -> Option<Sample> {
-    (SAMPLED[0].load(Relaxed) != 0).then(|| std::array::from_fn(|i| SAMPLED[1 + i].load(Relaxed)))
+    let s = last_sample();
+    (s.at_us != 0).then(|| std::array::from_fn(|i| s.values[i]))
 }
 
 // ---- ray-tracing work per list ----
@@ -378,6 +405,46 @@ struct Memory {
     gpu: u64,
     cpu: *const u32,
     how: &'static str,
+    /// The kinds of list that can write it (`WriteBufferImmediateSupportFlags`,
+    /// `D3D12_COMMAND_LIST_SUPPORT_FLAG_`s).
+    writes: i32,
+}
+
+impl Memory {
+    /// Whether a list of allocator kind `kind` (`crate::allocators`) can
+    /// write the black box; the first list of a kind that cannot is said.
+    fn writes_on(&self, kind: usize) -> bool {
+        let flag = support_flag(kind);
+        if self.writes & flag != 0 {
+            return true;
+        }
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.load(Relaxed) & flag as u32 == 0 && SAID.fetch_or(flag as u32, Relaxed) & flag as u32 == 0 {
+            tracing::warn!(
+                "black box (VICITY_BLACKBOX): {} lists cannot write markers on this device (WriteBufferImmediate support {:#x}); theirs are not kept",
+                kind_name(kind),
+                self.writes
+            );
+        }
+        false
+    }
+}
+
+/// The support flag of a list of allocator kind `kind`.
+fn support_flag(kind: usize) -> i32 {
+    match kind {
+        crate::allocators::COMPUTE => D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE.0,
+        crate::allocators::COPY => D3D12_COMMAND_LIST_SUPPORT_FLAG_COPY.0,
+        _ => D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0,
+    }
+}
+
+fn kind_name(kind: usize) -> &'static str {
+    match kind {
+        crate::allocators::COMPUTE => "compute",
+        crate::allocators::COPY => "copy",
+        _ => "direct",
+    }
 }
 
 // SAFETY: D3D12 objects (free-threaded) and a pointer into memory that
@@ -393,9 +460,19 @@ fn memory() -> Option<&'static Memory> {
     MEMORY
         .get_or_init(|| {
             let device = &crate::host::host()?.device;
-            let made = opened(device).or_else(|| read_back(device));
+            // Which kinds of list may write markers: a compute list on a
+            // driver without compute support would record invalid commands.
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            // SAFETY: a plain query into a structure of its size.
+            let writes = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32) }
+                .map_or(0, |()| o3.WriteBufferImmediateSupportFlags.0);
+            if writes & (D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0 | D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE.0) == 0 {
+                tracing::warn!("black box (VICITY_BLACKBOX): the device writes no markers from direct or compute lists (support {writes:#x}), off");
+                return None;
+            }
+            let made = opened(device).or_else(|| read_back(device)).map(|m| Memory { writes, ..m });
             match &made {
-                Some(m) => tracing::info!("black box (VICITY_BLACKBOX): on, in {}", m.how),
+                Some(m) => tracing::info!("black box (VICITY_BLACKBOX): on, in {} (lists that write it: {writes:#x})", m.how),
                 None => tracing::warn!("black box (VICITY_BLACKBOX): no memory for it, off"),
             }
             made
@@ -455,6 +532,7 @@ fn opened(device: &ID3D12Device) -> Option<Memory> {
             _heap: Some(heap),
             cpu: at.cast(),
             how: "a heap opened from the process's own memory",
+            writes: 0,
         }),
         Err(e) => {
             tracing::warn!(error = %e, "black box (VICITY_BLACKBOX): the process's memory could not be opened as a heap; a read-back buffer instead");
@@ -487,6 +565,7 @@ fn read_back(device: &ID3D12Device) -> Option<Memory> {
         _heap: None,
         cpu: at.cast_const().cast(),
         how: "a mapped read-back buffer",
+        writes: 0,
     })
 }
 
@@ -535,13 +614,17 @@ impl OnList {
         if slot != 0 {
             return Some(slot - 1);
         }
-        let taken = NEXT_SLOT.fetch_add(1, Relaxed);
-        if taken >= SLOTS {
-            return None;
-        }
+        let taken = take_slot(&NEXT_SLOT)?;
         self.slot.store(taken + 1, Relaxed);
         Some(taken)
     }
+}
+
+/// The next of the memory's slots from `next`, which never passes
+/// [`SLOTS`]: once they are all given out, none (a list with no slot is
+/// said as having no stretch marked).
+fn take_slot(next: &AtomicU32) -> Option<u32> {
+    next.fetch_update(Relaxed, Relaxed, |n| (n < SLOTS).then(|| n + 1)).ok()
 }
 
 thread_local! {
@@ -590,6 +673,9 @@ fn begin(list: &HostList, key: u64, name: Cow<'static, str>) {
     let b = &list.blackbox;
     b.key.store(key, Relaxed);
     let Some(memory) = memory() else { return };
+    if !memory.writes_on(list.kind) {
+        return;
+    }
     let Some(slot) = b.slot() else { return };
     let mut names = b.names.lock().unwrap_or_else(|e| e.into_inner());
     if names.len() >= LIMIT {
@@ -659,6 +745,9 @@ pub(crate) fn list_text(list: &HostList) -> Option<String> {
     let Some(memory) = MEMORY.get().and_then(Option::as_ref) else {
         return Some("the black box has no memory".to_owned());
     };
+    if memory.writes & support_flag(list.kind) == 0 {
+        return Some(format!("a {} list, which cannot write markers on this device", kind_name(list.kind)));
+    }
     let b = &list.blackbox;
     let Some(slot) = b.slot.load(Relaxed).checked_sub(1) else {
         return Some("no stretch marked".to_owned());
@@ -710,17 +799,52 @@ pub(crate) fn full_text() -> Option<String> {
     (full > 0).then(|| format!("black box: {full} marks not taken since the start (a list's {LIMIT} stretches full)"))
 }
 
-/// A draw on this thread read host view slot `slot`, which a buffer view
-/// left null shows (`crate::descriptor::host`): said once per program.
-pub(crate) fn null_read(slot: u32) {
-    static SAID: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
-    let program = PROGRAM.get().unwrap_or("a program not known");
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if said.len() >= 256 || said.iter().any(|&(p, _)| p == program.as_ptr() as usize) {
-        return;
+/// The programs [`null_read`] named, by the address of their name: a table
+/// of open addressing, at most half full ([`NAMED_MOST`]), so a look-up
+/// takes no lock.
+const NAMED_PLACES: usize = 512;
+const NAMED_MOST: u32 = 256;
+static NAMED: [AtomicUsize; NAMED_PLACES] = [const { AtomicUsize::new(0) }; NAMED_PLACES];
+static NAMED_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Whether `key` (not 0) is new to `table`, which this call then holds it
+/// in; `count` counts those held, and past `most` none is taken (so the
+/// table stays at most half full and every look-up ends at an empty place).
+fn first_named(table: &[AtomicUsize], count: &AtomicU32, most: u32, key: usize) -> bool {
+    let n = table.len();
+    let mut at = (key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize) % n;
+    for _ in 0..n {
+        match table[at].load(Relaxed) {
+            k if k == key => return false,
+            0 => {
+                if count.load(Relaxed) >= most {
+                    return false;
+                }
+                match table[at].compare_exchange(0, key, Relaxed, Relaxed) {
+                    Ok(_) => {
+                        count.fetch_add(1, Relaxed);
+                        return true;
+                    }
+                    Err(k) if k == key => return false,
+                    // Another program took the place: look on.
+                    Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+        at = (at + 1) % n;
     }
-    said.push((program.as_ptr() as usize, slot));
-    tracing::warn!("program {program} reads a view left null in slot {slot}");
+    false
+}
+
+/// A draw on this thread read host view slot `slot`, which a buffer view
+/// left null shows (`crate::descriptor::host`): said once per program, the
+/// first 256. A program named already costs a look-up with no lock.
+pub(crate) fn null_read(slot: u32) {
+    let program = PROGRAM.get().unwrap_or("a program not known");
+    if first_named(&NAMED, &NAMED_COUNT, NAMED_MOST, program.as_ptr() as usize) {
+        tracing::warn!("program {program} reads a view left null in slot {slot}");
+    }
 }
 
 #[cfg(test)]
@@ -775,6 +899,38 @@ mod tests {
         let w = Wait { fence: FENCE_COPY, value: 5, ..w };
         assert_eq!(wait_text(crate::queues::COMPUTE, &w, 1_000, Some(&[0, 0, 9, 0, 0])), "0.0 ms before: behind own fence 40 for copy fence 5, reached (9)");
         assert_eq!(wait_text(crate::queues::COMPUTE, &w, 1_000, None), "0.0 ms before: behind own fence 40 for copy fence 5");
+        // A value not read is not judged (never "NOT reached (0)").
+        let w = Wait { fence: FENCE_FETCH, value: 5, ..w };
+        assert_eq!(wait_text(crate::queues::GRAPHICS, &w, 1_000, Some(&[0, 0, 0, 0, u64::MAX])), "0.0 ms before: behind own fence 40 for the relay's fetch fence 5");
+    }
+
+    #[test]
+    fn blackbox_slots_never_wrap() {
+        let next = AtomicU32::new(SLOTS - 2);
+        assert_eq!(take_slot(&next), Some(SLOTS - 2));
+        assert_eq!(take_slot(&next), Some(SLOTS - 1));
+        for _ in 0..3 {
+            assert_eq!(take_slot(&next), None);
+        }
+        assert_eq!(next.load(Relaxed), SLOTS);
+        let next = AtomicU32::new(u32::MAX);
+        assert_eq!(take_slot(&next), None);
+        assert_eq!(next.load(Relaxed), u32::MAX);
+    }
+
+    #[test]
+    fn blackbox_programs_named_once() {
+        let table: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+        let count = AtomicU32::new(0);
+        assert!(first_named(&table, &count, 4, 0x1000));
+        assert!(!first_named(&table, &count, 4, 0x1000));
+        assert!(first_named(&table, &count, 4, 0x2000));
+        assert!(first_named(&table, &count, 4, 0x3000));
+        assert!(first_named(&table, &count, 4, 0x4000));
+        // Past the most: not taken, but those held are still known.
+        assert!(!first_named(&table, &count, 4, 0x5000));
+        assert!(!first_named(&table, &count, 4, 0x2000));
+        assert_eq!(count.load(Relaxed), 4);
     }
 
     #[test]
@@ -782,6 +938,8 @@ mod tests {
         let text = sample_text(1_500_000, &[10, 4, 3, 2, 1, 12, 5, 3, 2, 1]);
         assert!(text.contains("1.5 s ago"), "{text}");
         assert!(text.contains("graphics 10 of 12, compute 4 of 5, copy 3 of 3, tile mappings 2 of 2, the relay's fetch 1 of 1"), "{text}");
+        let text = sample_text(0, &[10, 4, 3, 2, u64::MAX, 12, 5, 3, 2, u64::MAX]);
+        assert!(text.ends_with("the relay's fetch not read of not read"), "{text}");
         assert_eq!(rt_text(&[0; RT_KINDS]), "no structure builds");
         assert_eq!(rt_text(&[3, 1, 0, 2, 1]), "builds 3, updates 1, rehydrates 0, top levels 2, in place 1");
     }

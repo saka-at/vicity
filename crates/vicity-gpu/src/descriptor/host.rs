@@ -1935,6 +1935,9 @@ impl HostHeap {
                 n::clear();
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
+            // Begun before every branch, so that a view left null by an
+            // earlier making on this thread cannot mark this slot null.
+            view_slot(index);
             // With the bytes a raw buffer view begins early by.
             let kept = if later {
                 None
@@ -1966,7 +1969,6 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                view_slot(index);
                 make(&view, self.cpu(index))
             };
             // (Whether it is a buffer view left null; ended for every making.)
@@ -2586,23 +2588,60 @@ fn null_reason(why: u8) -> &'static str {
     }
 }
 
+/// What a buffer view left null is logged once for: its offset, element
+/// size, reason and whether it is an unordered view.
+type NullKey = (u64, u64, u8, bool);
+
+/// The distinct buffer views left null that are logged ([`said_left_null`]).
+const NULL_KEYS: usize = 64;
+
+/// Whether `key` is new to `seen`: then the number stored with it. Once
+/// [`NULL_KEYS`] are stored `full` is set, and every later call reads only
+/// it (no lock).
+fn first_null(seen: &Mutex<Vec<NullKey>>, full: &std::sync::atomic::AtomicBool, key: NullKey) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if full.load(Relaxed) {
+        return None;
+    }
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= NULL_KEYS || seen.contains(&key) {
+        return None;
+    }
+    seen.push(key);
+    if seen.len() >= NULL_KEYS {
+        full.store(true, Relaxed);
+    }
+    Some(seen.len())
+}
+
+thread_local! {
+    /// The last buffer view left null on this thread ([`said_left_null`]):
+    /// a run of the same view costs no lock.
+    static LAST_NULL: std::cell::Cell<NullKey> = const { std::cell::Cell::new((u64::MAX, u64::MAX, u8::MAX, false)) };
+}
+
 /// A buffer view `offset` bytes into its host copy, of elements of
 /// `element` bytes, at title address `address`, is left null for `why` (one
 /// of [`buffer_null`]): marked for [`view_made`], and each distinct (offset,
 /// element, reason, kind) logged once with the slot it was made for, the
 /// first 64 of them. (Each was logged once a run before: one view, its
-/// slot not named.)
+/// slot not named.) Always on: once 64 are logged a view costs one relaxed
+/// load, and before that a view the same as this thread's last costs no
+/// lock.
 fn said_left_null(unordered: bool, offset: u64, element: u64, why: u8, address: u64) {
+    static SEEN: Mutex<Vec<NullKey>> = Mutex::new(Vec::new());
+    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     LEFT_NULL.set(true);
-    static SEEN: Mutex<Vec<(u64, u64, u8, bool)>> = Mutex::new(Vec::new());
-    let key = (offset, element, why, unordered);
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() >= 64 || seen.contains(&key) {
+    if FULL.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    seen.push(key);
-    let n = seen.len();
-    drop(seen);
+    let key = (offset, element, why, unordered);
+    if LAST_NULL.replace(key) == key {
+        return;
+    }
+    let Some(n) = first_null(&SEEN, &FULL, key) else {
+        return;
+    };
     let slot = MAKING.get();
     let slot = if slot == u32::MAX { "not known".to_owned() } else { slot.to_string() };
     tracing::warn!(
@@ -3885,4 +3924,31 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    #[test]
+    fn blackbox_null_views_said_once_each_then_full() {
+        let seen = Mutex::new(Vec::new());
+        let full = AtomicBool::new(false);
+        assert_eq!(first_null(&seen, &full, (83120, 12, 1, false)), Some(1));
+        assert_eq!(first_null(&seen, &full, (83120, 12, 1, false)), None);
+        // Another kind of view at the same place is another.
+        assert_eq!(first_null(&seen, &full, (83120, 12, 1, true)), Some(2));
+        for i in 2..NULL_KEYS as u64 {
+            assert!(!full.load(Relaxed));
+            assert_eq!(first_null(&seen, &full, (i, 4, 0, false)), Some(i as usize + 1));
+        }
+        assert!(full.load(Relaxed));
+        assert_eq!(seen.lock().unwrap().len(), NULL_KEYS);
+        // Full: a new one is not stored, and the lock is not taken.
+        let held = seen.lock().unwrap();
+        assert_eq!(first_null(&seen, &full, (1 << 40, 4, 0, false)), None);
+        drop(held);
+        assert_eq!(seen.lock().unwrap().len(), NULL_KEYS);
+    }
 }
