@@ -318,13 +318,18 @@ pub fn lowering_key() -> u32 {
 /// - with the passes, bits that are not passes, each off unless given:
 ///   [`OPT_NATIVE_F16`] (128), [`OPT_PLAIN_LEGACY_MUL`] (256),
 ///   [`OPT_SCRUBBED_LEGACY_MUL`] (512), [`OPT_MINMAX_CONST`] (1024),
-///   [`OPT_PLAIN_MINMAX`] (2048), [`OPT_MINMAX_EQUAL`] (4096). `0xff`: every
-///   pass and native 16-bit
+///   [`OPT_PLAIN_MINMAX`] (2048), [`OPT_MINMAX_EQUAL`] (4096),
+///   [`OPT_WRAP_MAX`] (8192), [`OPT_LEGACY_ZERO_MIN`] (16384),
+///   [`OPT_CLAMP_BOUNDS`] (262144). `0xff`: every pass and native 16-bit
 ///   rounding.
 ///
 /// Part of the translation: the shader cache keys on it (`vicity-gpu`'s
 /// does), so a run with an extra bit keeps translations of its own.
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(opt) = SHADER_OPT_HERE.get() {
+        return opt;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let asked = *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICITY_SHADER_OPT").ok().as_deref()));
     // A host device without native 16-bit operations: the rounding on the bits.
@@ -333,6 +338,21 @@ pub fn shader_opt() -> u32 {
     } else {
         asked
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`shader_opt`] for one test's thread alone ([`with_shader_opt`]).
+    static SHADER_OPT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` run with [`shader_opt`] giving `opt` on this thread.
+#[cfg(test)]
+pub(crate) fn with_shader_opt<R>(opt: u32, f: impl FnOnce() -> R) -> R {
+    let before = SHADER_OPT_HERE.replace(Some(opt));
+    let r = f();
+    SHADER_OPT_HERE.set(before);
+    r
 }
 
 /// A bit of `VICITY_SHADER_OPT` ([`shader_opt`]): the console's 16-bit float results
@@ -391,6 +411,47 @@ pub const OPT_PLAIN_MINMAX: u32 = 2048;
 /// equal to a zero gives the zero of the console's pick as read by any float
 /// operation (the bits test left that to FMax/FMin's choice).
 pub const OPT_MINMAX_EQUAL: u32 = 4096;
+
+/// A bit of `VICITY_SHADER_OPT` ([`shader_opt`]), exact: a byte offset through a
+/// raw view that begins `shift` bytes early (`lower`'s `shifted`) as the unsigned
+/// maximum of the offset and its sum with the shift, in place of the sum, a compare
+/// of the sum with the shift and a select. The same value for every pair of 32-bit
+/// words: a sum that does not pass 2^32 is at least the offset (the shift is not
+/// negative), and one that does wraps to the offset plus the shift less 2^32, below
+/// the offset (the shift is below 2^32); so the maximum is the sum where it does not
+/// wrap and the offset where it does, as before. The host's compiler made the compare
+/// of the sum with an operand a carry out of a vector add (`v_add_co_u32`) even where
+/// both were uniform, and read the offset back into a scalar register
+/// (`v_readfirstlane_b32`) for the load.
+pub const OPT_WRAP_MAX: u32 = 8192;
+
+/// A bit of `VICITY_SHADER_OPT` ([`shader_opt`]), exact: the zero test of the
+/// console's legacy multiply (`0 × anything = +0`) where neither source is a
+/// constant, as one compare of the lesser of the two magnitudes with zero
+/// (`FMin(|a|, |b|) == 0`) in place of a compare of each source with zero and their
+/// or. The same answer for every pair: of two numbers the lesser magnitude is zero
+/// exactly where one of them is a zero; FMin gives the number where the other source
+/// is a NaN (D3D's rule, which the console's own maximum and minimum lean on here,
+/// [`OPT_MINMAX_CONST`]), so the test is that number's, as the or of a NaN's false
+/// with the number's test is; two NaNs give a NaN, unequal to zero, as both tests
+/// were. A denormal source goes through the host's MODE in both forms alike (one f32
+/// denormal mode for every operation of a program): flushed, it is a zero to the
+/// compare and to the minimum; kept, it is a nonzero magnitude to both. The product
+/// and the selected +0 are unchanged. A constant source keeps the two tests, which
+/// fold to one. Offline compiles for an RX 9070 XT were mixed (most hot programs
+/// shorter, some longer or holding more vector registers, one compute program 44%
+/// longer), so the bit is one to measure, not one to keep on.
+pub const OPT_LEGACY_ZERO_MIN: u32 = 16384;
+
+/// A bit of `VICITY_SHADER_OPT` ([`shader_opt`]), exact: an unsigned minimum with a
+/// constant whose other operand can never exceed the constant is that operand
+/// (`bitcode::opt` [`bitcode::opt::FOLD`], with that pass). The bound is proved from
+/// the operand's own instructions: constants, masks, shifts by a constant, sums and
+/// products that cannot wrap, unsigned divisions and remainders, zero-extensions,
+/// selects and joins of bounded values, and minima. Most are the clamp of a raw
+/// access to 2 GiB (`shader.rs`'s `op`) on a dword offset into the host's tables,
+/// `((x + k) >> 5) << 2`, which is below 2^29.
+pub const OPT_CLAMP_BOUNDS: u32 = 262144;
 
 /// A bit of `VICITY_SHADER_OPT` ([`shader_opt`]), with [`OPT_NATIVE_F16`]: an
 /// f16's bits widened to f32 (`legacyF16ToF32`) as a native `half` extended
@@ -464,7 +525,10 @@ const OPT_EXTRA: u32 =
         | OPT_MINMAX_EQUAL
         | OPT_F16_WIDEN
         | OPT_F16_RNE
-        | OPT_F16_OPS;
+        | OPT_F16_OPS
+        | OPT_WRAP_MAX
+        | OPT_LEGACY_ZERO_MIN
+        | OPT_CLAMP_BOUNDS;
 
 /// Whether the host device runs native 16-bit operations: not told (the
 /// offline translator: taken as yes), yes, no.
@@ -1504,9 +1568,42 @@ mod opt_bits_tests {
         assert_eq!(parse_shader_opt(Some("511")), bitcode::opt::ALL | OPT_NATIVE_F16 | OPT_PLAIN_LEGACY_MUL);
         assert_eq!(parse_shader_opt(Some("767")), bitcode::opt::ALL | OPT_NATIVE_F16 | OPT_SCRUBBED_LEGACY_MUL);
         assert_eq!(parse_shader_opt(Some("0x1c00")), OPT_MINMAX_CONST | OPT_PLAIN_MINMAX | OPT_MINMAX_EQUAL);
+        assert_eq!(
+            parse_shader_opt(Some("0x46000")),
+            OPT_WRAP_MAX | OPT_LEGACY_ZERO_MIN | OPT_CLAMP_BOUNDS
+        );
         // Bits above them are no switch.
-        assert_eq!(parse_shader_opt(Some("0x2000")), 0);
+        assert_eq!(parse_shader_opt(Some("0x80000")), 0);
         assert_eq!(bitcode::opt::ALL & OPT_EXTRA, 0);
+    }
+
+    /// [`OPT_WRAP_MAX`]: the unsigned maximum of an offset and its sum with a shift is the
+    /// sum, or the offset where the sum passes 2^32, for every pair of words: all pairs of
+    /// 8-bit words (the same argument at any width), and edges and a random sample of 32-bit
+    /// ones.
+    #[test]
+    fn the_wrapped_sum_is_the_maximum_of_offset_and_sum() {
+        for off in 0..=u8::MAX {
+            for shift in 0..=u8::MAX {
+                let sum = off.wrapping_add(shift);
+                let guarded = if sum < shift { off } else { sum };
+                assert_eq!(off.max(sum), guarded, "{off} {shift}");
+            }
+        }
+        let edges = [0u32, 1, 2, 4, 0x7fff_ffc0, 0x7fff_ffff, 0x8000_0000, 0x8000_0040, 0xffff_fffc, 0xffff_ffff];
+        let mut pairs: Vec<(u32, u32)> = edges.iter().flat_map(|&a| edges.iter().map(move |&b| (a, b))).collect();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            pairs.push((x as u32, (x >> 32) as u32));
+        }
+        for (off, shift) in pairs {
+            let sum = off.wrapping_add(shift);
+            let guarded = if sum < shift { off } else { sum };
+            assert_eq!(off.max(sum), guarded, "{off:#x} {shift:#x}");
+        }
     }
 
     /// The AMD lowering switches' bits in the cache key collide with no bit of

@@ -5692,6 +5692,18 @@ impl<'a> Lower<'a> {
             let ordered = self.s.m.cmp(c, pred::ORD, m, m);
             return self.s.m.select(c, ordered, m, zero);
         }
+        // `VICITY_SHADER_OPT` 16384: one compare of the lesser magnitude with zero
+        // (`crate::emit::OPT_LEGACY_ZERO_MIN`), where neither source is a constant (a
+        // constant's own test folds away).
+        if super::shader_opt() & super::OPT_LEGACY_ZERO_MIN != 0
+            && self.s.m.float_bits(a).is_none()
+            && self.s.m.float_bits(b).is_none()
+        {
+            let (abs_a, abs_b) = (self.unary(6, a), self.unary(6, b));
+            let least = self.binary(36, abs_a, abs_b);
+            let z = self.s.m.cmp(c, pred::OEQ, least, zero);
+            return self.s.m.select(c, z, zero, m);
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
@@ -10137,6 +10149,13 @@ impl<'a> Lower<'a> {
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
+        // The same value as the unsigned maximum of `off` and the sum
+        // (`crate::emit::OPT_WRAP_MAX`): a sum that wraps is below `off`, one
+        // that does not is at least `off`.
+        if super::shader_opt() & super::OPT_WRAP_MAX != 0 {
+            let i32t = self.s.t.i32;
+            return self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[off, biased]);
+        }
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
     }
@@ -16197,6 +16216,81 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    /// The `dx.op` functions a legacy multiply of `src0` and v3 leaves in the module, with the
+    /// passes and `extra` bits of `VICITY_SHADER_OPT`: FAbs (`unary.f32`) and FMin
+    /// (`binary.f32`) are the zero test of `crate::emit::OPT_LEGACY_ZERO_MIN`.
+    fn legacy_mul_ops(src0: u16, extra: u32) -> (bool, bool) {
+        let opt = crate::emit::bitcode::opt::ALL | extra;
+        // v_mul_legacy_f32 v0, src0, v3
+        let names = crate::emit::with_shader_opt(opt, || dxil_names(&emit_image_load_cs(&[vop2(0x07, 0, 3, src0)])));
+        (
+            names.iter().any(|n| n == "dx.op.unary.f32"),
+            names.iter().any(|n| n == "dx.op.binary.f32"),
+        )
+    }
+
+    #[test]
+    fn the_legacy_zero_test_is_one_minimum_with_its_bit() {
+        // v5, the image load: neither source is a constant.
+        assert_eq!(legacy_mul_ops(256 + 5, 0), (false, false));
+        assert_eq!(legacy_mul_ops(256 + 5, crate::emit::OPT_LEGACY_ZERO_MIN), (true, true));
+        // 1.0, an inline constant: its own test folds away, so the two tests stay.
+        assert_eq!(legacy_mul_ops(242, crate::emit::OPT_LEGACY_ZERO_MIN), (false, false));
+    }
+
+    /// The legacy zero test of `a` and `b` both ways, as a host takes the floats: `flush` reads an
+    /// f32 denormal as a zero of its sign in the compares and the minimum alike (one MODE for a
+    /// program). FMin gives the number of a NaN and a number (D3D's rule).
+    fn legacy_zero_tests(a: f32, b: f32, flush: bool) -> (bool, bool) {
+        let read = |x: f32| if flush && x.is_subnormal() { 0.0f32.copysign(x) } else { x };
+        let (a, b) = (read(a), read(b));
+        let two_tests = a == 0.0 || b == 0.0;
+        let fmin = |x: f32, y: f32| if x.is_nan() { y } else if y.is_nan() { x } else { x.min(y) };
+        let least = read(fmin(read(a.abs()), read(b.abs())));
+        (two_tests, least == 0.0)
+    }
+
+    #[test]
+    fn the_lesser_magnitude_is_zero_where_either_source_is() {
+        let mut values = vec![
+            0.0f32,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::from_bits(0x007f_ffff),
+            -f32::from_bits(0x007f_ffff),
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1.0,
+            -1.0,
+            0.5,
+            -3.25,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0xffc0_1234),
+        ];
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            values.push(f32::from_bits(x as u32));
+        }
+        for &a in &values {
+            for &b in &values {
+                for flush in [false, true] {
+                    let (two, one) = legacy_zero_tests(a, b, flush);
+                    assert_eq!(two, one, "{a:e} ({:#x}) {b:e} ({:#x}) flush {flush}", a.to_bits(), b.to_bits());
+                }
+            }
+        }
     }
 }
 

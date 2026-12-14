@@ -12,6 +12,8 @@
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
 //!   and back, a join of one value) give their operand. Float arithmetic is
 //!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
+//!   With [`BOUNDS`], an unsigned minimum with a constant its other operand
+//!   cannot exceed gives that operand ([`Module::bounded_min`]).
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -66,6 +68,11 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Not a pass of its own: with [`FOLD`], an unsigned minimum with a constant
+/// that its other operand can never exceed is that operand
+/// (`crate::emit::OPT_CLAMP_BOUNDS`, a bit of `VICITY_SHADER_OPT` apart from
+/// [`ALL`]).
+pub const BOUNDS: u32 = crate::emit::OPT_CLAMP_BOUNDS;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -644,6 +651,119 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// [`BOUNDS`]: the other operand of instruction `i` where `i` is an unsigned
+    /// minimum (`dx.op.binary.i32` 40, whose function is `umin`) of a constant
+    /// and a value that can never exceed it; then the minimum is that value.
+    fn bounded_min(&self, i: u32, umin: Option<u32>, repl: &[Option<V>], bounds: &mut FxHashMap<u32, u64>) -> Option<V> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if Some(*f) != umin || self.int_k(*args.first()?) != Some((32, 40)) {
+            return None;
+        }
+        let (a, b) = (resolve(repl, *args.get(1)?), resolve(repl, *args.get(2)?));
+        let (k, x) = match (self.int_k(a), self.int_k(b)) {
+            (None, Some((_, k))) => (k, a),
+            (Some((_, k)), None) => (k, b),
+            _ => return None,
+        };
+        (self.upper_bound(x, repl, bounds, 0) <= k).then_some(x)
+    }
+
+    /// A number the unsigned integer `v` never exceeds, proved from the
+    /// instructions that make it (the largest of its type where they prove
+    /// nothing smaller). `bounds` keeps the bounds found: each holds for its
+    /// value wherever it is read, as the passes replace values only by equal
+    /// ones. A join in a cycle, and a chain deeper than a few dozen steps,
+    /// take their type's largest value, which bounds every value.
+    fn upper_bound(&self, v: V, repl: &[Option<V>], bounds: &mut FxHashMap<u32, u64>, depth: u32) -> u64 {
+        let v = resolve(repl, v);
+        let ty = self.type_of(v);
+        let Some(bits) = self.int_bits(ty).filter(|&b| b <= 32) else {
+            return u64::MAX;
+        };
+        let all = mask(bits);
+        if let Some((_, k)) = self.int_k(v) {
+            return k;
+        }
+        let V::Inst(i) = v else {
+            return all;
+        };
+        if let Some(&known) = bounds.get(&i) {
+            return known;
+        }
+        if depth >= 48 {
+            return all;
+        }
+        // A join reached again through its own cycle is any value meanwhile.
+        bounds.insert(i, all);
+        let ub = |x: V, bounds: &mut FxHashMap<u32, u64>| self.upper_bound(x, repl, bounds, depth + 1);
+        let shift = |x: V| self.int_k(x).map(|k| k.1).filter(|&k| k < u64::from(bits));
+        let found = match &self.insts[i as usize].op {
+            Op::Bin(op, a, b) => match op {
+                Bin::And => ub(*a, bounds).min(ub(*b, bounds)),
+                Bin::Or | Bin::Xor => {
+                    let most = ub(*a, bounds).max(ub(*b, bounds));
+                    mask(64 - most.leading_zeros())
+                }
+                Bin::Add => ub(*a, bounds).saturating_add(ub(*b, bounds)),
+                Bin::Mul => ub(*a, bounds).saturating_mul(ub(*b, bounds)),
+                Bin::Shl => match shift(*b) {
+                    Some(s) => {
+                        let x = ub(*a, bounds);
+                        // Within the type, so no bit goes past its top.
+                        if x <= all >> s { x << s } else { all }
+                    }
+                    None => all,
+                },
+                // A shift right by any amount leaves no more than was there.
+                Bin::LShr => match shift(*b) {
+                    Some(s) => ub(*a, bounds) >> s,
+                    None => ub(*a, bounds),
+                },
+                Bin::AShr => match ub(*a, bounds) {
+                    x if x <= all >> 1 => x >> shift(*b).unwrap_or(0),
+                    _ => all,
+                },
+                // A division or remainder by a constant that is not zero (by
+                // zero D3D asks for all ones).
+                Bin::UDiv => match self.int_k(*b) {
+                    Some((_, d)) if d != 0 => ub(*a, bounds) / d,
+                    _ => all,
+                },
+                Bin::URem => match self.int_k(*b) {
+                    Some((_, d)) if d != 0 => ub(*a, bounds).min(d - 1),
+                    _ => all,
+                },
+                _ => all,
+            },
+            Op::Cast(Cast::ZExt, x) => ub(*x, bounds),
+            Op::Cast(Cast::Trunc, x) => ub(*x, bounds).min(all),
+            Op::Select(_, a, b) => ub(*a, bounds).max(ub(*b, bounds)),
+            Op::Phi(incoming) if incoming.len() <= 8 => {
+                let mut most = 0;
+                for &(x, _) in incoming {
+                    most = ub(x, bounds).max(most);
+                    if most >= all {
+                        break;
+                    }
+                }
+                most
+            }
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.binary.i32" => {
+                match (args.first().and_then(|&op| self.int_k(op)).map(|k| k.1), args.get(1), args.get(2)) {
+                    (Some(40), Some(&a), Some(&b)) => ub(a, bounds).min(ub(b, bounds)),
+                    (Some(39), Some(&a), Some(&b)) => ub(a, bounds).max(ub(b, bounds)),
+                    _ => all,
+                }
+            }
+            _ => all,
+        };
+        let found = found.min(all);
+        bounds.insert(i, found);
+        found
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -999,6 +1119,12 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        // [`BOUNDS`]: the unsigned minimum's function, and the bounds proved.
+        let umin = (passes & (FOLD | BOUNDS) == FOLD | BOUNDS)
+            .then(|| self.funcs.iter().position(|f| f.name == "dx.op.binary.i32"))
+            .flatten()
+            .map(|f| f as u32);
+        let mut bounds: FxHashMap<u32, u64> = FxHashMap::default();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1145,6 +1271,17 @@ impl Module {
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                // A minimum that indexes a heap handle stays: two handles of
+                // different kinds must not come to share an index
+                // (`heap_index_kinds`).
+                if umin.is_some()
+                    && index_kinds[i as usize] == 0
+                    && let Some(v) = self.bounded_min(i, umin, &repl, &mut bounds)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1956,6 +2093,333 @@ mod tests {
             args[1]
         };
         (index(&m, first), index(&m, second))
+    }
+
+    /// A module whose entry reads the lane's index (a value nothing bounds) and hands `umin(x,
+    /// k)` to a call with an effect, `x` made by `make` from the index in the block it is given
+    /// (which it may end and replace by another, given back), after `passes`: whether the
+    /// minimum is still what the call reads. With `heap`, the minimum is also a heap handle's
+    /// index.
+    fn clamp_kept(k: u32, passes: u32, heap: bool, make: impl FnOnce(&mut Module, usize, V) -> (usize, V)) -> bool {
+        let mut m = Module::default();
+        let (i32t, void, bool_t) = (m.int(32), m.void(), m.int(1));
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bin_ty);
+        let binary = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, bool_t, bool_t]);
+        m.ptr(heap_ty);
+        let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let entry = m.new_block();
+        let (k95, k0, k40, k218) = (m.i32(95), m.i32(0), m.i32(40), m.i32(218));
+        let lane = m.call(entry, tid, vec![k95, k0]);
+        let (b, x) = make(&mut m, entry, lane);
+        let kk = m.i32(k);
+        let c = m.call(b, binary, vec![k40, x, kk]);
+        let no = m.bool(false);
+        let h = if heap { m.call(b, heap_fn, vec![k218, c, no, no]) } else { k0 };
+        let s = m.call(b, sink, vec![k0, c, h]);
+        m.terminate(b, Term::Ret);
+        m.optimise(passes);
+        let V::Inst(s) = s else { panic!("a call") };
+        let Op::Call(_, args) = &m.insts[s as usize].op else { panic!("a call") };
+        args[1] == c
+    }
+
+    /// [`clamp_kept`] of `x` made in the entry block alone, with [`FOLD`] and [`BOUNDS`].
+    fn kept(k: u32, make: impl FnOnce(&mut Module, usize, V) -> V) -> bool {
+        clamp_kept(k, FOLD | BOUNDS, false, |m, b, lane| (b, make(m, b, lane)))
+    }
+
+    #[test]
+    fn a_minimum_its_operand_cannot_exceed_is_the_operand() {
+        // A table's dword: ((x + 480) >> 5) << 2 is below 2^29.
+        let table = |m: &mut Module, b: usize, lane: V| {
+            let (k480, k5, k2) = (m.i32(480), m.i32(5), m.i32(2));
+            let a = m.bin(b, Bin::Add, lane, k480);
+            let d = m.bin(b, Bin::LShr, a, k5);
+            m.bin(b, Bin::Shl, d, k2)
+        };
+        assert!(!kept(0x7fff_ffc0, table));
+        assert!(kept(0x1fff_fffb, table));
+        assert!(!kept(0x1fff_fffc, table));
+        // Without the bit, or without FOLD, the minimum stays.
+        assert!(clamp_kept(0x7fff_ffc0, FOLD, false, |m, b, lane| (b, table(m, b, lane))));
+        assert!(clamp_kept(0x7fff_ffc0, BOUNDS | REUSE, false, |m, b, lane| (b, table(m, b, lane))));
+        // A sum that can wrap is bounded by nothing.
+        assert!(kept(0x7fff_ffc0, |m, b, lane| {
+            let k = m.i32(480);
+            m.bin(b, Bin::Add, lane, k)
+        }));
+        // Masks, remainders and a minimum within.
+        let masked = |mask: u32| move |m: &mut Module, b: usize, lane: V| {
+            let k = m.i32(mask);
+            m.bin(b, Bin::And, lane, k)
+        };
+        assert!(!kept(255, masked(0xff)));
+        assert!(kept(254, masked(0xff)));
+        assert!(!kept(99, |m, b, lane| {
+            let k = m.i32(100);
+            m.bin(b, Bin::URem, lane, k)
+        }));
+        assert!(kept(98, |m, b, lane| {
+            let k = m.i32(100);
+            m.bin(b, Bin::URem, lane, k)
+        }));
+        assert!(!kept(1000, |m, b, lane| {
+            let (k40, k) = (m.i32(40), m.i32(1000));
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t; 3]);
+            let f = m.function("dx.op.binary.i32", fty, Some(Attr::ReadNone), false);
+            m.call(b, f, vec![k40, lane, k])
+        }));
+        // A shift whose top bits leave the word is bounded by nothing; one that keeps them is.
+        assert!(kept(0x7fff_ffc0, |m, b, lane| {
+            let (mask, k16) = (m.i32(0xffff), m.i32(16));
+            let a = m.bin(b, Bin::And, lane, mask);
+            m.bin(b, Bin::Shl, a, k16)
+        }));
+        assert!(!kept(0x7fff_8000, |m, b, lane| {
+            let (mask, k15) = (m.i32(0xffff), m.i32(15));
+            let a = m.bin(b, Bin::And, lane, mask);
+            m.bin(b, Bin::Shl, a, k15)
+        }));
+        // A select of a bounded value and a constant.
+        let pick = |m: &mut Module, b: usize, lane: V| {
+            let (k7, k12, k3) = (m.i32(7), m.i32(12), m.i32(3));
+            let small = m.bin(b, Bin::And, lane, k7);
+            let c = m.cmp(b, pred::IULT, lane, k3);
+            m.select(b, c, small, k12)
+        };
+        assert!(!kept(12, pick));
+        assert!(kept(11, pick));
+    }
+
+    #[test]
+    fn a_join_is_bounded_by_its_values_but_not_through_its_own_loop() {
+        // Two ways to a join of 3 and 7.
+        let join = |m: &mut Module, entry: usize, lane: V| {
+            let (left, right, end) = (m.new_block(), m.new_block(), m.new_block());
+            let k3 = m.i32(3);
+            let c = m.cmp(entry, pred::IULT, lane, k3);
+            m.terminate(entry, Term::CondBr(c, left, right));
+            m.terminate(left, Term::Br(end));
+            m.terminate(right, Term::Br(end));
+            let i32t = m.int(32);
+            let p = m.phi(end, i32t);
+            let (k7, k3) = (m.i32(7), m.i32(3));
+            m.set_phi(p, vec![(k3, left), (k7, right)]);
+            (end, p)
+        };
+        assert!(!clamp_kept(7, FOLD | BOUNDS, false, join));
+        assert!(clamp_kept(6, FOLD | BOUNDS, false, join));
+        // A count that goes round a loop while it is below the lane's index: any number.
+        let count = |m: &mut Module, entry: usize, lane: V| {
+            let (head, end) = (m.new_block(), m.new_block());
+            m.terminate(entry, Term::Br(head));
+            let i32t = m.int(32);
+            let p = m.phi(head, i32t);
+            let (k0, k1) = (m.i32(0), m.i32(1));
+            let next = m.bin(head, Bin::Add, p, k1);
+            m.set_phi(p, vec![(k0, entry), (next, head)]);
+            let c = m.cmp(head, pred::IULT, next, lane);
+            m.terminate(head, Term::CondBr(c, head, end));
+            (end, p)
+        };
+        assert!(clamp_kept(5, FOLD | BOUNDS, false, count));
+    }
+
+    #[test]
+    fn a_minimum_that_indexes_a_heap_handle_stays() {
+        let table = |m: &mut Module, b: usize, lane: V| {
+            let (k480, k5, k2) = (m.i32(480), m.i32(5), m.i32(2));
+            let a = m.bin(b, Bin::Add, lane, k480);
+            let d = m.bin(b, Bin::LShr, a, k5);
+            (b, m.bin(b, Bin::Shl, d, k2))
+        };
+        assert!(clamp_kept(999_999, FOLD | BOUNDS, true, table));
+        assert!(!clamp_kept(0x7fff_ffc0, FOLD | BOUNDS, false, table));
+    }
+
+    /// An integer expression of one unknown word, for [`bounds_hold_for_every_value_tried`].
+    #[derive(Debug, Clone)]
+    enum Expr {
+        X,
+        K(u32),
+        Bin(Bin, Box<Expr>, Box<Expr>),
+        /// Shifted by a constant below 32.
+        Shift(Bin, Box<Expr>, u32),
+        /// Divided or the remainder by a constant that is not zero.
+        Div(Bin, Box<Expr>, u32),
+        /// The unsigned minimum (true) or maximum.
+        MinMax(bool, Box<Expr>, Box<Expr>),
+        /// The first where the unknown word is below the constant, else the second.
+        Pick(u32, Box<Expr>, Box<Expr>),
+        /// The low byte, widened.
+        Byte(Box<Expr>),
+    }
+
+    fn expr_value(e: &Expr, x: u32) -> u32 {
+        match e {
+            Expr::X => x,
+            Expr::K(k) => *k,
+            Expr::Bin(op, a, b) => {
+                let (a, b) = (expr_value(a, x), expr_value(b, x));
+                match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
+                    Bin::Mul => a.wrapping_mul(b),
+                    Bin::And => a & b,
+                    Bin::Or => a | b,
+                    _ => a ^ b,
+                }
+            }
+            Expr::Shift(op, a, s) => {
+                let a = expr_value(a, x);
+                match op {
+                    Bin::Shl => a << s,
+                    Bin::LShr => a >> s,
+                    _ => ((a as i32) >> s) as u32,
+                }
+            }
+            Expr::Div(op, a, d) => {
+                let a = expr_value(a, x);
+                if *op == Bin::UDiv { a / d } else { a % d }
+            }
+            Expr::MinMax(min, a, b) => {
+                let (a, b) = (expr_value(a, x), expr_value(b, x));
+                if *min { a.min(b) } else { a.max(b) }
+            }
+            Expr::Pick(k, a, b) => {
+                if x < *k { expr_value(a, x) } else { expr_value(b, x) }
+            }
+            Expr::Byte(a) => expr_value(a, x) & 0xff,
+        }
+    }
+
+    fn expr_build(m: &mut Module, b: usize, e: &Expr, x: V, binary: V) -> V {
+        match e {
+            Expr::X => x,
+            Expr::K(k) => m.i32(*k),
+            Expr::Bin(op, l, r) => {
+                let (l, r) = (expr_build(m, b, l, x, binary), expr_build(m, b, r, x, binary));
+                m.bin(b, *op, l, r)
+            }
+            Expr::Shift(op, a, s) | Expr::Div(op, a, s) => {
+                let a = expr_build(m, b, a, x, binary);
+                let s = m.i32(*s);
+                m.bin(b, *op, a, s)
+            }
+            Expr::MinMax(min, l, r) => {
+                let (l, r) = (expr_build(m, b, l, x, binary), expr_build(m, b, r, x, binary));
+                let op = m.i32(if *min { 40 } else { 39 });
+                m.call(b, binary, vec![op, l, r])
+            }
+            Expr::Pick(k, l, r) => {
+                let (l, r) = (expr_build(m, b, l, x, binary), expr_build(m, b, r, x, binary));
+                let k = m.i32(*k);
+                let c = m.cmp(b, pred::IULT, x, k);
+                m.select(b, c, l, r)
+            }
+            Expr::Byte(a) => {
+                let a = expr_build(m, b, a, x, binary);
+                let (i8t, i32t) = (m.int(8), m.int(32));
+                let t = m.cast(b, Cast::Trunc, a, i8t);
+                m.cast(b, Cast::ZExt, t, i32t)
+            }
+        }
+    }
+
+    /// Xorshift, for [`bounds_hold_for_every_value_tried`].
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn random_expr(rng: &mut Rng, depth: u32) -> Expr {
+        let r = rng.next();
+        let k = |r: u64| match r % 4 {
+            0 => (r >> 8) as u32 & 0xff,
+            1 => (r >> 8) as u32 & 0xffff,
+            2 => 0xffff_ff00 | (r >> 8) as u32 & 0xff,
+            _ => (r >> 8) as u32,
+        };
+        if depth == 0 || r % 9 == 0 {
+            return if r % 2 == 0 { Expr::X } else { Expr::K(k(r >> 1)) };
+        }
+        let sub = |rng: &mut Rng| Box::new(random_expr(rng, depth - 1));
+        match (r >> 4) % 8 {
+            0 => {
+                let op = [Bin::Add, Bin::Sub, Bin::Mul, Bin::And, Bin::Or, Bin::Xor][(r >> 8) as usize % 6];
+                Expr::Bin(op, sub(rng), sub(rng))
+            }
+            1 | 2 => Expr::Bin(Bin::And, sub(rng), Box::new(Expr::K(k(r >> 12)))),
+            3 => {
+                let op = [Bin::Shl, Bin::LShr, Bin::AShr][(r >> 8) as usize % 3];
+                Expr::Shift(op, sub(rng), (r >> 16) as u32 % 32)
+            }
+            4 => {
+                let op = if r >> 8 & 1 == 0 { Bin::UDiv } else { Bin::URem };
+                Expr::Div(op, sub(rng), k(r >> 16).max(1))
+            }
+            5 => Expr::MinMax(r >> 8 & 1 == 0, sub(rng), sub(rng)),
+            6 => Expr::Pick(k(r >> 12), sub(rng), sub(rng)),
+            _ => Expr::Byte(sub(rng)),
+        }
+    }
+
+    #[test]
+    fn bounds_hold_for_every_value_tried() {
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        let mut tight = 0;
+        for _ in 0..3000 {
+            let e = random_expr(&mut rng, 5);
+            let mut m = Module::default();
+            let (i32t, void) = (m.int(32), m.void());
+            let main_ty = m.func_ty(void, vec![]);
+            m.ptr(main_ty);
+            m.function("main", main_ty, None, true);
+            let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+            m.ptr(tid_ty);
+            let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+            let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            m.ptr(bin_ty);
+            let binary = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+            let b = m.new_block();
+            let (k95, k0) = (m.i32(95), m.i32(0));
+            let lane = m.call(b, tid, vec![k95, k0]);
+            let v = expr_build(&mut m, b, &e, lane, binary);
+            let repl = vec![None; m.insts.len()];
+            let bound = m.upper_bound(v, &repl, &mut FxHashMap::default(), 0);
+            assert!(bound <= 0xffff_ffff);
+            if bound < 0xffff_ffff {
+                tight += 1;
+            }
+            let mut xs = vec![0u32, 1, 2, 0x7f, 0xff, 0x100, 0xffff, 0x1_0000, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0xffff_ffff];
+            for _ in 0..200 {
+                xs.push(rng.next() as u32);
+            }
+            for x in xs {
+                let value = expr_value(&e, x);
+                assert!(u64::from(value) <= bound, "{e:?} at {x:#x}: {value:#x} over the bound {bound:#x}");
+            }
+        }
+        // The test proves something: many of the expressions have a bound below the word's top.
+        assert!(tight > 300, "{tight}");
     }
 
     #[test]
