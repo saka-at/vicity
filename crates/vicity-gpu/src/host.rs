@@ -7000,6 +7000,66 @@ mod boundary_tests {
     }
 }
 
+/// The D3D12 type of the lists host queue `queue` runs (`crate::queues`).
+fn queue_type(queue: usize) -> D3D12_COMMAND_LIST_TYPE {
+    if crate::queues::allocator_kind(queue) == crate::allocators::COMPUTE {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// Lists [`execute`] did not send, being of another type than their queue.
+static WRONG_TYPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `ExecuteCommandLists` of `lists` on `queue`, which runs lists of type
+/// `of`, for `site` (named in the log). D3D12 runs no list on a queue of
+/// another type (a direct list on a compute queue: the call refused, or
+/// dropped with the lists beside it, the device removed, or the compute
+/// ring fed direct packets), so the lists are not sent if one is of
+/// another type: it is named in the log once per pair of types and
+/// counted, and the run ends as on a call the queue refused ([`fail`]).
+/// Each list's type is its own (`GetType`, the type it was made with),
+/// not the kind the layer meant to make it: a call per list, no
+/// allocation.
+///
+/// # Safety
+///
+/// As `ExecuteCommandLists`: closed lists, alive until they have run.
+unsafe fn execute(queue: &ID3D12CommandQueue, of: D3D12_COMMAND_LIST_TYPE, lists: &[Option<ID3D12CommandList>], site: &str) {
+    for list in lists.iter().flatten() {
+        // SAFETY: a plain query of a live list.
+        let made = unsafe { list.GetType() };
+        if made != of {
+            wrong_type(made, of, site);
+        }
+    }
+    // SAFETY: as the caller says.
+    unsafe { queue.ExecuteCommandLists(lists) };
+}
+
+/// [`execute`]'s refusal of a list of type `made` for a queue of type `of`.
+#[cold]
+#[inline(never)]
+fn wrong_type(made: D3D12_COMMAND_LIST_TYPE, of: D3D12_COMMAND_LIST_TYPE, site: &str) -> ! {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let refused = WRONG_TYPE.fetch_add(1, Ordering::Relaxed) + 1;
+    let pair = 1u64 << ((made.0 as u32 & 7) * 8 + (of.0 as u32 & 7));
+    if SAID.fetch_or(pair, Ordering::Relaxed) & pair == 0 {
+        tracing::error!(
+            list_type = made.0,
+            queue_type = of.0,
+            site,
+            refused,
+            "host queue: a list not of the queue's type (0 direct, 2 compute, 3 copy) was not sent; said once per pair of types"
+        );
+    }
+    fail(format_args!(
+        "{site}: a host list of type {} was to run on a queue of type {} (0 direct, 2 compute, 3 copy; {refused} refused), which D3D12 does not allow; not sent",
+        made.0, of.0
+    ));
+}
+
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
@@ -7556,7 +7616,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    execute(&self.queues[crate::queues::GRAPHICS], queue_type(crate::queues::GRAPHICS), &[Some(list.cast()?)], "small sends");
                     Ok(())
                 })?;
                 Ok(())
@@ -7714,7 +7774,7 @@ impl Host {
             let rec_us = t_rec.elapsed().as_micros() as u64;
             let t_exec = std::time::Instant::now();
             // SAFETY: closed list of our own on `self.copy_queue`.
-            crate::submitzones::host(|| unsafe { self.copy_queue.ExecuteCommandLists(&[Some(cmd)]) });
+            crate::submitzones::host(|| unsafe { execute(&self.copy_queue, D3D12_COMMAND_LIST_TYPE_COPY, &[Some(cmd)], "a copy") });
             keep_copy(number, (lease, list));
             let exec_us = t_exec.elapsed().as_micros() as u64;
             COPY_STATS[3].fetch_add(1, Ordering::Relaxed);
@@ -7824,7 +7884,7 @@ impl Host {
                             let t_exec = std::time::Instant::now();
                             if !exec_lists.is_empty() {
                                 // SAFETY: closed lists of our own on `self.copy_queue`, submitted in run order.
-                                crate::submitzones::host(|| unsafe { self.copy_queue.ExecuteCommandLists(exec_lists) });
+                                crate::submitzones::host(|| unsafe { execute(&self.copy_queue, D3D12_COMMAND_LIST_TYPE_COPY, exec_lists, "copies") });
                                 exec_lists.clear();
                                 {
                                     let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -8294,7 +8354,7 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        execute(&self.queues[crate::queues::GRAPHICS], queue_type(crate::queues::GRAPHICS), &[Some(list.cast()?)], "texture uploads");
                         Ok(())
                     })
                 };
@@ -8464,7 +8524,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    execute(&self.queues[crate::queues::GRAPHICS], queue_type(crate::queues::GRAPHICS), &[Some(list.cast()?)], "uploads into texture objects");
                     Ok(())
                 })?;
                 Ok(())
@@ -8933,7 +8993,7 @@ impl Host {
         if !sync_exec.is_empty() {
             crate::submitzones::host(|| {
                 // SAFETY: closed lists of our own on this graphics queue.
-                unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&sync_exec) };
+                unsafe { execute(&self.queues[crate::queues::GRAPHICS], queue_type(crate::queues::GRAPHICS), &sync_exec, "card copies brought up to date") };
             });
             self.card_sent(crate::queues::GRAPHICS);
         }
@@ -9183,7 +9243,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                execute(graphics, queue_type(crate::queues::GRAPHICS), &[Some(list.cast::<ID3D12CommandList>()?)], "a level read back");
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
@@ -9332,7 +9392,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
-                graphics.ExecuteCommandLists(&lists);
+                execute(graphics, queue_type(crate::queues::GRAPHICS), &lists, "the relay's fetch of card copies");
                 graphics.Signal(&fence, sent)?;
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -9781,7 +9841,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    execute(&self.queues[crate::queues::GRAPHICS], queue_type(crate::queues::GRAPHICS), &[Some(list.cast()?)], "card copies' fetch");
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -9930,7 +9990,7 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            unsafe { execute(&self.queues[queue], queue_type(queue), lists, "a submission") };
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -9968,7 +10028,7 @@ impl Host {
             if !span.is_empty() {
                 crate::cardzones::sending(self, queue);
                 // SAFETY: closed lists and our queue.
-                unsafe { self.queues[queue].ExecuteCommandLists(&lists[span.clone()]) };
+                unsafe { execute(&self.queues[queue], queue_type(queue), &lists[span.clone()], "a submission's group") };
             }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
@@ -10337,7 +10397,7 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+            execute(&self.queues[crate::queues::GRAPHICS], queue_type(crate::queues::GRAPHICS), &[Some(list.cast()?)], "a list of the layer's own");
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
         self.card_sent(crate::queues::GRAPHICS);
