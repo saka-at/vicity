@@ -306,6 +306,62 @@ pub(crate) fn compute_legal(layout: u32) -> bool {
     matches!(layout, LAYOUT_UNDEFINED | 0 | 1 | 3 | 6 | 7 | 8 | 24..=29)
 }
 
+/// The sync bits a compute list may not name (the specification's
+/// "Command Queue Sync Compatibility"): DRAW, INDEX_INPUT, VERTEX_SHADING,
+/// PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET, RESOLVE and the video
+/// queues'. (RAYTRACING, ALL_SHADING and NON_PIXEL_SHADING it may.)
+const SYNC_NOT_COMPUTE: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x70_0000;
+/// The access bits a compute list may not name ("Command Queue Access
+/// Compatibility"): VERTEX_BUFFER, INDEX_BUFFER, RENDER_TARGET,
+/// DEPTH_STENCIL_WRITE and _READ, STREAM_OUTPUT, RESOLVE_DEST and _SOURCE,
+/// SHADING_RATE_SOURCE and the video queues'. (NO_ACCESS, alone, any list
+/// may.)
+const ACCESS_NOT_COMPUTE: u32 = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x100 | 0x1000 | 0x2000 | 0x1_0000 | 0x7E_0000;
+
+/// Whether a compute list may record global barrier `g`.
+fn compute_takes_global(g: &Global) -> bool {
+    (g.sync[0] | g.sync[1]) & SYNC_NOT_COMPUTE == 0 && (g.access[0] | g.access[1]) & ACCESS_NOT_COMPUTE == 0
+}
+
+/// Whether a compute list may record texture barrier `t`.
+fn compute_takes_texture(t: &Texture) -> bool {
+    compute_takes_global(&Global { sync: t.sync, access: t.access }) && compute_legal(t.layout[0]) && compute_legal(t.layout[1])
+}
+
+/// The barriers of a title call about to be recorded into a compute list
+/// (`read`'s, as [`title_groups`] passes them): those that name a sync,
+/// access or layout a compute list may not are counted
+/// (`compute_title_graphics_bits`, `crate::perflog`) and the first is said
+/// once, values and all. Not changed: what the layer adds to the title's
+/// entries is all a compute list's ([`side`], [`Read::widen`], [`FULL`]),
+/// so these are the title's own values (or the layouts of its legacy
+/// states, [`title_transition`]: the direct queue's generic read for one
+/// with the depth read), which the console may take on a compute queue
+/// and the host may not.
+fn graphics_bits_on_compute(read: &Read) {
+    let globals = read.kept.iter().filter(|g| !compute_takes_global(g)).count();
+    let textures = read.textures.iter().filter(|t| !compute_takes_texture(t)).count();
+    if globals + textures == 0 {
+        return;
+    }
+    crate::perflog::count_by(crate::perflog::COMPUTE_TITLE_GRAPHICS_BITS, (globals + textures) as u64);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let global = read.kept.iter().find(|g| !compute_takes_global(g));
+        let texture = read.textures.iter().find(|t| !compute_takes_texture(t));
+        tracing::warn!(
+            global = ?global.map(|g| format!("sync {:#x}->{:#x} access {:#x}->{:#x}", g.sync[0], g.sync[1], g.access[0], g.access[1])),
+            texture = ?texture.map(|t| format!(
+                "sync {:#x}->{:#x} access {:#x}->{:#x} layout {}->{}",
+                t.sync[0], t.sync[1], t.access[0], t.access[1], t.layout[0] as i32, t.layout[1] as i32
+            )),
+            "title barriers: a call in a compute-queue list names a sync, access or layout a compute list may not \
+             (a graphics stage, a target's, depth's or the direct queue's); recorded as the title asks (said once; \
+             counted: compute_title_graphics_bits)"
+        );
+    });
+}
+
 /// Whether the barrier range `sub` (a `D3D12_BARRIER_SUBRESOURCE_RANGE`)
 /// covers flattened `subresource` of a texture of `shape = [mips, slices,
 /// planes]`.
@@ -1234,6 +1290,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             });
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            if list.kind == crate::allocators::COMPUTE {
+                graphics_bits_on_compute(read);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
@@ -1828,6 +1887,34 @@ mod tests {
             assert!(holds(layout, ACCESS_COPY_SOURCE) && !compute_legal(layout));
         }
         assert!(!compute_legal(LAYOUT_DIRECT_GENERIC_READ));
+    }
+
+    #[test]
+    fn what_the_layer_adds_to_title_entries_a_compute_list_takes() {
+        let texture = |(layout, access, sync): (u32, u32, u32)| Texture {
+            sync: [sync, sync],
+            access: [access, access],
+            layout: [layout, layout],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        // A shader read: GENERIC_READ, with the copies' read and sync.
+        let read = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false);
+        assert_eq!(read, (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY));
+        assert!(compute_takes_texture(&texture(read)));
+        // A depth texture's unordered access: the common layout.
+        assert!(compute_takes_texture(&texture(side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true))));
+        assert!(compute_takes_global(&FULL));
+        assert!(compute_takes_global(&Global {
+            sync: [SYNC_ALL_SHADING | 0x2000, 0x100],
+            access: [ACCESS_UNORDERED_ACCESS | 0x4000, ACCESS_NO_ACCESS]
+        }));
+        // The title's own graphics values are counted, not changed.
+        assert!(!compute_takes_global(&Global { sync: [0x10, SYNC_COMPUTE_SHADING], access: [ACCESS_SHADER_RESOURCE; 2] }));
+        assert!(!compute_takes_global(&Global { sync: [SYNC_ALL; 2], access: [0x1 | 0x2, ACCESS_COMMON] }));
+        assert!(!compute_takes_texture(&texture((LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL))));
+        assert!(!compute_takes_texture(&texture((LAYOUT_RENDER_TARGET, 0x8, 0x40))));
     }
 
     #[test]
