@@ -38,13 +38,31 @@ pub(crate) struct Figures {
     pub(crate) top: Vec<Busy>,
     /// The submitting thread ([`SUBMITTER`]), if known.
     pub(crate) submitter: Option<Busy>,
-    /// The process's share of the card's 3D engine in percent ([`super::gpuload`]): read only while the panel shows
-    /// its rows, `None` otherwise and where the system does not tell.
+    /// The process's share of the card's 3D engine in percent
+    /// ([`super::gpuload`]) when the panel or performance log requests it.
     pub(crate) gpu: Option<f32>,
+    /// ADLX measurements include other applications on the same adapter.
+    pub(crate) board: Option<super::adlx::Board>,
 }
 
 static LAST: Mutex<Option<Figures>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static STOP: AtomicBool = AtomicBool::new(false);
+static BOARD_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// Wake the owning thread to release its interfaces and terminate ADLX
+/// before a normal engine exit. Never hold the overlay lock while waiting.
+pub(super) fn stop() {
+    STOP.store(true, Ordering::Release);
+    if let Some(thread) = BOARD_THREAD.get() {
+        thread.unpark();
+        let until = Instant::now() + Duration::from_secs(1);
+        while RUNNING.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
 
 /// The thread that sends the host's submissions (`crate::host`), 0 before
 /// the first.
@@ -60,6 +78,14 @@ pub(crate) fn submitter_is(thread: u32) {
 /// The last second's figures, `None` before the first second is counted.
 /// Starts the sampling thread if it is not running (the panel shows).
 pub(crate) fn figures(shown: fn() -> bool) -> Option<Figures> {
+    if STOP.load(Ordering::Acquire) {
+        return None;
+    }
+    if PAUSED.load(Ordering::Acquire) && PAUSED.swap(false, Ordering::AcqRel)
+        && let Some(thread) = BOARD_THREAD.get()
+    {
+        thread.unpark();
+    }
     if RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         let spawned = std::thread::Builder::new().name("vicity-f3-threads".into()).spawn(move || run(shown));
         if spawned.is_err() {
@@ -69,24 +95,76 @@ pub(crate) fn figures(shown: fn() -> bool) -> Option<Figures> {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Samples once a second while the panel shows, then ends.
+/// Samples once a second while requested. Preserve a connected board
+/// session on its own thread, asleep and doing no work while hidden.
 fn run(shown: fn() -> bool) {
     let mut sampler = Sampler::default();
     loop {
-        while shown() {
+        while !STOP.load(Ordering::Acquire) && (shown() || crate::perflog::on()) {
             let figures = sampler.sample();
             *LAST.lock().unwrap_or_else(|e| e.into_inner()) = figures;
-            std::thread::sleep(Duration::from_secs(1));
+            if sampler.sensor.connected() {
+                BOARD_THREAD.get_or_init(std::thread::current);
+            }
+            if !STOP.load(Ordering::Acquire) {
+                std::thread::park_timeout(Duration::from_secs(1));
+            }
         }
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if sampler.sensor.connected() && !STOP.load(Ordering::Acquire) {
+            // Discard CPU and PDH history so reopening never averages
+            // across a hidden interval. Only the ADLX connection survives.
+            let sensor = std::mem::take(&mut sampler.sensor);
+            sampler = Sampler { sensor, ..Default::default() };
+            PAUSED.store(true, Ordering::Release);
+            while PAUSED.load(Ordering::Acquire) && !shown() && !crate::perflog::on()
+                && !STOP.load(Ordering::Acquire)
+            {
+                std::thread::park();
+            }
+            PAUSED.store(false, Ordering::Release);
+            continue;
+        }
+        // Release this session before another sampling thread can start.
+        drop(sampler);
         RUNNING.store(false, Ordering::Release);
         // Shown again between the last look and the store above: no one
         // else starts a thread unless this one takes the flag back.
-        if !shown() || RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if STOP.load(Ordering::Acquire) || !shown()
+            || RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
         sampler = Sampler::default();
     }
+}
+
+#[test]
+#[ignore = "requires a separate process, AMD ADLX and the compact panel"]
+fn panel_cycles_share_the_hardware_sampler() {
+    let _host = crate::host::host().unwrap();
+    assert!(!crate::perflog::on());
+    let until = |what: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !what() {
+            assert!(Instant::now() < deadline, "timed out waiting for a sampler state change");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut id = None;
+    for _ in 0..3 {
+        assert!(super::perf::sampling());
+        until(&|| figures(super::perf::sampling).and_then(|f| f.board?.load).is_some());
+        let next = BOARD_THREAD.get().expect("board owner").id();
+        assert_eq!(*id.get_or_insert(next), next);
+        super::perf::toggle();
+        super::perf::toggle();
+        until(&|| PAUSED.load(Ordering::Acquire));
+        assert!(LAST.lock().unwrap().is_none());
+        super::perf::toggle();
+        super::perf::toggle();
+    }
+    stop();
+    assert!(!RUNNING.load(Ordering::Acquire));
 }
 
 #[derive(Default)]
@@ -95,14 +173,16 @@ struct Sampler {
     times: HashMap<u32, u64>,
     process: u64,
     at: Option<Instant>,
-    /// The card's counters, open while the panel shows its rows (not for the performance log alone).
+    /// Windows counters for the panel and performance log.
     engine: Option<super::gpuload::Engine3d>,
+    sensor: super::adlx::Sensor,
+    ticks: u8,
 }
 
 impl Sampler {
     /// The figures since the last sample (`None` at the first).
     fn sample(&mut self) -> Option<Figures> {
-        let gpu = if super::perf::sampling() {
+        let gpu = if super::perf::sampling() || crate::perflog::on() {
             self.engine.get_or_insert_with(|| super::gpuload::Engine3d::new(std::process::id())).sample()
         } else {
             self.engine = None;
@@ -114,6 +194,13 @@ impl Sampler {
         let before = std::mem::replace(&mut self.times, threads.iter().copied().collect());
         let process_before = std::mem::replace(&mut self.process, process);
         let at = self.at.replace(now)?;
+        // Allow PDH to accumulate real samples before selecting a fallback.
+        self.ticks = self.ticks.saturating_add(1);
+        let board = if self.ticks >= 3 && (super::perf::sampling() || crate::perflog::on()) {
+            self.sensor.read(gpu)
+        } else {
+            None
+        };
         let wall = now.duration_since(at).as_nanos() as f64 / 100.0;
         if wall <= 0.0 {
             return None;
@@ -131,7 +218,7 @@ impl Sampler {
             .then(|| busy.iter().find(|b| b.0 == submitter_id).map(|&b| named(b)))
             .flatten();
         let processors = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
-        Some(Figures { process: percent(process.saturating_sub(process_before)) / processors, top, submitter, gpu })
+        Some(Figures { process: percent(process.saturating_sub(process_before)) / processors, top, submitter, gpu, board })
     }
 }
 

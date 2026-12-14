@@ -227,17 +227,20 @@ fn parse_resolution(raw: &str) -> Option<(u32, u32)> {
     let (w, h) = raw.trim().split_once(['x', 'X'])?;
     let w = w.trim().parse::<u32>().ok()?;
     let h = h.trim().parse::<u32>().ok()?;
-    (w >= 320 && h >= 200).then_some((w, h))
+    ((320..=16384).contains(&w) && (200..=16384).contains(&h)).then_some((w, h))
+}
+
+/// Explicit output only. Game and the ultrawide mod own their output
+/// dimensions when the launcher leaves VICITY_RESOLUTION unset.
+pub(crate) fn requested_size() -> Option<(u32, u32)> {
+    static SIZE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| std::env::var("VICITY_RESOLUTION").ok().as_deref().and_then(parse_resolution))
 }
 
 pub(crate) fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = std::env::var("VICITY_RESOLUTION")
-            .ok()
-            .as_deref()
-            .and_then(parse_resolution)
-            .unwrap_or((3840, 2160));
+        let size = requested_size().unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })
@@ -315,6 +318,7 @@ mod tests {
         assert_eq!(parse_resolution(" 2560X1440 "), Some((2560, 1440)));
         assert_eq!(parse_resolution("1280x720"), Some((1280, 720)));
         assert_eq!(parse_resolution("100x100"), None);
+        assert_eq!(parse_resolution("16385x1080"), None);
         assert_eq!(parse_resolution("invalid"), None);
     }
 }

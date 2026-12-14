@@ -53,10 +53,9 @@ pub const ATTEMPTS: u32 = 2;
 /// the city was still streaming in: a first run after the PC started, or after other games, often sees a thinner
 /// city (fewer draws, more fps) than every run after it.
 pub const SHORT_SHARE: f64 = 0.9;
-/// The card busy this share of the time or more (by its own clock): the card holds the frame rate.
-pub const GPU_BOUND_PCT: f64 = 90.0;
-/// Without the card's busy share: the card's time this share of the frame's or more.
-pub const GPU_BOUND_SHARE: f64 = 0.9;
+/// Classification is advisory. Fence waits count as queued work, so use
+/// the process's Windows 3D load and require a sustained reading.
+pub const GPU_BOUND_PCT: f64 = 92.0;
 
 /// Settings both passes take whatever the player's are: the intro skipped (the pad presses wait for the menu), the
 /// pad as the only input (the scenario's steps are a pad's), and no multiplayer (a benchmark joins no session).
@@ -1010,13 +1009,19 @@ pub struct Figures {
     pub fps_median: f64,
     pub low_1pct: f64,
     pub low_01pct: f64,
+    pub ms_p50: f64,
+    pub ms_p95: f64,
     pub ms_p99: f64,
+    pub within_60hz_pct: Option<f64>,
     pub longest_ms: f64,
     pub over_50: usize,
     pub over_100: usize,
     /// "gpu" or "cpu" (None when the log does not tell).
     pub bound: Option<String>,
     pub card_busy_pct: Option<f64>,
+    pub gpu_3d_pct: Option<f64>,
+    pub adapter_load_pct: Option<f64>,
+    /// Historical log field for host time waiting on the GPU.
     pub gpu_ms: Option<f64>,
     pub frame_ms: Option<f64>,
     pub busiest_thread: Option<String>,
@@ -1065,6 +1070,22 @@ pub fn summary_json(s: &report::Summary) -> Value {
     serde_json::from_str(&s.to_json().pretty()).unwrap_or(Value::Null)
 }
 
+fn limiting_component(rows: &[&perf::Row]) -> Option<&'static str> {
+    // Both observations must coincide. Time without a Windows sample
+    // provides no support for either classification.
+    let mut gpu = 0;
+    let mut cpu = 0;
+    for r in rows {
+        match r.gpu_3d_pct {
+            Some(g) if g >= GPU_BOUND_PCT => gpu += 1,
+            Some(g) if g > 0.0 && g < 85.0 && r.thread_pct >= 95.0 => cpu += 1,
+            _ => {}
+        }
+    }
+    let sustained = (rows.len() / 2 + 1).max(3);
+    if gpu >= sustained { Some("gpu") } else if cpu >= sustained { Some("cpu") } else { None }
+}
+
 /// The figures of a summary: the leaderboard figures of the measured segments, what bound the frame rate, memory
 /// and how the run ended. None when no frame was measured.
 pub fn figures(s: &report::Summary, j: &Value) -> Option<Figures> {
@@ -1075,8 +1096,22 @@ pub fn figures(s: &report::Summary, j: &Value) -> Option<Figures> {
         .iter()
         .filter_map(|g| Some((g.start, g.end?)))
         .collect();
-    let rows = board::inside(&s.perf, &stretches);
+    let mut rows = board::inside(&s.perf, &stretches);
+    rows.retain(|r| board::in_world(r, s.thresholds.min_draws));
     let card_busy = median(rows.iter().filter_map(|r| r.card_busy_pct).collect());
+    let readings: Vec<_> = rows.iter().filter_map(|r| r.gpu_3d_pct).collect();
+    // Older builds can report 0% for every second, even while the GPU
+    // renders continuously. That cannot support a CPU bottleneck verdict.
+    let active = readings.iter().filter(|&&v| v > 0.0).count();
+    let gpu_3d = if active >= 3 && active > readings.len() / 2 { median(readings) } else { None };
+    // Display the adapter as context only. Its work can belong to
+    // applications outside the game. Keep it out of limiting_component.
+    let hardware: Vec<_> = rows.iter().filter_map(|r| r.adapter_load_pct).collect();
+    let adapter_load = if hardware.len() >= (rows.len() / 2 + 1).max(3) {
+        median(hardware)
+    } else {
+        None
+    };
     let num = |keys: &[&str]| {
         let mut v = j;
         for k in keys {
@@ -1086,15 +1121,6 @@ pub fn figures(s: &report::Summary, j: &Value) -> Option<Figures> {
     };
     let gpu_ms = num(&["gpu_ms", "median"]);
     let frame_ms = num(&["frame_ms", "median"]);
-    let bound = match (card_busy, gpu_ms, frame_ms) {
-        (Some(c), _, _) => Some(if c >= GPU_BOUND_PCT { "gpu" } else { "cpu" }),
-        (None, Some(g), Some(f)) if f > 0.0 => Some(if g / f >= GPU_BOUND_SHARE {
-            "gpu"
-        } else {
-            "cpu"
-        }),
-        _ => None,
-    };
     let (from, to) = stretches
         .iter()
         .fold((f64::MAX, f64::MIN), |(a, b), (x, y)| {
@@ -1103,6 +1129,7 @@ pub fn figures(s: &report::Summary, j: &Value) -> Option<Figures> {
     let st = (from < to)
         .then(|| perf::stats(&s.perf, from, to))
         .flatten();
+    let bound = limiting_component(&rows);
     let max = |f: &dyn Fn(&perf::Row) -> f64| {
         rows.iter()
             .map(|r| f(r))
@@ -1119,12 +1146,17 @@ pub fn figures(s: &report::Summary, j: &Value) -> Option<Figures> {
         fps_median: r1(b.fps_median),
         low_1pct: r1(b.low_1pct),
         low_01pct: r1(b.low_01pct),
+        ms_p50: if b.fps_median > 0.0 { r1(1000.0 / b.fps_median) } else { 0.0 },
+        ms_p95: r1(b.ms_p95),
         ms_p99: r1(b.ms_p99),
+        within_60hz_pct: b.within_60hz_pct,
         longest_ms: r1(b.longest_ms),
         over_50: b.over_50,
         over_100: b.over_100,
         bound: bound.map(str::to_owned),
         card_busy_pct: card_busy.map(r1),
+        gpu_3d_pct: gpu_3d.map(r1),
+        adapter_load_pct: adapter_load.map(r1),
         gpu_ms: gpu_ms.map(r1),
         frame_ms: frame_ms.map(r1),
         busiest_thread: st
@@ -1667,10 +1699,6 @@ pub fn report_json(
     })
 }
 
-fn opt1(v: Option<f64>) -> String {
-    v.map_or("-".to_owned(), |v| format!("{v:.1}"))
-}
-
 /// The short text to paste (English: it is read by whoever it is pasted to).
 // i18n-ignore-start: the report file's text (read by the developers)
 pub fn report_text(r: &Report, made: f64) -> String {
@@ -1725,21 +1753,21 @@ pub fn report_text(r: &Report, made: f64) -> String {
                 let bound = match f.bound.as_deref() {
                     Some("gpu") => "GPU-bound",
                     Some("cpu") => "CPU-bound",
-                    _ => "bound: not known",
+                    _ => "No clear limiting component",
                 };
                 t += &format!("  {bound}");
-                if let Some(c) = f.card_busy_pct {
-                    t += &format!(" (card busy {c:.0}%)");
-                }
-                if f.gpu_ms.is_some() || f.frame_ms.is_some() {
-                    t += &format!(
-                        "; GPU {} ms of {} ms a frame",
-                        opt1(f.gpu_ms),
-                        opt1(f.frame_ms)
-                    );
+                if let Some(c) = f.gpu_3d_pct {
+                    t += &format!(" (game GPU 3D {c:.0}%)");
+                } else if let Some(c) = f.adapter_load_pct {
+                    t += &format!(" (whole card {c:.0}%)");
                 }
                 if let (Some(th), Some(pct)) = (&f.busiest_thread, f.busiest_thread_pct) {
-                    t += &format!("; busiest thread {pct:.0}% of a core ({th})");
+                    t += &format!(" · busiest thread {pct:.0}% of a core ({th})");
+                }
+                t += &format!("\n  Frame time in ms · P50 {:.1} · P95 {:.1} · P99 {:.1}", f.ms_p50, f.ms_p95, f.ms_p99);
+                if let Some(pct) = f.within_60hz_pct {
+                    let value = if (99.95..100.0).contains(&pct) { "<100".to_owned() } else { format!("{pct:.1}") };
+                    t += &format!(" · {value}% within 16.67 ms");
                 }
                 t += "\n";
                 t += &format!(
@@ -2130,6 +2158,10 @@ mod tests {
         assert_eq!(get("FrameGen"), Some("Off"));
         assert_eq!(get("FrameRate"), Some("Uncapped"));
         assert_eq!(get("Profile"), Some("High end"));
+        assert_eq!(get("Anisotropy"), Some("Auto"));
+        for &key in launch::ADVANCED_DETAIL {
+            assert_eq!(get(key), Some("default"), "{key}");
+        }
         assert_eq!(get("Mods"), Some("Off"));
         assert_eq!(get("ModMenu"), Some("Off"));
     }
@@ -2152,6 +2184,8 @@ mod tests {
             ("FrameGen", "FSR 2x"),
             ("Profile", "Low end"),
             ("Intro", "Play"),
+            ("Anisotropy", "8x"),
+            ("D_tex_lod_scale_global", "1.5"),
             ("Multiplayer", "On"),
             (
                 "Extra",
@@ -2164,6 +2198,8 @@ mod tests {
         assert_eq!(s.get("FrameGen"), "Off");
         assert_eq!(s.get("Profile"), "High end");
         assert_eq!(s.get("Intro"), "Skip");
+        assert_eq!(s.get("Anisotropy"), "Auto");
+        assert_eq!(s.get("D_tex_lod_scale_global"), "default");
         assert_eq!(s.get("Multiplayer"), "Off");
         // The scenario's Extra is empty: only the run's switches.
         assert_eq!(
@@ -2176,6 +2212,8 @@ mod tests {
         assert_eq!(y.get("FrameGen"), "FSR 2x");
         assert_eq!(y.get("Profile"), "Low end");
         assert_eq!(y.get("Intro"), "Skip");
+        assert_eq!(y.get("Anisotropy"), "8x");
+        assert_eq!(y.get("D_tex_lod_scale_global"), "1.5");
         assert_eq!(y.get("Multiplayer"), "Off");
         assert_eq!(y.get("Controls"), "Controller only");
         // The player's switches under the engine's names, a scripted pad and pictures out, the log on.
@@ -2336,9 +2374,34 @@ mod tests {
     }
 
     #[test]
+    fn a_cpu_limit_requires_joint_readings_inside_the_measured_rows() {
+        let mut rows = perf::parse(&made_up_perf(100.0, None)).unwrap();
+        for (i, r) in rows.iter_mut().take(6).enumerate() {
+            r.gpu_3d_pct = (i < 3).then_some(60.0);
+            r.thread_pct = if i < 3 { 40.0 } else { 99.0 };
+        }
+        let limit = |v: &[perf::Row]| limiting_component(&v[..6].iter().collect::<Vec<_>>());
+        assert_eq!(limit(&rows), None);
+        for r in &mut rows[..4] {
+            r.gpu_3d_pct = Some(61.0);
+            r.thread_pct = 98.0;
+        }
+        assert_eq!(limit(&rows), Some("cpu"));
+        for r in &mut rows[1..6] {
+            r.gpu_3d_pct = Some(0.0);
+            r.thread_pct = 98.0;
+        }
+        assert_eq!(limit(&rows), None);
+        rows[0].draws_before = Some(0.0);
+        assert!(!board::in_world(&rows[0], 1000.0));
+    }
+
+    #[test]
     fn a_made_up_run_reads_as_the_gate_reads_it() {
         let log = made_up_log(17.5, &[]);
-        let csv = made_up_perf(98.0, None);
+        let csv = made_up_perf(98.0, None)
+            .replace("card_busy_pct,presents_us", "card_busy_pct,gpu_3d_pct,presents_us")
+            .replace(",0,98,18182", ",0,98,96,18182");
         let s = summarise(&log, Some(&csv), 60.0);
         let j = summary_json(&s);
         assert_eq!(j["schema"], "vicity-gate-summary/1");
@@ -2352,6 +2415,16 @@ mod tests {
         assert_eq!(f.over_50, 0);
         assert_eq!(f.bound.as_deref(), Some("gpu"));
         assert_eq!(f.card_busy_pct, Some(98.0));
+        assert_eq!(f.gpu_3d_pct, Some(96.0));
+        assert_eq!(f.adapter_load_pct, None);
+        let all_card = csv.replace("gpu_3d_pct", "adapter_load_pct");
+        let a = summarise(&log, Some(&all_card), 60.0);
+        let card = figures(&a, &summary_json(&a)).unwrap();
+        assert_eq!(card.adapter_load_pct, Some(96.0));
+        assert_eq!(card.gpu_3d_pct, None);
+        assert_eq!(card.bound, None);
+        assert_eq!(f.within_60hz_pct, Some(0.0));
+        assert_eq!((f.ms_p50, f.ms_p95, f.ms_p99), (18.2, 18.2, 18.2));
         assert_eq!(f.busiest_thread.as_deref(), Some("thread 4242"));
         assert_eq!(f.busiest_thread_pct, Some(71.0));
         assert_eq!(f.vram_mb, Some(9500.0));
@@ -2362,20 +2435,29 @@ mod tests {
         // The same as the gate's own report of the same log (`vicity-gate report`): one judge.
         let again = summarise(&log, Some(&csv), 60.0);
         assert_eq!(summary_json(&again), j);
-        // A card waiting for work: CPU-bound.
-        let s = summarise(&log, Some(&made_up_perf(60.0, None)), 60.0);
+        // No GPU reading or a low load alone cannot identify the limiter.
+        for data in [made_up_perf(100.0, None), csv.replace(",98,96,", ",100,61,")] {
+            let s = summarise(&log, Some(&data), 60.0);
+            assert!(figures(&s, &summary_json(&s)).unwrap().bound.is_none());
+        }
+        let cpu = csv.replace(",98,96,", ",100,61,").replace("thread 4242,71,", "thread 4242,98,");
+        let silent = summarise(&log, Some(&cpu.replace(",100,61,", ",100,0,")), 60.0);
+        let missing = figures(&silent, &summary_json(&silent)).unwrap();
+        assert_eq!(missing.gpu_3d_pct, None);
+        assert_eq!(missing.bound, None);
+        let s = summarise(&log, Some(&cpu), 60.0);
         assert_eq!(
             figures(&s, &summary_json(&s)).unwrap().bound.as_deref(),
             Some("cpu")
         );
-        // Without the card's share: the card's time against the frame's.
+        // Old logs' time waiting for the GPU is not its execution time.
         let no_busy = made_up_perf(98.0, None)
             .replace(",card_busy_pct", ",other")
             .replace(",98,", ",x,");
         let s = summarise(&made_up_log(8.0, &[]), Some(&no_busy), 60.0);
         let f = figures(&s, &summary_json(&s)).unwrap();
         assert_eq!(f.card_busy_pct, None);
-        assert_eq!(f.bound.as_deref(), Some("cpu"));
+        assert_eq!(f.bound, None);
     }
 
     #[test]
@@ -2610,6 +2692,12 @@ mod tests {
             over_50: 1,
             bound: Some("gpu".into()),
             card_busy_pct: Some(97.0),
+            gpu_3d_pct: Some(95.0),
+            adapter_load_pct: None,
+            ms_p50: 17.9,
+            ms_p95: 21.3,
+            ms_p99: 23.3,
+            within_60hz_pct: Some(31.5),
             gpu_ms: Some(16.2),
             frame_ms: Some(17.9),
             busiest_thread: Some("thread 1234".into()),
@@ -2757,7 +2845,8 @@ mod tests {
         let t = report_text(&r, made);
         assert!(t.starts_with("ViCity Benchmark 2026.12.11.2 (scenario bench, vicity-benchmark/1), 2026-12-11 12:00 UTC\n"), "{t}");
         assert!(t.contains("average 55.9 fps, median 55.6, 1% low 43.0, 0.1% low 38.2; longest frame 61.0 ms, 1 frames over 50 ms"), "{t}");
-        assert!(t.contains("GPU-bound (card busy 97%); GPU 16.2 ms of 17.9 ms a frame; busiest thread 62% of a core (thread 1234)"), "{t}");
+        assert!(t.contains("GPU-bound (game GPU 3D 95%) · busiest thread 62% of a core (thread 1234)"), "{t}");
+        assert!(t.contains("P50 17.9 · P95 21.3 · P99 23.3 · 31.5% within 16.67 ms"), "{t}");
         assert!(
             t.contains("NOT COMPARABLE: shaders were still being compiled"),
             "{t}"

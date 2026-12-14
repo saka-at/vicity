@@ -110,6 +110,20 @@ fn rec_tsc() -> u64 {
     crate::prof::tsc()
 }
 
+// The six-target world pass exposes the scene viewport even when the
+// title renders without a host upscaler. Publish a coherent width/height.
+static WORLD_SIZE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn world_size() -> [u32; 2] {
+    let v = WORLD_SIZE.load(Ordering::Relaxed);
+    [(v >> 32) as u32, v as u32]
+}
+
+fn audit_scene() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICITY_RENDER_AUDIT").is_some_and(|v| v == "1"))
+}
+
 struct TscAdd(&'static crate::prof::Counter, u64);
 impl Drop for TscAdd {
     #[inline]
@@ -1367,6 +1381,32 @@ struct Built {
 
 #[allow(dead_code)]
 impl Built {
+    #[inline]
+    fn stands(&self, part: u64, list: u64, live: u64, heap: usize, writes: u64) -> bool {
+        self.made && self.part == part && self.list == list && self.live == live
+            && self.heap == heap && self.writes == writes
+    }
+
+    /// A bind without dynamic picks can use the standing list in place when
+    /// none of its named entries needs a read or a new slot. Keep checking
+    /// the counts even when owed is zero: a write may have reopened a view.
+    #[inline]
+    fn ready_for(&self, now: Counts, named: &[u64], slot_bits: &[u64], every_slot: bool) -> bool {
+        if self.counts != now || !self.found.is_empty() {
+            return false;
+        }
+        if self.owed != 0 && self.owing.iter().zip(named).any(|(a, b)| a & b != 0) {
+            return false;
+        }
+        if self.bytes_bits.is_empty() || (!every_slot && slot_bits.is_empty()) {
+            return true;
+        }
+        !self.bytes_bits.iter().zip(named).enumerate().any(|(i, (bytes, reads))| {
+            let slots = if every_slot { u64::MAX } else { slot_bits.get(i).copied().unwrap_or(0) };
+            bytes & reads & slots != 0
+        })
+    }
+
     /// Check if slot `k` is in the bytes bitset.
     #[inline]
     fn has_bytes(&self, k: u32) -> bool {
@@ -2624,7 +2664,44 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
 
 #[cfg(test)]
 mod ported_tests {
+    use super::{Built, Counts};
+
+    #[test]
+    fn repeat_bind_checks_identity_counts_work_and_private_views() {
+        let mut b = Built { made: true, part: 1, list: 2, live: 3, heap: 4, ..Default::default() };
+        assert!(b.stands(1, 2, 3, 4, 0));
+        for (p, l, serial, h, w) in [(0,2,3,4,0), (1,0,3,4,0), (1,2,0,4,0), (1,2,3,0,0), (1,2,3,4,1)] {
+            assert!(!b.stands(p, l, serial, h, w));
+        }
+        let now = Counts::default();
+        for changed in [Counts { moved: 1, ..now }, Counts { buffers: 1, ..now },
+                        Counts { textures: 1, ..now }, Counts { objects: 1, ..now }] {
+            assert!(!b.ready_for(changed, &[1], &[], false));
+        }
+        b.owing = vec![1, 2];
+        b.owed = 2;
+        b.bytes_bits = vec![4, 8];
+        assert!(!b.ready_for(now, &[0,2], &[], false));
+        assert!(b.ready_for(now, &[4,8], &[1,2], false));
+        assert!(!b.ready_for(now, &[4,8], &[0,8], false));
+        assert!(!b.ready_for(now, &[0,8], &[], true));
+        assert!(b.ready_for(now, &[2,4], &[], true));
+        b.found.push(1);
+        assert!(!b.ready_for(now, &[], &[], false));
+    }
+
     use super::{names_the_same, sized_for, vertices_fit};
+
+    #[test]
+    fn persistent_rebind_requires_the_current_write_and_live_serials() {
+        let mut b = Built { made: true, tracked: true, part: 7, list: 8, live: 9, heap: 10, writes: 11,
+            ..Default::default() };
+        assert!(b.stands(7, 8, 9, 10, 11));
+        assert!(!b.stands(7, 8, 9, 10, 12));
+        assert!(!b.stands(7, 8, 10, 10, 11));
+        b.made = false;
+        assert!(!b.stands(7, 8, 9, 10, 11));
+    }
 
     #[test]
     fn short_lists_and_wrapped_ranges_are_refused() {
@@ -3650,6 +3727,21 @@ impl State {
             }
             return;
         }
+        // Inspect the viewport at the first *use* of a target set. It can
+        // be assigned before or after OMSetRenderTargets. A swap-chain size
+        // by itself says nothing about the resolution of the geometry pass.
+        if self.depth != 0 && self.targets.len() == 6
+            && let Some(v) = self.viewports.first()
+            && v.TopLeftX == 0.0 && v.TopLeftY == 0.0 && v.Width > v.Height && v.Height >= 360.0
+        {
+            let size = (u64::from(v.Width as u32) << 32) | u64::from(v.Height as u32);
+            if WORLD_SIZE.load(Ordering::Relaxed) != size {
+                WORLD_SIZE.store(size, Ordering::Relaxed);
+            }
+        }
+        if self.depth != 0 && self.targets.len() >= 2 && audit_scene() {
+            self.audit_viewport();
+        }
         for &t in &self.targets {
             crate::list::uses(list, t as This, RENDER_TARGET);
         }
@@ -3659,6 +3751,40 @@ impl State {
         self.targets_noted = Some((list.uses_key(), depth_state));
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::TARGETS_NOTED, 1);
+    }
+
+    #[cold]
+    fn audit_viewport(&self) {
+        static SEEN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+        let Some(v) = self.viewports.first() else { return };
+        let (w, h) = (v.Width as u32, v.Height as u32);
+        if w < 640 || h < 360 || w <= h || v.TopLeftX != 0.0 || v.TopLeftY != 0.0 {
+            return;
+        }
+        let key = (u64::from(w) << 32) | (u64::from(h) << 8) | self.targets.len() as u64;
+        for slot in &SEEN {
+            match slot.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
+                Err(seen) if seen == key => return,
+                Err(_) => continue,
+                Ok(_) => {}
+            }
+            let size = |id: usize| {
+                let texture = crate::resource::host_resource(id as This)?;
+                // SAFETY: bound target held for this draw, as in targets_name.
+                let d = unsafe { texture.GetDesc() };
+                Some(format!("{}x{}", d.Width, d.Height))
+            };
+            let (out_w, out_h) = crate::dxgi::display_size();
+            tracing::info!(
+                viewport = format_args!("{}x{}", v.Width, v.Height),
+                colour = ?size(self.targets[0]), depth = ?size(self.depth),
+                targets = self.targets.len(), scissor = ?self.scissors.first(),
+                output = format_args!("{out_w}x{out_h}"),
+                host_upscaler = crate::dlss::on(),
+                "scene audit: multi-target draw with depth"
+            );
+            return;
+        }
     }
 
     /// Diagnostics builds, at skipped notes: each target and the
@@ -3774,17 +3900,15 @@ impl State {
             }
             let new_pso = self.kept_ptrs.insert(p.pso.as_raw() as usize);
             let new_root = self.kept_ptrs.insert(root);
-            if crate::host::draw_fast() && new_pso && new_root {
+            if new_pso && new_root {
                 list.keep_pair(&p.pso, &p.root);
-                list.used_pipeline(&p.name);
-            } else {
-                if new_pso {
-                    list.keep(&p.pso);
-                    list.used_pipeline(&p.name);
-                }
-                if new_root {
-                    list.keep(&p.root);
-                }
+            } else if new_pso {
+                list.keep(&p.pso);
+            } else if new_root {
+                list.keep(&p.root);
+            }
+            if new_pso {
+                list.used_title_pipeline(&p.name);
             }
         }
         // Binding a PSO resets its bias; two title variants can also share the bound PSO.
@@ -5628,34 +5752,31 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// List6 and the direct form of DispatchMeshX share this path.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         if self.masked_out() {
             return;
         }
-        // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that, said once.
-        let x = if x > 65_535 {
+        if !crate::indirect::valid_mesh_groups(x, y, z) {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
-            65_535
-        } else {
-            x
-        };
+            SAID.call_once(|| tracing::error!(x, y, z, "DispatchMesh: groups exceed host limits"));
+            count_drop(crate::dropwhy::Op::Draw, self.pipeline);
+            self.queried(list, false);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
             && if crate::host::draw_fast() {
-                self.record_mesh(list, x, || {
+                self.record_mesh(list, [x, y, z], || {
                     // SAFETY: an open `ID3D12GraphicsCommandList7` (inherits List6) with everything set.
-                    unsafe { list.list7.DispatchMesh(x, 1, 1) };
+                    unsafe { list.list7.DispatchMesh(x, y, z) };
                 });
                 true
             } else if let Ok(l6) = list.list.cast::<ID3D12GraphicsCommandList6>() {
-                self.record_mesh(list, x, || {
+                self.record_mesh(list, [x, y, z], || {
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    unsafe { l6.DispatchMesh(x, y, z) };
                 });
                 true
             } else {
@@ -5671,9 +5792,9 @@ impl State {
 
     /// Records diagnostics hooks and counters around a mesh dispatch call.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    fn record_mesh(&mut self, list: &HostList, x: u32, emit: impl FnOnce()) {
+    fn record_mesh(&mut self, list: &HostList, [x, y, z]: [u32; 3], emit: impl FnOnce()) {
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("mesh {x}"), false));
+        list.note_op(|| self.op_text(format!("mesh {x} {y} {z}"), false));
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("mesh"));
         #[cfg(feature = "diagnostics")]
@@ -5681,7 +5802,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let cells = self.cells_before(list);
         #[cfg(feature = "diagnostics")]
-        let recorded = self.record_before(list, false, || format!("mesh {x}"));
+        let recorded = self.record_before(list, false, || format!("mesh {x} {y} {z}"));
         emit();
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -5938,6 +6059,35 @@ impl State {
                 Described::Transient(_) => At::Slot(slot),
                 Described::Persistent(i) => At::Persistent(i),
             };
+            // A repeated static table needs no scratch swap or second
+            // walk. Persistent tables are shared across slots, so look up
+            // the actual table index and check its write serial, just as
+            // stand() does. The first use still goes through built_mut()
+            // to register the table for reset. Diagnostics keep the walk.
+            #[cfg(not(feature = "diagnostics"))]
+            let standing = match at {
+                At::Slot(_) => slot_entry.map(|s| (&*s.built, 0)),
+                At::Persistent(i) => self.persistent.get(i as usize)
+                    .filter(|b| b.tracked && b.made)
+                    .map(|b| (&**b, crate::tablefill::writes(i))),
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            if table_plan.indexed.is_empty()
+                && table_plan.half_dwords.is_empty()
+                && let Some((built, writes)) = standing
+                && built.stands(self.part, list.id(), live, heap_key, writes)
+                && table_plan.named.len() <= built.words.len()
+                && built.ready_for(now, &table_plan.named_bits, &table_plan.slot_bits, table_plan.every_slot)
+            {
+                use crate::tablefill::{N, add};
+                add(N::Found, 1);
+                if built.owed == 0 {
+                    add(N::Skipped, 1);
+                }
+                starts.push(Placed { slot, source: Source::Table(at), len: built.words.len(),
+                    chunk: built.chunk, offset: built.offset });
+                continue;
+            }
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
             // range of several views names only its first).
@@ -6250,12 +6400,7 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
-        let stands = built.made
-            && built.part == self.part
-            && built.list == list.id()
-            && built.live == self.live.serial()
-            && built.heap == heap_key
-            && built.writes == writes;
+        let stands = built.stands(self.part, list.id(), self.live.serial(), heap_key, writes);
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);

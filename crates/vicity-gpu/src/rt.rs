@@ -172,7 +172,6 @@ struct Ready {
     /// The sites' counters (`vicity_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here.
     counts: ID3D12Resource,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -235,6 +234,14 @@ pub(crate) fn state() -> Option<bool> {
     }
 }
 
+/// Initialize once at hook installation, before any dispatch can bind a
+/// ray query. A disabled or unsupported device must never pass the audit.
+pub(crate) fn prepare_queries() {
+    if !switched_off() && ready().is_none() {
+        tracing::error!("RT integrity: host initialization failed");
+    }
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
@@ -288,7 +295,6 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         counts,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -339,7 +345,74 @@ const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
-const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+// Reserve a separate cell beyond all diagnostic counters. A masked-out
+// instance is not visible, and must not inflate the visible-miss count.
+const VISIBLE_MISSES: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+const COUNTS_DWORDS: u32 = VISIBLE_MISSES + 1;
+const STREAM_BUDGET: u64 = 120_000;
+static STREAMED: AtomicU64 = AtomicU64::new(0);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static MISSING_TOP: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn submitted(lists: &[&HostList]) {
+    let triangles = lists.iter().map(|l| l.streamed_triangles.load(Ordering::Relaxed)).sum::<u64>();
+    if triangles != 0 {
+        STREAMED.fetch_add(triangles, Ordering::Relaxed);
+    }
+}
+
+fn over_budget(triangles: u64) -> bool {
+    triangles > STREAM_BUDGET
+}
+
+/// Never silently discard geometry to make the budget. Reject an invalid
+/// capture instead. Called after the prior flights have finished.
+pub(crate) fn audit_present() {
+    let triangles = STREAMED.swap(0, Ordering::Relaxed);
+    static AUDIT: OnceLock<bool> = OnceLock::new();
+    if !*AUDIT.get_or_init(|| std::env::var("VICITY_RENDER_AUDIT").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    let Some(r) = made() else { return };
+    // SAFETY: persistent mapping of COUNTS_DWORDS dwords, owned by Ready.
+    let misses = unsafe { (r.counts_data as *const u32).add(VISIBLE_MISSES as usize).read_volatile() };
+    let drops = DROPPED.load(Ordering::Relaxed);
+    let empty = MISSING_TOP.load(Ordering::Relaxed);
+    // Trace every nonempty interval so a loading burst cannot hide a
+    // later overrun. Count between real Presents, including work submitted
+    // by different queues. Never reset the budget at a benchmark marker.
+    if triangles != 0 {
+        let frame = crate::queue::presented();
+        if over_budget(triangles) {
+            tracing::error!(frame, triangles, "RT integrity: stream budget exceeded");
+        } else {
+            tracing::info!(frame, triangles, "RT audit: submitted streamed triangles");
+        }
+    }
+    static SAID: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+    for (i, (issue, bad)) in [
+        ("unresolved visible instance", misses != 0),
+        ("lost dispatch", drops != 0),
+        ("unresolved top level", empty != 0),
+    ].into_iter().enumerate() {
+        if bad {
+            SAID[i].call_once(|| tracing::error!(frame = crate::queue::presented(), issue, misses, drops, empty, "RT integrity: incomplete geometry or dispatch"));
+        }
+    }
+    static ACTIVE: std::sync::Once = std::sync::Once::new();
+    if C[C_TOPS].load(Ordering::Relaxed) != 0 {
+        ACTIVE.call_once(|| tracing::info!("RT audit active: host top level built"));
+    }
+}
+
+#[test]
+fn rt_batches_expose_earlier_bottoms_and_count_the_whole_frame() {
+    assert_eq!(batch_end([false, false, true].into_iter()), 2);
+    assert_eq!(batch_end([true, true, false, true].into_iter()), 3);
+    assert_eq!(batch_end([true, true].into_iter()), 2);
+    assert!(!over_budget(120_000));
+    assert!(over_budget(80_000 + 40_001));
+}
 
 // ---- the pool ----
 
@@ -751,6 +824,7 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 /// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
 /// one a replacement declares.
 fn count(hash: &str, what: usize) {
+    if what == P_DROPPED { DROPPED.fetch_add(1, Ordering::Relaxed); }
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(vicity_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         return;
@@ -1270,6 +1344,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         #[cfg(feature = "diagnostics")]
         race::trace(list, hash, view, s.gpu);
         return Some((s.gpu, array));
+    }
+    if title.is_some_and(|t| t != 0) {
+        MISSING_TOP.fetch_add(1, Ordering::Relaxed);
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
@@ -2092,6 +2169,41 @@ struct Job {
     sources: Vec<Source>,
 }
 
+/// Do not silently truncate a large batch. Validate its readable extent
+/// in bounded chunks before allocating any per-description arrays. Ordinary
+/// small calls use the individual checked reads below.
+fn description_count(base: u64, count: u32, stride: u64) -> Option<u64> {
+    let count = u64::from(count);
+    let bytes = count.checked_mul(stride)?;
+    let end = base.checked_add(bytes)?;
+    if count != 0 && base == 0 {
+        return None;
+    }
+    if bytes > 64 * 1024 {
+        let mut at = base;
+        let mut chunk = [0u8; 8192];
+        while at < end {
+            let len = (end - at).min(chunk.len() as u64) as usize;
+            if !crate::host::read_into(at as *const u8, &mut chunk[..len]) {
+                return None;
+            }
+            at += len as u64;
+        }
+    }
+    Some(count)
+}
+
+#[test]
+fn large_rt_batches_keep_the_tail_and_reject_invalid_extents() {
+    let batch = vec![0u8; 5000 * 80];
+    for stride in [48, 80] {
+        assert_eq!(description_count(batch.as_ptr() as u64, 5000, stride), Some(5000));
+        assert_eq!(description_count(0, 0, stride), Some(0));
+        assert_eq!(description_count(0, 1, stride), None);
+        assert_eq!(description_count(u64::MAX - 4, 1, stride), None);
+    }
+}
+
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
 /// the title's asks for compacted sizes (the descriptions' post-build information) are
 /// answered from the host structures.
@@ -2103,7 +2215,10 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    let count = u64::from(count.min(4096));
+    let Some(count) = description_count(descs as u64, count, 80) else {
+        tracing::error!(count, "RT integrity: invalid build description batch");
+        return;
+    };
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
@@ -2226,7 +2341,11 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let _ = cpu;
     let mut jobs = Vec::new();
     // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
+    let Some(count) = description_count(descs as u64, count, 48) else {
+        tracing::error!(count, "RT integrity: invalid streamed description batch");
+        return;
+    };
+    let dests: Vec<(u64, u64, u64)> = (0..count)
         .filter_map(|i| {
             let d = descs as u64 + i * 48;
             read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
@@ -2717,6 +2836,29 @@ fn fast_trace(on: bool, top: bool, flags: u32) -> u32 {
     }
 }
 
+/// A separate timing experiment for the scene-wide instance tree. A driver
+/// can spend more on this build than faster traversal saves in a frame.
+/// Use the same policy for sizing, recording and refits. Keep bottom-level
+/// geometry, instance counts, transforms and visibility masks intact.
+fn host_build_flags(top: bool, flags: u32) -> u32 {
+    static FAST_TOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if top && *FAST_TOP.get_or_init(|| {
+        let enabled = std::env::var_os("VICITY_TLAS_FAST_BUILD").is_some_and(|s| s == "1");
+        tracing::info!(enabled, "top-level acceleration structures prefer fast builds (VICITY_TLAS_FAST_BUILD)");
+        enabled
+    }) {
+        top_fast_build(flags)
+    } else {
+        fast_trace(fast_trace_on(), top, flags)
+    }
+}
+
+fn top_fast_build(flags: u32) -> u32 {
+    let trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    let build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    (flags & !trace) | build
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here, so both use the flags of
 /// [`fast_trace`].
@@ -2733,7 +2875,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace(fast_trace_on(), top, flags) as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(host_build_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -3004,6 +3146,17 @@ const T_CHANGED: usize = 1;
 #[cfg(feature = "diagnostics")]
 const T_UNREADABLE: usize = 2;
 
+fn batch_end(levels: impl Iterator<Item = bool>) -> usize {
+    let mut bottom = false;
+    let mut len = 0;
+    for top in levels {
+        if top && bottom { break; }
+        bottom |= !top;
+        len += 1;
+    }
+    len
+}
+
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
 /// passes, then the builds and the compacted sizes.
 fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
@@ -3016,7 +3169,20 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        // record_jobs snapshots the BLAS address table before emitting a
+        // batch. Publish preceding bottom levels before resolving instances
+        // of a top level in the same call. Keep the title's order intact.
+        let mut passes = false;
+        if batch_end(jobs.iter().map(|job| job.top)) == jobs.len() {
+            passes = record_jobs(ready, l, jobs, rehydrate);
+        } else {
+            let mut pending = jobs.into_iter();
+            while !pending.as_slice().is_empty() {
+                let end = batch_end(pending.as_slice().iter().map(|job| job.top));
+                let batch = pending.by_ref().take(end).collect();
+                passes |= record_jobs(ready, l, batch, rehydrate);
+            }
+        }
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3043,7 +3209,7 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
 
 #[cfg(test)]
 mod fast_trace_tests {
-    use super::fast_trace;
+    use super::{fast_trace, top_fast_build};
 
     const ALLOW_UPDATE: u32 = 0x1;
     const ALLOW_COMPACTION: u32 = 0x2;
@@ -3062,7 +3228,17 @@ mod fast_trace_tests {
     }
 
     #[test]
-    fn top_levels_always_prefer_fast_trace() {
+    fn top_fast_build_keeps_update_flags_and_clears_the_opposite_hint() {
+        for flags in 0..0x20 {
+            let result = top_fast_build(flags);
+            assert_eq!(result & (FAST_TRACE | FAST_BUILD), FAST_BUILD);
+            assert_eq!(result & !(FAST_TRACE | FAST_BUILD), flags & !(FAST_TRACE | FAST_BUILD));
+            assert_eq!(top_fast_build(flags | PERFORM_UPDATE), result | PERFORM_UPDATE);
+        }
+    }
+
+    #[test]
+    fn top_levels_default_to_fast_trace() {
         assert_eq!(fast_trace(true, true, 0), FAST_TRACE);
         assert_eq!(fast_trace(true, true, FAST_BUILD | ALLOW_UPDATE), FAST_TRACE | ALLOW_UPDATE);
         assert_eq!(
@@ -3285,7 +3461,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let visible_offset = (VISIBLE_MISSES - vicity_shader::emit::sites::RT_COUNTS) * 4;
+            let constants = [job.count, (table.len() / 2) as u32, bias, visible_offset];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
@@ -3618,8 +3795,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     } else {
         1
     };
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before[..before_len]) };
+    // The instance output transitions above already start with a global
+    // UAV barrier. Only CPU-side resource preparation intervenes on this
+    // list, except for diagnostics' readbacks. Keep the transition for a
+    // fresh post-build buffer in either case.
+    let first = usize::from(!written.is_empty() && !cfg!(feature = "diagnostics"));
+    if first < before_len {
+        // SAFETY: open list, the new post-build buffer is in COMMON.
+        unsafe { l4.ResourceBarrier(&before[first..before_len]) };
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3637,6 +3821,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             .collect();
         format!("host ray tracing builds (frame {}, {} builds): {}", crate::frame::current(), shapes.len(), some.join("; "))
     });
+    if rehydrate {
+        let triangles = descs.iter()
+            .flat_map(|(_, k, _)| &jobs[*k].geometries)
+            .map(|g| u64::from(triangles_of(g)))
+            .sum::<u64>();
+        l.streamed_triangles.fetch_add(triangles, Ordering::Relaxed);
+    }
     let serial = build_barriers();
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
@@ -4314,7 +4505,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint visibleOffset; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
@@ -4351,6 +4542,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.zw = table.Load2(16u * lo + 8u);
             copy = copies.Load(4u * lo);
         } else {
+            if ((d3.x >> 24u) != 0u) {
+                uint prior;
+                misses.InterlockedAdd(visibleOffset, 1u, prior);
+            }
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
             uint was;
@@ -5542,7 +5737,7 @@ mod live_parts_tests {
 
     #[test]
     fn triangles_shader_hoists_transform_loads_and_compiles() {
-        use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
+        use super::TRIANGLES;
 
         let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
@@ -5550,6 +5745,16 @@ mod live_parts_tests {
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
 
+        check_shader(TRIANGLES);
+    }
+
+    #[test]
+    fn instance_lookup_shader_compiles_with_a_visible_miss_counter() {
+        check_shader(super::INSTANCES);
+    }
+
+    fn check_shader(shader: &str) {
+        use super::{D3DCompile, ID3DBlob, PCSTR, s};
         // Compile the built-in cs_5_1 shader via D3DCompile to verify syntax and
         // register bindings without needing a GPU device.
         let mut code: Option<ID3DBlob> = None;
@@ -5557,8 +5762,8 @@ mod live_parts_tests {
         // SAFETY: static source string and entry/target literals live for the call.
         let res = unsafe {
             D3DCompile(
-                TRIANGLES.as_ptr().cast(),
-                TRIANGLES.len(),
+                shader.as_ptr().cast(),
+                shader.len(),
                 PCSTR::null(),
                 None,
                 None,
@@ -5570,7 +5775,7 @@ mod live_parts_tests {
                 Some(&mut errors),
             )
         };
-        assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
+        assert!(res.is_ok(), "RT shader failed to compile: {res:?}");
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);

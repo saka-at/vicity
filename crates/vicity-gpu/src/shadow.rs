@@ -1311,11 +1311,22 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    changed_runs_up_to(now, was, usize::MAX).expect("no more runs than input bytes")
+}
+
+/// Card-side updates must settle the page if its runs exceed the remaining
+/// submission budget. Reject the entire page before writing any of it,
+/// without allocating and scanning the rest of a fragmented page.
+fn changed_runs_up_to(now: &[u8], was: &[u8], limit: usize) -> Option<Vec<(usize, usize)>> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
-        // Equal bytes, eight at a time while they last.
+        // Most of a sparse page is unchanged. Skip equal blocks before
+        // narrowing down to the first changed byte, including a short tail.
+        while i + 32 <= n && now[i..i + 32] == was[i..i + 32] {
+            i += 32;
+        }
         while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
             i += 8;
         }
@@ -1325,13 +1336,16 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         if i >= n {
             break;
         }
+        if runs.len() == limit {
+            return None;
+        }
         let first = i;
         while i < n && now[i] != was[i] {
             i += 1;
         }
         runs.push((first, i - first));
     }
-    runs
+    Some(runs)
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -1521,6 +1535,7 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    retire_rings(crate::frame::current(), IDLE_FRAMES);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2720,11 +2735,10 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
-                    if runs.len() > *runs_left {
+                    let Some(runs) = changed_runs_up_to(title, held, *runs_left) else {
                         MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
                         return true;
-                    }
+                    };
                     *runs_left -= runs.len();
                     for (r, m) in runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
@@ -3369,6 +3383,10 @@ impl Shadow {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// Assigned on the first placed SRV of an uploaded ring member. An
+    /// address can name a different ring while its old SRVs are still
+    /// travelling through the title's buffered descriptor tables.
+    ring: Option<std::sync::OnceLock<u64>>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
     taken: bool,
@@ -3388,6 +3406,65 @@ struct Entry {
 static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
 
 type Buffers = BTreeMap<(u64, usize), Entry>;
+
+/// Keep the *uploaded* snapshot of a released ring for descriptor copies
+/// already in flight. Indexed tables can copy a descriptor several frames
+/// after release, into a slot that has never been mirrored. A fresh lookup
+/// by address there could read unrelated allocations through a CPU window.
+type OldRings = BTreeMap<u64, (u64, Arc<Shadow>)>;
+static OLD_RINGS: std::sync::Mutex<OldRings> = std::sync::Mutex::new(BTreeMap::new());
+
+pub(crate) fn ring_id(base: u64, width: u64) -> Option<u64> {
+    ring_in(&buffers(), base, width)
+}
+
+fn ring_in(map: &Buffers, base: u64, width: u64) -> Option<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let end = base.checked_add(width)?;
+    // Only whole objects can be stamped. Ignore possible outer buffers
+    // and never spend a second tree walk finding the same entry.
+    let (_, entry) = map.range((base, 0)..=(base, usize::MAX)).rev().find(|(_, e)| e.end >= end)?;
+    if entry.end != end || !entry.object.as_ref()?.in_class() {
+        return None;
+    }
+    Some(*entry.ring.as_ref()?.get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+impl Entry {
+    /// Called under BUFFERS' write lock, before a new owner is visible.
+    fn remember_ring(&self) {
+        if let Some(id) = self.ring.as_ref().and_then(|ring| ring.get())
+            && let Some(copy) = self.shadow.as_ref().filter(|s| s.uploaded())
+        {
+            OLD_RINGS.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, (crate::frame::current(), copy.clone()));
+        }
+    }
+}
+
+fn retire_rings(now: u64, grace: u64) {
+    let gone = {
+        let mut old = OLD_RINGS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        old.retain(|_, (frame, copy)| {
+            // A mirrored heap slot can hold just the D3D12 resource.
+            if now.saturating_sub(*frame) <= grace || Arc::strong_count(copy) > 1 || crate::host::references(&copy.buffer) > 1 {
+                return true;
+            }
+            gone.push(copy.clone());
+            false
+        });
+        gone
+    };
+    for copy in gone {
+        crate::host::retire(copy);
+    }
+}
+
+/// A generation-stamped SRV may use its live allocation or the saved
+/// GPU copy of that allocation. Never reinterpret a different owner.
+pub(crate) fn ring_copy(id: u64, base: u64, width: u64) -> Option<Found> {
+    lookup(base, width, base.checked_add(width)?, Some(id)).map(Found::Shared)
+}
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
@@ -3599,6 +3676,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             for key in over {
                 let gone = map.remove(&key);
                 if let Some(entry) = &gone {
+                    entry.remember_ring();
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
                 let gone = gone.and_then(|e| e.shadow);
@@ -3613,7 +3691,9 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
+        let ring = (uploaded && crate::wcheap::filling_ring()).then(std::sync::OnceLock::new);
+        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, ring, taken, upload, object }) {
+            old.remember_ring();
             told = told.max(old.end);
         }
         // The buffer answers for its range from now on (and the one it
@@ -3651,6 +3731,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
         keys.into_iter()
             .filter_map(|k| map.remove(&k))
             .filter_map(|e| {
+                e.remember_ring();
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
             })
@@ -3989,6 +4070,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     // Another buffer or a window answers for its range from now on (told
     // under the lock).
     if let Some(entry) = map.remove(&(start, resource)) {
+        entry.remember_ring();
         crate::descriptor::stage::changed(start, entry.end);
     }
 }
@@ -4043,7 +4125,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    lookup(address, len, end, None).map(Found::Shared)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -4444,7 +4526,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, end: u64, ring: Option<u64>) -> Option<Arc<Shadow>> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -4455,7 +4537,25 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let span = holding_span(&map, address, end);
+            if let Some(id) = ring
+                && span.and_then(|(key, _, _)| map[&key].ring.as_ref()?.get().copied()) != Some(id)
+            {
+                let saved = OLD_RINGS.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|(_, copy)| copy.clone());
+                drop(map);
+                if let Some(copy) = saved.filter(|copy| copy.start == address && copy.len == len) {
+                    return Some(copy);
+                }
+                // A descriptor of a ring released before its first use,
+                // or one copied after the last reference was retired.
+                static MISSES: AtomicU64 = AtomicU64::new(0);
+                let nth = MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+                if nth.is_power_of_two() {
+                    tracing::warn!(id, address, len, nth, frame = crate::frame::current(), "ring view: no retained GPU copy");
+                }
+                return None;
+            }
+            let Some((key, from, until)) = span else {
                 return missed(map, address, end, len);
             };
             let entry = &map[&key];
@@ -4907,6 +5007,57 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_merge_budget_accepts_only_complete_pages() {
+        let held = vec![0; 65536];
+        for n in [0, 1, 7, 511, 512, 513, 32768] {
+            let mut title = held.clone();
+            let expected: Vec<_> = (0..n).map(|i| (2 * i + 1, 1)).collect();
+            for &(i, _) in &expected {
+                title[i] = 1;
+            }
+            assert_eq!(changed_runs(&title, &held), expected);
+            for remaining in [0, 1, 6, 511, 512] {
+                assert_eq!(
+                    changed_runs_up_to(&title, &held, remaining).as_ref(),
+                    (n <= remaining).then_some(&expected)
+                );
+            }
+        }
+        let tail = [0, 1, 1, 0, 0, 1, 2, 3];
+        assert_eq!(changed_runs_up_to(&tail, &held, 1), None);
+        assert_eq!(changed_runs_up_to(&tail, &held, 2), Some(vec![(1, 2), (5, 3)]));
+    }
+
+    #[test]
+    fn ring_ids_follow_the_whole_object_across_resize_and_reuse() {
+        let base = 0xd_6ddc_4880;
+        let member = |len| Entry {
+            end: base + len,
+            shadow: None,
+            ring: Some(std::sync::OnceLock::new()),
+            taken: false,
+            upload: false,
+            object: Some(crate::bufobj::Object::new(
+                base as usize, len as usize, 8, 5769, crate::bufobj::Heap::WcHeap, false, false,
+            )),
+        };
+        let mut map = BTreeMap::from([((base, 0), member(0x120000))]);
+        let id = ring_in(&map, base, 0x120000).unwrap();
+        assert_eq!(ring_in(&map, base, 0x120000), Some(id));
+        assert_eq!(ring_in(&map, base + 16, 0x11fff0), None);
+        assert_eq!(ring_in(&map, base, 0x108000), None);
+        map.insert((base, 0), member(0x108000));
+        assert_eq!(ring_in(&map, base, 0x120000), None);
+        assert_ne!(ring_in(&map, base, 0x108000).unwrap(), id);
+        map.insert((base, 0), member(0x120000));
+        assert_ne!(ring_in(&map, base, 0x120000).unwrap(), id);
+        let mut ordinary = member(0x120000);
+        ordinary.ring = None;
+        map.insert((base, 0), ordinary);
+        assert_eq!(ring_in(&map, base, 0x120000), None);
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {

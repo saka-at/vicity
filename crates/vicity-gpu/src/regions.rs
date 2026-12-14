@@ -506,14 +506,22 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
 }
 
-/// The part of `[lo, hi)` around `[at, end)` that no taken buffer lies in: (start, end), the start
-/// raised to a multiple of 64 KiB past the taken buffers below. None if `[at, end)` itself meets a taken
-/// buffer, or the raised start would pass `at`.
+/// A window within `[lo, hi)` covering the entire ask `[at, end)` and clear of taken buffers.
+/// None for a real overlap or when no suitable alignment fits.
 pub(crate) fn clear_of_taken(lo: usize, hi: usize, at: usize, end: usize) -> Option<(usize, usize)> {
-    let map = owned_map();
+    clear_window(&owned_map(), lo, hi, at, end)
+}
+
+fn clear_window(
+    map: &BTreeMap<usize, (usize, Owner)>,
+    lo: usize,
+    hi: usize,
+    at: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
     let mut from = lo;
     let mut to = hi;
-    for (s, e, o) in meeting(&map, lo, hi) {
+    for (s, e, o) in meeting(map, lo, hi) {
         if o != Owner::Taken {
             continue;
         }
@@ -521,12 +529,40 @@ pub(crate) fn clear_of_taken(lo: usize, hi: usize, at: usize, end: usize) -> Opt
             return None;
         }
         if e <= at {
-            from = from.max(e.next_multiple_of(0x1_0000));
+            from = from.max(e);
         } else {
             to = to.min(s);
         }
     }
-    (from <= at && to >= end).then_some((from, to))
+    if from > at || to < end || end <= at {
+        return None;
+    }
+    // Keep the usual 64 KiB grid wherever possible. A root view (length
+    // zero or one in shadow::found) may read to the end of its window.
+    const GRID: usize = 0x1_0000;
+    if let Some(start) = from.checked_next_multiple_of(GRID).filter(|&s| s <= at) {
+        return Some((start, to));
+    }
+    if end - at <= 1 {
+        return None;
+    }
+
+    // A sized view can fit wholly between taken buffers in one grid cell.
+    // Move the original window by whole multiples of both 512 (texture
+    // placements, CBVs and raw views) and 12 (three-channel typed views).
+    // This leaves the same offset modulo each element size. Limit unused
+    // space above the ask to the end of its last cell.
+    const STEP: usize = 3 * 512;
+    let start = lo.checked_add((from - lo).checked_next_multiple_of(STEP)?)?;
+    let stop = to.min(end.checked_next_multiple_of(GRID).unwrap_or(to));
+    if start <= at && meeting(map, start, stop).next().is_none() {
+        return Some((start, stop));
+    }
+
+    // Even that grid may not fit. A small, aligned request can have its
+    // own exact buffer: the first byte is at offset zero on every element
+    // grid. No adjacent memory is exposed to the shader or copied.
+    (at.is_multiple_of(16) && end - at <= GRID && meeting(map, at, end).next().is_none()).then_some((at, end))
 }
 
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
@@ -1434,6 +1470,55 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sized_windows_in_the_gap_below_the_next_grid_line() {
+        // Two 124-byte views during renderer resets. The second has less
+        // than a page between the preceding buffer and the view.
+        for (lo, prev, next, at, expected) in [
+            (0xd64000000, 0xd641aae60, 0xd641adf00, 0xd641ade80, (0xd641ab200, 0xd641adf00)),
+            (0xd9a000000, 0xd9a2dfc00, 0xd9a400000, 0xd9a2dff80, (0xd9a2dfc00, 0xd9a2e0000)),
+        ] {
+            let map = BTreeMap::from([
+                (prev - 0x1000, (prev, Owner::Taken)),
+                (next, (next + 0x1000, Owner::Taken)),
+            ]);
+            let query = |end| clear_window(&map, lo, lo + 0x400000, at, end);
+            let (start, stop) = query(at + 124).unwrap();
+            assert_eq!((start, stop), expected);
+            assert!(prev <= start && start <= at && at + 124 <= stop && stop <= next);
+            for unit in [4, 12, 16, 256, 512] {
+                assert_eq!((at - start) % unit, (at - lo) % unit);
+            }
+            assert_eq!(query(at + 1), None); // Unsized root view.
+        }
+    }
+
+    #[test]
+    fn window_keeps_the_normal_grid_and_refuses_unsafe_fallbacks() {
+        let map = BTreeMap::from([
+            (0x11000, (0x12000, Owner::Taken)),
+            (0x35800, (0x36000, Owner::Pool)),
+            (0x30000, (0x31000, Owner::Taken)),
+        ]);
+        let query = |at, end| clear_window(&map, 0x10000, 0x40000, at, end);
+        assert_eq!(query(0x21000, 0x30000), Some((0x20000, 0x30000)));
+        assert_eq!(query(0x11ff0, 0x12010), None); // Overlap below.
+        assert_eq!(query(0x21000, 0x30001), None); // Overlap above.
+        assert_eq!(query(0x12000, 0x12080), Some((0x12000, 0x12080)));
+        assert_eq!(query(0x12001, 0x12080), None); // No aligned start.
+        assert_eq!(query(0x35800, 0x35c00), None); // Alias pool.
+    }
+
+    #[test]
+    fn narrow_gap_can_hold_a_single_aligned_view() {
+        let map = BTreeMap::from([(0xd6444ff70, (0xd6444ff90, Owner::Taken))]);
+        let at = 0xd6444ffa0;
+        let query = |end| clear_window(&map, 0xd64400000, 0xd64800000, at, end);
+        assert_eq!(query(at + 56), Some((at, at + 56)));
+        assert_eq!(query(at + 1), None);
+        assert_eq!(query(at + 65537), None);
+    }
 
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {

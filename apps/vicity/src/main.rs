@@ -282,7 +282,7 @@ fn main() -> Result<()> {
                 mods::load_mfg();
                 mods::load_mods();
             }
-            run::run(
+            let result = run::run(
                 &exe,
                 unimplemented,
                 strict,
@@ -291,7 +291,9 @@ fn main() -> Result<()> {
                 stream_budget,
                 card_budget,
                 &title_args,
-            )
+            );
+            vicity_gpu::overlay::finish_sampling();
+            result
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),

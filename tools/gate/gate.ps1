@@ -50,11 +50,20 @@ param(
     # No pictures: else the layer saves a frame as PNG right before each segment's clock starts (VICITY_CAPTURE,
     # frames\).
     [switch]$NoPictures,
-    [switch]$DryRun
+    # Reject known benchmark integrity failures before scoring.
+    [switch]$ActivityCheck,
+    [switch]$DryRun,
+    # Verify measured scene dimensions and the launcher's uncapped, frame-generation-off settings.
+    [ValidateSet('Native1080', 'Fsr1440', 'Fsr4K')]
+    [string]$VerifyRender,
+    # A/B guard. 0 disables it. A positive value also refuses active compilers before launch.
+    [ValidateRange(0, 100)]
+    [int]$MaxBackgroundCpuPercent = 0
 )
 $ErrorActionPreference = 'Stop'
 $Here = $PSScriptRoot
 $Inv = [Globalization.CultureInfo]::InvariantCulture
+if ($VerifyRender -or $MaxBackgroundCpuPercent) { . (Join-Path $Here 'checks.ps1') }
 
 function Get-Stamp { [DateTime]::UtcNow.ToString('yyyy-MM-dd\THH:mm:ss.ffffff\Z', $Inv) }
 function Get-Sha256($path) { if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower() } else { '' } }
@@ -586,7 +595,7 @@ $overrides = Join-Path $runDir 'gate-settings.ini'
 if ($liveFile -match ';') { Stop-NotStarted "the run's folder $runDir has a ; in its path (the launcher's switches are split at it): give another -Out" $null }
 
 # What this run changes over the install's settings.
-$over = [ordered]@{}
+$over = [ordered]@{ Intro = 'Skip' } # Per run only. A scenario or -Set can request the complete startup.
 foreach ($k in $sc.Set.Keys) { $over[$k] = [string]$sc.Set[$k] }
 foreach ($k in $Set.Keys) { $over[[string]$k] = [string]$Set[$k] }
 # The world steps are made by a script of the mod menu's (VISE), which the launcher leaves out with multiplayer on.
@@ -612,6 +621,26 @@ $recorded = Join-Path $runDir 'input-recorded.txt'
 $extra['VICITY_INPUT_RECORD'] = $recorded
 # The layer's performance log, a row a second (logs\perf-<time>.csv): the report's numbers by the second.
 if (-not $extra.Contains('VICITY_PERF_LOG')) { $extra['VICITY_PERF_LOG'] = '1' }
+if ($VerifyRender) { $extra['VICITY_RENDER_AUDIT'] = '1' }
+if ($ActivityCheck) {
+    # Extra wins over the launcher profile. Do not silently run with a
+    # conflicting setting inherited from the player, scenario or -More.
+    foreach ($k in 'PIPELINE_SMOOTH', 'PIPELINE_WAIT_MS', 'SHADER_LOOP_LIMIT', 'SKIP_PIPELINES', 'LEAVE_OUT',
+                   'FRAME_GENERATION', 'XESS_FG', 'RT') {
+        $key = "VICITY_$k"
+        $val = [string]$extra[$key]
+        if (!$val) { continue }
+        if ($k -eq 'RT') {
+            if ($val.Trim() -ne 'off') { continue }
+        } elseif ($val.Trim() -in '0', 'off' -and $k -notin 'LEAVE_OUT', 'SKIP_PIPELINES') { continue }
+        Stop-NotStarted "Activity check conflicts with $key. Remove the override for this run." $null
+    }
+    $over['RayTracing'] = 'Profile'
+    $over['Compile'] = 'Complete'
+    $over['FrameGen'] = 'Off'
+    $over['FrameRate'] = 'Uncapped'
+    $extra['VICITY_RENDER_AUDIT'] = '1'
+}
 $frames = Join-Path $runDir 'frames'
 # (One of the install's own would write elsewhere, and with -NoPictures none is wanted.)
 $extra.Remove('VICITY_CAPTURE')
@@ -632,6 +661,8 @@ if ($DryRun) {
     if ($anyWorld) { Write-Host '  world      the steps are made by a script of the mod menu (VISE), which this run turns on' }
     if (Get-Process vicity-engine, jaxe -ErrorAction SilentlyContinue) { Write-Host '  WARNING    a vicity-engine.exe runs now: a run would not start' }
     foreach ($left in $savesKeep, $exeKeep) { if (Test-Path -LiteralPath $left) { Write-Host "  NOTE       $left is left from a run that did not end: the next run puts it back first, and keeps what is in place now beside it" } }
+    if ($VerifyRender) { Write-Host "  check      uncapped $VerifyRender, no frame generation, six-target scene audit" }
+    if ($MaxBackgroundCpuPercent) { Write-Host "  check      build processes before launch, CPU outside the game <= $MaxBackgroundCpuPercent% during segments (3 s sustained)" }
     Write-Host 'dry run: nothing was started'
     exit 0
 }
@@ -639,6 +670,11 @@ if ($unknown.Count) { Stop-NotStarted "settings the install's vicity.ini does no
 if (Get-Process vicity-engine, jaxe -ErrorAction SilentlyContinue) { Stop-NotStarted 'a vicity-engine.exe runs: one run at a time (close the game first)' $runDir }
 
 # The report's program, before anything is started: a run nobody can judge is a run lost.
+if ($MaxBackgroundCpuPercent) {
+    $builds = @(Get-Process cargo, rustc, cl, link, lld-link, dxc, robocopy -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty ProcessName -Unique)
+    if ($builds.Count) { Stop-NotStarted "build or copy in progress ($($builds -join ', '))" $runDir }
+}
 if (-not $Reporter) {
     $crate = Join-Path (Split-Path $Here) 'vicity-gate'
     $Reporter = Join-Path $crate 'target\release\vicity-gate.exe'
@@ -699,6 +735,16 @@ public static string Title(IntPtr w) { var s = new System.Text.StringBuilder(200
 Add-Type -Namespace VicityGate -Name Mem -MemberDefinition @'
 [StructLayout(LayoutKind.Sequential)] public struct PerfInfo { public int cb; public UIntPtr CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable, SystemCache, KernelTotal, KernelPaged, KernelNonpaged, PageSize; public int HandleCount, ProcessCount, ThreadCount; }
 [DllImport("psapi.dll", SetLastError = true)] public static extern bool GetPerformanceInfo(out PerfInfo info, int size);
+[DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+[DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process, out long created, out long exit, out long kernel, out long user);
+[DllImport("kernel32.dll")] static extern ushort GetActiveProcessorGroupCount();
+public static long[] Cpu(IntPtr process) {
+    // GetSystemTimes only covers the calling thread's processor group.
+    long idle, kernel, user, created, exit, gameKernel, gameUser;
+    if (GetActiveProcessorGroupCount() != 1 || !GetSystemTimes(out idle, out kernel, out user) ||
+        !GetProcessTimes(process, out created, out exit, out gameKernel, out gameUser)) return null;
+    return new long[] { idle, kernel, user, gameKernel + gameUser };
+}
 public static long[] Read() {
     PerfInfo i; if (!GetPerformanceInfo(out i, System.Runtime.InteropServices.Marshal.SizeOf(typeof(PerfInfo)))) return null;
     long page = (long)i.PageSize.ToUInt64();
@@ -865,6 +911,12 @@ $ran = New-Object Collections.Generic.List[object]   # the segments that ran: na
 function Get-Now { [Math]::Round($clock.Elapsed.TotalSeconds, 1) }
 try {
     Add-Line "run label=$Label seconds=$nominal scenario=$($sc.Name)"
+    $rejections = New-Object Collections.Generic.List[string]
+    if ($VerifyRender) { Add-Line "setting gate.verify_render=$($VerifyRender.ToLowerInvariant())" }
+    if ($MaxBackgroundCpuPercent) {
+        Add-Line "setting gate.max_background_cpu_percent=$MaxBackgroundCpuPercent"
+        $cpuSamples = New-Object Collections.Generic.List[object]
+    }
     # (Again, right before the install is touched: the checks above may be minutes old.)
     if (Get-Process vicity-engine, jaxe -ErrorAction SilentlyContinue) { throw 'a vicity-engine.exe runs: one run at a time (close the game first)' }
     if ($Exe) {
@@ -1028,6 +1080,10 @@ try {
         if ($phase -eq 'settle' -and $now -ge $phaseEnd) {
             Add-Line "segment $($seg.Name) starts"
             $phase = 'segment'; $segStart = $now
+            if ($MaxBackgroundCpuPercent) {
+                $cpuStart = $now
+                $cpuLast = [VicityGate.Mem]::Cpu($proc.Handle)
+            }
             # A route is flown from the segment's start, by a script of its own: on the script's clock, from when
             # the mod menu has loaded it (a moment after this).
             if ($seg.Route -and (Test-Path -LiteralPath (Join-Path $Bin 'vise_core.dll'))) {
@@ -1037,6 +1093,18 @@ try {
             }
         }
         if ($phase -eq 'segment') {
+            # Sample only inside segments. Keep the samples in memory until shutdown.
+            if ($MaxBackgroundCpuPercent -and ($now - $cpuStart -ge 1.0 -or $now - $segStart -ge $seg.Seconds)) {
+                $cpu = [VicityGate.Mem]::Cpu($proc.Handle)
+                $cpuSamples.Add([pscustomobject]@{
+                    Segment = $seg.Name
+                    From = $cpuStart - $segStart
+                    Seconds = $now - $cpuStart
+                    Percent = Measure-GateOutsideCpu $cpuLast $cpu
+                })
+                $cpuStart = $now
+                $cpuLast = $cpu
+            }
             # The route's script answers once, when it has put the player at the route's start.
             if ($routeId -and $now -ge $nextRouteLook) {
                 $nextRouteLook = $now + 0.5
@@ -1106,6 +1174,20 @@ try {
             elseif ($l -match '^command: (.*)$') { Add-Line "setting command=$($Matches[1])" }
         }
     }
+    if ($VerifyRender) {
+        $values = if ($settings) { [IO.File]::ReadAllLines($settings) }
+        $audit = @(Select-String -LiteralPath $errLog -SimpleMatch 'scene audit:' | ForEach-Object { $_.Line })
+        $check = Test-GateRender $VerifyRender $values $audit
+        if ($check.Error) { $rejections.Add($check.Error) }
+        else { Add-Line "setting gate.audited_scene=$($check.Scene)" }
+    }
+    if ($MaxBackgroundCpuPercent) {
+        [IO.File]::WriteAllText((Join-Path $runDir 'background-cpu.json'), (ConvertTo-Json -InputObject $cpuSamples.ToArray() -Depth 3))
+        $problem = Get-GateCpuProblem $cpuSamples $MaxBackgroundCpuPercent
+        if ($problem) { $rejections.Add($problem) }
+        Add-Line "background CPU: $($cpuSamples.Count) samples in measured segments (background-cpu.json)"
+    }
+    if ($rejections.Count) { Add-Line "setting gate.measurement_error=$($rejections -join ' | ')" }
     if ((Test-Path -LiteralPath $crashLog) -and (Get-Item -LiteralPath $crashLog).Length -gt $crashFrom) {
         $fs = [IO.File]::Open($crashLog, 'Open', 'Read', 'ReadWrite'); try { [void]$fs.Seek($crashFrom, 'Begin'); $gained = (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
         [IO.File]::WriteAllText((Join-Path $runDir 'crashes.txt'), $gained)
@@ -1163,12 +1245,32 @@ try {
     $stdout = $errLog -replace '\.err$', ''
     if (Test-Path -LiteralPath $stdout) { Copy-Item -LiteralPath $stdout (Join-Path $runDir 'stdout.txt') -Force }
 
+    if ($ActivityCheck) {
+        . (Join-Path $Here 'activity-check.ps1')
+        $activityLog = [IO.File]::ReadAllLines($log)
+        $streamFrames = @(Get-ActivityStreamFrames $activityLog)
+        if ($streamFrames.Count) {
+            $streamFrames | Export-Csv -LiteralPath (Join-Path $runDir 'rt-stream.csv') -NoTypeInformation -Encoding UTF8
+        }
+        $evidence = Get-ActivityEvidence $activityLog $streamFrames
+        $evidence | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDir 'activity-evidence.json') -Encoding UTF8
+        $issues = @(Get-ActivityIssues $activityLog)
+        if ($evidence.SegmentOverBudget -or $evidence.OutsideSegmentOverBudget) {
+            $issues += "Stream budget exceeded in $($evidence.SegmentOverBudget) measured and $($evidence.OutsideSegmentOverBudget) other intervals"
+        }
+        if ($issues.Count) { throw ('Activity preflight failed. ' + ($issues -join ' | ')) }
+    }
     $a = @('report', $log, '--json', (Join-Path $runDir 'summary.json'), '--min-play-s', ([Math]::Max(1, $nominal - 2)).ToString($Inv), '--skip-s', $SkipSeconds.ToString($Inv))
     if (Test-Path -LiteralPath (Join-Path $runDir 'perf.csv')) { $a += @('--perf', (Join-Path $runDir 'perf.csv')) }
     if ($MinP5Fps -gt 0) { $a += @('--min-p5-fps', $MinP5Fps.ToString($Inv)) }
     if ($AllowUnconfirmedWorld) { $a += '--allow-unconfirmed-world' }
     $text = & $Reporter @a
     $code = $LASTEXITCODE
+    # An older prebuilt reporter may ignore gate.measurement_error. Keep
+    # the evidence, but never offer its PASS summary for an A/B comparison.
+    if ($rejections.Count -and $code -eq 0) {
+        throw "measurement rejected ($($rejections -join ' | ')). Rebuild vicity-gate and report vicity.log again."
+    }
     [IO.File]::WriteAllLines((Join-Path $runDir 'report.txt'), [string[]]@($text))
     $text | Out-Host
 } catch {

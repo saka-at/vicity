@@ -13,8 +13,9 @@
 //! list, and the title creates its second batch 23 s before its world)
 //! asks for it ahead of the queue and waits ([`ready`]).
 //!
-//! A graphics pipeline made before any draw asked for it is released as
-//! soon as it is made ([`Pending::make`]): what its making leaves is its
+//! A bounded set of graphics pipelines seen in earlier runs stays ready
+//! for the first draw ([`resident`]). Others made before any draw asked for
+//! them are released as soon as made ([`Pending::make`]): what remains is the
 //! cached blob on disk (`super::blobs`), compiled if the host had none or
 //! refused the one it had, and the first draw with it makes it again from
 //! that blob, in milliseconds, on the thread that asks ([`claim`]). Kept
@@ -37,6 +38,7 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use crate::dropwhy::Why;
 use super::host::{GraphicsState, HostPipeline};
+use super::{resident, used};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -52,6 +54,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// A complete prior recipe has been replayed for this key, including
+    /// its shaders. Sampled only when the first draw has to wait.
+    replayed: AtomicBool,
     /// A compute pipeline the lazy preload leaves out ([`queue`]): the workers pass it over when its
     /// blob is on disk (its first dispatch then loads it), else compile it (and keep it, as every
     /// compute pipeline made is kept).
@@ -91,6 +96,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            replayed: AtomicBool::new(false),
             lazy: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -113,6 +119,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            replayed: AtomicBool::new(false),
             lazy: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -128,7 +135,7 @@ impl Pending {
         &self.key
     }
 
-    /// Makes the host pipeline, and keeps it if it is a compute pipeline,
+    /// Makes the host pipeline, and keeps it if it is a compute pipeline or selected for residency,
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
     /// released, its blob on disk, and stands as not queued again. That
@@ -143,7 +150,9 @@ impl Pending {
             .or_else(|| super::quarantine::skipped(&self.key).then_some(QUARANTINED))
         {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
+            if self.made.set(None).is_ok() {
+                resident::skipped(&self.key);
+            }
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -169,8 +178,34 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         // A compute pipeline only when the lazy preload left it out ([`Pending::lazy`]).
-        let warming = (!self.computes() || self.lazy.load(Ordering::Relaxed))
-            && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // Never just check for a blob when a predicted draw needs the
+        // object itself. Keep the two decisions together even if the
+        // first draw arrives while the driver is still creating it.
+        let unasked = self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let admission = if unasked && !self.computes() {
+            resident::admit(&self.key, self.base.as_deref().map(Pending::key)).or_else(|| {
+                // A new recipe can arrive shortly before the first draw.
+                // Keep its actual title-created object rather than release
+                // the worker's result and ask the driver for it again.
+                if self.base.is_none()
+                    && LISTED_QUEUED.load(Ordering::Acquire)
+                    && !holding_input()
+                    && !self.replayed.load(Ordering::Relaxed)
+                {
+                    resident::admit_late()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let resident = admission.is_some();
+        let warming = unasked && !resident && if self.computes() {
+            self.lazy.load(Ordering::Relaxed)
+        } else {
+            !used::rewarm(&self.key)
+        };
         let _ = super::blobs::take_fault();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -198,7 +233,7 @@ impl Pending {
             super::quarantine::record(&self.key, &format!("faulted: {fault}"));
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || resident || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -210,7 +245,11 @@ impl Pending {
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let usable = made.is_some();
+            let published = self.made.set(made).is_ok();
+            if let Some(kind) = admission {
+                resident::finish(kind, usable && published);
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -397,17 +436,30 @@ pub(crate) fn take_waits() -> [u64; 4] {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first && let Some(base) = &p.base {
         // The next start makes the variant with its pipeline ([`listed`]).
         super::created::note_quad(&base.key);
     }
+    let mut wait_time = None;
+    let mut cause = resident::Miss::Unlisted;
     if p.made.get().is_none() {
+        if first {
+            if p.warmed.load(Ordering::Relaxed) {
+                cause = resident::Miss::Warmed;
+            } else if p.replayed.load(Ordering::Relaxed) {
+                cause = resident::Miss::Listed;
+            }
+        }
         let _counted = WaitCounted(Instant::now(), p.computes());
         start(p, REQUESTED);
-        if !p.lasting()
+        // Quad variants inherit their base graphics state. Smooth mode
+        // must never spend a wait budget on geometry, shadows or mesh work.
+        let source = p.base.as_deref().unwrap_or(p);
+        let protected = source.graphics.as_deref().is_some_and(GraphicsState::requires_geometry_wait)
+            || source.shaders.iter().any(|s| s.stage == "mesh");
+        if !protected && !p.lasting()
             && may_drop(p)
             && let Some(budget) = pipeline_wait_budget()
         {
@@ -419,7 +471,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 p.dropped_once.store(true, Ordering::Relaxed);
                 let _ = p.dropped_since.get_or_init(Instant::now);
             }
-        } else if waits_for_all() {
+        } else if waits_for_all() || protected {
             // Work the title does once (bakes, skin, ray-tracing structures) always waits, smooth compiles or not:
             // dropped, it stays wrong for the run (black skin, broken ray tracing).
             wait_for(p, frame);
@@ -429,8 +481,49 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 wait_lasting(p, frame);
             }
         }
+        if first {
+            wait_time = Some(_counted.0.elapsed());
+        }
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get();
+    if first && p.computes() && !matches!(made, Some(None)) {
+        used::note(&p.key);
+    }
+    // Distinguish variants encountered only during preload from a real
+    // request. Record even if the caller recovers through a fallback.
+    if first && matches!(made, Some(None)) {
+        tracing::warn!(pipeline = %p.key, frame, "pipeline: unavailable at first request");
+    }
+    if first && !p.computes() && !matches!(made, Some(None)) {
+        if (made.is_none() || wait_time.is_some_and(|t| t >= Duration::from_millis(1)))
+            && crate::cardzones::times()
+        {
+            tracing::info!(
+                frame,
+                key = %p.key,
+                base = p.base.as_ref().map(|b| b.key()),
+                shaders = ?p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+                ?cause,
+                listed = LISTED_QUEUED.load(Ordering::Relaxed),
+                pending = made.is_none(),
+                wait_us = wait_time.unwrap_or_default().as_micros() as u64,
+                "pipelines: late graphics first use (VICITY_CARD_TIMES)"
+            );
+        } else if let Some(wait) = wait_time.filter(|w| *w >= Duration::from_millis(100)) {
+            // Rare, long stalls need their actual key, even outside a
+            // timestamp capture. The cache's rank alone is not attribution.
+            tracing::info!(
+                frame,
+                key = %p.key,
+                ?cause,
+                replayed = p.replayed.load(Ordering::Relaxed),
+                wait_us = wait.as_micros() as u64,
+                "pipelines: slow graphics first use"
+            );
+        }
+        resident::note(&p.key, wait_time, made.is_none(), cause);
+    }
+    made?.as_ref()
 }
 
 /// Whether a draw with `p` may still be dropped by a budgeted wait: before its first drop, and after it until the
@@ -811,7 +904,7 @@ fn bump(p: &Arc<Pending>) {
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if !matches!(state, QUEUED | PREFERRED | REQUESTED) {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -940,7 +1033,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -957,13 +1050,24 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`VICITY_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
+fn queue(p: &Arc<Pending>) -> used::Order {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) {
-        return;
+        return used::Order::Ordinary;
     }
     if p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
-        return;
+        return used::Order::Ordinary;
+    }
+    // The title can submit new recipes that never had an opportunity to
+    // be observed. Always make those, and keep offline precompile complete.
+    let compute = p.computes();
+    let can_wait = compute && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
+    let may_defer = can_wait && p.replayed.load(Ordering::Relaxed);
+    let order = used::order(p.key(), compute, may_defer);
+    if order == used::Order::Defer {
+        // Only speculative work is deferred. ready() still submits the
+        // real dispatch at REQUESTED priority and waits for completion.
+        return order;
     }
     // Once an opening scene has been recorded, compute PSOs not used in the opening (or measured
     // slow) are lazy ([`Pending::lazy`]): with their blob on disk not made at all, so they never
@@ -973,15 +1077,14 @@ fn queue(p: &Arc<Pending>) {
     // covered: the blobs' names do not change with it, so the stale blob is passed over here and
     // refused at the first dispatch (`VICITY_LAZY_COMPUTE=0`, the launchers' pick with 24 GB+,
     // makes them all while loading). Ported from Jaxe v2026.12.11.1.
-    if p.computes()
-        && HEARTBEAT.load(Ordering::Relaxed) != 0
-        && waits_for_all()
+    if can_wait
         && let Some(opening) = super::opening::previous()
         && !opening.contains(&p.key)
     {
         p.lazy.store(true, Ordering::Relaxed);
     }
-    start(p, QUEUED);
+    start(p, if order == used::Order::Preferred { PREFERRED } else { QUEUED });
+    order
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -989,12 +1092,29 @@ fn queue(p: &Arc<Pending>) {
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     if preload() {
-        LISTED.call_once(listed);
+        LISTED.call_once(|| {
+            let quads = super::created::quads();
+            resident::begin(usable_ram_gib(), &quads);
+            listed(quads);
+        });
     }
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     queue(&p);
     p
+}
+
+/// `VICITY_PRELOAD=0`: skip the replay of earlier creations and the
+/// opening-scene hints. The title still submits its own creations.
+fn preload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICITY_PRELOAD").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("pipelines: no previous creations queued (VICITY_PRELOAD=0)");
+        }
+        on
+    })
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1013,34 +1133,22 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
-/// `VICITY_PRELOAD=0`: the pipelines earlier runs met are not made ahead: no hold at the menu, no wait at the world's
-/// start; each is made when first drawn (from its blob on disk when an earlier run made it, a quick load). The cost:
-/// a pipeline never made before is compiled at its first draw (a hitch, or pop-in with smooth compiles).
-fn preload() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICITY_PRELOAD").is_none_or(|v| v != "0");
-        if !on {
-            tracing::info!("pipelines: none made ahead (VICITY_PRELOAD=0); each made at its first draw");
-        }
-        on
-    })
-}
-
-fn listed() {
+fn listed(with_variant: HashSet<String>) {
     HOLD.store(true, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("vicity-pipelines-listed".into()).spawn(|| {
+    let spawned = std::thread::Builder::new().name("vicity-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
+        used::begin(&with_variant);
         let list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
-        let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
+        // Discover the fading targets as we go. The key already computed
+        // by Pending::new includes a complete description of the graphics
+        // state. Rebuilding it once per record before queueing held up
+        // every worker waiting for the list.
+        let mut target_sets = HashSet::new();
+        let mut candidates = Vec::new();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let (mut preferred, mut deferred) = (0u64, 0u64);
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1048,21 +1156,46 @@ fn listed() {
                 .map(|(stage, hash)| stored.resolve(stage, hash))
                 .collect();
             let Some(shaders) = shaders else {
+                // A missing container doesn't invalidate this recipe's
+                // target hint for other pipelines.
+                if !with_variant.is_empty() && with_variant.contains(&listed.key())
+                    && let Some(g) = listed.graphics()
+                {
+                    target_sets.insert(g.target_set());
+                }
                 without_shader += 1;
                 continue;
             };
-            let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
+            let p = shared(Pending::new(shaders, listed.graphics()));
+            p.replayed.store(true, Ordering::Relaxed);
+            match queue(&p) {
+                used::Order::Preferred => preferred += 1,
+                used::Order::Defer => {
+                    deferred += 1;
+                    continue;
+                }
+                used::Order::Ordinary => {}
+            }
             queued += 1;
-            if variant {
-                queue(&shared(Pending::quad_of(&p)));
+            if !with_variant.is_empty() && let Some(g) = p.graphics.as_ref() {
+                if with_variant.contains(p.key()) {
+                    target_sets.insert(g.target_set());
+                }
+                candidates.push(p);
+            }
+        }
+        for p in candidates {
+            if p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set())) {
+                let variant = shared(Pending::quad_of(&p));
+                variant.replayed.store(true, Ordering::Relaxed);
+                preferred += u64::from(queue(&variant) == used::Order::Preferred);
                 variants += 1;
             }
         }
         tracing::info!(
             listed = list.len(),
+            preferred,
+            deferred,
             queued,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
@@ -1070,11 +1203,11 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -1149,15 +1282,18 @@ pub fn wait_until_all_made() {
 /// every worker; a progress line every 2 s. Returns the count made. The made ones' blobs go to disk as at a run.
 pub(crate) fn precompile() -> u64 {
     let began = Instant::now();
-    listed();
-    while !LISTED_QUEUED.load(Ordering::Relaxed) {
+    listed(super::created::quads());
+    while !LISTED_QUEUED.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    if WAITING.load(Ordering::Relaxed) == 0 {
+    // Workers start while the list is still being read. Counting only
+    // remaining jobs under-reported progress or said "nothing to compile"
+    // if the workers had already finished.
+    let total = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).accepted;
+    if total == 0 {
         // No list yet: the lists are written as the game makes pipelines in play.
         return 0;
     }
-    let total = WAITING.load(Ordering::Relaxed).max(1);
     let mut last = Instant::now();
     // The last few can be compiles the driver takes minutes over (or never ends): after 60 s without one finished,
     // the rest is left to the game, and the count of those said. Not before the hang limit has given up on a hung
@@ -1250,6 +1386,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
+                    if let Some(host) = crate::host::host() { host.pipeline_roots.report(); }
                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -1348,38 +1485,7 @@ fn time_left_text(seconds: Option<f64>) -> String {
 /// player (wait while the title is held; in play, that it runs in the
 /// background).
 fn progress_card(made: u64, of: u64, held: bool, left: Option<f64>) -> crate::overlay::card::Card {
-    use crate::overlay::card::{Align, Card, Fill, Item, piece, theme};
-    use vicity_core::i18n::{format, text};
-    let t = theme();
-    let weight = crate::overlay::FontWeight::Regular;
-    let semibold = crate::overlay::FontWeight::Semibold;
-    let bold = crate::overlay::FontWeight::Bold;
-    const W: f32 = 520.0;
-    const H: f32 = 108.0;
-    let (x0, x1) = (78.0, W - 20.0);
-    let share = if of == 0 { 1.0 } else { made as f32 / of as f32 };
-    let percent = format!("{}%", (share * 100.0).floor() as u32);
-    let mut items = vec![
-        Item::Mark { x: 18.0, y: 22.0, size: 44.0 },
-        Item::Text { x: x0, y: 37.0, align: Align::Left, max: x1 - x0 - 60.0, pieces: vec![piece(text("overlay.compiling_pipelines"), 17.0, semibold, t.ink)] },
-        Item::Text { x: x1, y: 37.0, align: Align::Right, max: 0.0, pieces: vec![piece(percent, 17.0, bold, t.accent_text)] },
-        Item::Rect { x: x0, y: 47.0, w: x1 - x0, h: 8.0, r: 4.0, fill: Fill::Solid(t.track) },
-    ];
-    let filled = ((x1 - x0) * share.clamp(0.0, 1.0)).max(if made > 0 { 8.0 } else { 0.0 });
-    if filled > 0.0 {
-        items.push(Item::Rect { x: x0, y: 47.0, w: filled, h: 8.0, r: 4.0, fill: Fill::Across(t.accent2, t.accent) });
-    }
-    items.push(Item::Text {
-        x: x0,
-        y: 76.0,
-        align: Align::Left,
-        max: (x1 - x0) * 0.5,
-        pieces: vec![piece(format("overlay.count", &[&made, &of]), 13.5, semibold, t.sub)],
-    });
-    items.push(Item::Text { x: x1, y: 76.0, align: Align::Right, max: (x1 - x0) * 0.5, pieces: vec![piece(time_left_text(left), 13.5, weight, t.sub)] });
-    let hint = if held { "overlay.compile_hint_hold" } else { "overlay.compile_hint_play" };
-    items.push(Item::Text { x: x0, y: 96.0, align: Align::Left, max: x1 - x0, pieces: vec![piece(text(hint), 12.5, weight, t.dim)] });
-    Card { width: W, height: H, items }
+    crate::overlay::card::shader_progress(made, of, held, time_left_text(left))
 }
 
 #[cfg(test)]
@@ -1520,9 +1626,11 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
+/// Queued on a prior-use hint. A request still takes precedence.
+const PREFERRED: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How far into the queued [`Queue::pop`] looks for a pipeline none of
 /// whose new shaders another worker is compiling: a material's variants
@@ -1586,7 +1694,10 @@ fn skip_to<K: IntoIterator<Item = u64>>(
 
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
+    preferred: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Jobs accepted so far, excluding duplicate requests and promotions.
+    accepted: u64,
     /// Every shader a popped pipeline had ([`Pending::shader_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<u64>,
@@ -1599,7 +1710,9 @@ impl Queue {
     const fn new() -> Self {
         Self {
             queued: VecDeque::new(),
+            preferred: VecDeque::new(),
             requested: VecDeque::new(),
+            accepted: 0,
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -1620,10 +1733,14 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == PREFERRED {
+            self.preferred.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
-        Some(prev == NOT_QUEUED)
+        let new = prev == NOT_QUEUED;
+        self.accepted += u64::from(new);
+        Some(new)
     }
 
     /// The next pipeline for worker `worker` to make.
@@ -1632,7 +1749,9 @@ impl Queue {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        let p = requested.or_else(|| self.pop_queued())?;
+        let p = requested
+            .or_else(|| Self::pop_queued(&mut self.preferred, PREFERRED, &self.compiling))
+            .or_else(|| Self::pop_queued(&mut self.queued, QUEUED, &self.compiling))?;
         if skip_ahead() {
             for key in p.shader_keys() {
                 if self.started.insert(key) {
@@ -1655,24 +1774,25 @@ impl Queue {
     /// pipelines): 5,943 such starts and 8,354 s of process time in order,
     /// 7 and 7,164 s (-14 %) so. Only the order changes, never what is made.
     /// (Ported from a fork of this layer, GPL-3.0-or-later.)
-    fn pop_queued(&mut self) -> Option<Arc<Pending>> {
-        // A queued entry can have been asked for since, and claimed.
-        while self
-            .queued
-            .front()
-            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED)
-        {
-            self.queued.pop_front();
+    fn pop_queued(
+        jobs: &mut VecDeque<Arc<Pending>>,
+        priority: u8,
+        compiling: &[(usize, u64)],
+    ) -> Option<Arc<Pending>> {
+        // A job may have been promoted or claimed since this entry was queued.
+        while jobs.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != priority) {
+            jobs.pop_front();
         }
+        jobs.front()?;
         let at = if skip_ahead() {
-            let entries = self.queued.iter().map(|p| {
-                (p.queue_state.load(Ordering::Relaxed) == QUEUED).then(|| p.shader_keys())
+            let entries = jobs.iter().map(|p| {
+                (p.queue_state.load(Ordering::Relaxed) == priority).then(|| p.shader_keys())
             });
-            skip_to(entries, &self.compiling)
+            skip_to(entries, compiling)
         } else {
             0
         };
-        self.queued.remove(at)
+        jobs.remove(at)
     }
 }
 
@@ -1689,6 +1809,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).accepted += 1;
             p.make();
         }
         return;
@@ -2182,6 +2303,37 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         })
+    }
+
+    #[test]
+    fn hints_never_overtake_a_request_or_count_as_extra_jobs() {
+        let mut queue = Queue::new();
+        let job = |hash| Arc::new(Pending::new(vec![shader("compute", hash)], None));
+        let ordinary = job("000000000000000a");
+        let known = job("000000000000000b");
+        let asked = job("000000000000000c");
+        assert_eq!(queue.push(&ordinary, QUEUED), Some(true));
+        assert_eq!(queue.push(&known, QUEUED), Some(true));
+        assert_eq!(queue.push(&known, PREFERRED), Some(false));
+        assert_eq!(queue.push(&asked, PREFERRED), Some(true));
+        assert_eq!(queue.push(&asked, REQUESTED), Some(false));
+        for expected in [asked, known, ordinary] {
+            assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &expected));
+        }
+        assert!(queue.pop(0).is_none());
+        assert_eq!(queue.accepted, 3);
+    }
+
+    #[test]
+    fn precompile_counts_completed_jobs_and_not_promotions() {
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(vec![shader("pixel", "000000000000000a")], None));
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        assert_eq!(queue.push(&p, QUEUED), None);
+        assert_eq!(queue.push(&p, REQUESTED), Some(false));
+        assert!(queue.pop(0).is_some());
+        assert!(queue.pop(0).is_none());
+        assert_eq!(queue.accepted, 1);
     }
 
     #[test]

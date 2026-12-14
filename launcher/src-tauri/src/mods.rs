@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
@@ -24,6 +25,130 @@ use crate::update;
 
 /// The subfolder a turned-off mod waits in (the engine does not look into subfolders).
 pub const DISABLED: &str = "disabled";
+
+// Discovery and native installation are independent. The built-in list
+// alone determines which guides open. A network response supplies only
+// short version labels and can never add a mod or change a destination.
+struct Guide {
+    repo: String,
+    url: String,
+}
+
+fn parse_guides(text: &str) -> Option<HashMap<String, Guide>> {
+    #[derive(serde::Deserialize)]
+    struct Card {
+        id: String,
+        repo: String,
+        name: String,
+        file: String,
+        loader: String,
+    }
+
+    let mut guides = HashMap::new();
+    for card in serde_json::from_str::<Vec<Card>>(text).ok()? {
+        let (owner, project) = card.repo.split_once('/')?;
+        let slug = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        let file_ok = match card.loader.as_str() {
+            "native" => is_mod_name(&card.file),
+            "plugins" => card.file.to_ascii_lowercase().ends_with(".asi"),
+            "scripts" => card.file.to_ascii_lowercase().ends_with(".luau"),
+            _ => false,
+        };
+        if !slug(&card.id)
+            || !slug(owner)
+            || project.is_empty()
+            || project.len() > 100
+            || project.starts_with('.')
+            || project.contains("..")
+            || !project
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            || !file_ok
+            || card.file.contains(['/', '\\', ':'])
+            || [&card.id, &card.repo, &card.name, &card.file]
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("launcher"))
+        {
+            return None;
+        }
+        let entry = Guide {
+            url: format!("https://github.com/{}", card.repo),
+            repo: card.repo,
+        };
+        if guides.insert(card.id, entry).is_some() {
+            return None;
+        }
+    }
+    Some(guides)
+}
+
+fn guides() -> &'static HashMap<String, Guide> {
+    static GUIDES: OnceLock<HashMap<String, Guide>> = OnceLock::new();
+    GUIDES.get_or_init(|| parse_guides(include_str!("../../src/discover.json")).unwrap_or_default())
+}
+
+pub fn guide(id: &str) -> Option<&'static str> {
+    Some(guides().get(id)?.url.as_str())
+}
+
+fn release_tag<'a>(item: &'a serde_json::Value, expected: &Guide) -> Option<&'a str> {
+    // Both the primary and secondary categories can mark a launcher.
+    let allowed = |c: &serde_json::Value| {
+        matches!(
+            c.as_str(),
+            Some("fun" | "other" | "graphics" | "fixes" | "hooks" | "menus" | "multiplayer")
+        )
+    };
+    let gh = &item["gh"];
+    if item["repo"].as_str()? != expected.repo
+        || gh["fullName"].as_str()? != expected.repo
+        || !allowed(&item["category"])
+        || !item["also"].as_array()?.iter().all(allowed)
+        || item["stale"].as_bool()?
+        || gh["archived"].as_bool()?
+    {
+        return None;
+    }
+    let tag = gh["release"]["tag"].as_str()?;
+    (tag.len() <= 64
+        && tag.as_bytes().first()?.is_ascii_alphanumeric()
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b)))
+    .then_some(tag)
+}
+
+fn parse_versions(bytes: &[u8]) -> Option<HashMap<String, String>> {
+    let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let mut found = HashMap::new();
+    let mut seen = HashSet::new();
+    for item in data["mods"].as_array()? {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        let Some(expected) = guides().get(id) else {
+            continue;
+        };
+        // Never pick a winner among ambiguous listings of the same mod.
+        if !seen.insert(id) {
+            found.remove(id);
+        } else if let Some(tag) = release_tag(item, expected) {
+            found.insert(id.to_owned(), tag.to_owned());
+        }
+    }
+    Some(found)
+}
+
+pub fn versions() -> HashMap<String, String> {
+    fetch::portwatch_mods()
+        .and_then(|bytes| parse_versions(&bytes))
+        .unwrap_or_default()
+}
 
 /// Where the engine loads mods from, in its order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -897,7 +1022,89 @@ pub fn version_info(_path: &Path) -> (String, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn discovery_opens_bundled_guides_only() {
+        use crate::pcsetup::link_target;
+        assert_eq!(
+            link_target("portwatch"),
+            Some("https://portwatch-vi.xyz/mods/")
+        );
+        assert_eq!(
+            link_target("mod:lightbar"),
+            Some("https://github.com/keiranross/lightbar")
+        );
+        for id in [
+            "mod:",
+            "mod:Lightbar",
+            "mod:lightbar/..",
+            "mod:https://evil.example",
+        ] {
+            assert!(link_target(id).is_none());
+        }
+        let valid = json!({
+            "id": "test", "repo": "owner/mod", "name": "Mod",
+            "file": "mod.asi", "loader": "plugins"
+        });
+        assert!(parse_guides(&json!([valid]).to_string()).is_some());
+        assert!(parse_guides(&json!([valid, valid]).to_string()).is_none());
+        for (field, value) in [
+            ("name", "Other Launcher"),
+            ("repo", "owner/../target"),
+            ("repo", "owner/repo?redirect"),
+            ("repo", "https://evil.example"),
+            ("file", "../mod.asi"),
+            ("file", "mod.exe"),
+            ("loader", "scripts"),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = json!(value);
+            assert!(parse_guides(&json!([bad]).to_string()).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn discovery_only_returns_unambiguous_versions_for_exact_repos() {
+        let valid = json!({
+            "id": "lightbar", "repo": "keiranross/lightbar", "category": "other",
+            "also": ["fun"], "stale": false,
+            "gh": {
+                "fullName": "keiranross/lightbar", "archived": false,
+                "release": {"tag": "v1.2.3-beta+4", "url": "https://evil.example"}
+            }
+        });
+        let versions =
+            |rows| parse_versions(&serde_json::to_vec(&json!({"mods": rows})).unwrap()).unwrap();
+        assert_eq!(
+            versions(json!([valid, null])),
+            HashMap::from([("lightbar".to_owned(), "v1.2.3-beta+4".to_owned())])
+        );
+        assert!(versions(json!([valid, valid])).is_empty());
+        for (path, value) in [
+            ("/id", json!("unknown")),
+            ("/repo", json!("keiranross/Lightbar")),
+            ("/gh/fullName", json!("other/lightbar")),
+            ("/category", json!("launchers")),
+            ("/also", json!(["launchers"])),
+            ("/gh/archived", json!(true)),
+            ("/stale", json!(true)),
+            ("/gh/release/tag", json!(null)),
+            ("/gh/release/tag", json!("v1\nspoof")),
+            ("/gh/release/tag", json!("v1\u{202e}tag")),
+            ("/gh/release/tag", json!("v1<img>")),
+            ("/gh/release/tag", json!("https://evil.example")),
+            ("/gh/release/tag", json!("a".repeat(65))),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(versions(json!([bad])).is_empty(), "{path}");
+        }
+        assert!(parse_versions(b"{").is_none());
+        assert!(parse_versions(br#"{"mods":{}}"#).is_none());
+        assert!(parse_versions(b"\xff").is_none());
+    }
 
     fn install(t: &TempDir) -> Dirs {
         let root = t.join("install");

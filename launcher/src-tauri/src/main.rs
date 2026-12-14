@@ -13,6 +13,7 @@ mod launch;
 mod mods;
 mod names;
 mod pcsetup;
+mod remove_addon;
 /// The player's folder under its old name (`%LOCALAPPDATA%\jaxe`) taken over: the engine's own rule.
 #[allow(dead_code)]
 #[path = "../../../crates/vicity-core/src/renamed.rs"]
@@ -33,7 +34,7 @@ mod update;
 mod verify;
 mod winfit;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +145,8 @@ struct Boot {
     title: Option<game::Title>,
     hardware: hardware::Hardware,
     auto: hardware::Auto,
+    /// The launch plan's own detail tables. The UI previews overrides and resets only Ultra's keys.
+    detail_presets: BTreeMap<&'static str, BTreeMap<String, &'static str>>,
     /// Settings recommended for this PC, for the player to take or leave.
     recommend: hardware::Recommendation,
     /// The Support button has a page to open (`pcsetup::SUPPORT_PAYPAL` is filled in).
@@ -202,6 +205,13 @@ fn boot_of(app: &App) -> Boot {
         title,
         auto: hardware::auto(&app.hardware),
         recommend: hardware::recommend(&app.hardware),
+        detail_presets: launch::DETAIL_PRESETS
+            .iter()
+            .map(|&(name, settings)| {
+                let rows = settings.iter().map(|(k, v)| (format!("D_{k}"), *v));
+                (name, rows.collect())
+            })
+            .collect(),
         hardware: app.hardware.clone(),
         support: pcsetup::has_support(),
     }
@@ -359,7 +369,11 @@ async fn play(
             detail_choices: &detail_choices,
             io: &app.io,
         };
-        let (started, child) = start::start(&inp, &say)?;
+        let report = |event: fetch::Progress| {
+            let _ = h.emit("addon-progress", event);
+        };
+        let (started, child) =
+            start::start_observed(&inp, &say, &start::Opts::default(), Some(&report))?;
         if let Ok(mut g) = app.game.lock() {
             *g = Some(child);
         }
@@ -661,6 +675,7 @@ fn open_folder(app: State<'_, App>, which: String, extra: Option<String>) -> Rep
         "mods" => root.join("mods"),
         // VISE's Luau mods (Open VISE Scripts Folder).
         "scripts" => root.join("bin").join("scripts"),
+        "plugins" => root.join("bin").join("plugins"),
         "data" => root.join("data"),
         // The title's saves with their backups beside them.
         "saves" => {
@@ -917,6 +932,15 @@ async fn with_mods<T: Send + 'static>(
     })
     .await
     .map_err(err)?
+}
+
+/// Refresh the bundled catalogue's version badges on request. The window
+/// keeps its bundled versions and shows a localized notice on failure.
+#[tauri::command]
+async fn mods_versions() -> Reply<HashMap<String, String>> {
+    tauri::async_runtime::spawn_blocking(mods::versions)
+        .await
+        .map_err(|_| tr!("ui.discover.unavailable"))
 }
 
 /// Every mod in the folders the engine loads from, on and off.
@@ -1295,7 +1319,7 @@ async fn cache_move(handle: AppHandle, picked: String) -> Reply<String> {
     .map_err(err)?
 }
 
-/// What the Downloads card shows: XeSS and Apex ANR there or not, the sixm version.
+/// The installed components and multiplayer version for Tools.
 #[tauri::command]
 async fn downloads_state(handle: AppHandle) -> Reply<tools::Downloads> {
     let root = handle.state::<App>().install()?.to_path_buf();
@@ -1304,14 +1328,13 @@ async fn downloads_state(handle: AppHandle) -> Reply<tools::Downloads> {
         .map_err(err)
 }
 
-/// Get XeSS, Get ANR FG, Update Multiplayer: the download now (`what`: "xess", "anr" or "sixm"). Not while the
-/// game runs or starts, or an update is installed. What to show.
+/// Both actions use the same exclusion as Play, tuning, updates and compilation.
 #[tauri::command]
-async fn get_download(handle: AppHandle, what: String) -> Reply<String> {
+async fn get_download(handle: AppHandle, what: String, remove: Option<bool>) -> Reply<String> {
     let app = handle.state::<App>();
     let root = app.install()?.to_path_buf();
     tune_free(&app, &root, true)?;
-    if !["xess", "anr", "sixm"].contains(&what.as_str()) {
+    if !["xess", "dlss", "anr", "sixm"].contains(&what.as_str()) {
         return Err(format!("unknown download {what}"));
     }
     if app
@@ -1321,7 +1344,9 @@ async fn get_download(handle: AppHandle, what: String) -> Reply<String> {
     {
         return Err(tr!("main.download.running"));
     }
-    let busy = if app.preparing.load(Ordering::SeqCst) {
+    let busy = if let Err(why) = tune_free(&app, &root, false) {
+        Some(why)
+    } else if app.preparing.load(Ordering::SeqCst) {
         Some(tr!("main.download.starting"))
     } else if app.compiling.load(Ordering::SeqCst) {
         Some(tr!("main.download.compiling"))
@@ -1344,8 +1369,33 @@ async fn get_download(handle: AppHandle, what: String) -> Reply<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let app = h.state::<App>();
         let _fetching = Preparing(&app.fetching);
-        let d = addons::Dirs::new(&root);
+        let report = |event: fetch::Progress| {
+            let _ = h.emit("addon-progress", event);
+        };
+        let mut d = addons::Dirs::new(&root);
+        d.report = Some(&report);
+        // Multiplayer also touches mods/. Take its lock before checking for
+        // another game process and keep it through the complete operation.
+        let _mods = if what == "sixm" {
+            Some(app.mods_io.lock().map_err(err)?)
+        } else {
+            None
+        };
+        if game::running() {
+            return Err(tr!("main.download.game"));
+        }
+        if remove.unwrap_or(false) {
+            remove_addon::uninstall(&d, &what)?;
+            return Ok(String::new());
+        }
         match what.as_str() {
+            "dlss" => {
+                if addons::get_dlss(&d) {
+                    Ok(String::new())
+                } else {
+                    Err(tr!("main.download.dlss_failed"))
+                }
+            }
             "xess" => {
                 if addons::get_xess(&d) {
                     Ok(tr!("main.download.xess_done"))
@@ -1361,8 +1411,6 @@ async fn get_download(handle: AppHandle, what: String) -> Reply<String> {
                 }
             }
             _ => {
-                // It writes into mods\: one change of the mods folders at a time.
-                let _lock = app.mods_io.lock().map_err(err)?;
                 let on = saved(&root).0.get("Multiplayer").eq_ignore_ascii_case("On");
                 addons::update_sixm(&d, on).map(|v| tr!("main.download.sixm_done", version = v))
             }
@@ -2316,6 +2364,7 @@ fn main() {
             setup_open,
             setup_fix,
             mods_list,
+            mods_versions,
             mods_set,
             mods_remove,
             mods_inspect,

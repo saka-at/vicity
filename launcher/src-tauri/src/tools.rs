@@ -729,7 +729,9 @@ fn remove_empty_dirs(dir: &Path) {
 #[serde(rename_all = "camelCase")]
 pub struct Downloads {
     pub xess: bool,
+    pub dlss: bool,
     pub anr: bool,
+    pub sixm_installed: bool,
     /// The sixm version in the install ("" for none).
     pub sixm: String,
 }
@@ -738,6 +740,8 @@ pub fn downloads(root: &Path) -> Downloads {
     let d = crate::addons::Dirs::new(root);
     Downloads {
         xess: crate::addons::has_xess(&d),
+        dlss: crate::addons::has_dlss(&d),
+        sixm_installed: crate::addons::sixm_have(&d),
         anr: crate::addons::has_anr(&d),
         sixm: crate::addons::sixm_version(&d),
     }

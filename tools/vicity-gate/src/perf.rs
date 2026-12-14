@@ -52,9 +52,13 @@ pub struct Row {
     pub vram_used_mb: f64,
     pub vram_budget_mb: f64,
     pub pipelines_making: f64,
-    /// The card's busy share of the second by its own clock, percent (None in a log without the column): near 100
-    /// the card is what holds the frame rate (GPU-bound), well under it the card waits for work (CPU-bound).
+    /// Time with work queued, including fence waits. Older logs can also
+    /// report 100 when queue watchers were disabled.
     pub card_busy_pct: Option<f64>,
+    /// Windows 3D engine use for this process, independent of queue waits.
+    pub gpu_3d_pct: Option<f64>,
+    /// ADLX load for the whole adapter, including other applications.
+    pub adapter_load_pct: Option<f64>,
 }
 
 /// The rows of a performance log, or why it is none.
@@ -65,6 +69,8 @@ pub fn parse(text: &str) -> Result<Vec<Row>, String> {
     let need = |name: &str| col(name).ok_or_else(|| format!("no column {name}: not a performance log (VICITY_PERF_LOG)"));
     let (t, fps, p50, p99, max) = (need("unix_ms")?, need("fps")?, need("present_p50_ms")?, need("present_p99_ms")?, need("present_max_ms")?);
     let optional = ["draws", "process_cpu_pct", "thread1", "thread1_pct", "submit_pct", "ram_private_mb", "vram_used_mb", "vram_budget_mb", "pipelines_making", "card_busy_pct"].map(col);
+    let gpu_3d = col("gpu_3d_pct");
+    let adapter_load = col("adapter_load_pct");
     let (p95, mark, presents, clock) = (col("present_p95_ms"), col("mark"), col("presents_us"), col("seconds"));
     let mut rows: Vec<Row> = Vec::new();
     // The log's own clock (seconds since it started, a steady clock) of the row before, and its draws.
@@ -119,6 +125,8 @@ pub fn parse(text: &str) -> Result<Vec<Row>, String> {
             vram_budget_mb: opt(optional[7]),
             pipelines_making: opt(optional[8]),
             card_busy_pct: optional[9].and_then(num),
+            gpu_3d_pct: gpu_3d.and_then(num).filter(|v| (0.0..=100.0).contains(v)),
+            adapter_load_pct: adapter_load.and_then(num).filter(|v| (0.0..=100.0).contains(v)),
         });
     }
     Ok(rows)

@@ -4,27 +4,67 @@ A desktop launcher for the install (Tauri 2: Rust backend, HTML/TypeScript UI in
 Windows 10 and 11 already have). It replaces the PowerShell window step by step; until it does everything,
 `vicity.ps1` stays in the install and both work on the same `vicity.ini`.
 
+## Home and navigation
+
+Home lets you change the profile, resolution, upscaler, upscale quality, frame rate cap, frame
+generation, F3 overlay and intro videos. These controls share their values with the full settings pages.
+The render and output sizes appear above the controls. Open profile slots, compile shaders or start a
+benchmark here. The GPU and CPU at the bottom left open **PC setup**.
+
+**Graphics**, **Performance** and **Settings** each scroll through all their sections. The left
+sidebar follows your position. Select a section to jump to it. The reset button in each section
+applies only to that section.
+
+**Graphics → Profiles** puts the profile and effective detail together. A saved **High** detail preset takes precedence even when
+the **Ultra** profile is selected. Individual detail selections take precedence over either choice. Selecting
+a profile card preserves both kinds of overrides.
+
+**Apply Ultra** previews the full preset and asks before changing anything. It selects Ultra for the profile
+and detail preset, then returns only the listed manual controls to **Profile**. This gives world and grass
+detail 1.5 and a small-object threshold of 0. Field of view, exposure, HDR, the frame cap, frame generation,
+resolution and upscaler selections are kept. Any selection still set to **Profile** follows the new profile.
+The preview uses the same tables as Play. Store a setup under **Profile slots** to switch back later.
+
+- Press **Ctrl+K** for quick settings and shortcuts. Search by label, section, INI key, engine switch or
+  abbreviation such as **FG**, **AF** or **LOD**. Use the dropdown beside a result to change it in place.
+  Select its name to open the full section. The arrow keys move between results, Enter opens the selection
+  and Escape closes search.
+- **Performance** contains shader preparation, benchmarks, automatic tuning, memory and stability.
+- **Settings → Game and controls** contains the game folder, verification, input and skip intro.
+- **Settings → Engine overrides** lets you search by a switch name or change a setting using a dropdown
+  or number field. Use the Switches category to edit less common values individually. The text field and
+  individual editors share the same list in `Extra`. Entries override the corresponding regular controls.
+  Repeated names use the last value. Resetting one switch removes all aliases of that key.
+  Multiplayer and scripted benchmark input are reserved. Switches can require specific features, hardware
+  or diagnostics builds. Regenerate the search list with `node tools/argument-names.mjs` from `launcher`.
+- **PC setup** checks live hardware scheduling on the preferred hardware GPU. It reports an unknown
+  state if Windows cannot answer and does not change Windows settings.
+- **Tools → Look** chooses launcher colours. Ember is the orange default for new installations.
+  Previously chosen colours stay in place. The background and fonts are bundled for offline use.
+- **Graphics → Textures and distance** includes per-preset or manual anisotropic filtering. The section list also opens
+  independent controls for texture distances, geometry, foliage, shadows, lighting and water.
+  See [Ultra detail and pipeline readiness](../docs/ultra-performance.md).
+
 ## What it does now
 
-- **Play:** your PC (card, video memory, RAM, processor) and what **Auto** picks on it and why; profile cards; quick
-  settings; the game folder; the shader cache's size. **Play** (or F5) prepares and starts the game itself, with no
+- **Play** (or F5) prepares and starts the game itself, with no
   PowerShell: the same steps, files and downloads as the classic launcher's Play (`src-tauri/src/start.rs`, a port of
   `vicity.ps1` Start-Game): the engine's environment and command line from the settings (`launch.rs`, Get-Launch), the
-  game's own settings file (a value changed in the game's F10 menu is kept and taken into the Detail page), the mod
+  game's own settings file (a value changed in the game's F10 menu is kept and shown under Graphics), the mod
   menu (VISE) and multiplayer (sixm), DLSS / XeSS / Apex ANR / the ultrawide mod fetched when a pick needs them
   (pinned and hash-checked; a failed download falls back as the classic launcher does and says so), OptiScaler, the
   shader cache, a bundled save, a save backup and the logs (`logs\run-*.log`, `logs\settings-*.txt`). The window
   shows each step; a game already running asks to end it first. **Profile slots** 1-4 under the profile cards keep a
   whole setup in `profiles.json` (the classic launcher's Load / Save Slot, same file); loading or saving over a slot
   asks first.
-- **Graphics, Detail, System:** every setting of the classic launcher's tabs of the same name, with its help text
+- **Graphics, Performance and Settings** include the classic controls with their help text
   (point at a row). Rows that do nothing on this card are hidden (Anti-Lag 2, FSR version and the AMD crash fix on
   NVIDIA). A dot marks a setting changed from its default. Changes save by themselves. **Advanced switches**
-  (System) takes the engine's switches as `NAME=value ; NAME=value`, a name alone (`CAPTION=detail`) or with
+  (Settings) takes the engine's switches as `NAME=value ; NAME=value`, a name alone (`CAPTION=detail`) or with
   `JAXE_` or `VICITY_` before it, in any letter case; each reaches the engine as `VICITY_<NAME>`, the later of two
   spellings wins (`launch.rs` `switch`, `vicity.ps1` Get-SwitchName). Outside the launcher a variable needs a prefix:
   the engine copies `JAXE_<NAME>` to `VICITY_<NAME>` when that is not set, and reads no names without one.
-  System's foot opens the **Switches guide** (every switch by its short name, with its stock value and the value the
+  Settings opens the **Switches guide** (selected switches by short name, with its stock value and the value the
   next Play passes, from `launch.rs`; Insert replaces an earlier entry of the same switch in any spelling) and the
   **Controls guide** (the classic launcher's controls and hotkeys, `src/guides.json` and the language tables).
 - **Saves:** besides backups, restore, import and export, **Load preset** puts one of the saves in
@@ -46,7 +86,7 @@ Windows 10 and 11 already have). It replaces the PowerShell window step by step;
 - **Game files:** the game folder against the known files of the game build the engine supports
   (`src-tauri/known/<title>-<version>.txt`: SHA-256, size and path of each file, from the `hashes.txt` the install
   ships). A quick check at the start and before every Play (each file there with its size, the executable and the
-  files up to 64 MB hashed) shows a quiet "verified" line on Home; Full check hashes every file, off the window's
+  files up to 64 MB hashed) shows a quiet "verified" line in Settings; Full check hashes every file, off the window's
   thread, with progress and Stop. Hashes are kept in `data\vicity-game-check.json` per file by size and dates, so
   a file is read again only once it changed. With files missing or different, Play (and `--play`) names them and
   starts only after "I understand the risk" is ticked, remembered for exactly that set. Nothing is uploaded and
@@ -62,8 +102,14 @@ Windows 10 and 11 already have). It replaces the PowerShell window step by step;
   cache folder and theme stay) and Reset game settings (`data\<title>\settings.ini` renamed to `settings.ini.old`),
   each asking first; **Shader cache folder**: moves the cache (`CacheDir`) to `vicity-cache` in a picked folder,
   with the game and compiles closed, renaming on one drive and copying then deleting across drives, put back as it
-  was if a file fails; **Downloads**: Get XeSS, Get ANR FG and Update multiplayer (sixm is checked against the
-  SHA-256 GitHub publishes for the asset and against the release's `SHA256SUMS.txt` when it has one); Copy launch
+  was if a file fails. **Downloads** manages Intel XeSS, NVIDIA DLSS, Apex ANR FG and sixm multiplayer.
+  Choose **Manual download** to open the publisher's page. Play fetches missing files on demand. A notification
+  shows when the transfer starts. Each file shows bytes received, a percentage when the size is known, and
+  verification and installation status. The progress panel follows you to other pages.
+  **Uninstall** asks for confirmation, then moves the component files into `.vicity-removed` in the install
+  folder. Settings stay in place. Disable the feature before pressing Play to keep it uninstalled.
+  Sixm files are checked against GitHub's published SHA-256 and the release's `SHA256SUMS.txt` when available.
+  Other tools include Copy launch
   info, the Switches and Controls guides, the Changelog (the release notes, newest release on top), the VISE scripts
   folder, AMD Fluid Motion Frames (AMD cards: opens AMD Software), logs, mods, saves, shader cache and install
   folders. The code is in `src-tauri/src/tools.rs`.
@@ -74,11 +120,11 @@ Windows 10 and 11 already have). It replaces the PowerShell window step by step;
   under 760 pixels tall shows them on one line each and the pages' rows a little lower, one under 640 shows them as
   icons in one row with the version; Play and what is above it never shrink, and when even that does not fit (a high
   display scale on a small screen) the pages scroll in their own area above them.
-- **Window size:** 1080x700 at the start, at least 860x580 (`tauri.conf.json`). On a screen whose work area is
+- The window opens at 1360×884 and supports sizes down to 860×580 (`tauri.conf.json`). On a screen whose work area is
   smaller (1366x768 at 150% leaves about 910x480 above the taskbar) the start makes the window, and its minimum, fit
   the work area and moves it inside (`src-tauri/src/winfit.rs`); the launcher keeps no size or position between
   starts (`winpos.json` is the classic launcher's).
-- **Tune** (Home): the classic launcher's benchmark (`vicity.ps1` `$TuneSteps`, `Measure-RunFps`, `Invoke-Tune`),
+- **Tune** (Performance): the classic launcher's benchmark (`vicity.ps1` `$TuneSteps`, `Measure-RunFps`, `Invoke-Tune`),
   ported in `src-tauri/src/tune.rs`. The player picks a frame rate (30-120); the game runs once per step, up to six
   steps from the profile's detail down to draw distance 0.5, grass 0.25, small objects 4, shadows and reflections
   medium and the upscaler on Quality, each time at 1080p with DLSS (GeForce RTX) or FSR at native size, uncapped, no
@@ -105,13 +151,14 @@ Windows 10 and 11 already have). It replaces the PowerShell window step by step;
   stay the player's (the classic one reset every Detail row); no suggestion without a reading; a run past midnight
   still counts; everything put back; the window offers the classic list of frame rates, the command line takes any
   from 1 to 1000 (the classic `-Tune` took any number) and needs the number.
-- **Benchmark** (Home): the gate's `bench` scenario (`tools/gate/scenarios/bench.scenario`, read with
+- **Benchmark** (Home and Performance): the gate's `bench` scenario (`tools/gate/scenarios/bench.scenario`, read with
   `vicity-gate`'s own reader) on the preset save `chapter-3-car-service`: menus pressed through, 10 s of warm-up, 60 s of the
   camera turning, measured. Standard pins the scenario's settings (the same on every PC: 1080p, FSR Quality, no
   frame generation, uncapped, High end detail); "+ your settings" runs a second pass with the player's own. Played
   and judged as `gate.ps1 -Scenario bench -Foreground -NoPictures` plays and judges it (the same pad steps, the
   same lines after the log, `vicity-gate`'s judge), so the figures are the gate's: average, median, 1% and 0.1% low,
-  longest frame and frames over 50 ms from the layer's per-frame times, GPU- or CPU-bound from the card's busy share,
+  frame times at P50, P95 and P99, frames within 16.67 ms, the longest frame and frames over 50 ms,
+  the game's Windows 3D load and the likely limiting component when a majority of measured seconds agree,
   the busiest thread, the card's and the process's memory, device loss and crash. A pass that still compiled shaders
   is run again once. It takes Tune's copy of everything a start changes, its lock and its put-back (after Stop, a
   crash of the game or of the launcher), and its game is in Tune's job. The report (`report.json`,
@@ -168,6 +215,8 @@ Put `vicity.exe` in the install folder, beside `vicity.ps1` and `bin\`. It finds
 `pnpm tauri dev` runs the real window with hot reload.
 
 ## Checks
+
+- `node --test tools/detail.test.mjs` (Node 26) checks preset precedence and the scope of Apply Ultra.
 
 - `cargo test` (in `src-tauri`): unit tests of the settings file, the launch plan, the game settings file, saves,
   OptiScaler's and VISE's ini files, the mods page (listing, turning off and on, adding, removing), the game files' check, the updater (versions, checksums, downloads cut short or changed, the package's

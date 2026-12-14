@@ -51,11 +51,69 @@ pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     total.next_multiple_of(2 << 20) as u32
 }
 
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// The title's own Series X temporal resolve (mode 6) initializes its render
+/// fraction to two thirds, even when the later scalingMode is 1/1. Set it
+/// before the maximum target size is calculated so both sizes agree.
+/// Preserve the original 1080p switch for older launchers and its explicit
+/// opt-out. Other sizes use the launcher's existing 1/1 setting.
+pub fn use_native_scene(
+    size: (u32, u32),
+    series_s: bool,
+    host_upscaler: bool,
+    explicit_native: bool,
+    legacy_1080: Option<&str>,
+) -> bool {
+    if series_s || host_upscaler {
+        return false;
+    }
+    match size {
+        (1920, 1080) => legacy_1080.map_or(explicit_native, |v| v == "1"),
+        (1280, 720) | (1664, 936) | (2560, 1440) | (3840, 2160) => explicit_native,
+        _ => false,
+    }
+}
+
+#[test]
+fn native_scene_only_for_requested_series_x_output_without_host_upscaling() {
+    for size in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)] {
+        assert!(use_native_scene(size, false, false, true, None));
+        assert!(!use_native_scene(size, false, false, false, None));
+        assert!(!use_native_scene(size, false, true, true, Some("1")));
+        assert!(!use_native_scene(size, true, false, true, Some("1")));
+    }
+    assert!(use_native_scene((1920, 1080), false, false, false, Some("1")));
+    assert!(!use_native_scene((1920, 1080), false, false, true, Some("0")));
+    assert!(!use_native_scene((2560, 1440), false, false, false, Some("1")));
+    assert!(!use_native_scene((3440, 1440), false, false, true, None));
+}
+
+/// Called before title threads start, on the matching retail image only.
+pub fn native_scene(blake3_hex: &str, base: usize, (width, height): (u32, u32)) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        blake3_hex == RETAIL_BUILD,
+        "Native rendering is unavailable for this title build. Choose Game."
+    );
+    const INIT: usize = 0x028F_1E78;
+    let mut stock = [0xc7, 0x81, 0x90, 0, 0, 0, 0, 0, 0, 0];
+    stock[6..].copy_from_slice(&(2.0_f32 / 3.0).to_le_bytes());
+    let mut full = stock;
+    full[6..].copy_from_slice(&1.0_f32.to_le_bytes());
+    // SAFETY: hash-checked mapped image before execution. The loader
+    // verifies the complete initializer, including the original fraction.
+    unsafe { vicity_loader::patch(base + INIT, &stock, &full) }
+        .map_err(|e| anyhow::anyhow!("Could not set the native title render scale: {e}"))?;
+    tracing::info!(
+        width, height, "resolution: native scene, title temporal resolve, render scale 1.0, host upscaler off"
+    );
+    Ok(())
+}
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {

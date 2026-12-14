@@ -31,7 +31,7 @@
 //!
 //! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex
 //! instances, 65,535 groups per dimension and 2^20 per dispatch,
-//! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
+//! the list budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -156,18 +156,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
+        // Each dimension fits in 16 bits, total at most 2^22.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = g;
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (all ones): empty, and not counted as asked either.
-        // As 65,535 groups, its meshlets would read through the garbage
-        // beside it, past every buffer.
-        if (g.x > 65535u) {
+        // Reject unfilled slots (all ones) before multiplying. Preserve
+        // every dimension of a valid record, including zeroes.
+        if (max(g.x, max(g.y, g.z)) > 65535u || (g.z != 0u && g.x * g.y > (1u << 22) / max(g.z, 1u))) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -1031,8 +1028,8 @@ mod clamp_shader_tests {
             *mesh_src_p.add(1) = 1;
             *mesh_src_p.add(2) = 1;
             *mesh_src_p.add(3) = 50;
-            *mesh_src_p.add(4) = 1;
-            *mesh_src_p.add(5) = 1;
+            *mesh_src_p.add(4) = 2;
+            *mesh_src_p.add(5) = 3;
             *mesh_src_p.add(6) = u32::MAX;
             *mesh_src_p.add(7) = 1;
             *mesh_src_p.add(8) = 1;
@@ -1157,11 +1154,11 @@ mod clamp_shader_tests {
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
-            // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
+            // Verify Case 3 (mesh: 10 + 50x2x3 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
-            assert_eq!((*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)), (50, 1, 1));
+            assert_eq!((*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)), (50, 2, 3));
             assert_eq!((*mesh_dst_p.add(6), *mesh_dst_p.add(7), *mesh_dst_p.add(8)), (0, 0, 0));
-            assert_eq!(*mesh_budget_p.add(0), 60 * 128);
+            assert_eq!(*mesh_budget_p.add(0), 310 * 128);
             assert_eq!(*mesh_budget_p.add(1), 50, "largest_asked = 50");
             assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
             assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
@@ -1332,7 +1329,7 @@ mod clamp_all_tests {
             }
         }
 
-        // Mesh dispatches: one-dimensional, a slot nothing filled empty.
+        // Mesh dispatches: preserve all dimensions, leave an unfilled slot empty.
         let (mesh_src, p) = shared(&device, 64, 0);
         let (mesh_dst, mesh_dst_p) = shared(&device, 64, FILL);
         let (mesh_budget, _) = shared(&device, 64, 0);
@@ -1408,7 +1405,7 @@ mod clamp_all_tests {
             assert_eq!(words(dispatch_dst_p, 6, 3), [8, 8, 2]);
             assert_eq!(dispatch_budget_p.read(), (65_535 + 128) * 64);
             // Mesh dispatches.
-            assert_eq!(words(mesh_dst_p, 0, 3), [100, 1, 0]);
+            assert_eq!(words(mesh_dst_p, 0, 3), [100, 3, 0]);
             assert_eq!(words(mesh_dst_p, 3, 3), [0, 0, 0]);
         }
     }
@@ -1427,4 +1424,20 @@ mod constant_tests {
         let split = format!("static const uint SPLIT = {SPLIT};");
         assert!(SOURCE.contains(&split), "the clamp's source lacks `{split}`");
     }
+}
+
+// DirectX Mesh Shader specification, DispatchMesh. Mirror the GPU check
+// for the optional indirect clamp without narrowing legitimate calls.
+pub(crate) fn valid_mesh_groups(x: u32, y: u32, z: u32) -> bool {
+    x.max(y).max(z) <= 65_535 && u64::from(x) * u64::from(y) * u64::from(z) <= 1 << 22
+}
+
+#[test]
+fn mesh_group_limits_preserve_valid_dimensions() {
+    assert!(valid_mesh_groups(65_535, 1, 1));
+    assert!(valid_mesh_groups(1024, 1024, 4));
+    assert!(valid_mesh_groups(0, 32, 16));
+    assert!(!valid_mesh_groups(1024, 1024, 5));
+    assert!(!valid_mesh_groups(1, 65_536, 1));
+    assert!(!valid_mesh_groups(u32::MAX, u32::MAX, u32::MAX));
 }

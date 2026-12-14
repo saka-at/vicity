@@ -15,12 +15,12 @@
         "label": "main",
         "title": "ViCity",
         "decorations": false,
-        "width": 1080,
-        "height": 700,
+        "width": 1360,
+        "height": 884,
         "minWidth": 860,
         "minHeight": 580,
         "center": true,
-        "backgroundColor": "#0d0b12"
+        "backgroundColor": "#0e1115"
       }
     ],
     "security": {

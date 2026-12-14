@@ -810,6 +810,14 @@ impl Read {
         let mut out_len = 0usize;
         for i in 0..self.kept.len() {
             let g = self.kept[i];
+            // A full global covers every earlier and later global in this
+            // same Barrier call. Replacing only the first matching entry
+            // leaves earlier independent scopes behind when FULL comes last.
+            if g == FULL {
+                self.kept[0] = FULL;
+                self.kept.truncate(1);
+                return;
+            }
             let mut handled = false;
             for j in 0..out_len {
                 let prev = self.kept[j];
@@ -1787,6 +1795,11 @@ mod tests {
         subsume_before.kept = vec![stronger, copy_read, weaker, other_sync];
         subsume_before.coalesce_globals();
         assert_eq!(subsume_before.kept, vec![stronger]);
+
+        let mut subsume_many = Read::default();
+        subsume_many.kept = vec![copy_read, other_sync, stronger, weaker];
+        subsume_many.coalesce_globals();
+        assert_eq!(subsume_many.kept, vec![stronger]);
     }
 
     #[test]

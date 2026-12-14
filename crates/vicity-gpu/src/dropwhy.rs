@@ -7,8 +7,8 @@
 //! that could not be made, or another reason). The counts are of the whole process, not of an object: they say that
 //! something was dropped in those seconds, not what.
 //!
-//! Not counted, here or in the frame line: a dispatch whose pipeline is a graphics one, an indirect mesh dispatch
-//! (`list.rs`, `dispatch_mesh_x`), an indirect execution whose signature has no layout or whose list has no host
+//! Not counted, here or in the frame line: a dispatch whose pipeline is a graphics one,
+//! an indirect execution whose signature has no layout or whose list has no host
 //! list, and the records of an indirect execution that the clamp or its budget left empty (those count as run). A
 //! window with no line rules out the counted places only. And the reason is read after the draw was dropped: a
 //! pipeline that a worker finishes in between is counted as "other", and one that is left out but not yet looked at
@@ -64,6 +64,17 @@ static COUNTS: [[AtomicU64; WHYS]; OPS] = [const { [const { AtomicU64::new(0) };
 
 /// Counts one `op` not run for `why`.
 pub(crate) fn note(op: Op, why: Why) {
+    // The rolling counters reset at the first frame and can lose the
+    // tail at exit. Keep the first occurrence of every loss in the audit.
+    static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *AUDIT.get_or_init(|| std::env::var("VICITY_RENDER_AUDIT").as_deref() == Ok("1")) {
+        static FIRST: [[std::sync::Once; WHYS]; OPS] =
+            [const { [const { std::sync::Once::new() }; WHYS] }; OPS];
+        FIRST[op as usize][why as usize].call_once(|| {
+            tracing::error!(op = OP_NAMES[op as usize], reason = WHY_NAMES[why as usize],
+                "render audit: dropped work");
+        });
+    }
     COUNTS[op as usize][why as usize].fetch_add(1, Relaxed);
 }
 

@@ -7,7 +7,7 @@
 //! this: it counts the time something of ours stood queued, waits at fences included, and reads 100 % in play even
 //! where the card's 3D engine runs four fifths of the time. The panel takes the system's figure instead.
 //!
-//! Read once a second by the panel's thread sampler ([`super::threads`]) while the panel shows its rows, never on the
+//! Read once a second by the panel's thread sampler ([`super::threads`]) for the panel or performance log, never on the
 //! frame's path. Where the system has no such counters (Wine, an old Windows) or none of this process yet, there is no
 //! figure, and the panel says nothing of the card.
 
@@ -26,13 +26,16 @@ const RETRY: Duration = Duration::from_secs(10);
 pub(super) struct Engine3d {
     pid: u32,
     open: Option<(PDH_HQUERY, PDH_HCOUNTER)>,
+    /// Some drivers return successful 0% samples even during heavy 3D work.
+    /// Wait for evidence that this process's counter is ticking.
+    active: bool,
     /// When the counters may be tried again after they could not be opened.
     retry: Option<Instant>,
 }
 
 impl Engine3d {
     pub(super) fn new(pid: u32) -> Self {
-        Engine3d { pid, open: None, retry: None }
+        Engine3d { pid, open: None, retry: None, active: false }
     }
 
     /// The share of the time since the last call that the process's busiest 3D engine ran, in percent; `None` at the
@@ -43,7 +46,15 @@ impl Engine3d {
         if unsafe { PdhCollectQueryData(query) } != 0 {
             return None;
         }
-        busiest(counter, &format!("pid_{}_", self.pid))
+        self.observed(busiest(counter, &format!("pid_{}_", self.pid))?)
+    }
+
+    fn observed(&mut self, value: f32) -> Option<f32> {
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        self.active |= value > 0.0;
+        self.active.then_some(value.min(100.0))
     }
 
     fn open(&mut self) -> Option<(PDH_HQUERY, PDH_HCOUNTER)> {
@@ -109,8 +120,10 @@ fn busiest(counter: PDH_HCOUNTER, prefix: &str) -> Option<f32> {
             }
             let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.szName, wide_len(item.szName)));
             if is_3d_of(&name, prefix) {
-                let value = (item.FmtValue.Anonymous.doubleValue as f32).clamp(0.0, 100.0);
-                best = Some(best.map_or(value, |b| b.max(value)));
+                let value = item.FmtValue.Anonymous.doubleValue as f32;
+                if value.is_finite() && value >= 0.0 {
+                    best = Some(best.map_or(value, |b| b.max(value)));
+                }
             }
         }
         best
@@ -139,6 +152,18 @@ unsafe fn wide_len(s: *const u16) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_counters_stay_missing_and_real_idle_samples_survive() {
+        let mut engine = Engine3d::new(1);
+        for value in [0.0, 0.0, f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            assert_eq!(engine.observed(value), None);
+        }
+        assert_eq!(engine.observed(83.5), Some(83.5));
+        assert_eq!(engine.observed(f32::NAN), None);
+        assert_eq!(engine.observed(100.01), Some(100.0));
+        assert_eq!(engine.observed(0.0), Some(0.0));
+    }
 
     #[test]
     fn only_the_process_s_3d_engines_count() {

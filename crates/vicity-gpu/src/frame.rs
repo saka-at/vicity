@@ -90,20 +90,32 @@ fn last_tick() -> u64 {
     LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0)
 }
 
-/// Frame generation's cap came, went or changed (its multiplier, the display's refresh): the clock starts anew from
-/// now at the new interval, after the last tick handed out, as at a new interval of the title's.
+/// A long shader preload can otherwise run the input-locked menu at several
+/// hundred frames a second alongside the compiler workers. Leave startup alone
+/// and release this limit as soon as the menu accepts input. Keep the requested
+/// interval intact so an uncapped game goes back to it on the very next tick.
+fn menu_interval(asked: Duration, loading: bool, frame: u64) -> Duration {
+    if loading && frame >= 240 { asked.max(SIXTIETH) } else { asked }
+}
+
+/// When the compilation hold or display cap changes, start a new clock after
+/// the last tick handed out, as at a new interval of the title's.
 fn follow(c: &mut Clock) {
-    let interval = under_cap(c.asked, crate::fgrate::cap());
+    let menu = menu_interval(c.asked, crate::pipeline::holding_input(), current());
+    let interval = under_cap(menu, crate::fgrate::cap());
+    let held = interval > menu;
+    if held != HELD.load(Ordering::Relaxed) {
+        HELD.store(held, Ordering::Relaxed);
+    }
     if interval == c.interval {
         return;
     }
-    let held = interval > c.asked;
-    HELD.store(held, Ordering::Relaxed);
     tracing::info!(
         asked = ?c.asked,
         ?interval,
         held,
-        "frame interval: frame generation's cap for the display's refresh (VICITY_FG_REFRESH_CAP=0 turns it off)"
+        compiling = menu > c.asked,
+        "frame interval: compilation menu or frame generation cap changed"
     );
     *c = Clock { start: Instant::now(), interval, first: last_tick(), asked: c.asked };
 }
@@ -133,8 +145,9 @@ pub(crate) extern "system" fn set_interval(
     // 30 worked). The cap asked for (VICITY_FRAME_RATE) is the frame's interval ([`under_player_cap`]).
     let capped = under_player_cap(asked, cap_interval());
     // Frame generation's cap for the display's refresh on top ([`follow`]).
-    let interval = under_cap(capped, crate::fgrate::cap());
-    HELD.store(interval > capped, Ordering::Relaxed);
+    let menu = menu_interval(capped, crate::pipeline::holding_input(), current());
+    let interval = under_cap(menu, crate::fgrate::cap());
+    HELD.store(interval > menu, Ordering::Relaxed);
     tracing::info!(?asked, ?interval, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     *clock() = Some(Clock {
@@ -194,6 +207,17 @@ fn cap_from(v: Option<&str>) -> Cap {
 #[cfg(test)]
 mod cap_tests {
     use super::*;
+
+    #[test]
+    fn only_the_locked_menu_is_limited_after_startup() {
+        assert_eq!(menu_interval(UNCAPPED, true, 239), UNCAPPED);
+        assert_eq!(menu_interval(UNCAPPED, true, 240), SIXTIETH);
+        assert_eq!(menu_interval(UNCAPPED, false, 241), UNCAPPED);
+        let slow = Duration::from_millis(40);
+        assert_eq!(menu_interval(slow, true, 500), slow);
+        let fg = crate::fgrate::cap_for(60_000, 2);
+        assert_eq!(under_cap(menu_interval(UNCAPPED, true, 500), fg), fg.unwrap());
+    }
 
     #[test]
     fn cap_is_the_shortest_frame() {

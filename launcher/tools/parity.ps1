@@ -33,11 +33,12 @@ $opts = [ordered]@{
     Ultrawide = 'Off', 'Off', 'Off', 'Auto (this monitor)', '3440x1440 (21:9)', '5120x1440 (32:9)'
     Hdr = 'Off', 'On'
     Upscaler = 'Profile', 'Game', 'DLSS', 'FSR', 'XeSS', 'Off', 'fsr'
-    UpscaleQuality = 'Profile', 'Native', 'Ultra Quality', 'Quality', 'Balanced', 'Performance', 'Ultra Performance'
+    UpscaleQuality = 'Profile', 'Native', 'Ultra Quality', '75%', 'Quality', 'Balanced', 'Performance', 'Ultra Performance'
     FsrVersion = 'Auto', '4.1 (FSR 4)', '4.0 (FSR 4)', '3.1 (FSR 3)'
     FrameRate = 'Profile', '30', '40', '60', '120', 'Uncapped', '30 game, 60 shown'
     FrameGen = 'Off', 'Off', 'FSR 2x', 'MV 2x (experimental)', 'XeSS 2x', 'XeSS 3x', 'XeSS 4x', 'XeSS 3x (OptiScaler)', 'XeSS 4x (OptiScaler)', 'ANR 2x (OptiScaler)', 'ANR 3x (OptiScaler)', 'ANR 4x (OptiScaler)'
     AntiLag = 'Off', 'On'
+    RecordingWorkers = 'Auto', '5', '6', '7', '8', '4', '9', '05', 'invalid'
     StreamBudget = 'Auto', 'Auto', '4000 MB', '1600 MB', "Game's own (6236 MB)", '5000', 'junk'
     CrashFix = 'Auto', 'On (all AMD cards)', 'Off', 'off', 'Nope'
     CrashData = 'Off', 'On'
@@ -54,14 +55,21 @@ $opts = [ordered]@{
     Vignette = 'Off', 'On'
     DepthOfField = 'Off', 'On'
     RayTracing = 'Profile', 'Off (experimental)', 'Off', 'off (EXPERIMENTAL)'
-    Theme = 'Purple', 'Red', 'Midnight', 'Santos', 'Gold', 'Synth', 'Slate', 'Nope'
+    Anisotropy = 'Auto', 'Original', '1x', '2x', '4x', '8x', '16x', '2X', '3x', ([char]0x2605 + ' 16x')
+    Theme = 'Ember', 'Mint', 'Purple', 'Red', 'Midnight', 'Santos', 'Gold', 'Synth', 'Slate', 'Nope'
     Extra = '', '', '', 'VICITY_FOO=1', 'VICITY_COOP=1; VICITY_FRAME_RATE=90', ' VICITY_CARD_BUDGET_MB=7000 ;VICITY_UPSCALER=xess', 'vicity_lower=a b ;NOTVICITY=1;VICITY_=2', 'VICITY_FG_REFRESH_CAP=0', 'VICITY_FG_REFRESH_CAP=off; VICITY_FRAME_RATE=30', 'VICITY_FRAME_RATE=+45', 'VICITY_FRAME_RATE=00060 ;VICITY_FG_REFRESH_CAP=FALSE', 'VICITY_CAPTION_NOTE=My own; VICITY_CAPTION=detail', ' VICITY_CAPTION_NOTE= ',
         # The three spellings of a switch (any letter case; the later wins), the card budget in each, and names dropped.
-        'CAPTION=detail', 'JAXE_CAPTION=detail', 'caption_note=Mine ; Jaxe_Caption=a;VICITY_CAPTION=b ;caption=c', 'AMBIENT=0.5; jaxe_rt=off',
+        'subrender_workers=5', 'VICITY_SUBRENDER_WORKERS=8', 'anisotropy=0', 'VICITY_ANISOTROPY=8', 'CAPTION=detail', 'JAXE_CAPTION=detail', 'caption_note=Mine ; Jaxe_Caption=a;VICITY_CAPTION=b ;caption=c', 'AMBIENT=0.5; jaxe_rt=off',
         'upscaler=xess;JAXE_UPSCALER_SCALE=0.5', 'frame_rate=45 ;FG_REFRESH_CAP=0', 'card_budget_mb=6000; JAXE_CARD_BUDGET_MB=7000', 'VICITY_CARD_BUDGET_MB=x;CARD_BUDGET_MB=5000',
         'JAXE_VICITY_X=1;VICITY_JAXE_Y=2;jaxe_=3;A-B=4; X Y=5;COOP=1;caption =z', 'JAXE_CAPTION_NOTE=Mine;VICITY_CAPTION_NOTE=Yours'
     D_texture_detail = 'Profile', 'full', '1 level down', ([char]0x2605 + ' full')
-    D_lod_scale = 'Profile', '0.5', '1.5'
+    D_lod_scale = 'Profile', '0.25', '0.5', '1.5', '2', '4'
+    D_grass_lod = 'Profile', '0.75', '2'
+    D_manual_mip_bias = 'Profile', '-0.5', '0.5'
+    D_tex_lod_scale_global = 'Profile', '0.75', '2'
+    D_vehicle_hd_count = 'Profile', '0', '8'
+    D_shadow_soft_shadows = $q5
+    D_rt_lod_light_shadows = 'Profile', 'on', 'off'
     D_global_illumination_quality = 'Profile', 'low', 'high'
     D_motion_blur = 'Profile', 'off', 'on'
     D_exposure = 'Profile', '-0.25', '+0.5'

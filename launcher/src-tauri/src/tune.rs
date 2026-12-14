@@ -160,6 +160,7 @@ pub const MIN_READINGS: usize = 8;
 /// generation, and the pad presses (`Invoke-Tune`'s loop).
 pub fn run_settings(s: &mut Settings, rtx: bool, step: &Step, script: &Path) {
     base(s, rtx);
+    s.set("Intro", "Skip");
     s.set("FsrVersion", "Auto");
     for (k, v) in step.set {
         s.set(k, v);
@@ -1707,6 +1708,7 @@ mod tests {
             ("D_fov_third_on_foot".into(), "90".into()),
             ("DetailPreset".into(), "Ultra".into()),
             ("FrameGen".into(), "FSR 2x".into()),
+            ("Intro".into(), "Play".into()),
             ("FrameRate".into(), "60".into()),
             ("Extra".into(), "CAPTION=detail".into()),
             ("UpscaleQuality".into(), "Balanced".into()),
@@ -1723,6 +1725,7 @@ mod tests {
         assert_eq!(s.get("UpscaleQuality"), "Quality");
         assert_eq!(s.get("FrameRate"), "Uncapped");
         assert_eq!(s.get("FrameGen"), "Off");
+        assert_eq!(s.get("Intro"), "Skip");
         assert_eq!(
             s.get("Extra"),
             "CAPTION=detail;VICITY_INPUT_SCRIPT=C:\\t\\in.txt"
@@ -1736,6 +1739,7 @@ mod tests {
         let r = recommend(true, 45, 3);
         let get = |k: &str| r.iter().find(|(rk, _)| rk == k).map(|(_, v)| v.as_str());
         assert_eq!(get("FrameRate"), Some("45"));
+        assert_eq!(get("Intro"), None);
         assert_eq!(get("Upscaler"), Some("DLSS"));
         assert_eq!(get("UpscaleQuality"), Some("Native"));
         assert_eq!(get("D_small_cull_threshold"), Some("4"));

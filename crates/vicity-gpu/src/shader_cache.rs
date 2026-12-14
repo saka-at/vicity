@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use vicity_pipeline::{Cache, Converter};
+use vicity_pipeline::{Cache, CacheKey, Converter};
 use vicity_shader::emit::{HostShader, StaticSampler, UserData};
 use vicity_shader::resource::RootIndexedView;
 use vicity_shader::{HwStage, RootType};
@@ -25,6 +25,89 @@ use vicity_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod stage_keys {
+    use super::*;
+
+    fn keys(setting: &str) -> Keys {
+        finish_keys(blake3::Hasher::new(), |n| (setting == n).then(|| "exact".into()), 200959)
+    }
+
+    #[test]
+    fn existing_full_key_migrates_on_miss_and_respects_the_other_inputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "vicity-shader-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cache = Cache::open(&dir).unwrap();
+        let keys = keys("VICITY_MESH_COUNTS");
+        fn shader(_: &[u8]) -> Result<HostShader, String> {
+            Ok(HostShader {
+                stage: HwStage::Ps,
+                dxil: vec![1, 2, 3],
+                user_data: vec![],
+                samplers: vec![],
+                static_samplers: vec![],
+                root_cbvs: vec![],
+                root_srvs: vec![],
+                root_uavs: vec![],
+                root_indexed_views: vec![],
+                half_views: vec![],
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: vec![],
+                slot_views: vec![],
+            })
+        }
+        let fail = |_: &[u8]| Err("unexpected translation".to_owned());
+        let load = |build, legacy, wave, f: fn(&[u8]) -> Result<HostShader, String>| {
+            cached(&cache, "test.dxil", build, legacy, wave, false, &[4; 32], b"program", f)
+        };
+        load(&keys.all, &keys.all, true, shader).unwrap();
+        let migrated = load(&keys.non_mesh, &keys.all, true, fail).unwrap();
+        assert_eq!(migrated.dxil, [1, 2, 3]);
+        assert!(load(&keys.non_mesh, &keys.non_mesh, true, fail).is_ok());
+        assert!(load(&keys.non_mesh, &keys.all, false, fail).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mesh_options_invalidate_only_mesh_or_unknown_translations() {
+        let stock = keys("");
+        assert_eq!(stock.non_mesh, stock.all);
+        for name in ["VICITY_MESH_COUNTS", "VICITY_MESH_EDGE_FLAGS"] {
+            let changed = keys(name);
+            assert_ne!(changed.all, stock.all);
+            for stage in [HwStage::Ps, HwStage::Vs, HwStage::Cs] {
+                assert_eq!(changed.for_stages([stage].into_iter()), &stock.all);
+                assert_eq!(changed.for_stages([stage, HwStage::Ms].into_iter()), &changed.all);
+            }
+            assert_eq!(changed.for_stages([].into_iter()), &changed.all);
+            assert_eq!(changed.for_stages([HwStage::Gs].into_iter()), &changed.all);
+        }
+    }
+
+    #[test]
+    fn full_keys_match_previous_encoding_and_retain_shared_switches() {
+        for &setting in vicity_shader::SWITCHES {
+            let pair = keys(setting);
+            let mut original = blake3::Hasher::new();
+            for &n in vicity_shader::SWITCHES {
+                original.update(crate::shader_cache_key::switch_name(n).as_bytes());
+                original.update(b"=");
+                if setting == n { original.update(b"exact"); }
+                original.update(&[0]);
+            }
+            original.update(&200959_u32.to_le_bytes());
+            assert_eq!(pair.all, *original.finalize().as_bytes());
+            if !matches!(setting, "VICITY_MESH_COUNTS" | "VICITY_MESH_EDGE_FLAGS") {
+                assert_eq!(pair.all, pair.non_mesh);
+            }
+        }
+    }
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -41,14 +124,65 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// The driver quarantine keeps the complete build identity, including all
+/// mesh options. Only translations whose stages are known can share keys.
+pub(crate) fn build() -> &'static [u8; 32] {
+    &build_keys().all
+}
+
+struct Keys {
+    all: [u8; 32],
+    non_mesh: [u8; 32],
+}
+
+impl Keys {
+    fn for_stages(&self, stages: impl Iterator<Item = HwStage>) -> &[u8; 32] {
+        let mut known = false;
+        for stage in stages {
+            match stage {
+                HwStage::Ms => return &self.all,
+                HwStage::Ps | HwStage::Cs | HwStage::Vs => known = true,
+                _ => {}
+            }
+        }
+        if known { &self.non_mesh } else { &self.all }
+    }
+}
+
+/// Keep all switch names and separators even when omitting an irrelevant
+/// value. This reproduces the existing key with the mesh switches unset.
+fn finish_keys(
+    mut hash: blake3::Hasher,
+    mut get: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    passes: u32,
+) -> Keys {
+    let mut non_mesh = hash.clone();
+    for &name in vicity_shader::SWITCHES {
+        let value = get(name);
+        let before = crate::shader_cache_key::switch_name(name);
+        let add = |h: &mut blake3::Hasher, include: bool| {
+            h.update(before.as_bytes());
+            h.update(b"=");
+            if let Some(value) = value.as_ref().filter(|_| include) {
+                h.update(value.as_encoded_bytes());
+            }
+            h.update(&[0]);
+        };
+        add(&mut hash, true);
+        add(&mut non_mesh, !matches!(name, "VICITY_MESH_COUNTS" | "VICITY_MESH_EDGE_FLAGS"));
+    }
+    let finish = |mut h: blake3::Hasher| *h.update(&passes.to_le_bytes()).finalize().as_bytes();
+    Keys { all: finish(hash), non_mesh: finish(non_mesh) }
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`vicity_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes and the AMD lowering switches, and every
 /// `VICITY_` switch a translation reads, `vicity_shader::SWITCHES`).
-pub(crate) fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+fn build_keys() -> &'static Keys {
+    static BUILD: OnceLock<Keys> = OnceLock::new();
     BUILD.get_or_init(|| {
         let limit = vicity_shader::emit::loop_limit();
         if limit != vicity_shader::emit::DEFAULT_LOOP_LIMIT {
@@ -97,14 +231,6 @@ pub(crate) fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         // (By the names they had before the rename to ViCity, `shader_cache_key`.)
-        for name in vicity_shader::SWITCHES {
-            hash.update(crate::shader_cache_key::switch_name(name).as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
         // And which clean-up passes ran over the translated code, with the
         // AMD lowering switches as this host takes them (VICITY_LOOP_EXIT,
         // VICITY_JOIN_EDGES: bits of their own, `vicity_shader::emit::lowering_key`;
@@ -117,28 +243,34 @@ pub(crate) fn build() -> &'static [u8; 32] {
                 "AMD lowering switches on (VICITY_LOOP_EXIT; VICITY_JOIN_EDGES, for the classified light gathers only)"
             );
         }
-        hash.update(&(vicity_shader::emit::shader_opt() | lowering).to_le_bytes());
-        *hash.finalize().as_bytes()
+        // The same switch requests different code in diagnostics and release builds.
+        // Separate both cases from old ambiguous keys, leaving stock keys untouched.
+        if std::env::var_os("VICITY_LOOP_REPORT").is_some_and(|v| v != "0") {
+            hash.update(b"loop-report-v1");
+            hash.update(&[u8::from(vicity_shader::emit::loop_report())]);
+        }
+        finish_keys(hash, |name| std::env::var_os(name), vicity_shader::emit::shader_opt() | lowering)
     })
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+pub(crate) fn host_shader(container: &[u8], programs: &[vicity_shader::NativeProgram]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| vicity_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, programs, "shader.dxil", translate)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`vicity_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+pub(crate) fn host_shader_quad_masked(container: &[u8], programs: &[vicity_shader::NativeProgram]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| vicity_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, programs, "shader-quad-mask.dxil", translate)
 }
 
 fn translation(
     container: &[u8],
+    programs: &[vicity_shader::NativeProgram],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
@@ -146,7 +278,8 @@ fn translation(
         Some(cache) => cached(
             cache,
             id,
-            build(),
+            build_keys().for_stages(programs.iter().map(|p| p.stage)),
+            &build_keys().all,
             vicity_shader::emit::host_uses_wave32(),
             vicity_shader::emit::differs_by_diagnostics(container),
             &vicity_shader::emit::rules_for(container),
@@ -160,14 +293,15 @@ fn translation(
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
 /// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
+struct Translate<'a, F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+    previous: Option<(&'a Cache, &'a [u8; 32])>,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
         self.id
     }
@@ -176,6 +310,18 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        // A player may already have the identical non-mesh translation under
+        // the full key. Probe only on a miss and preserve every other key byte.
+        // The cache atomically publishes a validated hit under the shared key.
+        if let Some((cache, full)) = self.previous {
+            let mut old = input.to_vec();
+            old[..full.len()].copy_from_slice(full);
+            if let Ok(bytes) = std::fs::read(cache.path_for(&CacheKey::new(self, &old))) {
+                if decode(&bytes).is_some() {
+                    return Ok(bytes);
+                }
+            }
+        }
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = vicity_tracy::zone!("shader cache: encode");
@@ -197,6 +343,7 @@ fn cached(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
+    full: &[u8; 32],
     wave32: bool,
     diagnostics: bool,
     rules: &[u8; 32],
@@ -209,7 +356,16 @@ fn cached(
         id,
         translate,
         ran: AtomicBool::new(false),
+        previous: (build != full).then_some((cache, full)),
     };
+    // Warm launches read thousands of translations. Open each once, avoiding
+    // a separate file-attribute query. Keep repair and atomic writes below.
+    let path = cache.path_for(&CacheKey::new(&converter, &input));
+    if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(path = %path.display(), "shader cache: from the cache");
+        return Ok(shader);
+    }
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)

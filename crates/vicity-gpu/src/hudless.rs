@@ -18,11 +18,11 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COPY_DEST, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -90,8 +90,9 @@ static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
 // none, composite draws, those after a copy in their list, draws of other
-// pipelines into a presented texture, copies with no free texture.
-static HUD_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+// pipelines into a presented texture, copies with no free texture, copies
+// whose tracked layout differs from the interface draw's render target.
+static HUD_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const HUD_COPIES: usize = 0;
 const HUD_TAGGED: usize = 1;
 const HUD_MISSING: usize = 2;
@@ -99,6 +100,26 @@ const HUD_COMPOSITES: usize = 3;
 const HUD_AGAIN: usize = 4;
 const HUD_OTHERS: usize = 5;
 const HUD_BUSY: usize = 6;
+const HUD_STALE: usize = 7;
+
+const RENDER_TARGET: u32 = D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32;
+
+/// The scene list may still be awaiting submission when the interface list
+/// is recorded. In that case the tracked layout can still say COMMON even
+/// though the scene has already transitioned to RENDER_TARGET in GPU order.
+/// Use the layout required by this exact composite draw on both sides of
+/// our copy (Jaxe #47). Keep the old path available for driver comparisons.
+fn composite_layout(tracked: u32, use_tracked: bool) -> u32 {
+    if use_tracked { tracked } else { RENDER_TARGET }
+}
+
+fn use_tracked_layout() -> bool {
+    static TRACKED: OnceLock<bool> = OnceLock::new();
+    *TRACKED.get_or_init(|| {
+        std::env::var("VICITY_FG_HUDLESS_TRACKED")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -150,10 +171,9 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         return;
     }
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    // The target's host copy and the layout it is in at this point of the
-    // list's recording: the copy's barriers bracket from and back to it.
+    // Keep the single-subresource check even when using the draw's layout.
     let Some(host_texture) = crate::resource::host_copy(target) else { return };
-    let Some(layout) = list.layout_now(&host_texture) else {
+    let Some(tracked) = list.layout_now(&host_texture) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -164,6 +184,18 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         return;
     };
     let Some(copy) = hudless_texture(texture, id) else { return };
+    let layout = composite_layout(tracked, use_tracked_layout());
+    if tracked != RENDER_TARGET {
+        HUD_COUNTS[HUD_STALE].fetch_add(1, Ordering::Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                tracked,
+                used = layout,
+                "frame generation: tracked layout differs from pre-HUD render target (first occurrence)"
+            );
+        }
+    }
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
@@ -311,8 +343,21 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             again = take(HUD_AGAIN),
             others = take(HUD_OTHERS),
             busy = take(HUD_BUSY),
+            stale_layout = take(HUD_STALE),
             "frame generation: hudless copies, last ten seconds"
         );
     }
     first.map(|c| c.texture)
+}
+
+#[test]
+fn pre_hud_copy_matches_the_composite_despite_pending_scene_submission() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+    let required = crate::barriers::state_layout(D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+    let common = crate::barriers::LAYOUT_COMMON;
+    assert_eq!(composite_layout(common, false), required);
+    assert_eq!(composite_layout(required, false), required);
+    assert_eq!(composite_layout(common, true), common);
+    assert_eq!(composite_layout(required, true), required);
 }

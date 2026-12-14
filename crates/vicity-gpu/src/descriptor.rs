@@ -954,6 +954,9 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
+    if ring_of(&view).is_some() {
+        return VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view);
+    }
     match &view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
@@ -1289,6 +1292,18 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// Default spin iterations in [`read_record`] before sleeping 1 ms.
 const DEFAULT_READ_SPINS: u32 = 32;
 
+// Count actual kernel sleeps separately from successful short spin retries.
+// The uncontended path never reads the diagnostic flags or the clock.
+static READ_SLEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_SLEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn report_read_sleeps() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let sleeps = READ_SLEEPS.swap(0, Relaxed);
+    let thread_us = READ_SLEEP_US.swap(0, Relaxed);
+    tracing::info!(sleeps, thread_us, "descriptor: record read sleeps (VICITY_CARD_TIMES)");
+}
+
 /// Opt-in spin budget for [`read_record`] (`VICITY_READ_RECORD_SPINS`, default 32).
 /// Raising this (e.g. to 2048) avoids 1 ms kernel sleeps when recording threads
 /// collide briefly with unpreempted descriptor writes in the same stripe.
@@ -1339,7 +1354,12 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             spins_left -= 1;
             std::hint::spin_loop();
         } else {
+            let start = crate::cardzones::times().then(std::time::Instant::now);
             std::thread::sleep(std::time::Duration::from_millis(1));
+            if let Some(start) = start {
+                READ_SLEEPS.fetch_add(1, Ordering::Relaxed);
+                READ_SLEEP_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1752,10 +1772,14 @@ pub(crate) extern "system" fn create_placed_uav(
 /// its host view made now, by the calling thread, and its record carries
 /// the slot, or it reads bytes of the fed heap and its record carries their
 /// place ([`Record::carried`], `stage::carry`).
-fn placed_record(handle: u64, view: View) {
+fn placed_record(handle: u64, mut view: View) {
     if handle == 0 {
         return;
     }
+    // The title copies old members' SRVs across a ring resize. The
+    // shape-and-address encoding cannot distinguish those allocations.
+    // Use the ordinary generation-checked table for these few views.
+    stamp_ring(&mut view, crate::shadow::ring_id);
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
@@ -1774,6 +1798,32 @@ fn placed_record(handle: u64, view: View) {
         return;
     }
     mirror(handle, host::By::Write);
+}
+
+/// Words after the placed address were cleared by normalize_placed_desc.
+/// They are never sent to D3D12. Store the identity in the decoded view
+/// so both the stage and indexed heaps see it after a raw slot copy.
+fn stamp_ring(view: &mut View, find: impl FnOnce(u64, u64) -> Option<u64>) {
+    let View::Placed(false, r, desc) = view else { return };
+    if r[0] != 1 || desc[0] != 0 || desc[1] != 1 || desc[7] == 0 || desc[8] != 0 || desc[4] != 0 || desc[5] != 0 {
+        return;
+    }
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = u64::from(r[4]) | u64::from(r[5]) << 32;
+    if u64::from(desc[6]) * u64::from(desc[7]) != width || width == 0 {
+        return;
+    }
+    let Some(id) = find(base, width) else { return };
+    desc[12] = id as u32;
+    desc[13] = (id >> 32) as u32;
+    desc[14] = RING_VIEW;
+}
+
+const RING_VIEW: u32 = u32::from_le_bytes(*b"RING");
+
+fn ring_of(view: &View) -> Option<u64> {
+    let View::Placed(false, r, d) = view else { return None };
+    (r[0] == 1 && d[14] == RING_VIEW).then(|| u64::from(d[12]) | u64::from(d[13]) << 32)
 }
 
 /// Device method.
@@ -1972,6 +2022,58 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{normalize_placed_desc, shape_of};
+
+    fn structured_ring() -> super::View {
+        let mut r = [0; 14];
+        r[0] = 1;
+        r[4] = 0x120000;
+        let mut d = [0; 16];
+        d[1] = 1;
+        d[2] = 0x1688;
+        d[6] = 0x6000;
+        d[7] = 48;
+        d[10] = 0x6ddc_4880;
+        d[11] = 0xd;
+        super::View::Placed(false, r, d)
+    }
+
+    #[test]
+    fn ring_slot_copy_keeps_its_generation_even_after_address_reuse() {
+        let stamp = |id| {
+            let mut view = structured_ring();
+            super::stamp_ring(&mut view, |at, len| {
+                assert_eq!((at, len), (0xd_6ddc_4880, 0x120000));
+                Some(id)
+            });
+            super::words_for(view)
+        };
+        let before = stamp(0x1_0000_001a);
+        assert_eq!(before, stamp(0x1_0000_001a));
+        assert_ne!(before, stamp(0x2_0000_001a));
+        let [i, generation] = before;
+        let copied = super::view_at(i, generation).unwrap();
+        assert_eq!(super::ring_of(&copied), Some(0x1_0000_001a));
+        // No live or retired instance in this test. Going through
+        // found(address, len) again would construct an unrelated window.
+        let (found, range) = super::host::buffer_copy_watched(&copied).unwrap();
+        assert!(found.is_none());
+        assert_eq!(range, (0xd_6ddc_4880, 0xd_6dee_4880));
+    }
+
+    #[test]
+    fn partial_raw_and_unordered_views_keep_normal_address_resolution() {
+        for field in [0, 4, 5, 6, 7, 8] {
+            let mut view = structured_ring();
+            let super::View::Placed(_, _, desc) = &mut view else { unreachable!() };
+            desc[field] ^= 1;
+            super::stamp_ring(&mut view, |_, _| panic!("unrelated view"));
+            assert_eq!(super::ring_of(&view), None);
+        }
+        let mut view = structured_ring();
+        let super::View::Placed(unordered, _, _) = &mut view else { unreachable!() };
+        *unordered = true;
+        super::stamp_ring(&mut view, |_, _| panic!("unordered view"));
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

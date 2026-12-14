@@ -943,6 +943,9 @@ fn judge(s: &mut Summary, frames: Vec<Frame>, play_clock: Option<f64>, ended_at:
             }
         }
         let r = &mut s.reasons;
+        if let Some(problem) = s.gate.settings.get("gate.measurement_error") {
+            r.push(format!("measurement rejected by gate checks ({problem})"));
+        }
         match s.play_start {
             None => r.push(format!(
                 "gameplay never started (no play clock of the gate's, no {SUSTAINED_WINDOWS} frame lines in a row at {SUSTAINED_DRAWS} draws or more less those dropped); at least {} s needed",
@@ -1799,6 +1802,19 @@ mod tests {
         assert_eq!(s.adapter.vram_mb, Some(16191.0));
         assert_eq!((s.vram_in_use_max, s.vram_budget_min, s.process_mb_max), (Some(15800.0), Some(15200.0), Some(9105.0)));
         assert!(s.text().contains("adapter      \"AMD Radeon RX 9070 XT\" (16191 MB)"), "{}", s.text());
+    }
+
+    #[test]
+    fn a_rejected_measurement_keeps_its_statistics_but_cannot_pass() {
+        let mut log = gate_run(60.0, 420.0, 40.0);
+        log += &gate(0.0, "setting gate.verify_render=native1080");
+        let good = summarise("x.log", &log, &Thresholds::default());
+        assert_eq!(good.verdict, Verdict::Pass);
+        log += &gate(421.0, "setting gate.measurement_error=CPU outside the game exceeded 10% for 3 s in coast");
+        let bad = summarise("x.log", &log, &Thresholds::default());
+        assert_eq!(bad.verdict, Verdict::Fail);
+        assert_eq!(bad.window, good.window);
+        assert!(bad.reasons.iter().any(|r| r.contains("CPU outside the game exceeded 10%")));
     }
 
     #[test]

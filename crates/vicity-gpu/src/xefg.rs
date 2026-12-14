@@ -139,7 +139,7 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
 /// The multiplier asked for (`VICITY_XESS_FG`: 2 to 4; anything else: off).
-fn asked() -> u32 {
+pub(crate) fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| std::env::var("VICITY_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
 }
@@ -325,9 +325,13 @@ pub(crate) fn swap_chain(
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
-    unsafe { (api.properties)(fg, &mut props) };
+    let properties_result = unsafe { (api.properties)(fg, &mut props) };
+    if properties_result != SUCCESS {
+        tracing::warn!(properties_result, "XeSS frame generation: could not query device limits");
+    }
     // `VICITY_XESS_FG_UNCAPPED=1` (the launcher's OptiScaler picks): the multiplier asked is set beyond the card's
-    // own limit; OptiScaler's XeFG takes it (its MFG unlock).
+    // own limit. A passthrough provider can accept this request but clamp
+    // the applied count. Only the SDK's after-present status confirms it.
     let uncapped = std::env::var_os("VICITY_XESS_FG_UNCAPPED").is_some_and(|v| v == "1");
     let interpolated = if uncapped { asked() - 1 } else { (asked() - 1).min(props.max_supported_interpolations.max(1)) };
     // SAFETY: as above.
@@ -339,7 +343,9 @@ pub(crate) fn swap_chain(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
         most = props.max_supported_interpolations + 1,
-        multiplier = interpolated + 1,
+        attempted = interpolated + 1,
+        accepted = set == SUCCESS,
+        optiscaler_request = uncapped,
         // Part of what it takes of the card, for the frame rate on cards of 8 GB (issue #7): the heaps it makes
         // for running its model (no heap is handed to it). Its own back buffers and its history of the inputs
         // are not in this figure. The picture and the buffer count are what was asked of it, not read back.
@@ -471,6 +477,9 @@ const WITH_GENERATED: usize = 3;
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static LAST_RESULT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LAST_ENABLED: AtomicU32 = AtomicU32::new(0);
+// A requested multiplier and even a successful setter are not evidence of
+// generated frames. Count actual 2x/3x/4x SDK responses for each log interval.
+static MULTIPLIERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Where the presenting thread waits each frame while XeSS FG runs (issue #7: the frame rate falling with XeSS FG
 /// alone): XeLL's sleep ([`tag`]) and the present call into Intel's swap chain, which paces the generated frames
@@ -522,6 +531,7 @@ fn report() {
         _ => *last = Some(now),
     }
     let [tagged, no_inputs, presents, with_generated] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let [x2, x3, x4] = MULTIPLIERS.each_ref().map(|n| n.swap(0, Relaxed));
     let (sleep_ms, sleep_most_ms) = WAITED[SLEEP].take(presents);
     let (present_ms, present_most_ms) = WAITED[PRESENT].take(presents);
     tracing::info!(
@@ -529,6 +539,8 @@ fn report() {
         tagged,
         no_upscaler_inputs = no_inputs,
         with_generated,
+        asked = asked(),
+        x2, x3, x4,
         last_result = LAST_RESULT.load(Relaxed),
         reported_enabled = LAST_ENABLED.load(Relaxed),
         xell_sleep_ms = sleep_ms,
@@ -542,7 +554,16 @@ fn report() {
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        let code = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        if code != SUCCESS {
+            // Do not remember a rejected change as successful. The next frame may retry.
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(code, on, "XeSS frame generation: enable state change failed");
+            }
+            SHOWN_EACH.store(0, Relaxed);
+            return;
+        }
         r.enabled = on;
         if !on {
             SHOWN_EACH.store(0, Relaxed);
@@ -566,6 +587,34 @@ pub(crate) fn before_present() {
     PRESENT_CALLED.store(crate::host::now_us(), Relaxed);
 }
 
+/// Never carry a previous multiplier across recovery, occlusion, or a
+/// failed status query. Only SDK-reported additional frames count.
+fn extras(shown: bool, result: i32, status: &PresentStatus) -> u32 {
+    if shown && result == SUCCESS && status.frame_gen_result >= 0 && status.is_frame_gen_enabled != 0 {
+        status.frames_presented.saturating_sub(1)
+    } else {
+        0
+    }
+}
+
+#[test]
+fn recovery_cannot_add_frames_from_an_earlier_present() {
+    let mut status = PresentStatus { frames_presented: 4, frame_gen_result: SUCCESS, is_frame_gen_enabled: 1 };
+    assert_eq!(extras(true, SUCCESS, &status), 3);
+    assert_eq!(extras(false, SUCCESS, &status), 0);
+    assert_eq!(extras(true, -1, &status), 0);
+    status.frame_gen_result = -1;
+    assert_eq!(extras(true, SUCCESS, &status), 0);
+    status.frame_gen_result = SUCCESS;
+    status.is_frame_gen_enabled = 0;
+    assert_eq!(extras(true, SUCCESS, &status), 0);
+    status.is_frame_gen_enabled = 1;
+    for (reported, extra) in [(0, 0), (1, 0), (2, 1), (1, 0)] {
+        status.frames_presented = reported;
+        assert_eq!(extras(true, SUCCESS, &status), extra);
+    }
+}
+
 /// Right after the present call: what the present showed. `shown`: the call returned S_OK (not occluded).
 pub(crate) fn after_present(shown: bool) {
     let mut running = held();
@@ -574,14 +623,26 @@ pub(crate) fn after_present(shown: bool) {
     WAITED[PRESENT].add(crate::host::now_us().saturating_sub(PRESENT_CALLED.load(Relaxed)));
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let result = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+        (api.last_status)(r.fg, &mut status)
+    };
     r.id = r.id.wrapping_add(1);
     COUNTS[PRESENTS].fetch_add(1, Relaxed);
-    if status.frames_presented > 1 {
+    let extra = extras(shown, result, &status);
+    if extra > 0 {
         COUNTS[WITH_GENERATED].fetch_add(1, Relaxed);
+        if let Some(counter) = MULTIPLIERS.get((extra - 1) as usize) {
+            counter.fetch_add(1, Relaxed);
+        }
+    } else {
+        SHOWN_EACH.store(0, Relaxed);
+    }
+    if result != SUCCESS {
+        LAST_ENABLED.store(0, Relaxed);
+        LAST_RESULT.store(result, Relaxed);
+        report();
+        return;
     }
     LAST_RESULT.store(status.frame_gen_result, Relaxed);
     LAST_ENABLED.store(status.is_frame_gen_enabled, Relaxed);
@@ -595,15 +656,17 @@ pub(crate) fn after_present(shown: bool) {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        // The overlay's count of pictures shown: the generated ones too.
-        crate::overlay::perf::presented_besides(status.frames_presented - 1);
-        // The caption's and the cap's count ([`crate::fgrate`]): what XeSS FG says this present showed.
-        if shown {
-            crate::fgrate::generated(status.frames_presented - 1, status.frames_presented);
-        }
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+    if extra > 0 {
+        crate::overlay::perf::presented_besides(extra);
+        crate::fgrate::generated(extra, status.frames_presented);
+        if GENERATED.fetch_add(u64::from(extra), Relaxed) == 0 {
+            tracing::info!(requested = asked(), shown = status.frames_presented, "XeSS frame generation: generating");
+            if status.frames_presented < asked() {
+                tracing::warn!(
+                    requested = asked(), actual = status.frames_presented,
+                    "XeSS frame generation: first generated present below request. Check the context limit and subsequent SDK counts"
+                );
+            }
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
     }

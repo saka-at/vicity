@@ -49,7 +49,7 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
+/// The end is taken from all block records (bounded by the 17-bit count); 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
@@ -63,7 +63,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
+    let mut records = vec![0u8; (blocks * 16) as usize];
     if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
         for r in records.chunks_exact(16) {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
@@ -74,6 +74,18 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         furthest = 0x1FFFF;
     }
     indices + 2 * furthest + 256 + 4
+}
+
+#[test]
+fn packed_indices_includes_block_after_4096() {
+    let mut data = vec![0u32; 3 + 4097 * 4];
+    data[0] = 4097;
+    data[1] = 7;
+    data[3 + 4096 * 4 + 1] = 500;
+    assert_eq!(
+        packed_indices(data.as_ptr() as u64),
+        12 + 4097 * 16 + 4 * 7 + 2 * 500 + 256 + 4
+    );
 }
 
 /// The address a view of a ray-tracing structure names, for a shader that takes it as
@@ -164,6 +176,9 @@ pub fn structure_freed(at: u64) -> bool {
 pub fn now_hooked(console_prebuild: usize) {
     CONSOLE_PREBUILD.store(console_prebuild, Ordering::Release);
     HOOKED.store(true, Ordering::Release);
+    // Run before title threads start. Making the empty TLAS submits a list
+    // and is unsafe while a caller holds a recording or submission lock.
+    crate::rt::prepare_queries();
     tracing::info!(
         "ray-tracing structure builder: the title's calls into it are hooked (prebuild, build, rehydrate, copy), \
          and its structure memory's two functions (a block, a free); the host answers them while it has ray tracing"

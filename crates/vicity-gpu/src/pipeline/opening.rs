@@ -24,7 +24,7 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICITY_LAZY_COMPUTE").is_none_or(|v| v != "0"))
 }
 
-fn read(dir: &Path) -> HashSet<String> {
+pub(super) fn read(dir: &Path) -> HashSet<String> {
     let mut keys = HashSet::new();
     let Ok(files) = fs::read_dir(dir) else { return keys };
     for file in files.flatten() {
@@ -47,6 +47,12 @@ pub(super) fn previous() -> Option<&'static HashSet<String>> {
     if !enabled() {
         return None;
     }
+    observed()
+}
+
+/// Previous opening and slow keys remain useful for prioritization when
+/// lazy compute is off and the launcher preloads every compute pipeline.
+pub(super) fn observed() -> Option<&'static HashSet<String>> {
     static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
     let dir = super::blobs::dir()?;
     let keys = KEYS.get_or_init(|| {
@@ -60,8 +66,8 @@ pub(super) fn previous() -> Option<&'static HashSet<String>> {
                 );
             }
             tracing::info!(
-                opening_compute = keys.len(),
-                "startup: lazy compute preload active (preloading observed opening + slow compute PSOs; VICITY_LAZY_COMPUTE=0 to preload all)"
+                lazy = enabled(), opening_compute = keys.len(),
+                "startup: observed opening and slow compute pipeline hints"
             );
         }
         keys
@@ -69,7 +75,7 @@ pub(super) fn previous() -> Option<&'static HashSet<String>> {
     (!keys.is_empty()).then_some(keys)
 }
 
-fn write(dir: &Path, mut keys: Vec<String>) -> io::Result<()> {
+pub(super) fn write(dir: &Path, mut keys: Vec<String>) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     keys.sort_unstable();
     keys.dedup();

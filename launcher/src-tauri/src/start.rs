@@ -399,6 +399,23 @@ pub fn set_game_settings(
     for v in game.values_mut() {
         *v = launch::unstar(v).to_owned();
     }
+    // Independent controls leave F10 alone until the user picks a value.
+    // Reverting to Profile clears a previous launcher override once, only
+    // if the game file still holds the exact value we wrote.
+    for &d in launch::ADVANCED_DETAIL {
+        let k = &d[2..];
+        if !game.contains_key(k)
+            && ieq(s.get(d), "Profile")
+            && let Some(previous) = wrote.get(k)
+            && !ieq(previous, "default")
+            && text
+                .split('\n')
+                .find_map(|l| line_value(l, k))
+                .is_some_and(|current| ieq(current, previous))
+        {
+            game.insert(k.to_owned(), "default".to_owned());
+        }
+    }
     let keys: Vec<String> = game.keys().cloned().collect();
     for k in keys {
         let in_file = text
@@ -544,9 +561,19 @@ pub fn start(inp: &Input, say: &dyn Fn(&str)) -> R<(Started, Child)> {
 
 /// [`start`], with the settings changed for this start (see [`Opts`]).
 pub fn start_with(inp: &Input, say: &dyn Fn(&str), opts: &Opts) -> R<(Started, Child)> {
+    start_observed(inp, say, opts, None)
+}
+
+pub fn start_observed(
+    inp: &Input,
+    say: &dyn Fn(&str),
+    opts: &Opts,
+    report: Option<&dyn Fn(crate::fetch::Progress)>,
+) -> R<(Started, Child)> {
     let root = inp.root;
     let hw = inp.hw;
-    let d = Dirs::new(root);
+    let mut d = Dirs::new(root);
+    d.report = report;
     let mut warnings: Vec<String> = Vec::new();
     let exe = engine_exe(&d, &mut warnings)?;
     let mut s = saved_settings(inp)?;
@@ -610,7 +637,7 @@ pub fn start_with(inp: &Input, say: &dyn Fn(&str), opts: &Opts) -> R<(Started, C
     let need_xess = p.env.val("VICITY_UPSCALER").eq_ignore_ascii_case("xess")
         || !p.env.val("VICITY_XESS_FG").is_empty()
         || xefg;
-    if need_xess {
+    if need_xess && !addons::has_xess(&d) {
         say(&tr!("start.xess"));
         if !addons::get_xess(&d) {
             warnings.push(tr!("start.xess_failed"));
@@ -629,7 +656,7 @@ pub fn start_with(inp: &Input, say: &dyn Fn(&str), opts: &Opts) -> R<(Started, C
             }
         }
     }
-    if p.opti.as_ref().is_some_and(|o| o.mode == "anr") {
+    if p.opti.as_ref().is_some_and(|o| o.mode == "anr") && !addons::has_anr(&d) {
         say(&tr!("start.anr"));
         if !addons::get_anr(&d) {
             warnings.push(tr!("start.anr_failed"));
@@ -868,6 +895,35 @@ mod tests {
             text,
             "[graphics]\r\nlod_scale = 0.5\r\nother = x\r\nlod_scale = 0.5\r\ngrass_lod = 1.5\r\n"
         );
+    }
+
+    #[test]
+    fn reverting_a_manual_setting_clears_our_last_pick_but_respects_f10() {
+        let t = tmp("gs-manual");
+        let dir = t.0.join("data").join("ABC");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.ini");
+        fs::write(
+            &file,
+            "manual_mip_bias = -0.5\ntree_quality = high\nwater_quality = medium\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("launcher-wrote.ini"),
+            "manual_mip_bias=-0.5\ntree_quality=low\n",
+        )
+        .unwrap();
+        let s = Settings::from_entries(&vec![]);
+        let mut game = BTreeMap::new();
+        set_game_settings(&t.0, "ABC", &mut game, &s, &BTreeMap::new()).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("manual_mip_bias = default"));
+        assert!(text.contains("tree_quality = high"));
+        assert!(text.contains("water_quality = medium"));
+        assert_eq!(game.len(), 1);
+        game.clear();
+        set_game_settings(&t.0, "ABC", &mut game, &s, &BTreeMap::new()).unwrap();
+        assert!(game.is_empty());
     }
 
     #[test]

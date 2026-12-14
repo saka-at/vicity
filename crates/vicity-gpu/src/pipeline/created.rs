@@ -149,7 +149,9 @@ struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<(String, Vec<u8>)>,
+    // The global shader table already owns these immutable containers.
+    // Hold a reference until the writer knows which are missing on disk.
+    fresh_shaders: Vec<Arc<Shader>>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
 }
@@ -170,7 +172,7 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         noted.fresh.push((key.to_owned(), record.body()));
         for s in shaders {
             if noted.shaders.insert(s.hash.clone()) {
-                noted.fresh_shaders.push((s.hash.clone(), s.container.clone()));
+                noted.fresh_shaders.push(s.clone());
             }
         }
     }
@@ -212,12 +214,17 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
+fn append<'a>(
+    path: &Path,
+    whole: u64,
+    tag: &[u8; 8],
+    bodies: impl Iterator<Item = &'a [u8]>,
+) -> std::io::Result<u64> {
     let mut out = Vec::new();
     if whole == 0 {
         out.extend_from_slice(tag);
     }
-    for (_, body) in bodies {
+    for body in bodies {
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(body);
     }
@@ -264,7 +271,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             quads: quads(),
         }
     });
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
+    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let put_back = |new_shaders, new, new_quads: Vec<String>| {
@@ -275,10 +282,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     };
     if !new_shaders.is_empty() {
-        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
+        let containers = new_shaders.iter().map(|s| s.container.as_slice());
+        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, containers) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
+                disk.shaders.extend(new_shaders.into_iter().map(|s| s.hash.clone()));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads);
@@ -287,7 +295,8 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new.is_empty() {
-        match append(&dir.join(FILE), disk.whole, TAG, &new) {
+        let bodies = new.iter().map(|(_, body)| body.as_slice());
+        match append(&dir.join(FILE), disk.whole, TAG, bodies) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
                 put_back(Vec::new(), new, new_quads);
@@ -505,6 +514,70 @@ pub(crate) fn list() -> Vec<Listed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "read-only: VICITY_LIST_BENCH_DIR is a populated pipeline cache"]
+    fn early_pipeline_coverage() {
+        let Some(dir) = std::env::var_os("VICITY_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let recipes = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        let seed: HashSet<_> = include_str!("../../../vicity-game/src/early_pipelines/b99f876b74d4a77f.txt")
+            .lines()
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        let mut matched = HashSet::new();
+        let (mut graphics, mut compute, mut variants, mut incomplete) = (0, 0, 0, 0);
+        for r in &recipes {
+            if !r.shaders.iter().all(|(_, hash)| stored.0.contains_key(hash)) {
+                incomplete += 1;
+                continue;
+            }
+            let key = r.key();
+            let is_compute = matches!(r.shaders.as_slice(), [("compute", _)]);
+            if seed.contains(key.as_str()) && matched.insert(key.clone()) {
+                if is_compute {
+                    compute += 1;
+                } else {
+                    graphics += 1;
+                }
+            }
+            if !is_compute {
+                let variant = blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned();
+                if seed.contains(variant.as_str()) && matched.insert(variant) {
+                    variants += 1;
+                }
+            }
+        }
+        println!(
+            "recipes={} missing_shaders={incomplete} seed={} graphics={graphics} compute={compute} quad={variants} unmatched={}",
+            recipes.len(),
+            seed.len(),
+            seed.len() - matched.len(),
+        );
+    }
+
+    #[test]
+    fn shared_shader_containers_append_in_the_existing_format() {
+        let dir = std::env::temp_dir().join(format!("vicity-append-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SHADERS_FILE);
+        let shaders = [
+            super::super::shader("vertex", b"first shader"),
+            super::super::shader("pixel", b"second shader"),
+        ];
+        let mut whole = 0;
+        for shader in &shaders {
+            let body = std::iter::once(shader.container.as_slice());
+            whole = append(&path, whole, SHADERS_TAG, body).unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let mut bodies = Vec::new();
+        assert_eq!(visit_shaders(&bytes, |_, body| bodies.push(body)), whole);
+        assert_eq!(bodies, [b"first shader".as_slice(), b"second shader".as_slice()]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn listed_shaders_share_live_creations_and_ignore_a_torn_last_record() {

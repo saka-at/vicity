@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use vicity_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -151,7 +152,35 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+#[test]
+fn depth_and_shadow_passes_are_not_budget_droppable() {
+    let mut g = GraphicsState::default();
+    assert!(g.requires_geometry_wait());
+    g.depth.DepthEnable = false.into();
+    assert!(g.requires_geometry_wait()); // no colour targets
+    g.targets.NumRenderTargets = 1;
+    assert!(!g.requires_geometry_wait());
+    g.depth_format = DXGI_FORMAT_D32_FLOAT;
+    assert!(g.requires_geometry_wait());
+    g.depth_format = DXGI_FORMAT_UNKNOWN;
+    g.rasterizer.SlopeScaledDepthBias = 1.0;
+    assert!(g.requires_geometry_wait());
+}
+
 impl GraphicsState {
+    /// A missed prepass can affect all subsequent colour and lighting.
+    /// Include depth-only, biased shadow and stencil-only passes too.
+    pub(super) fn requires_geometry_wait(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            || self.depth.StencilEnable.as_bool()
+            || self.depth_bounds
+            || self.depth_format != DXGI_FORMAT_UNKNOWN
+            || self.targets.NumRenderTargets == 0
+            || self.rasterizer.DepthBias != 0
+            || self.rasterizer.SlopeScaledDepthBias != 0.0
+    }
+
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -598,7 +627,7 @@ pub(crate) struct HostPipeline {
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -815,7 +844,9 @@ impl HostPipeline {
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
                     MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
+                    MaxAnisotropy: crate::sampler::anisotropy(
+                        D3D12_FILTER(s.filter as i32), s.min_lod, s.max_lod, s.max_anisotropy,
+                    ),
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
                     MinLOD: s.min_lod,
@@ -827,21 +858,26 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, root_blob) = match root_signature(host, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
+        // A stage's DXIL is immutable and lives with its shader. Hash the exact
+        // bytes sent to D3D, without copying whole programs for every PSO.
+        let bytes = |i: usize| -> &[u8] {
+            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad))
+                .map_or(&[], |t| t.host.dxil.as_slice())
+        };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            let b = bytes(i);
+            if b.is_empty() {
+                D3D12_SHADER_BYTECODE::default()
+            } else {
+                D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() }
+            }
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -850,7 +886,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[bytes(0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -883,7 +919,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -931,7 +967,7 @@ impl HostPipeline {
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[bytes(0), bytes(1)],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
@@ -960,7 +996,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1024,13 +1060,13 @@ impl HostPipeline {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[bytes(0), bytes(1), &gs[..]],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[bytes(0), bytes(1)],
                 &state,
             ),
         };
@@ -1092,7 +1128,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: format!("{shaders:?}").into(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1347,21 +1383,55 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
+/// Per-device, shared by the pipeline workers. Only exact serialized layouts
+/// match (including static samplers, visibility, ranges and version flags).
+/// Keep the lock out of the driver, including releases on a concurrent miss.
+#[derive(Default)]
+pub(crate) struct RootCache {
+    entries: RwLock<HashMap<Arc<[u8]>, ID3D12RootSignature>>,
+    hits: AtomicU64,
+    created: AtomicU64,
+    create_us: AtomicU64,
+}
+
+impl RootCache {
+    fn get(&self, device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+        const LIMIT: usize = 4096;
+        if let Some((blob, root)) = self.entries.read().unwrap_or_else(|e| e.into_inner()).get_key_value(bytes) {
+            self.hits.fetch_add(1, Relaxed);
+            return Ok((root.clone(), blob.clone()));
+        }
+        let start = std::time::Instant::now();
+        // SAFETY: the live device receives the complete serialized layout.
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+        self.create_us.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+        self.created.fetch_add(1, Relaxed);
+        let blob: Arc<[u8]> = bytes.into();
+        let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((saved, existing)) = map.get_key_value(bytes) {
+            return Ok((existing.clone(), saved.clone()));
+        }
+        if map.len() < LIMIT {
+            map.insert(blob.clone(), root.clone());
+        }
+        Ok((root, blob))
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+
+    pub(crate) fn report(&self) {
+        let layouts = self.entries.read().unwrap_or_else(|e| e.into_inner()).len();
+        tracing::info!(
+            layouts, reused = self.hits.load(Relaxed), created = self.created.load(Relaxed),
+            driver_us = self.create_us.load(Relaxed), "pipeline root signatures (cumulative worker time)"
+        );
+    }
 }
 
 fn root_signature(
-    device: &ID3D12Device,
+    host: &crate::host::Host,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1399,6 +1469,10 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        host.pipeline_roots.get(&host.device, bytes)
     }
 }
+
+#[cfg(test)]
+#[path = "mesh_execution.rs"]
+mod mesh_execution;

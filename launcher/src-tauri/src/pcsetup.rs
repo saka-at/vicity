@@ -256,17 +256,31 @@ fn or_card(hw: &Hardware) -> String {
 
 // ---------- Windows settings ----------
 
-/// Hardware-accelerated GPU scheduling (`HwSchMode`: 2 on, 1 off, none: Windows' default for the card).
-pub fn check_hags(mode: Option<u32>, hw: &Hardware) -> Check {
+#[path = "hags.rs"]
+mod hags;
+
+fn check_hags(live: Option<(String, hags::State)>) -> Check {
     let title = &tr!("pcsetup.hags.title");
-    let c = match mode {
-        Some(2) => return Check::new("hags", title, Status::Ok, tr!("pcsetup.on")),
-        Some(1) if hw.rtx => Check::new("hags", title, Status::Warn, tr!("pcsetup.hags.off_rtx")),
-        Some(1) => Check::new("hags", title, Status::Info, tr!("pcsetup.hags.off")),
-        _ => Check::new("hags", title, Status::Info, tr!("pcsetup.hags.unset")),
+    let Some((gpu, state)) = live else {
+        return Check::new("hags", title, Status::Info, tr!("pcsetup.hags.unset"))
+            .link("graphics", tr!("pcsetup.link.graphics"));
     };
-    c.advice(tr!("pcsetup.hags.advice"))
-        .link("graphics", tr!("pcsetup.link.graphics"))
+    let (status, detail) = match state {
+        hags::State::On => (Status::Ok, tr!("pcsetup.on")),
+        hags::State::Unsupported => (Status::Info, tr!("pcsetup.hags.unsupported")),
+        hags::State::Off if crate::hardware::is_rtx(&gpu) => {
+            (Status::Warn, tr!("pcsetup.hags.off_rtx"))
+        }
+        hags::State::Off => (Status::Info, tr!("pcsetup.hags.off")),
+    };
+    let check = Check::new("hags", title, status, format!("{gpu} \u{00b7} {detail}"));
+    if state == hags::State::Off {
+        check
+            .advice(tr!("pcsetup.hags.advice"))
+            .link("graphics", tr!("pcsetup.link.graphics"))
+    } else {
+        check
+    }
 }
 
 /// Windows Game Mode (`AutoGameModeEnabled` under the user's GameBar key; none means on, Windows' default).
@@ -750,10 +764,7 @@ pub fn run(inp: &Input) -> Vec<Check> {
     };
     let hw = inp.hw;
     let mut out = vec![check_driver(hw, driver(&hw.gpu).as_ref())];
-    out.push(check_hags(
-        win::dword(win::HKLM, GRAPHICS_KEY, "HwSchMode"),
-        hw,
-    ));
+    out.push(check_hags(hags::read()));
     out.push(check_game_mode(win::dword(
         win::HKCU,
         r"Software\Microsoft\GameBar",
@@ -850,7 +861,17 @@ pub fn has_support() -> bool {
 /// What a link of a check or a community button opens: a Windows setting, Microsoft's (or the card maker's) page,
 /// or the community's. Fixed here, so the window cannot have anything else opened.
 pub fn link_target(id: &str) -> Option<&'static str> {
+    if let Some(key) = id.strip_prefix("mod:") {
+        return crate::mods::guide(key);
+    }
     Some(match id {
+        "download:xess" => "https://github.com/intel/xess/releases/tag/v3.0.2",
+        "download:dlss" => {
+            "https://github.com/NVIDIA/DLSS/tree/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel"
+        }
+        "download:anr" => "https://github.com/apex-compute/ANR/releases/tag/FG-V.B20",
+        "download:sixm" => "https://github.com/traidy2222/sixm/releases",
+        "portwatch" => "https://portwatch-vi.xyz/mods/",
         "fluxer" => return community(FLUXER_INVITE),
         "support" => return community(SUPPORT_PAYPAL),
         "graphics" => "ms-settings:display-advancedgraphics",
@@ -1098,13 +1119,25 @@ mod tests {
 
     #[test]
     fn windows_switches() {
-        let nv = hw("NVIDIA", "NVIDIA GeForce RTX 5050", "Other", true);
-        let rx = hw("AMD", "AMD Radeon RX 9070 XT", "RDNA4", false);
-        assert_eq!(check_hags(Some(2), &nv).status, Status::Ok);
-        assert_eq!(check_hags(Some(1), &nv).status, Status::Warn);
-        assert_eq!(check_hags(Some(1), &rx).status, Status::Info);
-        assert_eq!(check_hags(None, &rx).status, Status::Info);
-        assert!(check_hags(Some(1), &nv).fix.is_none());
+        let nv = "NVIDIA GeForce RTX 5050";
+        let rx = "AMD Radeon RX 9070 XT";
+        let on = check_hags(Some((rx.into(), hags::State::On)));
+        assert_eq!(on.status, Status::Ok);
+        assert!(on.detail.contains(rx));
+        assert!(on.advice.is_none() && on.links.is_empty());
+        let off = check_hags(Some((nv.into(), hags::State::Off)));
+        assert_eq!(off.status, Status::Warn);
+        assert!(off.fix.is_none() && off.advice.is_some());
+        assert_eq!(
+            check_hags(Some((rx.into(), hags::State::Off))).status,
+            Status::Info
+        );
+        let unsupported = check_hags(Some((nv.into(), hags::State::Unsupported)));
+        assert_eq!(unsupported.status, Status::Info);
+        assert!(unsupported.advice.is_none() && unsupported.links.is_empty());
+        let unknown = check_hags(None);
+        assert_eq!(unknown.status, Status::Info);
+        assert!(unknown.advice.is_none() && !unknown.links.is_empty());
         assert_eq!(check_game_mode(Some(0)).status, Status::Warn);
         assert_eq!(check_game_mode(Some(1)).status, Status::Ok);
         assert_eq!(check_game_mode(None).status, Status::Ok);
@@ -1263,6 +1296,14 @@ mod tests {
             assert!(link_target(id).is_some(), "{id}");
         }
         assert!(link_target("https://evil.example").is_none());
+        for id in ["xess", "dlss", "anr", "sixm"] {
+            assert!(
+                link_target(&format!("download:{id}"))
+                    .unwrap()
+                    .starts_with("https://github.com/")
+            );
+        }
+        assert!(link_target("download:other").is_none());
         assert_eq!(encoded_command("ab"), "YQBiAA==");
         assert_eq!(encoded_command("abc"), "YQBiAGMA");
         assert_eq!(encoded_command(""), "");

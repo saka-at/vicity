@@ -117,6 +117,11 @@ On top of the profile, the **Detail preset** (Potato, Low, Medium, High, Ultra) 
 the rest in one step. Ray tracing stays on in every profile. The Home page also lists what it would **recommend
 for this PC**; nothing changes until you take it.
 
+Home shows the active detail preset and both distance settings. A saved High preset still takes precedence
+when you select the Ultra profile. **Apply Ultra** previews the settings it will reset to restore full detail.
+See [Ultra detail and pipeline readiness](docs/ultra-performance.md) for texture filtering, the memory limits
+for graphics pipelines and how to read first-use counts in F3.
+
 ## The launcher
 
 | Page | What it is for |
@@ -131,7 +136,7 @@ for this PC**; nothing changes until you take it.
 | **Tools** | Updates (and going back to the version before, until the game has started once), settings export, import and reset, moving the shader cache to another drive, XeSS, ANR and multiplayer downloads, feedback, saving the logs as one zip, copying the launch info, the guides and the changelog, and the install's folders. |
 
 Point at a row to read what it does. A dot marks a setting you changed from its default, and changes save by
-themselves. Keys: **F5** or **Ctrl+Enter** plays, **1** to **8** switch pages.
+themselves. Press **Ctrl+K** to find a setting, **F5** or **Ctrl+Enter** to play, and **1** to **8** to switch pages.
 
 Above Play, on every page, are **Join Fluxer**, **Support ViCity**, and the build's version with **Check updates**.
 
@@ -248,6 +253,8 @@ one wins. The ones asked for most:
 | `XESS_FG` | `2`, `3`, `4` | XeSS frame generation |
 | `ANTILAG2` | `1` | Anti-Lag 2 on Radeon |
 | `HDR` | `1` | HDR10 output |
+| `ANISOTROPY` | `0`, `1`, `2`, `4`, `8`, `16` | Set the maximum for ordinary mipmapped anisotropic samplers. Auto uses 16 for Ultra detail with full textures. Use 0 to keep original values. |
+| `PRELOAD_GRAPHICS` | `0`, `1024` | Limit how many extra graphics pipelines stay ready between startup and first use. Automatic limits depend on RAM. Use 0 to disable this retention. |
 | `PERF_OVERLAY` | `1`, `detail`, `fps` | Shows the F3 overlay from the start: compact, detailed, or the frame rate alone (F3 then goes on: compact, detailed, FPS only, off) |
 | `CAPTION` | `detail`, `short`, `off` | Window title: with frame time and draws, the old short form, or left alone |
 | `DS_HAPTICS` | `0`, `1` | DualSense haptics off, or forced on |

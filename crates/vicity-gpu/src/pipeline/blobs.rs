@@ -144,6 +144,8 @@ fn vkd3d_host() -> Option<&'static str> {
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
     super::opening::save_slow();
+    super::used::save();
+    super::resident::save();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -508,6 +510,60 @@ impl Timed {
 /// The kinds of pipeline [`pipeline`] is given.
 const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
 
+// Even an accepted D3D12 blob can trigger a compile after a driver update.
+// Match Jaxe v2026.12.13.1's 256-load, 20 ms heuristic, excluding file I/O,
+// missing and rejected blobs. No extra locking after this sample.
+const DRIVER_LOADS: u32 = 256;
+const DRIVER_THRESHOLD: Duration = Duration::from_millis(20);
+static DRIVER_COLD: OnceLock<bool> = OnceLock::new();
+static DRIVER_SAMPLE: Mutex<(u32, Duration)> = Mutex::new((0, Duration::ZERO));
+
+pub(super) fn driver_cold() -> bool {
+    DRIVER_COLD.get() == Some(&true)
+}
+
+fn sample_load(sample: &mut (u32, Duration), duration: Duration) -> Option<Duration> {
+    if sample.0 >= DRIVER_LOADS {
+        return None;
+    }
+    sample.0 += 1;
+    sample.1 += duration;
+    (sample.0 == DRIVER_LOADS).then(|| sample.1 / DRIVER_LOADS)
+}
+
+fn observe_load(duration: Duration) {
+    if DRIVER_COLD.get().is_some() {
+        return;
+    }
+    let mean = sample_load(&mut DRIVER_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()), duration);
+    if let Some(mean) = mean {
+        let cold = mean >= DRIVER_THRESHOLD;
+        let _ = DRIVER_COLD.set(cold);
+        tracing::info!(
+            samples = DRIVER_LOADS, mean_us = mean.as_micros() as u64, cold,
+            "pipeline blobs: estimated driver cache state from compute loads"
+        );
+    }
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_compute_sample_can_report_a_cold_driver() {
+        for cold in [false, true] {
+            let time = DRIVER_THRESHOLD - Duration::from_micros(u64::from(!cold));
+            let mut sample = (0, Duration::ZERO);
+            for _ in 1..DRIVER_LOADS {
+                assert!(sample_load(&mut sample, time).is_none());
+            }
+            assert_eq!(sample_load(&mut sample, time).unwrap() >= DRIVER_THRESHOLD, cold);
+            assert!(sample_load(&mut sample, Duration::ZERO).is_none());
+        }
+    }
+}
+
 struct Counts {
     /// Pipelines whose entry was not on disk, was damaged, or was refused
     /// by the host (and created without it).
@@ -585,7 +641,11 @@ pub(crate) fn pipeline(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let elapsed = created.elapsed();
+                    COUNTS.with_blob[kind].add(elapsed);
+                    if KINDS[kind] == "compute" {
+                        observe_load(elapsed);
+                    }
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -806,7 +866,12 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && !super::opening::slow_waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting()
+        && !super::opening::slow_waiting()
+        && !super::used::waiting()
+        && !super::resident::waiting()
+        && WRITTEN.load(Relaxed) == written
+    {
         return;
     }
     LAST.store(now, Relaxed);

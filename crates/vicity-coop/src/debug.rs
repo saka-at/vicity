@@ -89,14 +89,36 @@ impl Debug {
 
     fn serve(&self, stream: TcpStream) {
         let Ok(mut writer) = stream.try_clone() else { return };
-        for line in BufReader::new(stream).lines() {
-            let Ok(line) = line else { return };
+        // A shutdown on a cloned socket does not always wake an idle
+        // blocking read on Windows. Bound the delay before checking stop
+        // and retain a partial command (even a split UTF-8 character).
+        if stream.set_read_timeout(Some(Duration::from_millis(250))).is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        while !self.stopping.load(Ordering::Acquire) {
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) if bytes.is_empty() => return,
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
+                Err(_) => return,
+            }
+            let Ok(line) = std::str::from_utf8(&bytes) else { return };
             let line = line.trim().to_owned();
+            bytes.clear();
             if line.is_empty() {
                 continue;
             }
             let (tx, rx) = channel();
-            self.asked.lock().unwrap_or_else(|e| e.into_inner()).push_back((line, tx));
+            {
+                let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                // Do not enqueue after stop cleared the unanswered lines.
+                if self.stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                asked.push_back((line, tx));
+            }
             let answer = rx.recv_timeout(ANSWER_WITHIN).unwrap_or_else(|_| "no answer: the game's tick is not running".to_owned());
             if writeln!(writer, "{}", answer.replace('\n', " | ")).is_err() {
                 return;
@@ -147,6 +169,27 @@ mod tests {
             let again = Debug::start(port).unwrap();
             again.stop();
         }
+    }
+
+    #[test]
+    fn an_idle_period_in_a_command_preserves_partial_utf8() {
+        let debug = Debug::start(0).unwrap();
+        let mut client = TcpStream::connect(debug.addr).unwrap();
+        client.write_all(&[b'a', 0xc3]).unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        client.write_all(&[0xa9, b'\n']).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let line = loop {
+            if let Some((line, reply)) = debug.next() {
+                let _ = reply.send("ok".to_owned());
+                break line;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        drop(client);
+        debug.stop();
+        assert_eq!(line, "a\u{e9}");
     }
 
     #[test]

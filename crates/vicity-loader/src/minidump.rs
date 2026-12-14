@@ -622,12 +622,14 @@ mod tests {
     /// four arguments last on its command line.
     #[test]
     fn writer_child() {
-        if std::env::var_os("VICITY_MINIDUMP_WRITER").is_none() {
-            return;
-        }
+        // Use a child-only argument. Changing the process environment also
+        // armed this test on a sibling harness thread without dump arguments.
         let args: Vec<String> = std::env::args().collect();
-        let [pid, thread, exception, out] = &args[args.len() - 4..] else {
-            unreachable!()
+        let Some(marker) = args.iter().position(|v| v == "vicity-dump-child") else {
+            return;
+        };
+        let [pid, thread, exception, out] = &args[marker + 1..] else {
+            panic!("expected four dump arguments")
         };
         write_from_args(
             pid.parse().unwrap(),
@@ -711,6 +713,7 @@ mod tests {
                 "--nocapture",
                 "--test-threads",
                 "1",
+                "vicity-dump-child",
             ]
             .into_iter()
             .map(OsString::from)
@@ -719,8 +722,6 @@ mod tests {
                 v
             }),
         );
-        // SAFETY: test-only: the child is told of a writer through its environment.
-        unsafe { std::env::set_var("VICITY_MINIDUMP_WRITER", "1") };
         #[repr(C, align(16))]
         struct Aligned(CONTEXT);
         // SAFETY: zeroed plain data, filled by the system.

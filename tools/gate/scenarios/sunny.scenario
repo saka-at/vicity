@@ -1,0 +1,22 @@
+# Warm daylight comparison on the coast. Use the same save and fixed sun
+# for each engine. Clock, teleport and weather must all be confirmed.
+name sunny
+save progress-70
+set Intro=Skip
+set Controls=Controller only
+set Overlay=Off
+set FrameRate=Uncapped
+set FrameGen=Off
+set Mods=Off
+set Extra=
+warmup 10
+
+# Side lighting makes moving foliage, distant surfaces and shadows easier
+# to compare than overhead sun. Leave a stationary view before panning.
+segment coast-sunny 60
+teleport -1102.213 789.837 5.5 0
+time 16 0
+weather EXTRASUNNY
+settle 10
+5 stick r 0.6 0
+35 stick r -0.6 0

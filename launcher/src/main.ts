@@ -1,22 +1,31 @@
+import { searchIndex, type SearchEntry } from "./search";
+import { options } from "./options";
+import optionEN from "./options.en.json" with { type: "json" };
+import optionDE from "./options.de.json";
+import argumentNames from "./argumentNames.json";
+import { editOverride, linkedSettings, overrides, switchName } from "./arguments";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { detailState, type Presets } from "./detail";
+import { displayPlan, outputModes, outputPatch } from "./display";
 import { logo } from "./logo";
 import guides from "./guides.json";
-import { DEFAULTS, PAGES, PROFILES, QUICK, STAR, choiceLists, findSetting, helpOf, labelOf, unstar, type Ctx, type Setting } from "./schema";
+import catalog from "./discover.json";
+import { DEFAULTS, PAGES, PROFILES, STAR, choiceLists, findSetting, helpOf, labelOf, unstar, type Ctx, type Setting } from "./schema";
 import { languageCode, setLanguage, t, th, tn } from "./i18n";
 
 // ---- backend ----------------------------------------------------------------
 
-interface Hardware { gpu: string; family: string; vendor: string; rtx: boolean; vramGb: number; ramGb: number; threads: number; cpu: string; monitorWidth: number; monitorHeight: number }
+interface Hardware { gpu: string; family: string; vendor: string; rtx: boolean; vramGb: number; ramGb: number; threads: number; cpu: string; monitorWidth: number; monitorHeight: number; modeHeight?: number }
 interface Auto { profile: string; upscaler: string; why: string[] }
 /** Settings recommended for this PC (`hardware::recommend`): taken only when the player says so. */
 interface Pick { key: string; value: string; why: string }
 interface Recommendation { signature: string; picks: Pick[]; notes: string[] }
 interface Title { exe: string; titleId: string }
-interface Boot { root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
+interface Boot { detailPresets: Presets; root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
 interface CacheInfo { path: string; bytes: number; files: number; hasPipelines: boolean }
 /** The shader compile's progress (`compile-progress`): a step before it runs, then the count. */
 interface Step { say: string; done: number; total: number; secs: number }
@@ -53,6 +62,18 @@ const demoState = demo ? (new URLSearchParams(location.search).get("demo") ?? ""
 const demoLang = demo ? (new URLSearchParams(location.search).get("lang") ?? "") : "";
 if (demoLang) await setLanguage(demoLang);
 const demoBoot = (): Boot => ({
+  detailPresets: {
+    Potato: { D_lod_scale: "0.5", D_grass_lod: "0.25", D_small_cull_threshold: "4" },
+    Low: { D_lod_scale: "0.5", D_grass_lod: "0.25", D_small_cull_threshold: "2" },
+    Medium: { D_lod_scale: "0.75", D_grass_lod: "0.5", D_small_cull_threshold: "1" },
+    High: {},
+    Ultra: {
+      D_texture_detail: "full", D_texture_streaming_quality: "ultra", D_lod_scale: "1.5", D_grass_lod: "1.5",
+      D_small_cull_threshold: "0", D_directional_shadow_quality: "ultra", D_reflection_quality: "ultra",
+      D_global_illumination_quality: "high", D_volumetrics_quality: "ultra", D_particle_quality: "ultra",
+      D_hair_gpu_memory_budget: "ultra", D_rt_directional_shadows: "ultra", D_rt_dynamic_shadows: "on",
+    },
+  },
   root: "D:\\Games\\ViCity", rootOk: true, rootProblem: null, version: "2026.12.09.3", launcherVersion: "0.1.0",
   settings: { GameDir: demoState === "nofolder" ? "" : "D:\\Games\\Title", ...(demoLang ? { Language: demoLang } : {}) }, title: demoState === "nofolder" ? null : { exe: "game.exe", titleId: "1A2B3C4D" },
   hardware: { gpu: "NVIDIA GeForce RTX 5050", family: "Other", vendor: "NVIDIA", rtx: true, vramGb: 8, ramGb: 16, threads: 12, cpu: "AMD Ryzen 5 7600 6-Core Processor", monitorWidth: 2560, monitorHeight: 1440 },
@@ -150,18 +171,32 @@ function demoCheck(): GameCheck {
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!demo) return invoke<T>(cmd, args);
+  if (demoState === "downloads" && (cmd === "get_download" || cmd === "play")) {
+    const id = (args?.what ?? "xess") as Addon;
+    if (!args?.remove && (cmd !== "play" || !demoDownloads.xess)) {
+      const file = id + ".zip", total = id === "xess" ? 76839749 : null;
+      for (const phase of ["connecting", "downloading", "verifying", "installing"] as const) {
+        onTransfer({ addon: id, file, phase, done: 38419875, total });
+        await new Promise(resolve => setTimeout(resolve, phase === "downloading" ? 1250 : 240));
+      }
+    }
+    if (id === "sixm") demoDownloads.sixmInstalled = !args?.remove;
+    else demoDownloads[id] = !args?.remove;
+    if (cmd === "play") return { warnings: [] } as T;
+  }
   const fake: Record<string, unknown> = {
     boot: demoBoot(), status: ["running", "preparing", "compiling"].includes(demoState) ? demoState : "idle", save_settings: null, play: null, open_folder: null,
     compile_shaders: null, stop_compile: null,
     crash_check: demoState === "crash" ? { deviceRemoved: false } : null, send_report: t("reports.sent"),
     save_logs: "C:\\Users\\you\\Desktop\\vicity-logs-20261210-101500.zip",
-    cache_info: { path: "C:\\Users\\you\\AppData\\Local\\vicity\\cache", bytes: 2.3e9, files: 41000, hasPipelines: true },
+    cache_info: { path: "C:\\Users\\you\\AppData\\Local\\vicity\\cache", bytes: demoState === "newcache" ? 0 : 2.3e9, files: demoState === "newcache" ? 0 : 41000, hasPipelines: demoState !== "newcache" },
     check_game_dir: { exe: "game.exe", titleId: "1A2B3C4D" },
     list_saves: demoSaves(), backup_saves: "20261210-101500", restore_backup: null, delete_backup: null, import_saves: 3,
     export_saves: "C:\\Users\\you\\Desktop\\ViCity-saves-20261210-101500.zip",
     update_check: demoUpdate, update_kept: demoState === "kept" ? { from: "2026.12.09.2", to: "2026.12.09.3", state: "started" } : null,
     update_page: null, update_install: null, update_go_back: null,
     setup_checks: demoChecks(), setup_open: null, setup_fix: t("pcsetup.fix.done", { file: "pagefile-before-20261210-101500.txt" }),
+    mods_versions: Object.fromEntries(catalog.map((mod) => [mod.id, mod.version])),
     mods_list: demoState === "nomods" ? { mods: [], folders: demoMods().folders } : demoMods(), mods_set: null, mods_remove: [], mods_inspect: demoAdd, mods_add: [], mods_forget: null,
     verify_quick: demoCheck(), verify_full: demoCheck(), verify_stop: null, verify_ack: null,
     slots_list: [{ num: 1, saved: "2026-12-09T21:40:12", profile: "High" }, null, { num: 3, saved: "2026-11-30T18:02:55", profile: "Auto" }, null],
@@ -176,7 +211,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     other_install: { from: "D:\\Games\\vicity-old\\data\\1A2B3C4D", slots: demoSaves().slots, storage: true }, import_other: "D:\\Games\\vicity-old\\data\\1A2B3C4D",
     cache_move_plan: { from: "C:\\Users\\you\\AppData\\Local\\vicity\\cache", to: "D:\\Games\\vicity-cache", bytes: 2.3e9, files: 41000, same: false, existing: 0 },
     cache_move: "D:\\Games\\vicity-cache",
-    downloads_state: { xess: true, anr: false, sixm: "p11.34" }, get_download: t("main.download.sixm_done", { version: "p11.34" }),
+    downloads_state: demoDownloads, get_download: "",
     launch_info: "", open_amd_software: null, open_bindings: null,
     tune_state: demoState.startsWith("tune-") ? {
       running: demoState === "tune-running",
@@ -239,8 +274,6 @@ let checks: SetupCheck[] | null = null;
 let gcheck: GameCheck | null | undefined;
 let gcheckGen = 0;
 /** The full check's progress while it runs. */
-/** The page `movePill` last showed (it brings a newly picked one into the rail's view; "" after a resize). */
-let pillPage = "";
 let fullCheck: VerifyProgress | null = demoState === "fullcheck" ? { done: 61e9, total: 225e9, filesDone: 23, files: 108, current: "data/world.pak" } : null; // i18n-ignore
 let fullStopping = false;
 let checksBusy = false;
@@ -252,8 +285,10 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 
 function set(key: string, value: string) {
   const lang = key === "Language" && value !== values.Language;
+  const changed = values[key] !== value;
   values[key] = value;
   pending[key] = value;
+  if (changed && (key === "Upscaler" || key === "FrameGen")) void downloadHint(key, value);
   if (lang) void changeLanguage(value);
   // The classic launcher drops an Ultra PC pick unless its "Show Ultra PC pill" is on.
   if (key === "Console" && unstar(value) === "Ultra PC") { values.ShowUltraPill = "On"; pending.ShowUltraPill = "On"; } // i18n-ignore
@@ -270,13 +305,13 @@ async function flush() {
 const ICON_OK = '<svg viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg>';
 const ICON_BAD = '<svg viewBox="0 0 24 24"><path d="M12 7v6M12 17h.01"/></svg>';
 
-function toast(text: string, bad = false) {
+function toast(text: string, bad = false, icon?: string) {
   const t = $("#toast");
   // Long texts (Play's warnings) stay long enough to read.
   const ms = Math.max(bad ? 6000 : 2600, text.length * 45);
-  t.innerHTML = `<span class="ti">${bad ? ICON_BAD : ICON_OK}</span><span>${esc(text)}</span><i class="tb"></i>`;
+  t.innerHTML = `<span class="ti">${icon ?? (bad ? ICON_BAD : ICON_OK)}</span><span>${esc(text)}</span><i class="tb"></i>`;
   t.style.setProperty("--d", `${ms}ms`);
-  t.className = bad ? "toast bad" : "toast";
+  t.className = bad ? "toast bad" : icon ? "toast transfer-notice" : "toast";
   void t.offsetWidth;
   t.classList.add("show");
   clearTimeout(toastTimer);
@@ -286,17 +321,18 @@ function toast(text: string, bad = false) {
 // ---- looks (this launcher's colours; the game's menus have their own Theme setting) ----
 
 const LOOKS = [
+  { id: "ember", name: () => t("ui.look.ember"), a1: "#ff802b", a2: "#ff9f4b" },
+  { id: "mint", name: () => t("ui.look.mint"), a1: "#62e7c5", a2: "#5bd9e8" },
   { id: "sunset", name: () => t("ui.look.sunset"), a1: "#ff4d7e", a2: "#ff9a3c" },
   { id: "midnight", name: () => t("ui.look.midnight"), a1: "#38bdf8", a2: "#818cf8" },
   { id: "neon", name: () => t("ui.look.neon"), a1: "#f0479b", a2: "#8b5cf6" },
-  { id: "mint", name: () => t("ui.look.mint"), a1: "#34d399", a2: "#22d3ee" },
   { id: "gold", name: () => t("ui.look.gold"), a1: "#f59e0b", a2: "#fde047" },
   { id: "mono", name: () => t("ui.look.mono"), a1: "#fafafa", a2: "#a1a1aa" },
 ];
 // Kept by the launcher's web view: vicity.ini is shared with the classic launcher, which drops keys it does not know.
-let look = (() => { try { return localStorage.getItem("vicity.look") ?? "sunset"; } catch { return "sunset"; } })();
+let look = (() => { try { return localStorage.getItem("vicity.look") ?? "ember"; } catch { return "ember"; } })();
 if (demo) look = new URLSearchParams(location.search).get("look") ?? look;
-if (!LOOKS.some((l) => l.id === look)) look = "sunset";
+if (!LOOKS.some((l) => l.id === look)) look = "ember";
 
 function paintLook() {
   document.documentElement.dataset.theme = look;
@@ -307,7 +343,7 @@ function setLook(id: string, x: number, y: number) {
   if (id === look) return;
   const swap = () => {
     look = id;
-    try { localStorage.setItem("vicity.look", id); } catch { /* not kept: the next start is Sunset */ }
+    try { localStorage.setItem("vicity.look", id); } catch { /* not kept: the next start is Ember */ }
     paintLook();
   };
   if (reduced || !("startViewTransition" in document)) return swap();
@@ -317,7 +353,7 @@ function setLook(id: string, x: number, y: number) {
     const r = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
     document.documentElement.animate(
       { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${r}px at ${x}px ${y}px)`] },
-      { duration: 800, easing: "cubic-bezier(0.22, 1, 0.36, 1)", pseudoElement: "::view-transition-new(root)" },
+      { duration: 360, easing: "cubic-bezier(0.22, 1, 0.36, 1)", pseudoElement: "::view-transition-new(root)" },
     );
   }).catch(() => {});
 }
@@ -327,23 +363,23 @@ function setLook(id: string, x: number, y: number) {
 function profileNow(): string {
   return values.Profile === "Auto" ? boot.auto.profile : values.Profile;
 }
-function upscalerNow(): string {
-  const u = values.Upscaler;
-  if (u === "Profile") return boot.hardware.rtx ? "DLSS" : "FSR";
-  if (u === "DLSS" && !boot.hardware.rtx) return "FSR";
-  return u;
-}
-function qualityNow(): string {
-  const q = values.UpscaleQuality;
-  if (q !== "Profile") return q;
-  const p = profileNow();
-  return p === "Low end" ? "Performance" : p === "Ultra" ? "Ultra Quality" : "Quality"; // i18n-ignore
-}
+const picture = (settings = values) => displayPlan(settings, profileNow(), boot.hardware);
 function shown(key: string, v: string): string {
+  if (key === "Anisotropy" && v === "Auto" && currentDetail().tier === "Ultra"
+      && currentDetail().effective("D_texture_detail") === "full") return "Auto · 16x"; // i18n-ignore: setting value
   if (v !== "Profile") return v;
-  if (key === "Upscaler") return `Profile \u00b7 ${upscalerNow()}`;
-  if (key === "UpscaleQuality") return `Profile \u00b7 ${qualityNow()}`;
+  if (key === "Resolution") {
+    const { output, advanced } = picture({ ...values, Resolution: v });
+    if (output && !advanced) return `Profile · ${output.join("×")}`;
+  }
+  if (key === "Upscaler") return `Profile \u00b7 ${picture({ ...values, Upscaler: v }).up}`;
+  if (key === "UpscaleQuality") return `Profile \u00b7 ${picture({ ...values, UpscaleQuality: v }).quality}`;
   if (key === "FrameRate") return "Profile \u00b7 60";
+  if (key === "DetailPreset") return `Profile · ${currentDetail().base}`;
+  if (key.startsWith("D_")) {
+    const inherited = boot.detailPresets[currentDetail().tier]?.[key];
+    if (inherited) return `Profile · ${inherited}`;
+  }
   return v;
 }
 
@@ -352,6 +388,7 @@ function shown(key: string, v: string): string {
 
 /** The recommendation card was asked for again after it was hidden (this session). */
 let recOpen = false;
+let slotsOpen = false;
 const same = (a: string, b: string) => unstar(a).toLowerCase() === b.toLowerCase();
 /** The recommended picks that differ from what is set now. */
 function recDiff(): Pick[] {
@@ -361,7 +398,7 @@ function recDiff(): Pick[] {
 const recHidden = () => values.RecommendSeen === boot.recommend.signature && !recOpen;
 
 function recCard(i: number): string {
-  if (!recDiff().length || recHidden()) return "";
+  if (!recDiff().length || !recOpen) return "";
   const r = boot.recommend;
   const rows = r.picks.map((p) => {
     const cur = values[p.key] ?? DEFAULTS[p.key] ?? "";
@@ -399,38 +436,46 @@ const CHEVRON = '<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" stroke-linecap=
 const INFO = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.6v.1"/></svg>';
 
 function optLabel(s: Setting, c: string): string {
-  const v = c === "Profile" ? shown(s.key, c) : s.show ? s.show(c) : c;
+  const v = c === "Profile" || s.key === "Anisotropy" ? shown(s.key, c) : s.show ? s.show(c) : c;
   return s.best === c ? STAR + v : v;
 }
+
+const controlLabel = (key: string) => key === "Profile" ? t("ui.play.profile.title") : labelOf(key);
 
 function control(s: Setting): string {
   const v = values[s.key] ?? "";
   const cur = unstar(v);
-  if (s.text) return `<input class="text" data-key="${s.key}" value="${esc(v)}" placeholder="KEY=value; KEY=value" spellcheck="false">`; // i18n-ignore
+  if (s.text) return `<input class="text" aria-label="${esc(controlLabel(s.key))}" data-key="${s.key}" value="${esc(v)}" placeholder="KEY=value; KEY=value" spellcheck="false">`; // i18n-ignore
   const choices = s.choices ?? [];
   if (s.slider) {
     const i = Math.max(0, choices.indexOf(cur));
     const p = (i / (choices.length - 1)) * 100;
-    return `<div class="slider"><input type="range" data-key="${s.key}" min="0" max="${choices.length - 1}" value="${i}" style="--p:${p}%"><span class="sv">${esc(optLabel(s, choices[i]))}</span></div>`;
+    return `<div class="slider"><input type="range" aria-label="${esc(controlLabel(s.key))}" data-key="${s.key}" min="0" max="${choices.length - 1}" value="${i}" style="--p:${p}%"><span class="sv">${esc(optLabel(s, choices[i]))}</span></div>`;
   }
-  const short = choices.length <= 4 && choices.every((c) => c.length <= 12);
+  // A compact switch must still tell the player which value a preset supplied.
+  const short = s.key !== "Profile" && choices.length <= 4 && choices.every((c) => c.length <= 12)
+    && !(s.key.startsWith("D_") && choices.includes("Profile"));
   if (short) {
-    return `<div class="seg" data-key="${s.key}" style="--n:${choices.length};--i:${choices.indexOf(cur)}"><span class="thumb"></span>${choices
-      .map((c) => `<button class="${c === cur ? "on" : ""}" data-v="${esc(c)}">${esc(s.best === c ? STAR + c : c)}</button>`)
+    return `<div class="seg" role="group" aria-label="${esc(controlLabel(s.key))}" data-key="${s.key}" style="--n:${choices.length};--i:${choices.indexOf(cur)}"><span class="thumb"></span>${choices
+      .map((c) => `<button class="${c === cur ? "on" : ""}" aria-pressed="${c === cur}" data-v="${esc(c)}">${esc(s.best === c ? STAR + c : c)}</button>`)
       .join("")}</div>`;
   }
   const text = optLabel(s, cur);
   const dot = text.indexOf(" · ");
   const label = dot > 0 ? `${esc(text.slice(0, dot))} <em>${esc(text.slice(dot + 1))}</em>` : esc(text);
   const open = menu?.key === s.key;
-  return `<button class="dd ${open ? "open" : ""}" data-dd="${s.key}" aria-haspopup="listbox" ${open ? 'aria-expanded="true"' : ""}><span class="v">${label}</span>${CHEVRON}</button>`;
+  return `<button class="dd ${open ? "open" : ""}" data-dd="${s.key}" aria-label="${esc(controlLabel(s.key))} · ${esc(text)}" aria-haspopup="listbox" ${open ? 'aria-expanded="true"' : ""}><span class="v">${label}</span>${CHEVRON}</button>`;
 }
 
 /** A setting: its name (pointing at it explains it), whether it differs from the default, and its control. */
 function row(s: Setting): string {
   const changed = (values[s.key] ?? "") !== (DEFAULTS[s.key] ?? "");
-  return `<div class="row">
-    <div class="rl" data-tip="${s.key}"><span class="lbl">${esc(labelOf(s.key))}</span><button class="info" aria-label="${esc(t("row.what", { name: labelOf(s.key) }))}">${INFO}</button><span class="ch-dot ${changed ? "on" : ""}"></span></div>
+  const active = overrides(values.Extra);
+  const keys = (linkedSettings[s.key] ?? []).filter(k => active.has("VICITY_" + k));
+  const override = keys.map(k => k + "=" + active.get("VICITY_" + k)).join("; ");
+  return `<div class="row" data-setting="${s.key}">
+    <div class="rl" data-tip="${s.key === "Profile" ? "@profile" : s.key}"><span class="lbl">${esc(controlLabel(s.key))}</span><button class="info" aria-label="${esc(t("row.what", { name: controlLabel(s.key) }))}">${INFO}</button><span class="ch-dot ${changed ? "on" : ""}"></span></div>
+    ${override ? `<button type="button" class="override-flag" data-jump="Extra" title="${esc(override)}">${esc(labelOf("Extra"))} · ${esc(override)}</button>` : ""}
     <div class="rc">${control(s)}</div>
   </div>`;
 }
@@ -444,14 +489,14 @@ function openMenu(btn: HTMLElement) {
   if (menu?.key === key) return closeMenu();
   closeMenu();
   hideTip(true);
-  const s = findSetting(key)!;
+  const s = key === "Profile" ? profileSetting : findSetting(key)!;
   const cur = unstar(values[key] ?? "");
   const choices = s.choices ?? [];
   const el = document.createElement("div");
   el.className = "menu";
   el.setAttribute("role", "listbox");
   el.innerHTML = choices
-    .map((c, i) => `<button class="opt ${c === cur ? "on" : ""}" data-v="${esc(c)}" role="option" style="--i:${i}" tabindex="-1"><span>${esc(optLabel(s, c))}</span>${ICON_OK}</button>`)
+    .map((c, i) => `<button class="opt ${c === cur ? "on" : ""}" aria-selected="${c === cur}" data-v="${esc(c)}" role="option" style="--i:${i}" tabindex="-1"><span>${esc(optLabel(s, c))}</span>${ICON_OK}</button>`)
     .join("");
   $("#layer").appendChild(el);
   // Below the button, or above it when there is more room there.
@@ -541,9 +586,14 @@ const para = (text: string) => text.split("\n").filter((l) => l.trim()).map((l) 
 
 /** Title and HTML body of an explanation: a setting key, or one of the launcher's own (@...). */
 function tipContent(id: string): [string, string] | null {
+  if (id === "@profile") {
+    const gpu = boot.hardware.gpu, profile = profileName(boot.auto.profile);
+    return [controlLabel("Profile"), para(gpu ? t("ui.play.profile.desc_gpu", { gpu, profile }) : t("ui.play.profile.desc", { profile }))];
+  }
   if (id === "@auto") return [t("profile.auto.name"), `<p>${esc(t("ui.tip.auto.text"))}</p><ul>${boot.auto.why.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`];
   if (id === "@play") return [t("ui.tip.play.title"), para(t("ui.tip.play.text"))];
   if (id === "@cache") return [t("ui.cache.title"), para(t("ui.tip.cache.text"))];
+
   if (id === "@fullcheck") return [t("ui.tip.fullcheck.title"), para(t("ui.tip.fullcheck.text", { build: gcheck?.build ?? "" }))];
   const s = findSetting(id);
   return s ? [labelOf(s.key), para(helpOf(s.key))] : null;
@@ -604,53 +654,9 @@ function gb(bytes: number) {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
 }
 
-/** A headline whose words rise into place; the last word carries the gradient. */
-function words(text: string): string {
-  const w = text.split(" ");
-  return `<span data-k="${esc(text)}">${w
-    .map((x, i) => `<span class="w"><span class="wi ${i === w.length - 1 ? "grad" : ""}" style="--i:${i}">${esc(x)}</span></span>`)
-    .join(" ")}</span>`;
-}
-
-/** A small night city along the hero's foot: two rows of blocks, three palms and lit windows. */
-const SKYLINE = (() => {
-  let seed = 20261210;
-  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-  const f = (n: number) => n.toFixed(1);
-  let back = "";
-  let front = "";
-  const lit = ["", "", ""];
-  for (let x = -10; x < 1210; ) {
-    const w = 22 + rnd() * 40;
-    const h = 30 + rnd() * 52;
-    back += `<rect x="${f(x)}" y="${f(120 - h)}" width="${f(w)}" height="${f(h)}"/>`;
-    if (rnd() < 0.2) back += `<rect x="${f(x + w / 2 - 1)}" y="${f(120 - h - 14)}" width="2" height="14"/>`;
-    x += w + rnd() * 6;
-  }
-  for (let x = -6; x < 1210; ) {
-    const w = 16 + rnd() * 34;
-    const h = 12 + rnd() * 34;
-    front += `<rect x="${f(x)}" y="${f(120 - h)}" width="${f(w)}" height="${f(h)}"/>`;
-    for (let wy = 120 - h + 5; wy < 116; wy += 6)
-      for (let wx = x + 4; wx < x + w - 4; wx += 5)
-        if (rnd() < 0.16) lit[Math.floor(rnd() * 3)] += `<rect x="${f(wx)}" y="${f(wy)}" width="2" height="2.4"/>`;
-    x += w + rnd() * 3;
-  }
-  const palm = (x: number, h: number) => {
-    const tx = x + 7;
-    const ty = 120 - h;
-    const fronds = [[-24, 8], [-16, 15], [-6, -6], [10, -5], [18, 14], [26, 7]]
-      .map(([dx, dy]) => `<path d="M${tx} ${ty} q${dx / 2} ${-8 + dy / 3} ${dx} ${dy}"/>`)
-      .join("");
-    return `<path d="M${x} 120 q4 ${-h / 2} ${tx - x} ${-h}" stroke-width="3.2"/>${fronds}`;
-  };
-  const svg = (cls: string, body: string) => `<svg class="${cls}" viewBox="0 0 1200 120" preserveAspectRatio="xMidYMax slice" aria-hidden="true">${body}</svg>`;
-  // The lit windows are three layers of their own that fade as wholes (cheap to animate).
-  return (
-    svg("skyline", `<g class="b2">${back}</g><g class="b">${front}</g><g class="palms" fill="none" stroke-width="2.6" stroke-linecap="round">${palm(60, 84)}${palm(106, 66)}${palm(1080, 76)}</g>`) +
-    lit.map((l, i) => svg(`lights l${i + 1}`, l)).join("")
-  );
-})();
+const ICON_SEARCH = '<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"/><path d="M16 16l5 5"/></svg>';
+const ICON_LAYERS = '<svg viewBox="0 0 24 24"><path d="M3 7l9-5 9 5-9 5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>';
+const ICON_SPARK = '<svg viewBox="0 0 24 24"><path d="M10 4l2.4 7 6.6 2-6.6 2.4L10 22l-2.4-6.6L1 13l6.6-2zM19 2v6m-3-3h6"/></svg>';
 
 const ICON_PLAY = '<svg viewBox="0 0 24 24"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.4-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></svg>';
 const ICON_FOLDER = '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
@@ -667,8 +673,10 @@ const ICON_HEART = '<svg viewBox="0 0 24 24"><path d="M12 20s-7.5-4.6-9.2-9.4C1.
 
 /** The upscaler as it will run, in a few words. */
 function upscaleLine(): string {
-  const up = shown("Upscaler", values.Upscaler).replace("Profile · ", "");
-  return up === "Off" ? t("ui.play.no_upscaling") : `${up} ${qualityNow()}`;
+  const { up, quality, advanced } = picture();
+  if (advanced) return labelOf("Extra");
+  if (up === "Game") return up;
+  return up === "Off" ? t("ui.play.no_upscaling") : `${up} ${quality}`;
 }
 
 const numLocale = () => (languageCode() === "en" ? "en-US" : languageCode());
@@ -684,12 +692,47 @@ function compLeft(): string {
   const m = Math.round(left / 60);
   return m < 60 ? tn("ui.play.left.min", m) : t("ui.play.left.hours", { h: Math.floor(m / 60), m: m % 60 });
 }
+/** Status text while preparing or stopping the compile. */
+function compStep(): string {
+  const c = compiling;
+  if (!c || !(c.stopping || c.say)) return "";
+  return t("ui.common.step", { step: c.stopping ? t("ui.compile.stopping") : c.say });
+}
+/** A share as the language writes it ("44%", "44 %", "%44"), its sign small beside the figure. */
+function shareFigure(pct: number): string {
+  return new Intl.NumberFormat(numLocale(), { style: "percent", maximumFractionDigits: 0 }).formatToParts(pct / 100)
+    .map((p) => (p.type === "percentSign" ? `<small>${esc(p.value)}</small>` : p.type === "literal" ? "" : esc(p.value))).join("");
+}
+/** The compile at a glance, on Home's picture and in the cache's panel: its share as a figure, then the time left
+ * over the count. While the count does not run (a preparation step or Stop pressed) that step's line
+ * stands there instead and the figure is quiet: those are not shaders made. `live`: changes are announced. */
+function compRead(live = false): string {
+  const c = compiling!;
+  const step = compStep();
+  const head = step || (c.total ? compLeft() : t("ui.cache.starting"));
+  const count = c.total && !step ? `${num(c.done)} / ${num(c.total)}` : "";
+  const whole = count ? t("ui.cache.progress", { done: num(c.done), total: num(c.total), left: compLeft() }) : head;
+  return `<div class="comp${step ? " quiet" : ""}" title="${esc(whole)}"${live ? ' role="status"' : ""}>
+    ${c.total ? `<b class="comp-n">${shareFigure(compPct())}</b>` : ""}
+    <span class="comp-t"><b>${esc(head)}</b>${count ? `<small>${esc(count)}</small>` : ""}</span>
+  </div>`;
+}
+/** The compile's bar: a hairline with a playhead at the share made, an empty track while no count is known. The fill
+ * is another element (`data-k`) once the compile's own count follows a step's, so it starts anew instead of running
+ * backwards. `edge`: Home's picture has it as its lower edge, beside the read-out that already says it. */
+function compBar(edge = false): string {
+  const c = compiling!;
+  const quiet = !!compStep();
+  const share = c.total ? Math.min(1, c.done / c.total) : 0;
+  const says = edge ? 'aria-hidden="true"'
+    : `role="progressbar" aria-label="${esc(t("ui.cache.title"))}" aria-valuemin="0" aria-valuemax="100"${c.total ? ` aria-valuenow="${compPct()}"` : ""}`;
+  return `<div class="comp-bar${edge ? " hero-line" : ""}${quiet ? " quiet" : ""}" ${says}>${c.total ? `<i data-k="${quiet ? "step" : "count"}" style="--p:${share.toFixed(4)}"></i>` : ""}</div>`;
+}
 function minutes(secs: number): string {
   return secs < 60 ? tn("ui.common.secs", secs) : tn("ui.common.mins", Math.round(secs / 60));
 }
 
-/** Above Play: the community's buttons (each opens one fixed page in the browser, see `pcsetup::link_target`) and this
- * build's version with a way to the update check. A short window shows them in one row. */
+/** Community, version and update actions share a single footer with the hardware summary. */
 function side(): string {
   const link = (id: string, icon: string, head: string, line: string, where: string) =>
     `<button class="clink ${id}" data-link="${id}" title="${esc(where)}" aria-label="${esc(t("ui.rail.link_aria", { head, line }))}"><span class="ico">${icon}</span><span class="t"><b>${esc(head)}</b><small>${esc(line)}</small></span></button>`;
@@ -700,61 +743,84 @@ function side(): string {
   </div>`;
 }
 
-/** The rail's Check updates: the update check of Tools › Updates, shown there. */
+/** The footer's Check updates: the update check of Tools › Updates, shown there. */
 function railCheck() {
   go("tools");
   $("#main").scrollTo({ top: 0, behavior: "smooth" });
   checkUpdates();
 }
 
-/** Play, at the foot of the rail on every page: one line on what happens, and the button. */
-function launch(): string {
-  const busy = preparing || (launching && !asking);
+/** The main and compact launch controls always use the same action and state. */
+function launch(inScene = false): string {
+  const busy = preparing || (launching && !asking) || !!fetchingWhat;
   const needDir = boot.rootOk && !boot.title;
   let tone: string;
   let line: string;
   let btn: string;
   if (!boot.rootOk) {
     [tone, line] = ["bad", t("ui.play.no_install")];
-    btn = `<button class="play quiet" id="play" disabled><span class="halo"></span><span class="fill"></span><span class="in">${ICON_PLAY}<span>${esc(t("ui.play.btn.play"))}</span></span></button>`;
+    btn = `<button class="play quiet" id="play" disabled><span class="fill"></span><span class="in">${ICON_PLAY}<span>${esc(t("ui.play.btn.play"))}</span></span></button>`;
   } else if (needDir) {
     [tone, line] = ["warn", t("ui.play.pick_first")];
-    btn = `<button class="play icon-line" id="play" data-pick><span class="halo"></span><span class="fill"></span><span class="in">${ICON_FOLDER}<span>${esc(t("ui.play.btn.pick"))}</span></span></button>`;
+    btn = `<button class="play icon-line" id="play" data-pick><span class="fill"></span><span class="in">${ICON_FOLDER}<span>${esc(t("ui.play.btn.pick"))}</span></span></button>`;
   } else if (compiling) {
     const pct = compPct();
-    [tone, line] = ["busy", compiling.say ? t("ui.common.step", { step: compiling.say }) : compiling.total ? t("ui.play.shaders_pct", { pct, left: compLeft() }) : t("ui.play.compiling")];
-    btn = `<button class="play quiet busy" id="play" disabled><span class="halo"></span><span class="fill"></span><span class="in"><span class="spinner"></span><span>${esc(t("ui.play.btn.compiling"))}</span></span><span class="bar-prog${compiling.total ? " det" : ""}" style="--p:${(pct / 100).toFixed(3)}"></span></button>`;
+    [tone, line] = ["busy", compStep() || (compiling.total ? t("ui.play.shaders_pct", { pct, left: compLeft() }) : t("ui.play.compiling"))];
+    btn = `<button class="play quiet busy" id="play" disabled><span class="fill"></span><span class="in"><span class="spinner"></span><span>${esc(t("ui.play.btn.compiling"))}</span></span><span class="bar-prog${compiling.total ? " det" : ""}" style="--p:${(pct / 100).toFixed(3)}"></span></button>`;
   } else if (busy) {
-    [tone, line] = ["busy", progress ? t("ui.common.step", { step: progress }) : t("ui.play.preparing")];
-    btn = `<button class="play quiet busy" id="play" disabled><span class="halo"></span><span class="fill"></span><span class="in"><span class="spinner"></span><span>${esc(t("ui.play.btn.preparing"))}</span></span><span class="bar-prog"></span></button>`;
+    [tone, line] = ["busy", fetchingWhat ? addonName(fetchingWhat) : progress ? t("ui.common.step", { step: progress }) : t("ui.play.preparing")];
+    btn = `<button class="play quiet busy" id="play" disabled><span class="fill"></span><span class="in"><span class="spinner"></span><span>${esc(t("ui.play.btn.preparing"))}</span></span><span class="bar-prog"></span></button>`;
   } else if (running) {
     [tone, line] = ["", t("ui.play.running")];
-    btn = `<button class="play quiet restart icon-line" id="play" title="${esc(t("ui.play.restart.title"))}"><span class="halo"></span><span class="fill"></span><span class="in">${ICON_RESTART}<span>${esc(t("ui.play.btn.restart"))}</span></span></button>`;
+    btn = `<button class="play quiet restart icon-line" id="play" title="${esc(t("ui.play.restart.title"))}"><span class="fill"></span><span class="in">${ICON_RESTART}<span>${esc(t("ui.play.btn.restart"))}</span></span></button>`;
   } else {
     [tone, line] = ["calm", `${profileName(profileNow())} · ${upscaleLine()}`];
-    btn = `<button class="play" id="play" data-tip="@play"><span class="halo"></span><span class="fill"></span><span class="in">${ICON_PLAY}<span>${esc(t("ui.play.btn.play"))}</span></span></button>`;
+    btn = `<button class="play" id="play" data-tip="@play"><span class="fill"></span><span class="in">${ICON_PLAY}<span>${esc(t("ui.play.btn.play"))}</span><kbd>F5</kbd></span></button>`;
   }
-  return `<div class="launch">${side()}<div class="cap" title="${esc(line)}"><span class="dot ${tone}"></span><span>${esc(line)}</span></div>${btn}</div>`;
+  if (inScene) return btn;
+  const compact = page === "play" ? btn.replace('id="play"', 'id="play-compact"') : btn;
+  return `<div class="launch">${side()}<div class="dock-action">
+    <div class="cap" title="${esc(line)}"><span class="dot ${tone}"></span><span>${esc(line)}</span></div>${compact}
+  </div></div>`;
 }
 
 function hero(): string {
-  const busy = preparing || (launching && !asking);
+  const busy = preparing || (launching && !asking) || !!fetchingWhat;
   const [headline, lede] = !boot.rootOk
     ? [t("ui.play.no_install"), boot.rootProblem ?? ""]
     : !boot.title
       ? [t("ui.home.find.head"), t("ui.home.find.lede")]
       : compiling
         ? [compiling.fresh ? t("ui.home.rebuilding.head") : t("ui.home.compiling.head"), t("ui.home.compiling.lede")]
+        : fetchingWhat
+        ? [t("ui.downloads.title"), addonName(fetchingWhat)]
         : busy
         ? [t("ui.home.preparing.head"), t("ui.home.preparing.lede")]
         : running
           ? [t("ui.home.running.head"), t("ui.home.running.lede")]
-          : [t("ui.home.ready.head"), [t("ui.home.ready.profile", { profile: profileName(profileNow()) }), upscaleLine(), values.FrameGen !== "Off" ? t("ui.home.ready.framegen", { mode: values.FrameGen }) : ""].filter(Boolean).join(" · ")];
+          : [t("ui.home.ready.head"), ""];
+  const tone = !boot.rootOk ? "bad" : !boot.title ? "warn" : compiling || busy ? "busy" : running ? "live" : "ready";
+  // Only what is known now and needs the player: a newer release, PC setup checks that failed (once they have run).
+  const failed = checks?.filter((c) => c.status === "bad" || c.status === "warn").length ?? 0;
+  const notices = [
+    upd?.newer ? `<button class="notice" data-act="go:tools">${ICON_DOWN}<span>${esc(t("ui.upd.newer", { latest: upd.latest, current: boot.version || t("ui.common.unknown") }))}</span>${ARROW}</button>` : "",
+    failed ? `<button class="notice warn" data-act="go:setup">${svg(NAV[6].icon)}<span>${esc(t("ui.nav.setup"))}</span><small>${num(failed)}</small>${ARROW}</button>` : "",
+  ].join("");
   return `
-  <section class="hero reveal" style="--i:0">
-    <div class="stars"></div><div class="sun-glow"></div><div class="floor"></div><div class="sun"></div>${SKYLINE}
-    <h1 class="display">${words(headline)}</h1>
-    <p class="lede" data-k="${esc(lede)}">${esc(lede)}</p>
+  <section class="hero reveal" data-tone="${tone}" style="--i:0">
+    <div class="scene">
+      <div class="statusline" role="status">${esc(headline)}</div>
+      <h1 class="display" aria-label="ViCity">Vi<span>City</span></h1>
+      ${lede ? `<p class="lede">${esc(lede)}</p>` : ""}
+      <div class="shortcuts">
+        ${compiling ? `<div class="compile-action">${compRead()}
+            <button type="button" class="compile-stop" data-stop-compile ${compiling.stopping ? "disabled" : ""} title="${esc(t("ui.common.stop"))}">${ICON_STOP}<span>${esc(t("ui.common.stop"))}</span></button>
+          </div>` :
+          `${launch(true)}${tone === "ready" ? `<button type="button" class="hero-action" data-bench="start" ${benchCheck?.saveMissing ? "disabled" : ""}>${ICON_GAUGE}${esc(t("ui.bench.title"))}</button>` : ""}`}
+      </div>
+      ${notices ? `<div class="notices">${notices}</div>` : ""}
+    </div>
+    ${compiling ? compBar() : ""}
   </section>`;
 }
 
@@ -765,82 +831,248 @@ const profileName = (key: string) => {
   return p ? t(`profile.${p.id}.name`) : key;
 };
 
+const currentDetail = () => detailState(values, profileNow(), boot.detailPresets);
+
+/** A different detail preset is easy to miss when changing the profile on Home. */
+function detailBar(): string {
+  const d = currentDetail();
+  const stat = (label: string, value: string, warn = false) =>
+    `<span class="stat${warn ? " override" : ""}">${esc(label)} <b>${esc(value)}</b></span>`;
+  const manual = d.overrides.length ? stat(t("ui.ultra.manual"), num(d.overrides.length), true) : "";
+  const lod = d.effective("D_lod_scale");
+  const grass = d.effective("D_grass_lod");
+  const metrics = stat(labelOf("DetailPreset"), d.tier, d.different)
+    + (lod ? stat(labelOf("D_lod_scale"), lod) : "")
+    + (grass ? stat(labelOf("D_grass_lod"), grass) : "") + manual;
+  return `<div class="detail-bar">
+    <div class="metrics">${metrics}</div>
+    ${Object.keys(d.patch).length ? `<button class="link ultra" data-ultra ${!boot.rootOk || starting() || settingsWork || running || compiling ? "disabled" : ""}>${ICON_SPARK}${esc(t("ui.ultra.apply"))}</button>` : ""}
+  </div>`;
+}
+
+/** One deliberate operation. Normal profile picks always retain the user's per-setting overrides. */
+async function applyUltra() {
+  const { patch, effective } = currentDetail();
+  const line = (name: string, from: string, to: string) =>
+    `<li><span>${esc(name)}</span><span>${from === to ? "" : esc(from) + " → "}<b>${esc(to)}</b></span></li>`;
+  const rows = line(t("ui.play.profile.title"), profileName(values.Profile), profileName("Ultra"))
+    + line(labelOf("DetailPreset"), values.DetailPreset, "Ultra")
+    + Object.entries(boot.detailPresets.Ultra).map(([key, target]) =>
+      line(labelOf(key), effective(key) ?? "Profile", target)).join("");
+  const ok = await modal({
+    title: t("ui.ultra.apply"), icon: ICON_SPARK,
+    body: `<p>${esc(t("ui.ultra.explain"))}</p><ul class="ultra-list">${rows}</ul>`,
+    buttons: [{ id: "cancel", label: t("ui.settings.cancel") }, { id: "apply", label: t("ui.ultra.apply"), kind: "acc" }],
+  });
+  if (ok !== "apply" || settingsWork || starting() || running || compiling) return;
+  for (const [k, v] of Object.entries(patch)) set(k, v);
+  render();
+}
+
+/** Show the physical pixel grid, including the 16-pixel alignment of FSR inputs. */
+function outputStrip(): string {
+  const { input, output, advanced, selected, up } = picture();
+  const locked = advanced || !boot.rootOk || starting() || settingsWork || running || compiling;
+  const flow = (source?: number[], dest?: number[]) => source && dest
+    ? `${source.join("×")} → ${dest.join("×")}`
+    : advanced ? labelOf("Extra") : [up, dest?.join("×")].filter(Boolean).join(" · ");
+  const controls = outputModes.map((mode) => {
+    const target = picture({ ...values, ...outputPatch(values, mode.Resolution), Extra: "" });
+    const title = [flow(target.input, target.output), target.up === "Off" ? t("ui.output.native_tip") : target.up].join(" · ");
+    const kind = mode.Upscaler === "Off" ? t("ui.output.native") : mode.Upscaler;
+    return `<button data-output="${mode.Resolution}" aria-pressed="${selected === mode.Resolution}" title="${esc(title)}"
+      aria-label="${esc(mode.Resolution + " · " + title)}" ${locked ? "disabled" : ""}>
+      <b>${mode.Resolution}</b><span>${esc(kind)}</span></button>`;
+  }).join("");
+  return `<div class="output-strip reveal" style="--i:1">
+    <div class="output-summary" aria-live="polite">
+      ${svg(NAV[1].icon)}<div><small>${esc(t("ui.output.path"))}</small><b>${advanced ? `<button class="link accent" data-jump="Extra">${esc(labelOf("Extra"))}${ARROW}</button>` : esc(flow(input, output))}</b></div>
+    </div>
+    <div class="output-modes" role="group" aria-label="${esc(labelOf("Resolution"))}">${controls}</div>
+  </div>`;
+}
+
+const profileSetting: Setting = {
+  key: "Profile", choices: PROFILES.map(p => p.key),
+  show: v => v === "Auto" ? `${profileName(v)} · ${profileName(boot.auto.profile)}` : profileName(v),
+};
+const quickKeys = ["Profile", "Resolution", "Upscaler", "UpscaleQuality", "FrameRate", "FrameGen", "Overlay", "Intro"];
+
 function playPage(): string {
-  const hw = boot.hardware;
-  const pi = PROFILES.findIndex((p) => p.key === values.Profile);
+  const { input, output, advanced } = picture();
+  const display = advanced ? labelOf("Extra") : input && output
+    ? (input.join("×") === output.join("×") ? `${output.join("×")} · ${t("ui.output.native")}` : `${input.join("×")} → ${output.join("×")}`)
+    : [output?.join("×"), upscaleLine()].filter(Boolean).join(" · ");
+  const canCompile = ready() && !running && !starting() && !fetchingWhat && !!cache?.hasPipelines;
+  const quick = quickKeys.map(k => row(k === "Profile" ? profileSetting : findSetting(k)!)).join("");
+  return `${hero()}<section class="quick-panel">
+    <div class="quick-head">
+      <h2>${svg(ICON_SLIDERS)}${esc(t("ui.play.quick.title"))}</h2>
+      <span class="quick-grid-size" title="${esc(t("ui.output.path"))}" aria-live="polite">${svg(NAV[1].icon)}${esc(display)}</span>
+      <div class="quick-actions">
+        ${boot.rootOk ? `<button class="link" data-slots aria-expanded="${slotsOpen}">${ICON_LAYERS}${esc(t("ui.slots.title"))}${CHEVRON}</button>` : ""}
+        <button class="link" data-compile="0" data-tip="@cache" ${canCompile ? "" : "disabled"}>
+          ${ICON_BOLT}${esc(t("ui.quick.compile"))}${cache ? ` <small>${esc(gb(cache.bytes))}</small>` : ""}
+        </button>
+      </div>
+    </div>
+    ${slotsOpen ? `<div class="quick-slots">${slotsRow()}</div>` : ""}
+    <div class="quick-grid" data-k="quick">${quick}</div>
+  </section>`;
+}
+
+function profilePanel(): string {
   const profiles = PROFILES.map((p) => {
     const lv = LEVEL[p.key === "Auto" ? boot.auto.profile : p.key] ?? 2;
     const line = p.key === "Auto" ? t("profile.auto.line", { profile: profileName(boot.auto.profile) }) : t(`profile.${p.id}.line`);
-    return `<button class="pcard ${values.Profile === p.key ? "on" : ""}" data-profile="${p.key}" ${p.key === "Auto" ? 'data-tip="@auto"' : ""}>
+    return `<button class="pcard ${values.Profile === p.key ? "on" : ""}" aria-pressed="${values.Profile === p.key}" data-profile="${p.key}" ${p.key === "Auto" ? 'data-tip="@auto"' : ""}>
       <span class="bars">${[1, 2, 3, 4].map((n) => `<i class="${n <= lv ? "f" : ""}"></i>`).join("")}</span>
-      <b>${esc((p.key === "Ultra" ? STAR : "") + profileName(p.key))}</b><small title="${esc(line)}">${esc(line)}</small></button>`;
+      <span class="pname"><b>${esc(profileName(p.key))}</b><small title="${esc(line)}">${esc(line)}</small></span>
+      <span class="tick">${ICON_OK}</span></button>`;
   }).join("");
-  const quick = QUICK.map((k) => findSetting(k)).filter((s): s is Setting => !!s).map(row).join("");
-  const pct = compiling ? compPct() : cache ? (cache.hasPipelines ? 100 : Math.min(95, Math.round((cache.bytes / 2.2e9) * 100))) : 0;
-  const cacheLine = compiling
-    ? compiling.stopping ? t("ui.common.step", { step: t("ui.compile.stopping") }) : compiling.say ? t("ui.common.step", { step: compiling.say }) : compiling.total ? t("ui.cache.progress", { done: num(compiling.done), total: num(compiling.total), left: compLeft() }) : t("ui.cache.starting")
-    : cache ? (cache.hasPipelines ? t("ui.cache.ready", { size: gb(cache.bytes) }) : t("ui.cache.first_start", { size: gb(cache.bytes) })) : t("ui.cache.looking");
-  // Only with the game closed, and once a run has listed the game's shaders.
-  const canCompile = ready() && !running && !starting() && !!cache?.hasPipelines;
+  const n = recDiff().length;
+  return `<section class="profiles" data-section="profiles">
+    <div class="ch"><h2>${esc(t("ui.play.profile.title"))}</h2><div class="profile-actions">
+      ${n ? `<button class="link ${recHidden() ? "" : "accent"}" data-rec="${recOpen ? "hide" : "show"}" aria-expanded="${recOpen}">${ICON_BOLT}${esc(t("ui.rec.show"))}<small>${num(n)}</small></button>` : ""}
+      ${boot.rootOk ? `<button class="link" data-slots aria-expanded="${slotsOpen}">${ICON_LAYERS}${esc(t("ui.slots.title"))}${CHEVRON}</button>` : ""}
+    </div></div><div class="pcards">${profiles}</div>
+    ${slotsOpen ? `<div class="slot-strip">${slotsRow()}</div>` : ""}
+  </section>${recCard(1)}${outputStrip()}`;
+}
+
+function cachePanel(): string {
+  // The cache at rest (a compile has its own read-out): its size, and whether a run has listed the game's shaders.
+  const cacheLine = cache ? (cache.hasPipelines ? t("ui.cache.ready", { size: gb(cache.bytes) }) : t("ui.cache.first_start", { size: gb(cache.bytes) })) : t("ui.cache.looking");
+  const canCompile = ready() && !running && !starting() && !fetchingWhat && !!cache?.hasPipelines;
   const cacheBtns = compiling
     ? `<button class="btn" data-stop-compile ${compiling.stopping ? "disabled" : ""}>${ICON_STOP}${esc(t("ui.common.stop"))}</button>`
-    : `<button class="btn" data-compile="0" ${canCompile ? "" : "disabled"}>${ICON_BOLT}${esc(t("ui.cache.compile"))}</button><button class="btn" data-compile="1" ${canCompile ? "" : "disabled"}>${ICON_RESTART}${esc(t("ui.cache.rebuild"))}</button>`;
+    : `<button class="btn" data-compile="0" ${canCompile ? "" : "disabled"}>${ICON_BOLT}${esc(t("ui.cache.compile"))}</button>
+       <button class="link" data-compile="1" ${canCompile ? "" : "disabled"}>${ICON_RESTART}${esc(t("ui.cache.rebuild"))}</button>`;
+  return `
+      <div class="card shaders reveal" data-section="cache" style="--i:1">
+        <div class="ch"><h2 data-tip="@cache">${ICON_LAYERS}${esc(t("ui.cache.title"))}</h2>
+          <button class="link" data-open="cache">${esc(t("ui.common.open"))}${ARROW}</button></div>
+        ${compiling ? `${compRead(true)}${compBar()}` :
+          `<p class="cache-line" role="status">${cache ? `<span class="dot calm${cache.hasPipelines ? "" : " info"}"></span>` : ""}<span>${esc(cacheLine)}</span></p>`}
+        <div class="btns">${cacheBtns}</div>
+      </div>`;
+}
+
+function gameFolder(): string {
   const dir = values.GameDir;
   const folder = dir ? (dir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? dir) : "";
-  const auto = `<b>${esc(profileName(boot.auto.profile))}</b>`;
-  const profileDesc = hw.gpu ? th("ui.play.profile.desc_gpu", { profile: auto, gpu: esc(hw.gpu) }) : th("ui.play.profile.desc", { profile: auto });
-  return `${hero()}
-  <section class="card reveal" style="--i:1">
-    <div class="ch"><div><h2>${esc(t("ui.play.profile.title"))}</h2><p class="desc">${profileDesc}</p></div>${recHidden() && recDiff().length ? `<button class="btn" data-rec="show">${esc(t("ui.rec.show"))}</button>` : ""}</div>
-    <div class="pcards"><span class="hl" style="--i:${pi}"></span>${profiles}</div>
-    ${slotsRow()}
-  </section>
-  ${recCard(1)}
-  <section class="grid">
-    <div class="card s7 reveal" style="--i:2">
-      <div class="ch"><div><h2>${esc(t("ui.play.quick.title"))}</h2><p class="desc">${esc(t("ui.play.quick.desc"))}</p></div></div>
-      <div class="rows">${quick}</div>
-    </div>
-    <div class="stack s5">
-      <div class="card game reveal" style="--i:3">
-        <div class="ch"><h2>${esc(t("ui.play.game.title"))}</h2></div>
+  return `
+      <div class="card game reveal" data-section="game" style="--i:4">
+        <div class="ch"><h2>${ICON_FOLDER}${esc(t("ui.play.game.title"))}</h2>
+          ${dir ? `<button class="link" data-open="game">${esc(t("ui.common.open"))}${ARROW}</button>` : ""}</div>
         ${dir
           ? `<div class="name" title="${esc(dir)}">${esc(folder)}</div><div class="path" title="${esc(dir)}">‎${esc(dir)}‎</div>`
           : `<div class="name">${esc(t("ui.play.game.none"))}</div><div class="path">${esc(t("ui.play.game.none_line"))}</div>`}
         <div class="btns">
           <button class="btn ${boot.title ? "" : "acc"}" data-pick>${ICON_FOLDER}${esc(boot.title ? t("ui.play.game.change") : t("ui.play.game.pick"))}</button>
-          ${dir ? `<button class="btn" data-open="game">${ICON_OPEN}${esc(t("ui.common.open"))}</button>` : ""}
           ${fullCheck
             ? `<button class="btn" data-files="stop" ${fullStopping ? "disabled" : ""}>${ICON_STOP}${esc(t("ui.common.stop"))}</button>`
             : dir && gcheck?.build ? `<button class="btn" data-files="full" ${running || starting() ? "disabled" : ""} data-tip="@fullcheck">${ICON_SHIELD}${esc(t("ui.tip.fullcheck.title"))}</button>` : ""}
         </div>
         ${dir ? filesLine() : ""}
       </div>
-      <div class="card reveal" style="--i:4">
-        <div class="cache">
-          <svg class="ring" viewBox="0 0 52 52"><defs><linearGradient id="ringgrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color:var(--a1)"/><stop offset="1" style="stop-color:var(--a2)"/></linearGradient></defs>
-            <circle class="bg" cx="26" cy="26" r="22"/><circle class="fg" cx="26" cy="26" r="22" style="stroke-dashoffset:${(138.2 * (1 - pct / 100)).toFixed(1)}"/></svg>
-          <div class="rl" data-tip="@cache"><div><div class="big">${esc(t("ui.cache.title"))}</div><div class="desc">${esc(cacheLine)}</div></div></div>
-        </div>
-        <div class="btns">${cacheBtns}</div>
-      </div>
-    </div>
-  </section>
-  ${tuneCard(5)}
-  ${benchCard(6)}`;
+  `;
 }
 
+// Every category stays in document order. The rail is an index, not a page switcher.
 function settingsPage(id: string): string {
-  const p = PAGES.find((x) => x.id === id)!;
-  let i = 1;
-  return `<section class="head reveal" style="--i:0"><h1>${words(t(`page.${p.id}.title`))}</h1><p>${esc(t(`page.${p.id}.sub`))}</p></section>
-  ${p.groups
-    .map((g) => {
-      const rows = g.rows.filter((r) => !r.when || r.when(ctx()));
-      return rows.length ? `<section class="card reveal" style="--i:${i++}"><div class="ch"><h2>${esc(t(`group.${g.id}`))}</h2></div><div class="rows">${rows.map(row).join("")}</div></section>` : "";
-    })
-    .join("")}
-  <div class="pagefoot reveal" style="--i:${i}">${id === "system" ? `<button class="btn" data-act="switches">${svg(ICON_SLIDERS)}${esc(t("ui.tools.switches.title"))}</button><button class="btn" data-act="controls">${svg(ICON_PAD)}${esc(t("ui.tools.controls.title"))}</button>` : ""}<button class="btn" id="reset-page">${ICON_RESTART}${esc(t("ui.common.reset_page"))}</button></div>`;
+  const pageInfo = PAGES.find(p => p.id === id)!;
+  const groups = pageInfo.groups.map(g => {
+    const rows = g.rows.filter(s => !s.when || s.when(ctx()));
+    const keys = rows.map(r => r.key);
+    if (g.id === "preset") keys.push("Profile");
+    const changed = keys.filter(k => (values[k] ?? "") !== (DEFAULTS[k] ?? "")).length;
+    return { id: g.id, rows, changed };
+  }).filter(g => g.rows.length || g.id === "bench" || g.id === "tune");
+  const name = (key: string) => esc(t(`group.${key}`));
+  const links = groups.map(g => `${g.id === "detail-advanced-textures" ? `<div class="rail-section">${esc(t("ui.advanced"))}</div>` : ""}
+    <button data-group="${g.id}" aria-controls="section-${g.id}"><span>${name(g.id)}</span>${g.changed ? `<small aria-hidden="true">${num(g.changed)}</small>` : ""}${CHEVRON}</button>`).join("");
+  const sections = groups.map(g => {
+    const lead = g.id === "preset" ? profilePanel() : g.id === "cache" ? cachePanel()
+      : g.id === "bench" ? benchCard(1) : g.id === "tune" ? tuneCard(1) : "";
+    const advanced = g.id.startsWith("detail-advanced-") || g.id === "texture-distance";
+    const reset = `<button class="link section-reset" data-reset-group="${g.id}" title="${esc(t("ui.reset_group"))}" aria-label="${esc(t("ui.reset_group"))} · ${name(g.id)}">${ICON_RESTART}</button>`;
+    const tools = g.id === "arguments" ? `<button class="link" data-act="switches">${svg(ICON_SLIDERS)}${esc(t("ui.tools.switches.title"))}</button>`
+      : g.id === "window-and-controls" ? `<button class="link" data-act="controls">${svg(ICON_PAD)}${esc(t("ui.tools.controls.title"))}</button>` : "";
+    return `<section class="section-block" id="section-${g.id}" data-k="${g.id}" data-anchor="${g.id}" aria-label="${name(g.id)}">
+      ${lead}
+      ${g.rows.length ? `<div class="card group">
+        ${g.id !== "preset" ? `<div class="ch"><h2>${name(g.id)}</h2>${tools}${reset}</div>` : ""}
+        ${advanced ? `<p class="advisory">${esc(t("ui.detail.experimental"))}</p>` : ""}
+        ${g.id === "arguments" ? argumentsPanel() : `<div class="rows">${g.rows.map(row).join("")}</div>`}
+        ${g.id === "preset" ? `<div class="preset-foot">${detailBar()}${reset}</div>` : ""}
+      </div>` : ""}
+      ${g.id === "window-and-controls" ? gameFolder() : ""}
+    </section>`;
+  }).join("");
+  return `<div class="settings-grid">
+    <aside class="categories">
+      <section class="head"><h1>${esc(t(`page.${id}.title`))}</h1><p>${esc(t(`page.${id}.sub`))}</p></section>
+      <nav class="group-tabs" aria-label="${esc(t(`page.${id}.title`))}">${links}</nav>
+    </aside>
+    <div class="settings-list">${sections}</div>
+  </div>`;
+}
+
+// Several short sections can share the same final scroll position. Remember
+// which one was requested there, then resume tracking on the next scroll.
+let sectionGoal: { block: HTMLElement; top: number } | null = null;
+function revealSection(target: HTMLElement, center = false) {
+  const block = target.closest<HTMLElement>("[data-anchor]");
+  const behavior = reduced ? "instant" : "smooth";
+  if (!block) {
+    target.scrollIntoView({ block: center ? "center" : "start", behavior });
+    return;
+  }
+  const m = $("#main");
+  const rect = target.getBoundingClientRect();
+  const inset = center ? (m.clientHeight - rect.height) / 2 : 24;
+  const offset = m.scrollTop + rect.top - m.getBoundingClientRect().top - inset;
+  const top = Math.max(0, Math.min(offset, m.scrollHeight - m.clientHeight));
+  sectionGoal = { block, top };
+  m.scrollTo({ top, behavior });
+  followSection();
+}
+
+let sectionFrame = 0;
+function followSection() {
+  if (sectionFrame) return;
+  sectionFrame = requestAnimationFrame(() => {
+    sectionFrame = 0;
+    const m = $("#main");
+    const rail = m.querySelector<HTMLElement>(".group-tabs");
+    if (!rail) return;
+    const blocks = m.querySelectorAll<HTMLElement>("[data-anchor]");
+    const line = m.getBoundingClientRect().top + Math.min(m.clientHeight * 0.26, 160);
+    let at = 0;
+    if (sectionGoal && Math.abs(m.scrollTop - sectionGoal.top) < 1 && sectionGoal.block.isConnected) {
+      at = Array.from(blocks).indexOf(sectionGoal.block);
+    } else if (m.scrollHeight > m.clientHeight && m.scrollTop + m.clientHeight >= m.scrollHeight - 2) at = blocks.length - 1;
+    else for (let i = 1; i < blocks.length && blocks[i].getBoundingClientRect().top <= line; ++i) at = i;
+    const tab = rail.querySelectorAll<HTMLButtonElement>("[data-group]")[at];
+    if (!tab || tab.classList.contains("active")) return;
+    const prior = rail.querySelector(".active");
+    prior?.classList.remove("active");
+    prior?.removeAttribute("aria-current");
+    tab.classList.add("active");
+    tab.setAttribute("aria-current", "location");
+    const bounds = rail.getBoundingClientRect(), pos = tab.getBoundingClientRect();
+    if (pos.top < bounds.top) rail.scrollTop += pos.top - bounds.top - 4;
+    else if (pos.bottom > bounds.bottom) rail.scrollTop += pos.bottom - bounds.bottom + 4;
+  });
+}
+
+function scrollSection(key: string) {
+  const block = document.getElementById("section-" + key);
+  if (!block) return;
+  closeMenu();
+  hideTip(true);
+  revealSection(block);
 }
 
 const TOOLS: { title: () => string; text: () => string; act: string; icon: string }[] = [
@@ -900,7 +1132,7 @@ function updatesCard(i: number): string {
           : kept.to ? t("ui.upd.kept.to", { to: kept.to }) : t("ui.upd.kept.none"))}</p>
       <button class="btn sm" data-upd="back" ${busy || running || starting() || !!compiling ? "disabled" : ""}>${ICON_BACK}${esc(retry ? t("ui.upd.try_again") : t("ui.upd.go_back"))}</button></div>`
     : "";
-  return `<section class="card upd reveal" style="--i:${i}">
+  return `<section class="card upd reveal" data-section="upd" style="--i:${i}">
     <div class="ch"><div><h2>${esc(t("ui.upd.title"))}</h2><p class="desc">${esc(t("ui.upd.desc"))}</p></div>
       <button class="btn sm" data-upd="check" ${updChecking || busy ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.upd.check"))}</button></div>
     <div class="snote first">${line}</div>
@@ -908,18 +1140,21 @@ function updatesCard(i: number): string {
   </section>`;
 }
 
+const toolSections = () => ["upd", "settings", "cachemove", ...(boot.rootOk ? ["downloads"] : []), "look", "tools"];
+
 function toolsPage(): string {
   const tiles = boot.hardware.vendor === "AMD" ? [...TOOLS, AMD_TOOL] : TOOLS;
-  return `<section class="head reveal" style="--i:0"><h1>${words(t("ui.tools.title"))}</h1><p>${esc(t("ui.tools.sub"))}</p></section>
+  return `<section class="head reveal" style="--i:0"><h1>${esc(t("ui.tools.title"))}</h1><p>${esc(t("ui.tools.sub"))}</p></section>
+  <div class="jumpbar">${toolSections().map((id) => `<button data-jump="${id}">${esc(t(`ui.${id}.title`))}</button>`).join("")}</div>
   ${updatesCard(1)}
   ${settingsCard(2)}
   ${cacheCard(2)}
   ${boot.rootOk ? downloadsCard(2) : ""}
-  <section class="card reveal" style="--i:2">
+  <section class="card reveal" data-section="look" style="--i:2">
     <div class="ch"><div><h2>${esc(t("ui.look.title"))}</h2><p class="desc">${esc(t("ui.look.desc"))}</p></div></div>
     <div class="looks">${LOOKS.map((l) => `<button class="look ${l.id === look ? "on" : ""}" data-look="${l.id}" style="--s1:${l.a1};--s2:${l.a2}"><i></i>${esc(l.name())}</button>`).join("")}</div>
   </section>
-  <section class="tools">${tiles.map(
+  <section class="tools" data-section="tools">${tiles.map(
     (x, i) => `<button class="tool reveal" style="--i:${i + 3}" data-act="${x.act}"><span class="ico"><svg viewBox="0 0 24 24">${x.icon}</svg></span><b>${esc(x.title())}${ARROW}</b><small>${esc(x.text())}</small></button>`,
   ).join("")}</section>
   <section class="card about reveal" style="--i:${tiles.length + 3}">${logo("about")}<div style="min-width:0">
@@ -941,15 +1176,26 @@ interface SlotLoad { values: Record<string, string>; profile: string | null; ext
 interface Preset { file: string; name: string; size: number }
 interface OtherSaves { from: string; slots: Slot[]; storage: boolean }
 interface CachePlan { from: string; to: string; bytes: number; files: number; same: boolean; existing: number }
-interface Downloads { xess: boolean; anr: boolean; sixm: string }
+type Addon = "xess" | "dlss" | "anr" | "sixm";
+interface Downloads { xess: boolean; dlss: boolean; anr: boolean; sixm: string; sixmInstalled: boolean }
+interface AddonProgress {
+  addon: string;
+  file: string;
+  phase: "connecting" | "downloading" | "verifying" | "installing";
+  done: number;
+  total: number | null;
+}
 interface SwitchValues { stock: Record<string, string>; active: Record<string, string> }
 
 /** The four slots once read (null: not yet), and why they could not be. */
 let pslots: (SlotInfo | null)[] | null = null;
 let pslotsErr = "";
 let downloads: Downloads | null = null;
-/** The download Tools runs now ("xess", "anr" or "sixm"), "" for none. */
-let fetchingWhat = "";
+let fetchingWhat: Addon | "" = "";
+let removing = false;
+let transfer: AddonProgress | null = null;
+let downloadSeq = 0;
+const demoDownloads: Downloads = { xess: demoState !== "downloads", anr: false, dlss: false, sixm: "p11.34", sixmInstalled: true };
 /** The shader cache being moved: how far, in bytes. */
 let cacheMove: { done: number; total: number } | null = null;
 /** A settings action running (export, import, a reset): its buttons wait. */
@@ -968,7 +1214,7 @@ const choiceKeys = () => Object.keys(choiceLists());
 async function loadSlots() {
   if (!boot.rootOk) return;
   try { pslots = await call<(SlotInfo | null)[]>("slots_list"); pslotsErr = ""; } catch (e) { pslots = [null, null, null, null]; pslotsErr = String(e); }
-  if (page === "play") render();
+  if (page === "graphics" || page === "play") render();
 }
 
 /** `yyyy-MM-ddTHH:mm:ss` (local time) as "12 min ago" and the like. */
@@ -1130,7 +1376,7 @@ async function resetGameSettings() {
 
 function settingsCard(i: number): string {
   const lock = settingsWork;
-  return `<section class="card reveal" style="--i:${i}">
+  return `<section class="card reveal" data-section="settings" style="--i:${i}">
     <div class="ch"><div><h2>${esc(t("ui.settings.title"))}</h2><p class="desc">${esc(t("ui.settings.desc"))}</p></div></div>
     <div class="btns wrap">
       <button class="btn" data-set="export" ${lock ? "disabled" : ""}>${svg(ICON_FILE_OUT)}${esc(t("ui.settings.export_btn"))}</button>
@@ -1152,7 +1398,7 @@ function cacheCard(i: number): string {
     : running || starting() || compiling
       ? `<span class="dot warn calm"></span>${esc(t("ui.cachemove.waiting"))}`
       : "";
-  return `<section class="card reveal" style="--i:${i}">
+  return `<section class="card reveal" data-section="cachemove" style="--i:${i}">
     <div class="ch"><div><h2>${esc(t("ui.cachemove.title"))}</h2><p class="desc">${esc(t("ui.cachemove.desc"))}</p></div></div>
     <div class="cpath" title="${esc(cache?.path ?? "")}"><b>${cache ? esc(gb(cache.bytes)) : "…"}</b><span>‎${esc(cache?.path ?? "")}‎</span></div>
     <div class="btns wrap">
@@ -1196,43 +1442,123 @@ async function moveCache() {
   }
 }
 
-// -- downloads (Get XeSS, Get ANR FG, Update Multiplayer) --
+// -- Optional components: Tools and automatic downloads on Play --------------------
 
-async function loadDownloads() {
-  if (!boot.rootOk) return;
-  try { downloads = await call<Downloads>("downloads_state"); } catch { downloads = null; }
-  if (page === "tools") render();
-}
-
-/** The downloads' texts are read when the card is drawn (the language can change while the window is open). */
-const DOWNLOADS: { id: string; title: () => string; text: () => string; get: () => string }[] = [
-  { id: "xess", title: () => "Intel XeSS", text: () => t("ui.downloads.xess_text"), get: () => t("ui.downloads.xess_get") }, // i18n-ignore (a name)
-  { id: "anr", title: () => "Apex ANR FG", text: () => t("ui.downloads.anr_text"), get: () => t("ui.downloads.anr_get") }, // i18n-ignore (a name)
+const DOWNLOADS: { id: Addon; title: () => string; text: () => string; get: () => string }[] = [
+  { id: "xess", title: () => "Intel XeSS", text: () => t("ui.downloads.xess_text"), get: () => t("ui.downloads.xess_get") }, // i18n-ignore: product name
+  { id: "dlss", title: () => "NVIDIA DLSS", text: () => t("ui.downloads.dlss_text"), get: () => t("ui.downloads.dlss_get") }, // i18n-ignore: product name
+  { id: "anr", title: () => "Apex ANR FG", text: () => t("ui.downloads.anr_text"), get: () => t("ui.downloads.anr_get") }, // i18n-ignore: product name
   { id: "sixm", title: () => t("ui.downloads.sixm_title"), text: () => t("ui.downloads.sixm_text"), get: () => t("ui.downloads.sixm_get") },
 ];
 
+const installed = (id: Addon, state = downloads) => !!state && (id === "sixm" ? state.sixmInstalled : state[id]);
+const addonName = (id: string) => DOWNLOADS.find(d => d.id === id)?.title() ??
+  (id === "vise" ? "VISE" : id === "ultrawide" ? labelOf("Ultrawide") : id);
+
+async function loadDownloads() {
+  if (!boot.rootOk) return;
+  const seq = ++downloadSeq;
+  const state = await call<Downloads>("downloads_state").catch(() => null);
+  if (seq !== downloadSeq) return;
+  downloads = state;
+  if (page === "tools") render();
+}
+
+// Selecting an option doesn't start network traffic. Check again in case a
+// manual install took place since Tools was last open.
+async function downloadHint(key: string, value: string) {
+  if (!boot.rootOk || starting() || fetchingWhat) return;
+  const pick = unstar(value);
+  const id = pick.startsWith("XeSS") ? "xess" : pick.startsWith("ANR") ? "anr" : pick === "DLSS" ? "dlss" : null;
+  if (!id || linkedSettings[key]?.some(k => overrides(values.Extra).has("VICITY_" + k))) return;
+  const state = await call<Downloads>("downloads_state").catch(() => null);
+  if (state && !installed(id, state) && values[key] === value && !starting() && !fetchingWhat) {
+    toast(t("ui.downloads.next", { name: addonName(id) }), false, ICON_DOWN);
+  }
+}
+
+function downloadMeter(p: AddonProgress): string {
+  const receiving = p.phase === "downloading";
+  const name = addonName(p.addon);
+  const title = receiving || p.phase === "connecting" ? t("ui.downloads.started", { name }) : name;
+  const pct = receiving && p.total && p.total > 0 ? Math.min(100, Math.floor(100 * p.done / p.total)) : null;
+  const message = receiving ? bytes(p.done) + (p.total ? ` / ${bytes(p.total)}` : "") :
+    p.phase === "verifying" ? t("ui.downloads.verifying") :
+    p.phase === "installing" ? t("ui.downloads.installing") : t("ui.downloads.connecting");
+  return `<div class="transfer-content"><div class="transfer-head"><b>${ICON_DOWN}${esc(title)}</b><strong>${pct === null ? "" : pct + "%"}</strong></div>
+    <div class="transfer-track" role="progressbar" aria-label="${esc(title)}" aria-valuetext="${esc(message)}" ${pct === null ? "" : `aria-valuenow="${pct}"`}>
+      <i ${pct === null ? 'class="pulse"' : `style="width:${pct}%"`}></i>
+    </div>
+    <div class="transfer-meta"><span>${esc(p.file)}</span><span>${esc(message)}</span></div></div>`;
+}
+
+// Update only the meter for each packet. Keep the notification visible when
+// the user leaves Tools or scrolls away from the active component.
+function positionTransfer() {
+  const box = $("#transfer");
+  if (!transfer) { box.hidden = true; return; }
+  const inline = document.querySelector<HTMLElement>(".dl-meter:not(:empty)");
+  const rect = inline?.getBoundingClientRect(), main = $("#main").getBoundingClientRect();
+  const top = document.querySelector(".jumpbar")?.getBoundingClientRect().bottom ?? main.top;
+  box.hidden = !!rect && rect.top >= top && rect.bottom <= main.bottom;
+}
+
+function paintTransfer() {
+  const html = transfer ? downloadMeter(transfer) : "";
+  for (const el of document.querySelectorAll<HTMLElement>("#transfer, .dl-meter")) {
+    const next = el.id === "transfer" || el.dataset.meter === transfer?.addon ? html : "";
+    if (next) patch(el, next);
+    else if (el.firstChild) el.replaceChildren();
+  }
+  positionTransfer();
+}
+
+function onTransfer(p: AddonProgress) {
+  if (!launching && fetchingWhat !== p.addon) return;
+  const first = transfer?.addon !== p.addon;
+  transfer = p;
+  if (first && launching) toast(t("ui.downloads.started", { name: addonName(p.addon) }), false, ICON_DOWN);
+  paintTransfer();
+}
+
 function downloadsCard(i: number): string {
-  const lock = !!fetchingWhat || running || starting();
-  const state = (id: string) => {
-    if (!downloads) return "…";
-    if (id === "xess") return downloads.xess ? t("ui.downloads.in_place") : t("ui.downloads.not_yet");
-    if (id === "anr") return downloads.anr ? t("ui.downloads.in_place") : t("ui.downloads.not_yet");
-    return downloads.sixm ? t("ui.downloads.version", { version: downloads.sixm }) : t("ui.downloads.not_yet");
-  };
-  const has = (id: string) => !!downloads && (id === "xess" ? downloads.xess : id === "anr" ? downloads.anr : false);
-  const rows = DOWNLOADS.map((d) => `<div class="dl">
-      <div class="si"><b title="${esc(`${d.title()} ${state(d.id)}`)}">${esc(d.title())} <em class="${has(d.id) || (d.id === "sixm" && downloads?.sixm) ? "ok" : ""}">${esc(state(d.id))}</em></b><small>${esc(d.text())}</small></div>
-      <button class="btn sm" data-dl="${d.id}" ${lock ? "disabled" : ""}>${fetchingWhat === d.id ? '<span class="spinner"></span>' : ICON_DOWN}${esc(d.get())}</button>
-    </div>`).join("");
-  return `<section class="card reveal" style="--i:${i}">
+  const lock = !!fetchingWhat || running || starting() || !!compiling || !!updStep || !!benchProg || !!tuneProg;
+  const rows = DOWNLOADS.map(d => {
+    const has = installed(d.id);
+    const status = !downloads ? "…" : !has ? t("ui.downloads.not_yet") : d.id === "sixm" && downloads.sixm
+      ? t("ui.downloads.version", { version: downloads.sixm }) : t("ui.downloads.in_place");
+    const busy = fetchingWhat === d.id;
+    const disabled = lock || !downloads ? "disabled" : "";
+    return `<div class="dl" data-k="addon-${d.id}" data-section="addon-${d.id}">
+      <div class="si"><b>${esc(d.title())}<em class="${has ? "ok" : ""}">${esc(status)}</em></b>
+        <small>${esc(d.text())}</small>
+        <button class="link manual-download" data-manual="${d.id}" aria-label="${esc(d.title())} · ${esc(t("ui.downloads.manual"))}">${esc(t("ui.downloads.manual"))}${ARROW}</button>
+      </div>
+      <div class="dl-actions">
+        ${!has || d.id === "sixm" ? `<button class="btn sm" data-dl="${d.id}" ${disabled}>${busy && !removing ? '<span class="spinner"></span>' : ICON_DOWN}${esc(d.get())}</button>` : ""}
+        ${has ? `<button class="btn sm dl-remove" data-uninstall="${d.id}" aria-label="${esc(t("ui.downloads.uninstall"))} · ${esc(d.title())}" ${disabled}>${busy && removing ? '<span class="spinner"></span>' : ICON_TRASH}${esc(t("ui.downloads.uninstall"))}</button>` : ""}
+      </div>
+      <div class="dl-meter" data-meter="${d.id}">${transfer?.addon === d.id ? downloadMeter(transfer) : ""}</div>
+    </div>`;
+  }).join("");
+  return `<section class="card reveal" data-section="downloads" style="--i:${i}">
     <div class="ch"><div><h2>${esc(t("ui.downloads.title"))}</h2><p class="desc">${esc(t("ui.downloads.desc"))} ${running || starting() ? esc(t("ui.downloads.close_first")) : ""}</p></div></div>
     <div class="dls">${rows}</div>
   </section>`;
 }
 
-async function getDownload(id: string) {
-  if (fetchingWhat || running || starting() || modalOpen) return;
-  if (id === "sixm") {
+async function getDownload(id: Addon, remove = false) {
+  if (fetchingWhat || running || starting() || compiling || modalOpen || !downloads) return;
+  const name = addonName(id), folder = ".vicity-removed";
+  if (remove) {
+    if (!installed(id)) return;
+    const r = await modal({
+      icon: ICON_TRASH, title: t("ui.downloads.confirm", { name }),
+      body: `<p>${esc(t("ui.downloads.confirm_body", { folder }))}</p>`,
+      buttons: [{ id: "cancel", label: t("ui.downloads.cancel") }, { id: "go", label: t("ui.downloads.uninstall"), kind: "acc" }],
+    });
+    if (r !== "go") return;
+  } else if (id === "sixm") {
     const r = await modal({
       icon: ICON_DOWN,
       title: t("ui.downloads.sixm_ask_title"),
@@ -1242,15 +1568,21 @@ async function getDownload(id: string) {
     });
     if (r !== "go") return;
   }
+  if (fetchingWhat || running || starting() || compiling || tuneProg || benchProg || updStep) return;
   fetchingWhat = id;
+  removing = remove;
   render();
   try {
-    toast(await call<string>("get_download", { what: id }));
+    const msg = await call<string>("get_download", { what: id, remove });
+    toast(remove ? t("ui.downloads.removed", { name, folder }) : msg || t("ui.downloads.installed", { name }));
   } catch (e) {
     toast(String(e), true);
   } finally {
-    fetchingWhat = "";
+    transfer = null;
+    paintTransfer();
     await loadDownloads();
+    fetchingWhat = "";
+    removing = false;
     render();
   }
 }
@@ -1360,12 +1692,121 @@ const SW_FALLBACK: Record<string, string> = { VICITY_OWNED_SLAB: "0" };
 /** Read when shown and when compared (the language can change while the window is open). */
 const NOT_SET = () => t("ui.switches.not_set");
 
-/** The engine's name of a switch typed as NAME, VICITY_NAME or JAXE_NAME (its name before the rename to ViCity) (`Get-SwitchName`, `launch.rs` switch_name). */
-function switchName(name: string): string | null {
-  let n = name.toUpperCase();
-  if (n.startsWith("VICITY_")) n = n.slice(7);
-  else if (n.startsWith("JAXE_")) n = n.slice(5);
-  return n ? `VICITY_${n}` : null;
+const germanOptions = new Map<string, string>((Object.keys(optionEN) as (keyof typeof optionEN)[]).map(k => [optionEN[k], optionDE[k]]));
+const optionText = (s: string) => languageCode() === "de" ? germanOptions.get(s) ?? s : s;
+const optGroups = [...new Set(options.map(o => o.group))];
+let argFilter = "", argGroup = "all";
+const typedNames = new Set(options.map(o => o.key));
+const engineKeys = () => [...new Set([...argumentNames, ...overrides(values.Extra).keys()])]
+  .filter(key => !typedNames.has(key) && key !== "VICITY_COOP" && key !== "VICITY_INPUT_SCRIPT").sort();
+function argumentsPanel() {
+  const active = overrides(values.Extra);
+  const control = (o: typeof options[number]) => {
+    const current = active.get(o.key);
+    const attrs = `data-override="${o.key}" aria-label="${esc(optionText(o.label))}"`;
+    const auto = esc(t("ui.inherit"));
+    const custom = current !== undefined && !o.values?.some(([v]) => v === current);
+    const input = o.values ? `<select ${attrs}>
+      <option value="">${auto}</option>
+      ${custom ? `<option selected disabled value="${esc(current!)}">${esc(current! || "=")}</option>` : ""}
+      ${o.values.map(([v, text]) => `<option value="${esc(v)}" ${current === v ? "selected" : ""}>${esc(optionText(text))}</option>`).join("")}</select>`
+      : `<input type="number" ${attrs} min="${o.min}" max="${o.max}" step="${o.step}" placeholder="${auto}" value="${esc(current ?? "")}">`;
+    return `<div class="opt-row" data-k="${o.key}" data-setting="${o.key}" data-family="${esc(o.group)}">
+      <div><b>${esc(optionText(o.label))}</b><small>${esc(optionText(o.hint))}</small><code>${o.key}</code></div>
+      ${input}<button type="button" class="link" data-clear-arg="${o.key}" ${current === undefined ? "disabled" : ""} title="${auto}" aria-label="${esc(optionText(o.label))} · ${auto}">${ICON_RESTART}</button>
+    </div>`;
+  };
+  return `<div class="arg-panel">
+    <details class="custom-args">
+      <summary>${esc(labelOf("Extra"))} <b>${num(active.size)}</b>${CHEVRON}</summary>
+      <p class="desc">${esc(t("ui.args.priority"))}</p>
+      ${row(findSetting("Extra")!)}
+      <form class="custom-pair">
+        <input name="switch" aria-label="${esc(t("ui.switches.name"))}" placeholder="${esc(t("ui.switches.name"))}" list="switch-names" required pattern="[a-zA-Z0-9_]+" autocomplete="off" spellcheck="false">
+        <datalist id="switch-names">${argumentNames.map(key => `<option value="${key}"></option>`).join("")}</datalist>
+        <input name="value" aria-label="${esc(t("ui.switches.value"))}" placeholder="${esc(t("ui.switches.value"))}" pattern="[^;]*" autocomplete="off" spellcheck="false">
+        <button class="btn" type="submit">${esc(t("ui.switches.insert"))}</button>
+      </form>
+      <div class="custom-list">${[...active].map(([key,v]) =>
+        `<button data-clear-arg="${esc(key)}" title="${esc(t("ui.inherit"))}">${esc(key.slice(7))}=${esc(v)} ×</button>`).join("")}</div>
+    </details>
+    <div class="opt-filters"><input type="search" id="opt-filter" aria-label="${esc(t("ui.search.title"))}" placeholder="${esc(t("ui.search.title"))}" value="${esc(argFilter)}">
+      <select id="opt-category" aria-label="${esc(t("group.arguments"))}"><option value="all">${esc(t("ui.discover.all"))}</option>${optGroups.map(g =>
+        `<option value="${esc(g)}" ${argGroup === g ? "selected" : ""}>${esc(optionText(g))}</option>`).join("")}
+      <option value="other">${esc(t("ui.switches.title"))}</option></select></div>
+    <div class="opt-list">${optGroups.map(g => `<div class="opt-family"><h3>${esc(optionText(g))}</h3>
+      ${options.filter(o => o.group === g).map(control).join("")}</div>`).join("")}</div>
+    <div id="engine-keys"></div>
+    <p class="desc" id="opt-none" hidden>${esc(t("ui.search.none"))}</p>
+</div>`;
+}
+
+function bindArguments(m: HTMLElement) {
+  const search = m.querySelector<HTMLInputElement>("#opt-filter");
+  if (!search) return;
+  const category = $<HTMLSelectElement>("#opt-category", m);
+  if (search !== document.activeElement) search.value = argFilter;
+  const filter = () => {
+    const words = argFilter.trim().toLowerCase().split(/\s+/);
+    let shown = 0;
+    for (const r of m.querySelectorAll<HTMLElement>(".opt-row")) {
+      const match = words[0] ? words.every(w => r.firstElementChild!.textContent!.toLowerCase().includes(w)) : argGroup === "all" || r.dataset.family === argGroup;
+      r.hidden = !match;
+      if (match) shown++;
+    }
+    for (const family of m.querySelectorAll<HTMLElement>(".opt-family")) {
+      family.hidden = !family.querySelector(".opt-row:not([hidden])");
+    }
+    followSection();
+    // Lesser-known engine flags can be build-specific. Never guess a
+    // value or turn a flag on simply because its name matched a search.
+    const extra = engineKeys().filter(k => words[0] ? words.every(w => k.toLowerCase().includes(w)) : argGroup === "other");
+    const list = $("#engine-keys", m);
+    const active = overrides(values.Extra);
+    const rows = extra.length ? `<p class="desc">${esc(t("ui.args.priority"))}</p>` + extra.map(key =>
+      `<div class="opt-row opt-key" data-k="${key}" data-setting="${key}">
+        <code>${key}</code><input data-override="${key}" type="text" spellcheck="false" aria-label="${key}" pattern="[^;]*"
+          value="${esc(active.get(key) ?? "")}" placeholder="${esc(t("ui.inherit"))}">
+        <button type="button" class="link" data-clear-arg="${key}" ${active.has(key) ? "" : "disabled"} aria-label="${key} · ${esc(t("ui.inherit"))}">${ICON_RESTART}</button>
+      </div>`).join("") : "";
+    patch(list, `<div>${rows}</div>`);
+    $("#opt-none", m).hidden = !!shown || extra.length > 0;
+    bindOverrides(list);
+  };
+  search.oninput = () => { argFilter = search.value; filter(); };
+  category.onchange = () => { argGroup = category.value; search.value = argFilter = ""; filter(); };
+  category.value = argGroup;
+  const edit = (name: string, value: string | null) => {
+    set("Extra", editOverride(values.Extra ?? "", name, value));
+    render();
+  };
+  function bindOverrides(host: HTMLElement) {
+    for (const el of host.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-override]")) {
+      if (el instanceof HTMLSelectElement) {
+        const value = overrides(values.Extra).get(el.dataset.override!);
+        el.value = value ?? "";
+      }
+      el.onchange = () => {
+        if (!el.reportValidity()) return;
+        edit(el.dataset.override!, el.value === "" ? null : el.value);
+      };
+    }
+    for (const b of host.querySelectorAll<HTMLButtonElement>("[data-clear-arg]")) {
+      b.onclick = () => edit(b.dataset.clearArg!, null);
+    }
+  }
+  bindOverrides($(".opt-list", m));
+  bindOverrides($(".custom-args", m));
+  filter();
+  const form = $<HTMLFormElement>(".custom-pair", m);
+  form.onsubmit = e => {
+    e.preventDefault();
+    const data = new FormData(form);
+    const key = switchName(String(data.get("switch")));
+    if (!key || key === "VICITY_COOP" || key === "VICITY_INPUT_SCRIPT") { toast(t("ui.args.reserved"), true); return; }
+    edit(key, String(data.get("value")));
+    form.reset();
+  };
 }
 
 /** The switches that matter on this card (in the accent colour). */
@@ -1428,19 +1869,13 @@ async function switchesGuide() {
         const r = SWITCHES[sel];
         const v = val.value.trim();
         if (v.includes(";")) { status.textContent = t("ui.switches.no_semicolon"); return; }
-        // An earlier entry of the same switch, in any of its spellings, is replaced; the others stay.
-        const keep = (values.Extra ?? "").split(";").map((x) => x.trim()).filter((x) => {
-          if (!x) return false;
-          const m = /^([A-Za-z0-9_]+)=/.exec(x);
-          return !(m && switchName(m[1]) === r.name);
-        });
-        set("Extra", [...keep, `${shortOf(r.name)}=${v}`].join(";"));
+        set("Extra", editOverride(values.Extra ?? "", r.name, v));
         await flush();
         await read();
         paint();
         choose(sel);
         status.textContent = t("ui.switches.added", { name: shortOf(r.name), value: v });
-        if (page === "system") render();
+        render();
       };
       list.addEventListener("click", (e) => { const b = (e.target as Element).closest<HTMLElement>("[data-sw]"); if (b) choose(+b.dataset.sw!); });
       list.addEventListener("dblclick", (e) => { const b = (e.target as Element).closest<HTMLElement>("[data-sw]"); if (b) { choose(+b.dataset.sw!); insert(); } });
@@ -1542,7 +1977,7 @@ function checkRow(c: SetupCheck): string {
 }
 
 function setupPage(): string {
-  const head = `<section class="head reveal" style="--i:0"><h1>${words(t("ui.setup.title"))}</h1><p>${esc(t("ui.setup.sub"))}</p></section>`;
+  const head = `<section class="head reveal" style="--i:0"><h1>${esc(t("ui.setup.title"))}</h1><p>${esc(t("ui.setup.sub"))}</p></section>`;
   if (!checks)
     return `${head}<section class="card reveal" style="--i:1"><div class="snote first"><span class="spinner"></span>${esc(t("ui.setup.checking"))}</div></section>`;
   const n = (st: string) => checks!.filter((c) => c.status === st).length;
@@ -1565,7 +2000,14 @@ async function loadChecks() {
   if (checksBusy) return;
   checksBusy = true;
   if (page === "setup") render();
-  try { checks = await call<SetupCheck[]>("setup_checks"); } catch (e) { toast(String(e), true); } finally { checksBusy = false; if (page === "setup") render(); }
+  try { checks = await call<SetupCheck[]>("setup_checks"); }
+  catch (e) { toast(String(e), true); }
+  finally {
+    checksBusy = false;
+    if (page === "setup" || page === "play") render();
+    if (pendingCheck && page === "setup") jumpTo("hags");
+    pendingCheck = false;
+  }
 }
 
 async function setupLink(id: string) {
@@ -1749,7 +2191,7 @@ function backupRow(b: Backup): string {
 }
 
 function savesPage(): string {
-  const head = `<section class="head reveal" style="--i:0"><h1>${words(t("ui.saves.title"))}</h1><p>${esc(t("ui.saves.sub"))}</p></section>`;
+  const head = `<section class="head reveal" style="--i:0"><h1>${esc(t("ui.saves.title"))}</h1><p>${esc(t("ui.saves.sub"))}</p></section>`;
   if (!ready())
     return `${head}<section class="card reveal" style="--i:1"><div class="ch"><div><h2>${esc(t("ui.saves.no_folder"))}</h2><p class="desc">${esc(t("ui.saves.no_folder_desc"))}</p></div></div>
       <div class="btns"><button class="btn acc" data-pick>${ICON_FOLDER}${esc(t("ui.saves.pick_folder"))}</button></div></section>`;
@@ -1988,9 +2430,120 @@ function modRow(m: Mod): string {
   </div>`;
 }
 
+// The bundled list is usable offline. Only release tags can change over the network.
+// File presence is deliberately separate from support for this build or loader.
+let discover = false;
+let modQuery = "";
+let modKind = "all";
+let versions: Record<string, string> = {};
+let releases: "updating" | "unavailable" | "current" | "" = "";
+const categories = ["all", "native", "plugins", "scripts"] as const;
+function categoryName(kind: string) {
+  switch (kind) {
+    case "native": return t("ui.discover.native");
+    case "plugins": return t("ui.discover.plugins");
+    case "scripts": return t("ui.discover.scripts");
+    default: return t("ui.discover.all");
+  }
+}
+
+async function checkReleases() {
+  if (releases === "updating") return;
+  releases = "updating";
+  render();
+  try {
+    versions = await call<Record<string, string>>("mods_versions");
+  } catch {
+    versions = {};
+  }
+  releases = Object.keys(versions).length ? "current" : "unavailable";
+  if (page === "mods" && discover) render();
+}
+
+function discoverPage(): string {
+  const vise = findSetting("ModMenu");
+  const present = new Set(modList?.mods.map((item) => item.name.toLowerCase()));
+  const items = catalog.map((item, index) => {
+    const native = item.loader === "native";
+    const loader = native ? categoryName(item.loader) : `VISE · ${categoryName(item.loader)}`;
+    const extra = item.requires ? t("ui.discover.needs", { loader: item.requires }) : "";
+    const match = native && present.has(item.file.toLowerCase());
+    return `<article data-catalog="${index}">
+      <div class="mod-kind">${esc(loader)}${match ? `<span>${esc(t("ui.discover.match"))}</span>` : ""}</div>
+      <h3>${esc(item.name)}</h3>
+      <div class="mod-by">${esc(item.repo.split("/")[0])} <span title="${esc(t("ui.discover.latest"))}">${esc(versions[item.id] ?? item.version)}</span></div>
+      <div class="mod-file">${esc(item.file)}${extra ? ` · ${esc(extra)}` : ""}</div>
+      <button class="btn sm" data-setup-link="mod:${esc(item.id)}">${esc(t("ui.discover.source"))}${ICON_OPEN}</button>
+    </article>`;
+  }).join("");
+  const controls = categories.map((kind) =>
+    `<button data-kind="${kind}" aria-pressed="${kind === modKind}">${esc(categoryName(kind))}</button>`).join("");
+  const status = releases === "current" ? t("ui.discover.current") : releases === "updating"
+    ? t("ui.discover.updating") : releases === "unavailable" ? t("ui.discover.unavailable") : "";
+  return `<section class="card catalog reveal" data-k="catalog" style="--i:1">
+    <div class="ch"><p class="desc">${esc(t("ui.discover.description"))}</p>
+      <button class="btn sm" data-setup-link="portwatch">${esc(t("ui.discover.portwatch"))}${ICON_OPEN}</button></div>
+    <div class="mod-toolbar">
+      <div class="mod-search">${ICON_SEARCH}
+        <input type="search" maxlength="96" spellcheck="false" aria-label="${esc(t("ui.discover.search"))}" placeholder="${esc(t("ui.discover.search"))}" value="${esc(modQuery)}">
+        <button data-clear aria-label="${esc(t("ui.discover.clear"))}">×</button></div>
+      <div class="mod-filters">${controls}</div><span class="mod-count" role="status"></span>
+    </div>
+    <div class="mod-hints">
+      <div data-native-hint><p>${esc(t("ui.discover.native_hint"))}</p></div>
+      <div data-vise-hint><p>${esc(t("ui.discover.vise_hint"))}</p>
+        <div>${["scripts", "plugins"].map(folder => `<button class="btn sm" data-open="${folder}">${ICON_OPEN}${esc(t("ui.discover.open", { folder: "bin\\" + folder }))}</button>`).join("")}</div></div>
+    </div>
+    ${vise ? `<div class="rows" data-vise-toggle>${row(vise)}</div>` : ""}
+    <div class="mod-releases"><button class="btn sm" data-refresh-tags ${releases === "updating" ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.discover.refresh"))}</button>
+      <span role="status">${esc(status)}</span></div>
+    <div class="mod-grid">${items}</div><p class="mod-empty" hidden>${esc(t("ui.discover.empty"))}</p>
+  </section>`;
+}
+
+function bindCatalog(host: HTMLElement) {
+  host.querySelectorAll<HTMLButtonElement>("[data-library]").forEach(b => b.onclick = () => {
+    discover = b.dataset.library === "discover";
+    render();
+  });
+  const root = host.querySelector<HTMLElement>(".catalog");
+  if (!root) return;
+  const input = root.querySelector<HTMLInputElement>("input[type=search]")!;
+  const clear = root.querySelector<HTMLButtonElement>("[data-clear]")!;
+  const filters = root.querySelectorAll<HTMLButtonElement>("[data-kind]");
+  function filter() {
+    const words = modQuery.toLowerCase().trim().split(/\s+/);
+    let shown = 0;
+    root!.querySelectorAll<HTMLElement>("[data-catalog]").forEach(card => {
+      const item = catalog[Number(card.dataset.catalog)];
+      const search = [item.id, item.name, item.repo, item.loader, item.file, item.requires,
+        item.loader === "native" ? "" : "VISE", categoryName(item.loader)].join(" ").toLowerCase();
+      card.hidden = (modKind !== "all" && item.loader !== modKind) || words.some(word => !search.includes(word));
+      if (!card.hidden) shown++;
+    });
+    filters.forEach(b => b.setAttribute("aria-pressed", String(b.dataset.kind === modKind)));
+    clear.hidden = !modQuery;
+    root!.querySelector<HTMLElement>(".mod-count")!.textContent = t("ui.discover.count", { n: shown, total: catalog.length });
+    root!.querySelector<HTMLElement>(".mod-empty")!.hidden = shown > 0;
+    root!.querySelector<HTMLElement>("[data-native-hint]")!.hidden = modKind !== "all" && modKind !== "native";
+    root!.querySelectorAll<HTMLElement>("[data-vise-hint], [data-vise-toggle]").forEach(hint => hint.hidden = modKind === "native");
+  }
+  input.oninput = () => { modQuery = input.value; filter(); };
+  clear.onclick = () => { input.value = modQuery = ""; filter(); input.focus(); };
+  filters.forEach(b => b.onclick = () => { modKind = b.dataset.kind!; filter(); });
+  root.querySelector<HTMLButtonElement>("[data-refresh-tags]")!.onclick = checkReleases;
+  filter();
+}
+
 function modsPage(): string {
-  const head = `<section class="head reveal" style="--i:0"><h1>${words(t("ui.mods.title"))}</h1><p>${esc(t("ui.mods.lead"))}</p></section>`;
+  const head = `<section class="head reveal mod-tabs" style="--i:0"><div><h1>${esc(t("ui.mods.title"))}</h1>
+    ${!discover ? `<p>${esc(t("ui.mods.lead"))}</p>` : ""}</div>
+    ${boot.rootOk ? `<div class="mod-filters">
+      <button data-library="installed" aria-pressed="${!discover}">${esc(t("ui.mods.installed"))}</button>
+      <button data-library="discover" aria-pressed="${discover}">${esc(t("ui.discover.title"))}</button>
+    </div>` : ""}</section>`;
   if (!boot.rootOk) return `${head}<section class="card reveal" style="--i:1"><div class="ch"><div><h2>${esc(t("ui.mods.no_install"))}</h2><p class="desc">${esc(boot.rootProblem ?? "")}</p></div></div></section>`;
+  if (discover) return head + discoverPage();
   const s = findSetting("Mods");
   const lock = modsLocked();
   const all = modList?.mods ?? [];
@@ -2279,7 +2832,7 @@ function tuneCard(i: number): string {
     const text = o.kept === null ? t("ui.tune.last_none") : o.reached ? t("ui.tune.last_reached", { step: stepName(o.kept), fps: tuneRep.target }) : t("ui.tune.last_closest", { fps: tuneRep.target, step: stepName(o.kept) });
     last = `<div class="tlast"><span class="dot ${o.reached ? "calm" : "warn calm"}"></span><span>${esc(text)}</span><button class="btn sm" data-tune="show">${esc(t("ui.tune.show"))}</button></div>`;
   }
-  return `<section class="card reveal" style="--i:${i}">
+  return `<section class="card reveal" data-section="tune" style="--i:${i}">
     <div class="ch"><div><h2>${esc(t("ui.tune.title"))}</h2><p class="desc">${esc(t("ui.tune.desc"))}</p></div></div>
     <div class="tune-row">${seg}<button class="btn acc" data-tune="start" ${can ? "" : "disabled"}>${ICON_GAUGE}${esc(t("ui.tune.button", { fps: tuneTarget }))}</button></div>
     ${last}
@@ -2463,6 +3016,8 @@ function demoTune(kind: string): TuneReport {
 interface BenchFigures {
   verdict: string; reasons: string[]; seconds: number; frames: number;
   fps_average: number; fps_median: number; low_1pct: number; low_01pct: number; ms_p99: number; longest_ms: number;
+  ms_p50: number; ms_p95: number; within_60hz_pct: number | null; gpu_3d_pct: number | null;
+  adapter_load_pct?: number | null;
   over_50: number; over_100: number; bound: string | null; card_busy_pct: number | null; gpu_ms: number | null; frame_ms: number | null;
   busiest_thread: string | null; busiest_thread_pct: number | null; vram_mb: number | null; ram_mb: number | null;
   device_lost: boolean; crashed: boolean; shader_seconds: number; touched: boolean; exit: string | null;
@@ -2537,9 +3092,15 @@ function benchPassHtml(p: BenchPass): string {
     ${cell(t("ui.bench.longest"), t("ui.bench.ms", { ms: fps1(f.longest_ms) }))}
     ${cell(t("ui.bench.over50"), String(f.over_50))}
   </div>`;
+  const pace = [f.ms_p50, f.ms_p95, f.ms_p99].every(Number.isFinite) ? `<div class="bpace">
+    ${f.within_60hz_pct != null && Number.isFinite(f.within_60hz_pct) ? `<div class="btarget"><span>${esc(t("ui.bench.within_60hz"))}</span>
+      <strong>${f.within_60hz_pct >= 99.95 && f.within_60hz_pct < 100 ? "&lt;100" : esc(fps1(f.within_60hz_pct))}%</strong></div>
+      <div class="btrack"><i style="width:${Math.max(0, Math.min(100, f.within_60hz_pct))}%"></i></div>` : ""}
+    <div class="bcentiles">${[["P50", f.ms_p50], ["P95", f.ms_p95], ["P99", f.ms_p99]].map(([tag, value]) =>
+      `<span>${tag} <b>${esc(t("ui.bench.ms", { ms: fps1(Number(value)) }))}</b></span>`).join("")}</div></div>` : "";
   const bound = [f.bound === "gpu" ? t("ui.bench.gpu_bound") : f.bound === "cpu" ? t("ui.bench.cpu_bound") : t("ui.bench.bound_unknown")];
-  if (f.card_busy_pct !== null) bound.push(t("ui.bench.card_busy", { pct: Math.round(f.card_busy_pct) }));
-  if (f.gpu_ms !== null && f.frame_ms !== null) bound.push(t("ui.bench.gpu_time", { gpu: fps1(f.gpu_ms), frame: fps1(f.frame_ms) }));
+  if (f.gpu_3d_pct != null) bound.push(t("ui.bench.gpu_3d", { pct: Math.round(f.gpu_3d_pct) }));
+  else if (f.adapter_load_pct != null) bound.push(t("ui.bench.whole_gpu", { pct: Math.round(f.adapter_load_pct) }));
   if (f.busiest_thread_pct !== null) bound.push(t("ui.bench.thread", { pct: Math.round(f.busiest_thread_pct) }));
   const lines = [
     bound.join(" · "),
@@ -2548,7 +3109,7 @@ function benchPassHtml(p: BenchPass): string {
     t("ui.bench.played_with", { summary: p.playedWith }),
   ];
   if (p.attempts > 1) lines.push(t("ui.bench.rerun"));
-  return `<div class="bpass">${head}${grid}<ul class="blines">${lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>${issues}</div>`;
+  return `<div class="bpass">${head}${grid}${pace}<ul class="blines">${lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>${issues}</div>`;
 }
 
 /** The window over the page while the Benchmark runs (it cannot be closed: Stop ends it), then its answer. */
@@ -2576,9 +3137,9 @@ function benchLayer(): string {
   const back = r.restoreProblems.length
     ? `<div class="warnbox"><p>${esc(t("ui.bench.not_put_back"))}</p><ul class="changes">${r.restoreProblems.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`
     : `<p class="fine">${esc(t("ui.bench.put_back"))}</p>`;
-  return `<div class="modal-wrap tune-wrap" data-bench-bg><div class="modal wide tune bench" role="dialog" aria-modal="true" aria-labelledby="b-title">
-    <div class="mi">${ICON_GAUGE}</div><h2 id="b-title">${esc(r.stopped ? t("ui.bench.head_stopped") : t("ui.bench.head"))}</h2>
-    ${r.passes.map(benchPassHtml).join("")}
+  return `<div class="modal-wrap tune-wrap" data-bench-bg><div class="modal wide tune bench" role="dialog" aria-modal="true" aria-labelledby="b-title" tabindex="-1">
+    <div class="btitle"><div class="mi">${ICON_GAUGE}</div><h2 id="b-title">${esc(r.stopped ? t("ui.bench.head_stopped") : t("ui.bench.head"))}</h2></div>
+    <div class="bscores">${r.passes.map(benchPassHtml).join("")}</div>
     <div class="bpc"><b>${esc(t("ui.bench.pc"))}</b><ul class="blines">${pcLines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>
     ${back}
     ${r.notWritten ? `<div class="warnbox"><p>${esc(r.notWritten)}</p></div>` : `<p class="fine">${esc(t("ui.bench.saved"))}</p>`}
@@ -2607,7 +3168,7 @@ function benchCard(i: number): string {
     const text = std?.figures ? t("ui.bench.last", { fps: fps1(std.figures.fps_median) }) : t("ui.bench.last_none");
     last = `<div class="tlast"><span class="dot ${std?.comparable ? "calm" : "warn calm"}"></span><span>${esc(text)}</span><button class="btn sm" data-bench="show">${esc(t("ui.bench.show"))}</button></div>`;
   }
-  return `<section class="card reveal" style="--i:${i}">
+  return `<section class="card reveal" data-section="bench" style="--i:${i}">
     <div class="ch"><div><h2>${esc(t("ui.bench.title"))}</h2><p class="desc">${esc(t("ui.bench.desc"))}</p></div></div>
     <div class="tune-row">${seg}<button class="btn acc" data-bench="start" ${can ? "" : "disabled"}>${ICON_GAUGE}${esc(t("ui.bench.button"))}</button></div>
     ${problem ? `<p class="bproblem">${esc(problem)}</p>` : ""}${missing ? save : ""}
@@ -2710,7 +3271,7 @@ function renderBench() {
   host.querySelectorAll<HTMLButtonElement>("[data-bench]").forEach((b) => (b.onclick = () => benchAct(b.dataset.bench!)));
   const bg = host.querySelector<HTMLElement>("[data-bench-bg]");
   if (bg) bg.onpointerdown = (e) => { if (e.target === bg) benchAct("close"); };
-  if (fresh) (host.querySelector<HTMLElement>(".btn.acc") ?? host.querySelector<HTMLElement>(".actions .btn:last-child"))?.focus();
+  if (fresh) (host.querySelector<HTMLElement>(".modal.bench") ?? host.querySelector<HTMLElement>(".actions .btn:last-child"))?.focus({ preventScroll: true });
 }
 
 /** Where the Benchmark is (a window opened again while it runs), and what it would meet now. */
@@ -2849,13 +3410,14 @@ function demoBench(): BenchReport {
   const f: BenchFigures = {
     verdict: "PASS", reasons: [], seconds: 60, frames: 3336, fps_average: 55.9, fps_median: 55.6, low_1pct: 43.0, low_01pct: 38.2,
     ms_p99: 23.3, longest_ms: 61.4, over_50: 1, over_100: 0, bound: "gpu", card_busy_pct: 97, gpu_ms: 16.4, frame_ms: 18.0,
+    ms_p50: 18.0, ms_p95: 21.1, within_60hz_pct: 31.5, gpu_3d_pct: 96,
     busiest_thread: "thread 4242", busiest_thread_pct: 62, vram_mb: 9800, ram_mb: 7100, device_lost: false, crashed: false,
     shader_seconds: 0, touched: false, exit: "0x00000000 (exited normally)",
   };
   return {
     passes: [
       { pass: "standard", comparable: true, issues: [], attempts: 1, playedWith: "High end | Series X, 1080p, FSR Quality, Uncapped fps, smooth compiles", settings: [], figures: f, failed: null },
-      { pass: "yours", comparable: false, issues: ["shaders"], attempts: 2, playedWith: "High end | Series X, 1440p, FSR Quality, FSR 2x frame gen", settings: [], figures: { ...f, fps_average: 88.1, fps_median: 90.2, low_1pct: 61.0, low_01pct: 44.0, shader_seconds: 4 }, failed: null },
+      { pass: "yours", comparable: false, issues: ["shaders"], attempts: 2, playedWith: "Ultra | Series X, 1080p, Native, Uncapped fps", settings: [], figures: { ...f, frames: 3048, fps_average: 50.8, fps_median: 51.3, low_1pct: 39.1, low_01pct: 32.6, ms_p50: 19.5, ms_p95: 22.8, ms_p99: 25.6, within_60hz_pct: 12.7, shader_seconds: 4 }, failed: null },
     ],
     pc: { cpu: "AMD Ryzen 7 9800X3D 8-Core Processor", logical_processors: 16, gpu: "AMD Radeon RX 9070 XT", gpu_memory_gb: 16, driver: "32.0.21025.10016", ram_gb: 32, windows: "10.0.26300.0", display: "2560x1440 165 Hz" },
     version: "2026.12.11.2", stopped: false, restoreProblems: [], notWritten: null, text: "ViCity Benchmark 2026.12.11.2", dir: "",
@@ -2868,7 +3430,7 @@ function demoBench(): BenchReport {
 const NAV = [
   { id: "play", name: () => t("ui.nav.play"), icon: '<path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/>' },
   { id: "graphics", name: () => t("ui.nav.graphics"), icon: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>' },
-  { id: "detail", name: () => t("ui.nav.detail"), icon: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>' },
+  { id: "performance", name: () => t("ui.nav.performance"), icon: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>' },
   { id: "saves", name: () => t("ui.nav.saves"), icon: '<path d="M5 3h11l3 3v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M7 3v5h8V3M7 21v-7h10v7"/>' },
   { id: "mods", name: () => t("ui.nav.mods"), icon: '<path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3z"/>' },
   { id: "system", name: () => t("ui.nav.system"), icon: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>' },
@@ -2876,33 +3438,215 @@ const NAV = [
   { id: "tools", name: () => t("ui.nav.tools"), icon: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/>' },
 ];
 
+/** Only an explicit choice in a selector edits a value. Enter navigates. */
+async function searchSettings() {
+  if (modalOpen || tuneView || benchView) return;
+  const items: SearchEntry[] = PAGES.flatMap((p) => p.groups.flatMap((g) =>
+    g.rows.filter((s) => !s.when || s.when(ctx())).map((s) => ({
+      page: p.id, key: s.key, label: labelOf(s.key),
+      path: `${t(`page.${p.id}.title`)} › ${t(`group.${g.id}`)}`,
+    }))));
+  for (const [key, label] of [["profiles", t("ui.play.profile.title")], ["cache", t("ui.cache.title")],
+    ["game", t("ui.play.game.title")], ["tune", t("ui.tune.title")], ["bench", t("ui.bench.title")]]) {
+    const dest = key === "profiles" ? "graphics" : key === "game" ? "system" : "performance";
+    items.push({ page: dest, key, label, path: t(`ui.nav.${dest}`) });
+  }
+  items.push({ page: "setup", key: "hags", label: t("pcsetup.hags.title"), path: t("ui.nav.setup") });
+  if (boot.rootOk) for (const d of DOWNLOADS) {
+    items.push({ page: "tools", key: "addon-" + d.id, label: d.title(), path: `${t("ui.nav.tools")} › ${t("ui.downloads.title")}` });
+  }
+  for (const key of toolSections()) items.push({ page: "tools", key, label: t(`ui.${key}.title`), path: t("ui.nav.tools") });
+  for (const o of options) items.push({ page: "system", key: o.key, label: optionText(o.label),
+    path: `${t("group.arguments")} › ${optionText(o.group)}` });
+  for (const key of engineKeys()) items.push({ page: "system", key, label: key, path: t("group.arguments") });
+  const quickRank = (item: SearchEntry) => {
+    const i = quickKeys.indexOf(item.key === "profiles" ? "Profile" : item.key);
+    return i < 0 ? quickKeys.length : i;
+  };
+  items.sort((a,b) => quickRank(a) - quickRank(b));
+  const find = searchIndex(items);
+  const suggestions = items.flatMap((item, i) => quickRank(item) < quickKeys.length ||
+    ["bench", "cache", "hags", "game", "Extra"].includes(item.key) ? [i] : []);
+  const inline = (item: SearchEntry, i: number) => {
+    const setting = item.key === "profiles" ? profileSetting : findSetting(item.key);
+    if (!setting?.choices || setting.key === "Language") return ARROW;
+    const k = setting.key;
+    const raw = overrides(values.Extra);
+    const conflict = linkedSettings[k]?.find(name => raw.has("VICITY_" + name));
+    if (conflict) return `<button type="button" class="link search-override" data-raw title="${esc(conflict)}">${esc(labelOf("Extra"))}${ARROW}</button>`;
+    const cur = unstar(values[k] ?? "");
+    const choices = setting.choices.includes(cur) ? setting.choices : [cur, ...setting.choices];
+    return `<select data-result="${i}" data-edit="${k}" aria-label="${esc(item.label)}">${choices.map(c =>
+      `<option value="${esc(c)}" ${c === cur ? "selected" : ""}>${esc(optLabel(setting,c))}</option>`).join("")}</select>`;
+  };
+  const result = await modal({
+    title: t("ui.search.title"), buttons: [{ id: "cancel", label: t("ui.dlg.close") }],
+    body: `<div class="finder-field">${ICON_SEARCH}<input class="text wide" type="search" aria-labelledby="m-title"
+      placeholder="${esc(t("ui.search.title"))}" spellcheck="false" autocomplete="off" aria-controls="finder-list">
+      <span class="find-count" role="status"></span></div>
+      <div class="results" id="finder-list"></div>
+      <div class="find-help"><kbd>↑</kbd><kbd>↓</kbd><kbd>↵</kbd> ${esc(t("ui.common.open"))}<kbd>Esc</kbd> ${esc(t("ui.dlg.close"))}</div>`,
+    onOpen: (box, close) => {
+      const field = $<HTMLInputElement>("input", box);
+      const list = $(".results", box);
+      const count = $(".find-count", box);
+      let active = 0, matches: number[] = [];
+      const move = (n: number) => {
+        if (!matches.length) return;
+        active = (n + matches.length) % matches.length;
+        list.querySelector(".current")?.classList.remove("current");
+        const hit = list.children[active] as HTMLElement;
+        hit.classList.add("current");
+        field.setAttribute("aria-activedescendant", hit.id);
+        hit.scrollIntoView({ block: "nearest" });
+      };
+      const paint = () => {
+        matches = field.value.trim() ? find(field.value) : suggestions;
+        count.textContent = num(matches.length);
+        field.removeAttribute("aria-activedescendant");
+        list.innerHTML = matches.map((i, order) => {
+          const item = items[i];
+          const icon = NAV.find(n => n.id === item.page)!.icon;
+          return `<div class="find-hit" id="find-${i}" style="--order:${Math.min(order, 5)}">
+            <button type="button" data-found="${i}">${svg(icon)}<span><b>${esc(item.label)}</b><small>${esc(item.path)}</small></span></button>
+            <div class="find-value">${inline(item, i)}</div></div>`;
+        }).join("") || `<p role="status">${esc(t("ui.search.none"))}</p>`;
+        list.scrollTop = 0;
+        move(0);
+      };
+      list.onclick = e => {
+        const target = e.target as HTMLElement;
+        if (target.closest("select")) return;
+        if (target.closest("[data-raw]")) return close(String(items.findIndex(x => x.key === "Extra")));
+        const link = target.closest(".find-hit")?.querySelector<HTMLButtonElement>("[data-found]");
+        if (link) close(link.dataset.found!);
+      };
+      list.onchange = e => {
+        const sel = e.target;
+        if (!(sel instanceof HTMLSelectElement) || !sel.dataset.edit) return;
+        set(sel.dataset.edit, sel.value);
+        render();
+        // Re-evaluate inherited display values after a profile or output edit.
+        for (const other of list.querySelectorAll<HTMLSelectElement>("select[data-result]")) {
+          if (other === sel) continue;
+          const i = Number(other.dataset.result);
+          other.parentElement!.innerHTML = inline(items[i], i);
+        }
+        if (!reduced) sel.animate([{ borderColor: "var(--acc)" }, { borderColor: "var(--edge-hi)" }], { duration: 540 });
+      };
+      field.oninput = paint;
+      field.onkeydown = e => {
+        if (e.isComposing || !matches.length) return;
+        if (e.key === "Enter") { e.preventDefault(); close(String(matches[active])); }
+        else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          move(active + (e.key === "ArrowDown" ? 1 : -1));
+        }
+      };
+      paint();
+    },
+  });
+  if (result === null || result === "cancel") return;
+  const target = items[Number(result)];
+  go(target.page);
+  if (target.key === "hags" && !checks) { pendingCheck = true; return; }
+  jumpTo(target.key);
+}
+
+let pendingCheck = false;
+function jumpTo(key: string) {
+  const option = options.find(o => o.key === key);
+  if (option) { argFilter = ""; argGroup = "all"; }
+  const other = key.startsWith("VICITY_") && !option && engineKeys().includes(key);
+  if (other) { argFilter = key; argGroup = "other"; }
+  const groupKey = option || other ? "arguments" : key === "profiles" ? "preset" : key === "game" ? "window-and-controls" : key;
+  for (const p of PAGES) {
+    const group = p.groups.find((g) => g.id === groupKey || g.rows.some((r) => r.key === groupKey));
+    if (!group) continue;
+    if (page === "tools" && toolSections().includes(key)) break;
+    if (p.id !== page) go(p.id);
+    else if (option || other) render();
+    break;
+  }
+  const section = document.querySelector<HTMLElement>(`.chk[data-k="${key}"], [data-section="${key}"], [data-setting="${key}"], [data-anchor="${key}"]`);
+  if (!section) return;
+  if (key === "Extra") section.closest("details")?.setAttribute("open", "");
+  const row = section.hasAttribute("data-setting");
+  const focus = section.querySelector<HTMLElement>(row ? "[data-override], .rc :is(input, button.on, button.dd)" : "h2"); // i18n-ignore: CSS selector
+  if (focus?.tagName === "H2") focus.tabIndex = -1;
+  focus?.focus({ preventScroll: true });
+  revealSection(section, row);
+  if (!reduced) section.animate([{ backgroundColor: "color-mix(in srgb, var(--acc) 18%, var(--field))" }, {}], { duration: 1100 });
+}
+
+// Label widths vary with both the locale and the loaded font. Leave room to drag the title bar.
+function fitNavigation() {
+  const bar = document.querySelector<HTMLElement>(".bar");
+  const rail = bar?.querySelector<HTMLElement>(".rail");
+  if (!bar || !rail) return;
+  // The underline's old transform can extend the measured width after a resize.
+  const ink = rail.querySelector<HTMLElement>(".nav-ink");
+  if (ink) ink.style.display = "none";
+  bar.classList.remove("condensed", "compact");
+  if (rail.scrollWidth > rail.clientWidth + 1) bar.classList.add("condensed");
+  if (rail.scrollWidth > rail.clientWidth + 1) bar.classList.add("compact");
+  if (ink) ink.style.removeProperty("display");
+  inkNav();
+}
+
+/** The line under the open page. It is placed without motion the first time and after a resize. */
+let inkPlaced = false;
+function inkNav(slide = false) {
+  const ink = document.querySelector<HTMLElement>(".nav-ink");
+  const on = document.querySelector<HTMLElement>(".nav.on");
+  if (!ink || !on) return;
+  ink.classList.toggle("slide", slide && inkPlaced && !reduced);
+  ink.style.width = `${on.offsetWidth}px`;
+  ink.style.transform = `translateX(${on.offsetLeft}px)`;
+  inkPlaced = true;
+}
+
 function shell() {
+  const hw = boot.hardware;
+  // Keep the full manufacturer strings in the tooltip.
+  const cpu = hw.cpu.replace(/\((?:R|TM)\)|[®™]/gi, "").replace(/(?:\s+\d+-Core)?\s+Processor\s*$/i, "")
+    .replace(/\s+CPU\s+@.*$/i, "").replace(/\s+/g, " ").trim();
+  const vram = hw.vramGb ? t("ui.switches.vram", { gb: hw.vramGb }) : t("ui.switches.vram_unknown");
+  const ram = hw.ramGb ? `${hw.ramGb} GB RAM` : ""; // i18n-ignore: units
   $("#app").innerHTML = `
   <header class="bar" data-tauri-drag-region>
-    ${logo("bar")}
-    <span class="brand" data-tauri-drag-region>ViCity</span>
+    <div class="brand" data-tauri-drag-region>${logo("bar")}ViCity</div>
+    <nav class="rail">
+      ${NAV.map((n, i) => `${i === 3 || i === 5 ? "<hr>" : ""}<button class="nav" data-page="${n.id}" title="${esc(n.name())}  ·  ${i+1}" aria-label="${esc(n.name())}" aria-keyshortcuts="${i+1}"><svg viewBox="0 0 24 24">${n.icon}</svg><span>${esc(n.name())}</span></button>`).join("")}
+      <i class="nav-ink" aria-hidden="true"></i>
+    </nav>
     <span class="spacer" data-tauri-drag-region></span>
+    <button class="search" id="search" aria-keyshortcuts="Control+k" aria-label="${esc(t("ui.search.title"))}" title="${esc(t("ui.search.title"))}">${ICON_SEARCH}<span>${esc(t("ui.search.title"))}</span><kbd>Ctrl K</kbd></button>
     <div class="win">
       <button id="w-min" title="${esc(t("ui.win.minimize"))}"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
       <button id="w-max" title="${esc(t("ui.win.maximize"))}"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx="1"/></svg></button>
       <button id="w-close" class="x" title="${esc(t("ui.win.close"))}"><svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></button>
     </div>
   </header>
-  <nav class="rail">
-    <div class="navs"><span class="pill"></span>
-      ${NAV.map((n) => `<button class="nav" data-page="${n.id}"><svg viewBox="0 0 24 24">${n.icon}</svg><span>${esc(n.name())}</span></button>`).join("")}
-    </div>
-    <span class="grow"></span>
-    <div id="launch"></div>
-  </nav>
   <main id="main"></main>
-  <div class="toast" id="toast"></div>
+  <footer>
+    ${hw.gpu || cpu ? `<button class="hardware" id="hardware" title="${esc([hw.gpu, vram, hw.cpu, ram].filter(Boolean).join(" · "))}">
+      ${hw.gpu ? `<span class="chip"><svg viewBox="0 0 24 24">${NAV[1].icon}</svg><b>${esc(hw.gpu)}</b><small>${esc(vram)}</small></span>` : ""}
+      ${cpu ? `<span class="chip"><svg viewBox="0 0 24 24">${NAV[5].icon}</svg><b>${esc(cpu)}</b>${ram ? `<small>${esc(ram)}</small>` : ""}</span>` : ""}
+    </button>` : ""}
+    <div id="launch"></div>
+  </footer>
+  <div id="transfer" hidden></div>
+  <div class="toast" id="toast" role="status"></div>
   <div id="tune"></div>
   <div id="bench"></div>
   <div id="layer"></div>`;
+  $("#search").onclick = searchSettings;
+  if (hw.gpu || cpu) $("#hardware").onclick = () => go("setup");
   $("#w-min").onclick = () => !demo && getCurrentWindow().minimize();
   $("#w-max").onclick = () => !demo && getCurrentWindow().toggleMaximize();
   $("#w-close").onclick = async () => {
+    if ((transfer || (fetchingWhat && !removing)) && !(await ask(t("ui.downloads.close_ask"), { title: "ViCity", kind: "warning" }).catch(() => false))) return;
     // Closing ends a compile that runs (else vicity-engine.exe would go on with no window): asked first.
     if (compiling && !(await ask(t("ui.win.compile_ask"), { title: "ViCity", kind: "warning" }).catch(() => false))) return;
     if (updStep && !(await ask(t("ui.win.update_ask"), { title: "ViCity", kind: "warning" }).catch(() => false))) return;
@@ -2921,22 +3665,26 @@ function shell() {
     if (!demo) getCurrentWindow().close();
   };
   document.querySelectorAll<HTMLButtonElement>(".nav").forEach((b) => (b.onclick = () => go(b.dataset.page!)));
-  $(".navs").onscroll = navsMore;
-  // The rail's community buttons and Check updates (Play has its own handler).
+
+  // The footer's community buttons and Check updates (Play has its own handler).
   $("#launch").addEventListener("click", (e) => {
     const b = (e.target as Element).closest<HTMLButtonElement>("[data-link], [data-rail-upd]");
     if (!b || b.disabled) return;
     if (b.dataset.link) setupLink(b.dataset.link);
     else railCheck();
   });
-  $("#main").addEventListener("scroll", () => { closeMenu(); hideTip(true); }, { passive: true });
+  $("#main").addEventListener("scrollend", () => {
+    if (sectionGoal && Math.abs($("#main").scrollTop - sectionGoal.top) >= 1) sectionGoal = null;
+  });
+  $("#main").addEventListener("scroll", () => { closeMenu(); hideTip(true); updateDock(); followSection(); if (transfer) positionTransfer(); }, { passive: true });
+  inkPlaced = false;
   paintLook();
+  fitNavigation();
+  void document.fonts.ready.then(fitNavigation);
 }
 
 // ---- rendering: the page is rebuilt as text and the live DOM brought in line with it,
 // so what stays stays (its CSS transitions run) and only what is new animates in.
-
-const LIVE = ["--mx", "--my"];
 
 function morph(from: Node, to: Node) {
   const fe = from as Element;
@@ -2950,15 +3698,13 @@ function morph(from: Node, to: Node) {
     return;
   }
   // A slider being dragged keeps its place and its label until it is let go.
+  if (fe.id === "engine-keys") return; // Filtered rows are patched in bindArguments.
+  if (fe instanceof HTMLDetailsElement && fe.open) te.setAttribute("open", "");
   if (fe.classList.contains("slider") && fe.contains(document.activeElement)) return;
-  // The pointer's light on a card is set live, not by the template: kept.
-  const style = (fe as HTMLElement).style;
-  const live = style ? LIVE.map((p) => [p, style.getPropertyValue(p)]).filter(([, v]) => v) : [];
   for (const a of [...fe.attributes]) if (!te.hasAttribute(a.name)) fe.removeAttribute(a.name);
   for (const a of [...te.attributes]) if (fe.getAttribute(a.name) !== a.value) fe.setAttribute(a.name, a.value);
-  for (const [p, v] of live) if (!style.getPropertyValue(p)) style.setProperty(p, v);
   // A text box being typed in keeps what is typed.
-  if (fe instanceof HTMLInputElement && fe !== document.activeElement && fe.value !== (te as HTMLInputElement).value) fe.value = (te as HTMLInputElement).value;
+  if (fe instanceof HTMLInputElement && !fe.closest(".custom-pair") && fe !== document.activeElement && fe.value !== (te as HTMLInputElement).value) fe.value = (te as HTMLInputElement).value;
   const a = [...from.childNodes];
   const b = [...to.childNodes];
   b.forEach((n, i) => (i < a.length ? morph(a[i], n) : from.appendChild(n)));
@@ -2981,15 +3727,15 @@ let entered = 0;
 function render() {
   document.querySelectorAll<HTMLButtonElement>(".nav").forEach((b) => {
     b.classList.toggle("on", b.dataset.page === page);
+    if (b.dataset.page === page) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
     // A newer release: a dot on Tools until it is installed.
     b.classList.toggle("news", b.dataset.page === "tools" && !!upd?.newer);
   });
-  movePill();
   patch($("#launch"), launch());
-  const p = $<HTMLButtonElement>("#play");
-  p.onclick = p.hasAttribute("data-pick") ? pickFolder : doPlay;
   const m = $("#main");
   const fresh = shownPage !== page || !m.firstElementChild;
+  if (fresh) inkNav(true);
   if (fresh) {
     shownPage = page;
     closeMenu();
@@ -3000,38 +3746,28 @@ function render() {
   // The page-enter animation runs once; a render while it runs keeps the class so it is not cut short.
   const html = `<div class="page ${performance.now() - entered < 1600 ? "enter" : ""}">${body}</div>`;
   if (fresh) {
+    sectionGoal = null;
     m.innerHTML = html;
     m.scrollTop = 0;
   } else patch(m, html);
   // The tip's row may have been rebuilt, or its button be something else now (Play turned Preparing).
   if (tip && (!tip.for.isConnected || !tip.for.hasAttribute("data-tip"))) hideTip(true);
   wire(m);
+  document.querySelectorAll<HTMLButtonElement>(".launch .play, .hero .play").forEach((b) => { // i18n-ignore: selector
+    b.onclick = b.hasAttribute("data-pick") ? pickFolder : doPlay;
+  });
+  updateDock();
+  paintTransfer();
+  followSection();
   renderTune();
   renderBench();
 }
 
-function movePill() {
-  const on = document.querySelector<HTMLElement>(".nav.on");
-  const pill = document.querySelector<HTMLElement>(".pill");
-  if (on && pill) pill.style.transform = `translateY(${on.offsetTop}px)`;
-  // A window too short for every page: the pages scroll above Play; a page just picked is brought into view, clear
-  // of the fade at the edges (only when the page changes: a render while the player scrolls the list leaves it).
-  const navs = document.querySelector<HTMLElement>(".navs");
-  if (on && navs && on.dataset.page !== pillPage && navs.scrollHeight > navs.clientHeight) {
-    const fade = 32;
-    if (on.offsetTop - fade < navs.scrollTop) navs.scrollTop = on.offsetTop - fade;
-    else if (on.offsetTop + on.offsetHeight + fade > navs.scrollTop + navs.clientHeight) navs.scrollTop = on.offsetTop + on.offsetHeight + fade - navs.clientHeight;
-  }
-  pillPage = on?.dataset.page ?? "";
-  navsMore();
-}
-
-/** The pages' list fades out at an edge with more of it past it (it scrolls only on a very short window). */
-function navsMore() {
-  const navs = document.querySelector<HTMLElement>(".navs");
-  if (!navs) return;
-  navs.classList.toggle("more", navs.scrollTop + navs.clientHeight < navs.scrollHeight - 2);
-  navs.classList.toggle("above", navs.scrollTop > 2);
+// Once Play has scrolled out of view, its compact version is available in the footer.
+function updateDock() {
+  const scene = document.querySelector<HTMLElement>(".hero :is(.play,.compile-action)"); // i18n-ignore: CSS selector
+  const inScene = !!scene && scene.getBoundingClientRect().bottom > $("#main").getBoundingClientRect().top;
+  $("#launch").classList.toggle("in-scene", inScene);
 }
 
 /** The ambient motion rests while the game runs or the window is not in front (it costs GPU time). */
@@ -3048,12 +3784,19 @@ function go(id: string) {
     loadSaves();
     if (!cat) void catRead(false);
   }
-  if (id === "setup" && !checks) loadChecks();
+  if (id === "setup") loadChecks();
   if (id === "mods") loadMods();
   if (id === "tools") loadDownloads();
 }
 
 function wire(m: HTMLElement) {
+  bindArguments(m);
+  m.querySelectorAll<HTMLButtonElement>("[data-group]").forEach((b) => (b.onclick = () => {
+    scrollSection(b.dataset.group!);
+  }));
+  m.querySelectorAll<HTMLButtonElement>("[data-jump]").forEach((b) => (b.onclick = () => jumpTo(b.dataset.jump!)));
+  m.querySelectorAll<HTMLButtonElement>("[data-slots]").forEach((b) => (b.onclick = () => { slotsOpen = !slotsOpen; render(); }));
+  m.querySelectorAll<HTMLButtonElement>("[data-ultra]").forEach((b) => (b.onclick = applyUltra));
   m.querySelectorAll<HTMLElement>(".seg").forEach((seg) =>
     seg.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.onclick = () => { set(seg.dataset.key!, b.dataset.v!); render(); })),
   );
@@ -3071,6 +3814,10 @@ function wire(m: HTMLElement) {
   });
   m.querySelectorAll<HTMLInputElement>("input.text").forEach((t) => (t.onchange = () => { set(t.dataset.key!, t.value.trim()); render(); }));
   m.querySelectorAll<HTMLButtonElement>("[data-profile]").forEach((b) => (b.onclick = () => { set("Profile", b.dataset.profile!); render(); }));
+  m.querySelectorAll<HTMLButtonElement>("[data-output]").forEach((b) => (b.onclick = () => {
+    for (const [k, v] of Object.entries(outputPatch(values, b.dataset.output!))) set(k, v);
+    render();
+  }));
   m.querySelectorAll<HTMLButtonElement>("[data-open]").forEach((b) => (b.onclick = () => openFolder(b.dataset.open!)));
   m.querySelectorAll<HTMLButtonElement>("[data-rec]").forEach((b) => (b.onclick = () => recAct(b.dataset.rec!)));
   m.querySelectorAll<HTMLButtonElement>("[data-compile]").forEach((b) => (b.onclick = () => compileShaders(b.dataset.compile === "1")));
@@ -3087,6 +3834,7 @@ function wire(m: HTMLElement) {
     restoreBackup(kind, id.join(":"));
   }));
   m.querySelectorAll<HTMLButtonElement>("[data-delete]").forEach((b) => (b.onclick = () => deleteBackup(b.dataset.delete!)));
+  if (page === "mods") bindCatalog(m);
   m.querySelectorAll<HTMLButtonElement>("[data-mods]").forEach((b) => (b.onclick = () => modsAct(b.dataset.mods!)));
   m.querySelectorAll<HTMLButtonElement>("[data-mod-sw]").forEach((b) => (b.onclick = () => modToggle(b.dataset.modSw!)));
   m.querySelectorAll<HTMLButtonElement>("[data-mod-rm]").forEach((b) => (b.onclick = () => modRemove(b.dataset.modRm!)));
@@ -3116,29 +3864,29 @@ function wire(m: HTMLElement) {
     else if (a === "resetgame") resetGameSettings();
   }));
   m.querySelectorAll<HTMLButtonElement>("[data-cachedir]").forEach((b) => (b.onclick = moveCache));
-  m.querySelectorAll<HTMLButtonElement>("[data-dl]").forEach((b) => (b.onclick = () => getDownload(b.dataset.dl!)));
+  m.querySelectorAll<HTMLButtonElement>("[data-dl]").forEach(b => b.onclick = () => getDownload(b.dataset.dl as Addon));
+  m.querySelectorAll<HTMLButtonElement>("[data-uninstall]").forEach(b => b.onclick = () => getDownload(b.dataset.uninstall as Addon, true));
+  m.querySelectorAll<HTMLButtonElement>("[data-manual]").forEach(b => b.onclick = () => setupLink("download:" + b.dataset.manual));
   m.querySelectorAll<HTMLButtonElement>("[data-look]").forEach((b) => (b.onclick = (e) => setLook(b.dataset.look!, e.clientX, e.clientY)));
   m.querySelectorAll<HTMLButtonElement>("[data-tune]").forEach((b) => (b.onclick = () => tuneAct(b.dataset.tune!)));
   m.querySelectorAll<HTMLButtonElement>("[data-tune-fps]").forEach((b) => (b.onclick = () => { tuneTarget = b.dataset.tuneFps!; render(); }));
   m.querySelectorAll<HTMLButtonElement>("[data-bench]").forEach((b) => (b.onclick = () => benchAct(b.dataset.bench!)));
   m.querySelectorAll<HTMLButtonElement>("[data-bench-yours]").forEach((b) => (b.onclick = () => { benchYours = b.dataset.benchYours === "1"; render(); }));
-  const reset = m.querySelector<HTMLButtonElement>("#reset-page");
-  if (reset) reset.onclick = () => {
+  for (const reset of m.querySelectorAll<HTMLButtonElement>("[data-reset-group]")) reset.onclick = async () => {
     const p = PAGES.find((x) => x.id === page)!;
-    // The language stays, as in the classic launcher's Reset tab.
-    for (const g of p.groups) for (const r of g.rows) if (r.key !== "Language") set(r.key, DEFAULTS[r.key] ?? "");
+    const g = p.groups.find(x => x.id === reset.dataset.resetGroup)!;
+    if (g.id === "arguments" && values.Extra) {
+      const confirmed = await modal({
+        title: t("ui.reset_group"), body: `<p>${esc(labelOf("Extra"))}</p><p class="fine">${esc(values.Extra)}</p>`,
+        buttons: [{ id: "cancel", label: t("ui.settings.cancel") }, { id: "reset", label: t("ui.reset_group"), kind: "acc" }],
+      });
+      if (confirmed !== "reset") return;
+    }
+    for (const r of g.rows) if (r.key !== "Language") set(r.key, DEFAULTS[r.key] ?? "");
+    if (g.id === "preset") set("Profile", DEFAULTS.Profile);
     render();
-    toast(t("page.reset.done", { page: t(`page.${p.id}.title`) }));
+    toast(t("page.reset.done", { page: t(`group.${g.id}`) }));
   };
-}
-
-/** The pointer's light on cards. */
-function pointer(e: PointerEvent) {
-  const card = (e.target as Element).closest?.<HTMLElement>(".card, .tool");
-  if (!card) return;
-  const r = card.getBoundingClientRect();
-  card.style.setProperty("--mx", `${e.clientX - r.left}px`);
-  card.style.setProperty("--my", `${e.clientY - r.top}px`);
 }
 
 async function openFolder(which: string) {
@@ -3172,7 +3920,7 @@ interface ModalOpts {
   body: string;
   buttons: ModalButton[];
   /** Wires the body's fields once it is shown. */
-  onOpen?: (box: HTMLElement) => void;
+  onOpen?: (box: HTMLElement, close: (value: string) => void) => void;
   /** Typed text a click beside the dialog must not throw away. */
   dirty?: (box: HTMLElement) => boolean;
   /** A button pressed: false keeps the dialog open (a check failed, a send went wrong). */
@@ -3214,7 +3962,7 @@ function modal(o: ModalOpts): Promise<string | null> {
       if (e.key === "F5" || (e.ctrlKey && (e.key === "r" || e.key === "R"))) { e.preventDefault(); return; }
       if (e.key === "Escape") { e.preventDefault(); if (!busy) done(null); return; }
       if (e.key !== "Tab") return;
-      const f = [...box.querySelectorAll<HTMLElement>("button:not(:disabled), textarea, input")];
+      const f = [...box.querySelectorAll<HTMLElement>("button, textarea, input, select")].filter(el => !el.matches(":disabled") && el.getClientRects().length); // i18n-ignore: CSS selector
       if (!f.length) return;
       const i = f.indexOf(document.activeElement as HTMLElement);
       const next = e.shiftKey ? (i <= 0 ? f.length - 1 : i - 1) : (i === f.length - 1 ? 0 : i + 1);
@@ -3240,7 +3988,7 @@ function modal(o: ModalOpts): Promise<string | null> {
       }
       done(b.dataset.m!);
     }));
-    o.onOpen?.(box);
+    o.onOpen?.(box, done);
     (box.querySelector<HTMLElement>("textarea, input.text") ?? box.querySelector<HTMLElement>(".btn.acc") ?? box.querySelector<HTMLElement>(".btn"))?.focus();
   });
 }
@@ -3537,6 +4285,7 @@ function detailChoices(): Record<string, string[]> {
 
 async function doPlay() {
   if (starting() || !ready() || compiling) return;
+  if (fetchingWhat) { toast(t("main.download.running"), true); return; }
   if (tuneProg) { toast(t("ui.tune.busy_play"), true); return; }
   if (benchProg) { toast(t("ui.bench.busy_play"), true); return; }
   if (updStep) { toast(t("ui.playrun.updating"), true); return; }
@@ -3619,6 +4368,8 @@ async function doPlay() {
   } finally {
     launching = false;
     progress = "";
+    transfer = null;
+    if (page === "tools") void loadDownloads();
     playGen++;
     render();
   }
@@ -3630,7 +4381,7 @@ function refreshCache() {
 
 /** Compiles every shader the game has met (`fresh`: all of them again), with the game closed. */
 async function compileShaders(fresh: boolean) {
-  if (compiling || starting() || running || !ready()) return;
+  if (compiling || starting() || running || !ready() || !cache?.hasPipelines) return;
   if (fresh) {
     const yes = await ask(t("ui.compile.rebuild_ask"), { title: "ViCity", kind: "warning" }).catch(() => false);
     if (!yes || compiling || starting() || running) return;
@@ -3663,7 +4414,7 @@ async function compileShaders(fresh: boolean) {
 }
 
 async function stopCompile() {
-  if (!compiling) return;
+  if (!compiling || compiling.stopping) return;
   compiling = { ...compiling, say: t("ui.compile.stopping"), stopping: true };
   render();
   await call("stop_compile").catch(() => {});
@@ -3695,7 +4446,7 @@ async function poll() {
     changed = true;
   }
   if (now !== running || prep !== preparing || changed) {
-    // The game ended: its run may have listed shaders (Compile turns on), or it crashed (asked about once).
+    // The game ended: its run may have recorded pipelines (Compile and Rebuild turn on), or it crashed (asked about once).
     const ended = running && !now;
     if (ended) refreshCache();
     running = now;
@@ -3738,7 +4489,8 @@ async function start() {
   // Tune aims at the frame rate cap set, when it is one of Tune's.
   if (TUNE_TARGETS.includes(values.FrameRate)) tuneTarget = values.FrameRate;
   const want = location.hash.slice(1);
-  if (NAV.some((n) => n.id === want)) page = want;
+  if (want === "detail") page = "graphics";
+  else if (NAV.some((n) => n.id === want)) page = want;
   shell();
   // The first picture already says whether the game runs, and whether Tune does.
   await poll();
@@ -3746,6 +4498,7 @@ async function start() {
   await benchSync(true);
   document.documentElement.classList.add("still");
   render();
+  if (want === "detail") scrollSection("world");
   requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove("still")));
   rest();
   window.addEventListener("focus", rest);
@@ -3779,7 +4532,9 @@ async function start() {
       updStep = e.payload;
       render();
     });
+    await listen<AddonProgress>("addon-progress", e => onTransfer(e.payload));
     await listen<string>("play-progress", (e) => {
+      if (launching) transfer = null;
       progress = e.payload;
       render();
     });
@@ -3816,7 +4571,6 @@ async function start() {
       render();
     });
   }
-  document.addEventListener("pointermove", pointer, { passive: true });
   document.addEventListener("pointerover", tipOver, { passive: true });
   document.addEventListener("focusin", (e) => {
     const t = (e.target as Element).closest?.<HTMLElement>("[data-tip]");
@@ -3828,13 +4582,18 @@ async function start() {
     else clearTimeout(tipTimer);
     if (menu && !menu.el.contains(e.target as Node) && !menu.btn.contains(e.target as Node)) closeMenu();
   });
-  window.addEventListener("resize", () => { closeMenu(); hideTip(true); pillPage = ""; movePill(); });
+  window.addEventListener("resize", () => { closeMenu(); hideTip(true); fitNavigation(); updateDock(); followSection(); if (transfer) positionTransfer(); });
   window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); void searchSettings(); return; }
     if (menuKey(e)) return;
     if (e.key === "Escape") hideTip(true);
-    if (e.key === "F5" || (e.ctrlKey && e.key === "Enter")) { e.preventDefault(); doPlay(); }
+    if (!modalOpen && (e.key === "F5" || (e.ctrlKey && e.key === "Enter"))) {
+      e.preventDefault();
+      if (e.target instanceof HTMLInputElement) e.target.blur();
+      doPlay();
+    }
     const n = Number(e.key);
-    if (!e.ctrlKey && !(e.target instanceof HTMLInputElement) && n >= 1 && n <= NAV.length) go(NAV[n - 1].id);
+    if (!modalOpen && !e.ctrlKey && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) && n >= 1 && n <= NAV.length) go(NAV[n - 1].id);
   });
   window.addEventListener("beforeunload", () => void flush());
   // A crash since the last start: asked about once the page has come in.
@@ -3843,7 +4602,7 @@ async function start() {
   call<Kept | null>("update_kept").then((k) => { kept = k; render(); }).catch(() => {});
   if (boot.rootOk) setTimeout(() => checkUpdates(true), 2500);
   // Headless Edge (screenshots of the dev preview) focuses a button at load and scrolls to it.
-  if (demo) setTimeout(() => ($("#main").scrollTop = 0), 600);
+  if (demo && !want) $("#main").scrollTop = 0;
   // ?open=feedback (or tester, or mods:add; play with ?demo=files: the game files' warning): a dialog opened, to work
   // on its look.
   const open = demo ? new URLSearchParams(location.search).get("open") : null;

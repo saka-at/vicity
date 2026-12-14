@@ -967,6 +967,7 @@ pub(crate) fn report() {
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
+    crate::descriptor::report_read_sleeps();
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (VICITY_CARD_TIMES), per frame over {frames:.0} frames, by the \

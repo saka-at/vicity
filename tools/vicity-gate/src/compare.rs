@@ -78,6 +78,7 @@ const BOARD: &[(&[&str], &str, bool)] = &[
     (&["frame_ms", "p95"], "p95 frame ms", false),
     (&["frame_ms", "p99"], "p99 frame ms", false),
     (&["frame_ms", "longest"], "longest frame ms", false),
+    (&["within_60hz_pct"], "frames within 16.667 ms (%)", true),
     (&["over_50_ms_per_minute"], "frames over 50 ms a minute", false),
     (&["over_100_ms_per_minute"], "frames over 100 ms a minute", false),
     (&["vram_growth_mb"], "VRAM growth MB", false),

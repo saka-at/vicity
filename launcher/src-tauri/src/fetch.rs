@@ -32,25 +32,135 @@ fn agent(timeout_s: u64) -> ureq::Agent {
         .new_agent()
 }
 
-/// Downloads `url` into `to` (written whole or not at all).
-pub fn download(url: &str, to: &Path, timeout_s: u64) -> R<()> {
-    let mut resp = agent(timeout_s)
-        .get(url)
-        .call()
-        .map_err(|e| format!("{url}: {e}"))?;
-    let part = to.with_extension("part");
-    let r = (|| -> io::Result<()> {
-        let mut f = fs::File::create(&part)?;
-        let mut body = resp.body_mut().with_config().limit(u64::MAX).reader();
-        io::copy(&mut body, &mut f)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&part, to)
-    })();
-    if r.is_err() {
-        let _ = fs::remove_file(&part);
+/// Per-file progress. A missing Content-Length is normal for chunked HTTP.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Progress {
+    pub addon: &'static str,
+    pub file: String,
+    pub phase: &'static str,
+    pub done: u64,
+    pub total: Option<u64>,
+}
+
+pub struct Transfer<'a> {
+    pub addon: &'static str,
+    pub report: Option<&'a dyn Fn(Progress)>,
+}
+
+fn copy_body(
+    mut input: impl io::Read,
+    mut output: impl io::Write,
+    total: Option<u64>,
+    mut show: impl FnMut(u64),
+) -> io::Result<u64> {
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut done = 0;
+    let mut last = std::time::Instant::now();
+    show(0);
+    loop {
+        let n = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        output.write_all(&buffer[..n])?;
+        done += n as u64;
+        if last.elapsed() >= Duration::from_millis(120) {
+            show(done);
+            last = std::time::Instant::now();
+        }
     }
-    r.map_err(|e| format!("{url}: {e}"))
+    if total.is_some_and(|expected| expected != done) {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    show(done);
+    Ok(done)
+}
+
+impl Transfer<'_> {
+    fn show(&self, to: &Path, phase: &'static str, done: u64, total: Option<u64>) {
+        if let Some(report) = self.report {
+            report(Progress {
+                addon: self.addon,
+                file: to
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                phase,
+                done,
+                total,
+            });
+        }
+    }
+
+    /// The first notification is sent only on an actual request, never on a cache hit.
+    pub fn download(&self, url: &str, to: &Path, timeout_s: u64) -> R<()> {
+        self.show(to, "connecting", 0, None);
+        let mut resp = agent(timeout_s)
+            .get(url)
+            .call()
+            .map_err(|e| format!("{url}: {e}"))?;
+        let total = resp.body().content_length().filter(|n| *n > 0);
+        let part = to.with_extension("part");
+        let r = (|| -> io::Result<()> {
+            let mut f = fs::File::create(&part)?;
+            let body = resp.body_mut().with_config().limit(u64::MAX).reader();
+            let done = copy_body(body, &mut f, total, |n| {
+                self.show(to, "downloading", n, total)
+            })?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&part, to)?;
+            self.show(to, "verifying", done, total);
+            Ok(())
+        })();
+        if r.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        r.map_err(|e| format!("{url}: {e}"))
+    }
+
+    pub fn checked(&self, url: &str, to: &Path, sha: &str, timeout_s: u64) -> R<()> {
+        self.download(url, to, timeout_s)?;
+        let have = sha256(to);
+        if !have.eq_ignore_ascii_case(sha) {
+            let _ = fs::remove_file(to);
+            return Err(tr!("fetch.not_expected", url = url, sha = have));
+        }
+        self.installing(to);
+        Ok(())
+    }
+
+    pub fn installing(&self, to: &Path) {
+        self.show(to, "installing", 0, None);
+    }
+}
+
+/// Public release metadata only. The site cannot redirect a request to
+/// another origin or supply either a download path or a browser link.
+pub fn portwatch_mods() -> Option<Vec<u8>> {
+    let mut response = agent(8)
+        .get("https://portwatch-vi.xyz/data/mods.json")
+        .header("Accept", "application/json")
+        .config()
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .call()
+        .ok()?;
+    // With redirects disabled, ureq returns the 3xx response itself.
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    response
+        .body_mut()
+        .with_config()
+        .limit(1 << 20)
+        .read_to_vec()
+        .ok()
 }
 
 /// A GitHub API answer as JSON.
@@ -85,17 +195,6 @@ pub fn sha256(path: &Path) -> String {
         }
     }
     h.finalize().iter().map(|b| format!("{b:02X}")).collect()
-}
-
-/// Downloads and checks against a pinned SHA-256.
-pub fn download_checked(url: &str, to: &Path, sha: &str, timeout_s: u64) -> R<()> {
-    download(url, to, timeout_s)?;
-    let have = sha256(to);
-    if !have.eq_ignore_ascii_case(sha) {
-        let _ = fs::remove_file(to);
-        return Err(tr!("fetch.not_expected", url = url, sha = have));
-    }
-    Ok(())
 }
 
 /// Unpacks a zip into `to` (entries that would land outside it are refused).
@@ -252,6 +351,23 @@ pub fn unblock(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_progress_and_length_checks() {
+        let payload = vec![42; 256 * 1024 + 19];
+        let len = payload.len() as u64;
+        for total in [Some(len), None] {
+            let mut file = Vec::new();
+            let mut shown = vec![];
+            let done = copy_body(payload.as_slice(), &mut file, total, |n| shown.push(n)).unwrap();
+            assert_eq!(file, payload);
+            assert_eq!(done, len);
+            assert_eq!(shown.first(), Some(&0));
+            assert_eq!(shown.last(), Some(&len));
+            assert!(shown.windows(2).all(|p| p[0] <= p[1]));
+        }
+        assert!(copy_body(payload.as_slice(), io::sink(), Some(len + 1), |_| {}).is_err());
+    }
 
     #[test]
     fn copies_keeping_or_replacing() {

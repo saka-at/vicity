@@ -419,9 +419,9 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         None => Vec::new(),
     };
     let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+        crate::shader_cache::host_shader_quad_masked(container, &programs)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader(container, &programs)?
     };
     Ok(native_half(host, programs))
 }
@@ -983,6 +983,13 @@ pub(crate) mod host;
 mod make;
 mod opening;
 mod quarantine;
+mod resident;
+mod used;
+
+/// Observed graphics pipelines ready on the first request, and the sample size.
+pub(crate) fn graphics_coverage() -> Option<(usize, usize)> {
+    resident::coverage()
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

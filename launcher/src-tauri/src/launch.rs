@@ -24,6 +24,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("FrameRate", "Profile"),
     ("FrameGen", "Off"),
     ("AntiLag", "Off"),
+    ("RecordingWorkers", "Auto"),
     ("CrashFix", "Auto"),
     ("Compile", "Smooth"),
     ("ModMenu", "On"),
@@ -46,7 +47,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("Shortcut", ""),
     ("CacheDir", ""),
     ("SmoothOnce", ""),
-    ("Theme", "Purple"),
+    ("Theme", "Ember"),
+    ("Anisotropy", "Auto"),
     ("Language", "English"),
     ("UiScale", "Auto"),
     ("CrashSeen", ""),
@@ -84,6 +86,132 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("D_lens_flares", "Profile"),
     ("D_hdr_paper_white", "Profile"),
     ("D_hdr_peak_nits", "Profile"),
+    ("D_manual_mip_bias", "Profile"),
+    ("D_max_tex_upgrades_per_frame", "Profile"),
+    ("D_ped_max_texture_quality", "Profile"),
+    ("D_ped_prop_max_texture_quality", "Profile"),
+    ("D_vehicle_max_texture_quality", "Profile"),
+    ("D_weapon_max_texture_quality", "Profile"),
+    ("D_decoration_resolution_shift", "Profile"),
+    ("D_pom_quality", "Profile"),
+    ("D_tex_lod_scale_global", "Profile"),
+    ("D_tex_lod_scale_buildings", "Profile"),
+    ("D_tex_lod_scale_objects", "Profile"),
+    ("D_tex_lod_scale_hd", "Profile"),
+    ("D_tex_lod_scale_orphan_hd", "Profile"),
+    ("D_tex_lod_scale_mat_high", "Profile"),
+    ("D_tex_lod_scale_mat_med", "Profile"),
+    ("D_tex_lod_scale_mat_low", "Profile"),
+    ("D_tex_lod_scale_lod", "Profile"),
+    ("D_tex_lod_scale_slod1", "Profile"),
+    ("D_tex_lod_scale_slod2", "Profile"),
+    ("D_tex_lod_scale_slod3", "Profile"),
+    ("D_tex_lod_scale_slod4", "Profile"),
+    ("D_tessellation", "Profile"),
+    ("D_tree_quality", "Profile"),
+    ("D_tree_tessellation_enabled", "Profile"),
+    ("D_imposter_quality", "Profile"),
+    ("D_vehicle_lod_bias", "Profile"),
+    ("D_vehicle_hd_count", "Profile"),
+    ("D_decal_quality", "Profile"),
+    ("D_deepsurface_quality", "Profile"),
+    ("D_fur_display_quality", "Profile"),
+    ("D_hair_simulation_quality", "Profile"),
+    ("D_lighting_quality", "Profile"),
+    ("D_local_shadow_quality", "Profile"),
+    ("D_directional_screen_space_shadow_quality", "Profile"),
+    ("D_shadow_soft_shadows", "Profile"),
+    ("D_shadow_grass_shadows", "Profile"),
+    ("D_shadow_long_shadows", "Profile"),
+    ("D_shadow_particle_shadows", "Profile"),
+    ("D_shadow_alpha_shadow_quality", "Profile"),
+    ("D_shadow_alpha_tinted_shadows", "Profile"),
+    ("D_world_height_shadow_quality", "Profile"),
+    ("D_rt_local_shadows", "Profile"),
+    ("D_rt_lod_light_shadows", "Profile"),
+    ("D_bvh_quality", "Profile"),
+    ("D_timecycle_quality", "Profile"),
+    ("D_volumetrics_lighting_quality", "Profile"),
+    ("D_volumetrics_raymarch_resolution_unclamped", "Profile"),
+    ("D_subsurface_scatter_quality", "Profile"),
+    ("D_alpha_transmission", "Profile"),
+    ("D_mirror_quality", "Profile"),
+    ("D_ssro_sample_count", "Profile"),
+    ("D_lens_flares_screen_res_div_exponent", "Profile"),
+    ("D_map_msaa", "Profile"),
+    ("D_water_quality", "Profile"),
+    ("D_water_lighting_quality", "Profile"),
+    ("D_water_reflection_res_x", "Profile"),
+    ("D_water_reflection_res_y", "Profile"),
+    ("D_water_reflection_ssr", "Profile"),
+    ("D_water_simulation_quality", "Profile"),
+    ("D_water_surface_wave_sim_quality", "Profile"),
+    ("D_water_tessellation_quality", "Profile"),
+];
+
+/// Opt-in Detail controls. The benchmark can reset these independently of the preset.
+pub const ADVANCED_DETAIL: &[&str] = &[
+    "D_manual_mip_bias",
+    "D_max_tex_upgrades_per_frame",
+    "D_ped_max_texture_quality",
+    "D_ped_prop_max_texture_quality",
+    "D_vehicle_max_texture_quality",
+    "D_weapon_max_texture_quality",
+    "D_decoration_resolution_shift",
+    "D_pom_quality",
+    "D_tex_lod_scale_global",
+    "D_tex_lod_scale_buildings",
+    "D_tex_lod_scale_objects",
+    "D_tex_lod_scale_hd",
+    "D_tex_lod_scale_orphan_hd",
+    "D_tex_lod_scale_mat_high",
+    "D_tex_lod_scale_mat_med",
+    "D_tex_lod_scale_mat_low",
+    "D_tex_lod_scale_lod",
+    "D_tex_lod_scale_slod1",
+    "D_tex_lod_scale_slod2",
+    "D_tex_lod_scale_slod3",
+    "D_tex_lod_scale_slod4",
+    "D_tessellation",
+    "D_tree_quality",
+    "D_tree_tessellation_enabled",
+    "D_imposter_quality",
+    "D_vehicle_lod_bias",
+    "D_vehicle_hd_count",
+    "D_decal_quality",
+    "D_deepsurface_quality",
+    "D_fur_display_quality",
+    "D_hair_simulation_quality",
+    "D_lighting_quality",
+    "D_local_shadow_quality",
+    "D_directional_screen_space_shadow_quality",
+    "D_shadow_soft_shadows",
+    "D_shadow_grass_shadows",
+    "D_shadow_long_shadows",
+    "D_shadow_particle_shadows",
+    "D_shadow_alpha_shadow_quality",
+    "D_shadow_alpha_tinted_shadows",
+    "D_world_height_shadow_quality",
+    "D_rt_local_shadows",
+    "D_rt_lod_light_shadows",
+    "D_bvh_quality",
+    "D_timecycle_quality",
+    "D_volumetrics_lighting_quality",
+    "D_volumetrics_raymarch_resolution_unclamped",
+    "D_subsurface_scatter_quality",
+    "D_alpha_transmission",
+    "D_mirror_quality",
+    "D_ssro_sample_count",
+    "D_lens_flares_screen_res_div_exponent",
+    "D_map_msaa",
+    "D_water_quality",
+    "D_water_lighting_quality",
+    "D_water_reflection_res_x",
+    "D_water_reflection_res_y",
+    "D_water_reflection_ssr",
+    "D_water_simulation_quality",
+    "D_water_surface_wave_sim_quality",
+    "D_water_tessellation_quality",
 ];
 
 /// The settings as `vicity.ps1` Load-Settings holds them: every default, with
@@ -353,9 +481,10 @@ fn lookup(table: &[(&str, &'static str)], k: &str) -> Option<&'static str> {
     table.iter().find(|(tk, _)| *tk == k).map(|(_, v)| *v)
 }
 
-/// `Get-ThemeHex`: accent and background of a skin (Purple for an unknown one).
+/// `Get-ThemeHex`: accent and background of a skin (Ember for an unknown one).
 pub fn theme_hex(name: &str) -> (&'static str, &'static str) {
     const T: &[(&str, &str, &str)] = &[
+        ("Ember", "#FF802B", "#101013"),
         ("Purple", "#FFA846", "#3A1A5C"),
         ("Red", "#ED1C24", "#161619"),
         ("Midnight", "#38BDF8", "#131A24"),
@@ -363,6 +492,7 @@ pub fn theme_hex(name: &str) -> (&'static str, &'static str) {
         ("Gold", "#EAB308", "#121216"),
         ("Synth", "#EC4899", "#180E26"),
         ("Slate", "#CBD5E1", "#1C1D21"),
+        ("Mint", "#62E7C5", "#0E1115"),
     ];
     let t = T.iter().find(|t| is(t.0, name)).unwrap_or(&T[0]);
     (t.1, t.2)
@@ -455,7 +585,7 @@ fn refresh_note(fg_pick: &str, rate: &str, switch: &str, hz: u32) -> Option<Stri
     let shown_hz = (mhz + 500) / 1000;
     Some(
         if ["0", "off", "false"].iter().any(|v| is(switch.trim(), v)) {
-            format!(", more than this {shown_hz} Hz display shows (FG_REFRESH_CAP=0)") // i18n-ignore: the summary (checked against vicity.ps1)
+            format!(", no refresh cap ({shown_hz} Hz display)") // i18n-ignore: the summary (checked against vicity.ps1)
         } else {
             format!(
                 ", game held to {} fps on this {shown_hz} Hz display", // i18n-ignore: the summary (checked against vicity.ps1)
@@ -524,6 +654,21 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
             game.insert(k[2..].to_owned(), unstar(v).to_owned());
         }
     }
+    // A manual limit is independent of texture resolution and presets. Advanced
+    // switches still apply last. Unknown saved values behave like Auto.
+    let af = unstar(s.get("Anisotropy"));
+    if is(af, "Original") {
+        e.set("VICITY_ANISOTROPY", "0");
+    } else if let Some(level) = af
+        .strip_suffix(['x', 'X'])
+        .filter(|n| matches!(*n, "1" | "2" | "4" | "8" | "16"))
+    {
+        e.set("VICITY_ANISOTROPY", level);
+    } else if (preset == Some(ULTRA_GAME) || (preset.is_none() && ultra))
+        && game.get("texture_detail").is_some_and(|t| is(t, "full"))
+    {
+        e.set("VICITY_ANISOTROPY", "16");
+    }
     let pick = |v: &str, hi: &str, lo: &str| -> String {
         if is(v, "Profile") {
             if low { lo.into() } else { hi.into() }
@@ -574,16 +719,6 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
         up = "FSR".into();
     }
     let mut uq = pick(s.get("UpscaleQuality"), "Quality", "Performance");
-    if !low
-        && !ultra
-        && is(s.get("UpscaleQuality"), "Profile")
-        && !["1080p", "936p", "720p"].iter().any(|r| is(&res, r))
-    {
-        uq = "Quality".into();
-    }
-    if ultra && is(s.get("UpscaleQuality"), "Profile") {
-        uq = "Ultra Quality".into(); // i18n-ignore: a setting's value (checked against vicity.ps1)
-    }
     let fg30 = is(&rate, "30 game, 60 shown");
     e.set(
         "VICITY_FRAME_RATE",
@@ -613,12 +748,30 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
         };
         e.set("VICITY_RESOLUTION", r);
     }
+    // Ultra's automatic 16:9 paths. Keep explicit choices, including native
+    // AA with a selected upscaler. A frame generator needs its input pass.
+    if ultra && is(s.get("UpscaleQuality"), "Profile") {
+        uq = if is(&res, "1080p") {
+            if is(s.get("Upscaler"), "Profile") && is(&fg_pick, "Off") {
+                up = "Off".into();
+            }
+            "Native"
+        } else if is(&res, "1440p") {
+            "75%"
+        } else if is(&res, "4K") || is(&res, "Game") {
+            "Quality"
+        } else {
+            "Ultra Quality" // i18n-ignore: setting value
+        }
+        .into();
+    }
     if ["DLSS", "FSR", "XeSS"].iter().any(|u| is(&up, u)) {
         e.set("VICITY_UPSCALER", up.to_lowercase());
         if !is(&uq, "Game") {
             let scale = match uq.to_ascii_lowercase().as_str() {
                 "native" => "1.0",
                 "ultra quality" => "0.77",
+                "75%" => "0.75",
                 "quality" => "0.6667",
                 "balanced" => "0.58",
                 "ultra performance" => "0.3333",
@@ -647,6 +800,11 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
             e.set("VICITY_UPSCALER_SCALE", "1.0");
             uq = "Native".into();
         }
+    }
+    // Off and Game both disable the host upscaler. Only native Full HD
+    // overrides the title's own fixed two-thirds scene scale.
+    if is(&up, "Off") && is(&res, "1080p") && is(&console, "Series X") {
+        e.set("VICITY_NATIVE_1080", "1");
     }
     if is(&fg_pick, "Off") || starts(&fg_pick, "XeSS") {
         game.insert("frame_generation".into(), "off".into());
@@ -739,6 +897,11 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     }
     if is(s.get("AntiLag"), "On") && (is(&fg_pick, "Off") || is(&fg_pick, "FSR 2x")) {
         e.set("VICITY_ANTILAG2", "1");
+    }
+    // Leave Auto to the engine. Five threads keep the game's async compute path.
+    let workers = s.get("RecordingWorkers");
+    if matches!(workers, "5" | "6" | "7" | "8") {
+        e.set("VICITY_SUBRENDER_WORKERS", workers);
     }
     // AMD crash fix, on an AMD card only: the game's three AMD workarounds (AMD_FIXES), whose defaults it picks by
     // card (the first on every AMD card, the other two on every AMD card outside Wine), and exact mesh counts. Auto:
@@ -843,13 +1006,11 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
         note.push_str(&format!(", {} detail", unstar(s.get("DetailPreset"))));
     }
     e.set("VICITY_CAPTION_NOTE", note);
-    let extra = s.get("Extra");
-    for kv in extra.split(';') {
-        if let Some((k, v)) = switch(kv) {
-            e.set(&k, v);
-        }
+    // Keep the selected game FPS limit independent of the monitor.
+    // Advanced switches below can opt back into refresh / multiplier.
+    if !is(&fg_pick, "Off") {
+        e.set("VICITY_FG_REFRESH_CAP", "0");
     }
-    e.remove("VICITY_COOP");
     let mut cmd = vec![
         "--console".to_owned(),
         if is(&console, "Series S") {
@@ -871,6 +1032,15 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
             },
         );
     }
+    // A manual switch wins over automatic memory policy too. Multiplayer
+    // remains reserved for the launcher.
+    let extra = s.get("Extra");
+    for kv in extra.split(';') {
+        if let Some((k, v)) = switch(kv) {
+            e.set(&k, v);
+        }
+    }
+    e.remove("VICITY_COOP");
     // A number ("4000") or a choice ("4000 MB"); anything else (Auto, Game's own) none.
     let digits = sb.bytes().take_while(u8::is_ascii_digit).count();
     let budget: u64 = if digits > 0 && (digits == sb.len() || starts(&sb[digits..], " MB")) {
@@ -964,6 +1134,31 @@ mod tests {
             .map(|(k, v)| ((*k).into(), (*v).into()))
             .collect();
         Settings::from_entries(&e)
+    }
+
+    #[test]
+    fn recording_workers_leave_auto_and_advanced_switches_in_control() {
+        let amd = hw("AMD Radeon RX 9070 XT", "RDNA4", false, 16, 32, 16);
+        let workers = |pairs: &[(&str, &str)]| {
+            plan(&amd, &settings(pairs), &Ctx::default())
+                .env
+                .get("VICITY_SUBRENDER_WORKERS")
+                .map(str::to_owned)
+        };
+        assert_eq!(workers(&[]), None);
+        for value in ["Auto", "4", "9", "05", "invalid"] {
+            assert_eq!(workers(&[("RecordingWorkers", value)]), None);
+        }
+        for value in ["5", "6", "7", "8"] {
+            assert_eq!(
+                workers(&[("RecordingWorkers", value)]).as_deref(),
+                Some(value)
+            );
+        }
+        assert_eq!(
+            workers(&[("RecordingWorkers", "5"), ("Extra", "subrender_workers=7")]).as_deref(),
+            Some("7")
+        );
     }
 
     #[test]
@@ -1097,8 +1292,8 @@ mod tests {
             )
         };
         let ultra = [("Profile", "Ultra")];
-        let at = |r: &str| (Some(r.to_owned()), Some("0.77".to_owned()));
-        assert_eq!(res(&ultra, 1080), at("1920x1080"));
+        let at = |r: &str| (Some(r.to_owned()), Some("0.75".to_owned()));
+        assert_eq!(res(&ultra, 1080), (Some("1920x1080".into()), None));
         assert_eq!(res(&ultra, 1440), at("2560x1440"));
         assert_eq!(res(&ultra, 2160), at("2560x1440"));
         // A monitor not read keeps 1440p; a size picked by hand stays.
@@ -1129,6 +1324,52 @@ mod tests {
             scaled(&[("Profile", "High end"), ("Resolution", "Monitor")]),
             Some("2560x1440".to_owned())
         );
+    }
+
+    #[test]
+    fn ultra_display_paths_keep_explicit_picks() {
+        let amd = hw("AMD Radeon RX 9070 XT", "RDNA4", false, 16, 32, 16);
+        let make = |resolution: &str, up: &str, quality: &str, fg: &str| {
+            let s = settings(&[
+                ("Profile", "Ultra"),
+                ("Resolution", resolution),
+                ("Upscaler", up),
+                ("UpscaleQuality", quality),
+                ("FrameGen", fg),
+            ]);
+            plan(&amd, &s, &Ctx::default())
+        };
+        for (u, q) in [("Profile", "Profile"), ("Off", "Native")] {
+            let p = make("1080p", u, q, "Off");
+            assert_eq!(p.env.get("VICITY_UPSCALER"), Some("off"));
+            assert_eq!(p.env.get("VICITY_UPSCALER_SCALE"), None);
+            assert_eq!(p.env.get("VICITY_NATIVE_1080"), Some("1"));
+            assert_eq!(p.game["scaling_mode"], "1/1");
+            assert_eq!(p.game["frame_generation"], "off");
+        }
+        for (res, up, fg) in [
+            ("1080p", "Game", "Off"),
+            ("1080p", "Off", "FSR 2x"),
+            ("1440p", "Off", "Off"),
+        ] {
+            assert_eq!(
+                make(res, up, "Native", fg).env.get("VICITY_NATIVE_1080"),
+                None
+            );
+        }
+        for (r, u, q, fg, scale) in [
+            ("1440p", "Profile", "Profile", "Off", "0.75"),
+            ("1440p", "FSR", "75%", "Off", "0.75"),
+            ("4K", "Profile", "Profile", "Off", "0.6667"),
+            ("1080p", "Profile", "Quality", "Off", "0.6667"),
+            ("1080p", "FSR", "Profile", "Off", "1.0"),
+            ("1080p", "Profile", "Profile", "FSR 2x", "1.0"),
+            ("1440p", "FSR", "Ultra Quality", "Off", "0.77"),
+        ] {
+            let p = make(r, u, q, fg);
+            assert_eq!(p.env.get("VICITY_UPSCALER"), Some("fsr"));
+            assert_eq!(p.env.get("VICITY_UPSCALER_SCALE"), Some(scale));
+        }
     }
 
     #[test]
@@ -1289,6 +1530,60 @@ mod tests {
     }
 
     #[test]
+    fn anisotropy_follows_effective_detail_and_allows_overrides() {
+        let amd = hw("AMD Radeon RX 9070 XT", "RDNA4", false, 16, 32, 16);
+        let af = |pairs: &[(&str, &str)]| {
+            plan(&amd, &settings(pairs), &Ctx::default())
+                .env
+                .val("VICITY_ANISOTROPY")
+                .to_owned()
+        };
+        assert_eq!(af(&[("Profile", "Ultra")]), "16");
+        assert_eq!(af(&[("DetailPreset", "Ultra")]), "16");
+        assert_eq!(af(&[("Profile", "Ultra"), ("DetailPreset", "High")]), "");
+        assert_eq!(af(&[("Profile", "Ultra"), ("Extra", "anisotropy=0")]), "0");
+        assert_eq!(af(&[("Profile", "Ultra"), ("Anisotropy", "Original")]), "0");
+        assert_eq!(af(&[("Profile", "Ultra"), ("Anisotropy", "3x")]), "16");
+        assert_eq!(af(&[("Anisotropy", "8X"), ("Extra", "anisotropy=1")]), "1");
+        assert_eq!(af(&[("Anisotropy", "\u{2605} 16x")]), "16");
+        for level in ["1", "2", "4", "8", "16"] {
+            let value = format!("{level}x");
+            assert_eq!(af(&[("Profile", "Ultra"), ("Anisotropy", &value)]), level);
+            assert_eq!(
+                af(&[("DetailPreset", "Low"), ("Anisotropy", &value)]),
+                level
+            );
+        }
+    }
+
+    #[test]
+    fn advanced_detail_is_opt_in_and_presets_leave_manual_values_alone() {
+        let amd = hw("AMD Radeon RX 9070 XT", "RDNA4", false, 16, 32, 16);
+        let mut s = settings(&[("Profile", "Ultra")]);
+        let base = plan(&amd, &s, &Ctx::default());
+        assert_eq!(base.env.val("VICITY_THEME_ACCENT"), "#FF802B");
+        assert_eq!(base.env.val("VICITY_THEME_BG"), "#101013");
+        for &d in ADVANCED_DETAIL {
+            assert_eq!(s.get(d), "Profile", "{d}");
+            let key = d.strip_prefix("D_").unwrap();
+            if !GAME_KEYS.contains(&key) {
+                assert!(!base.game.contains_key(key), "{key}");
+            }
+        }
+        s.set("D_manual_mip_bias", "-0.5");
+        s.set("D_tex_lod_scale_global", "2");
+        s.set("D_shadow_grass_shadows", "medium");
+        s.set("D_grass_lod", "0.75");
+        s.set("DetailPreset", "Low");
+        let p = plan(&amd, &s, &Ctx::default());
+        assert_eq!(p.game["manual_mip_bias"], "-0.5");
+        assert_eq!(p.game["tex_lod_scale_global"], "2");
+        assert_eq!(p.game["shadow_grass_shadows"], "medium");
+        assert_eq!(p.game["grass_lod"], "0.75");
+        assert_eq!(p.game["lod_scale"], "0.5");
+    }
+
+    #[test]
     fn caption_note_names_profile_and_preset() {
         let amd = hw("AMD Radeon RX 9070 XT", "RDNA4", false, 16, 32, 16);
         let note = |pairs: &[(&str, &str)]| {
@@ -1324,6 +1619,16 @@ mod tests {
             note(&[("Profile", "High end"), ("Extra", "caption_note=Mine")]),
             "Mine"
         );
+    }
+
+    #[test]
+    fn overrides_follow_low_vram_defaults_too() {
+        let low = hw("AMD Radeon RX 7600", "RDNA3", false, 8, 32, 12);
+        let s = settings(&[("Extra", "stream_auto=0;stream_floor_mb=2200;JAXE_STREAM_FLOOR_MB=2400;COOP=1")]);
+        let p = plan(&low, &s, &Ctx::default());
+        assert_eq!(p.env.get("VICITY_STREAM_AUTO"), Some("0"));
+        assert_eq!(p.env.get("VICITY_STREAM_FLOOR_MB"), Some("2400"));
+        assert_eq!(p.env.get("VICITY_COOP"), None);
     }
 
     #[test]
@@ -1473,6 +1778,27 @@ mod tests {
     }
 
     #[test]
+    fn generation_keeps_the_selected_game_rate_unless_explicitly_limited() {
+        let gpu = hw("AMD Radeon RX 9070 XT", "RDNA4", false, 16, 32, 16);
+        let ctx = Ctx { monitor_hz: 60, ..Default::default() };
+        for fg in ["FSR 2x", "XeSS 2x", "ANR 4x (OptiScaler)"] {
+            let p = plan(&gpu, &settings(&[("FrameGen", fg), ("FrameRate", "Uncapped")]), &ctx);
+            assert_eq!(p.env.get("VICITY_FG_REFRESH_CAP"), Some("0"));
+            assert_eq!(p.env.get("VICITY_FRAME_RATE"), Some("0"));
+        }
+        let off = plan(&gpu, &settings(&[("FrameGen", "Off")]), &ctx);
+        assert_eq!(off.env.get("VICITY_FG_REFRESH_CAP"), None);
+        let held = plan(
+            &gpu,
+            &settings(&[("FrameGen", "FSR 2x"), ("FrameRate", "60"), ("Extra", "VICITY_FG_REFRESH_CAP=1")]),
+            &ctx,
+        );
+        assert_eq!(held.env.get("VICITY_FG_REFRESH_CAP"), Some("1"));
+        assert_eq!(held.env.get("VICITY_FRAME_RATE"), Some("60"));
+        assert!(held.summary.contains("game held to 30 fps"));
+    }
+
+    #[test]
     fn refresh_note_for_frame_generation() {
         // The user's pick: 60 fps cap + FSR 2x on a 60 Hz display.
         assert_eq!(
@@ -1481,7 +1807,7 @@ mod tests {
         );
         assert_eq!(
             refresh_note("FSR 2x", "60", " OFF ", 60).as_deref(),
-            Some(", more than this 60 Hz display shows (FG_REFRESH_CAP=0)")
+            Some(", no refresh cap (60 Hz display)")
         );
         // Fits the display, refresh not known, frame generation off: nothing said.
         assert_eq!(refresh_note("FSR 2x", "30", "", 60), None);
@@ -1529,7 +1855,7 @@ mod tests {
         );
         assert!(
             p.summary
-                .contains("60 fps + FSR 2x frame gen, game held to 30 fps on this 60 Hz display"),
+                .contains("60 fps + FSR 2x frame gen, no refresh cap (60 Hz display)"),
             "{}",
             p.summary
         );

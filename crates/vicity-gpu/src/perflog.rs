@@ -109,7 +109,7 @@ process_cpu_pct,thread1,thread1_pct,thread2,thread2_pct,thread3,thread3_pct,subm
 ram_private_mb,ram_commit_mb,pc_free_mb,vram_used_mb,vram_budget_mb,shared_used_mb,\
 pipelines_making,shader_cache_hits,shader_cache_misses,\
 card_busy_pct,card_idle_ms,card_idle_behind_vicity_ms,card_idle_title_ms,submit_stood_ms,card_both_queues_ms,\
-graphics_waits_compute_ms,compute_waits_graphics_ms,presents_us";
+graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,presents_us";
 
 struct Log {
     out: std::io::BufWriter<std::fs::File>,
@@ -156,6 +156,10 @@ pub(crate) fn second(s: &Second) {
     let Some(log) = log.as_mut() else { return };
     let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let c = CARD.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    // The launcher distinguishes game 3D load from whole-adapter load.
+    let percent = |n: Option<f32>| n.filter(|v| v.is_finite()).map(|v| format!("{v:.1}")).unwrap_or_default();
+    let gpu = percent(threads.as_ref().and_then(|f| f.gpu));
+    let adapter = percent(threads.as_ref().and_then(|f| f.board?.load));
     let clock = format!(
         ",{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
         c.busy,
@@ -169,7 +173,7 @@ pub(crate) fn second(s: &Second) {
     );
     let row = format!(
         "{unix_ms},{:.1},{},{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.0},{:.1},{:.1},\
-         {process:.1},{},{:.1},{},{:.1},{},{:.1},{submit:.1},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{},{hits},{misses}{clock},{each}\n",
+         {process:.1},{},{:.1},{},{:.1},{},{:.1},{submit:.1},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{},{hits},{misses}{clock},{gpu},{adapter},{each}\n",
         log.started.elapsed().as_secs_f64(),
         MARKS.load(Ordering::Relaxed),
         s.fps,

@@ -16,11 +16,17 @@
 //! nothing more. With none shown, the present reads one flag and nothing
 //! else is done; nothing runs on the recording threads.
 
+pub(crate) mod adlx;
 pub(crate) mod card;
 mod font;
 pub mod perf;
 mod gpuload;
 pub(crate) mod threads;
+
+/// Finish hardware sampling before a normal engine exit.
+pub fn finish_sampling() {
+    threads::stop();
+}
 
 pub(crate) use font::Weight as FontWeight;
 
@@ -247,61 +253,17 @@ impl Look {
     }
 }
 
-// ViCity's look, shared by the F10 menu and the F3 panel, as the launcher's: its Theme pick (VICITY_THEME): purple
-// (purple panels, magenta rim, sunset headings) or red (near-black panels, a red rim and headings).
-// Cyan values, orange figures fixed elsewhere, green "at once" in both.
-struct Palette {
-    background: [u8; 3],
-    border: [u8; 3],
-    title_band: [u8; 3],
-    selected_band: [u8; 3],
-    rule: [u8; 3],
-    heading: [u8; 3],
-    text: [u8; 3],
-    dim: [u8; 3],
-}
-
-const PURPLE: Palette = Palette {
-    background: [38, 16, 64],
-    border: [214, 51, 160],
-    title_band: [70, 32, 110],
-    selected_band: [150, 40, 125],
-    rule: [104, 56, 150],
-    heading: [255, 176, 84],
-    text: [246, 238, 250],
-    dim: [196, 172, 214],
-};
-
-const RED: Palette = Palette {
-    background: [14, 14, 16],
-    border: [237, 28, 36],
-    title_band: [31, 31, 35],
-    selected_band: [92, 22, 28],
-    rule: [50, 50, 55],
-    heading: [237, 28, 36],
-    text: [232, 232, 234],
-    dim: [140, 140, 148],
-};
-
-fn palette() -> &'static Palette {
-    static PICK: std::sync::OnceLock<&'static Palette> = std::sync::OnceLock::new();
-    PICK.get_or_init(|| match std::env::var("VICITY_THEME").ok().as_deref().map(str::trim) {
-        Some(t) if t.eq_ignore_ascii_case("red") => &RED,
-        _ => &PURPLE,
-    })
-}
-
-const MARK: [u8; 3] = [236, 236, 238];
-
+/// The menu shares the HUD skin, with separate colours for editable values and changes deferred to the next start.
 fn tone(tone: Tone) -> [u8; 3] {
+    let t = card::theme();
     match tone {
-        Tone::Heading => palette().heading,
-        Tone::Text => palette().text,
-        Tone::Dim => palette().dim,
-        Tone::Value => [120, 220, 230],
-        Tone::Fixed => [245, 140, 50],
-        Tone::Now => [88, 200, 124],
-        Tone::Later => [242, 184, 64],
+        Tone::Heading => t.accent_text,
+        Tone::Text => t.ink,
+        Tone::Dim => t.dim,
+        Tone::Value => t.sub,
+        Tone::Fixed => t.text_in([152, 192, 230]),
+        Tone::Now => t.good,
+        Tone::Later => t.warn,
         Tone::Rgb(colour) => colour,
     }
 }
@@ -359,7 +321,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
-    let mut pixels = vec![palette().background; (width * height) as usize];
+    let t = card::theme();
+    let mut pixels = vec![t.plate; (width * height) as usize];
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
@@ -370,10 +333,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, palette().border);
-        fill(0, height - one, width, height, palette().border);
-        fill(0, 0, one, height, palette().border);
-        fill(width - one, 0, width, height, palette().border);
+        fill(0, 0, width, one, t.edge);
+        fill(0, height - one, width, height, t.edge);
+        fill(0, 0, one, height, t.edge);
+        fill(width - one, 0, width, height, t.edge);
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
@@ -383,18 +346,29 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, palette().title_band),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, palette().selected_band),
+            Band::Title => {
+                fill(one, y0, width - one, y1, card::mix(t.plate, t.ink, 0.045));
+                for tab in row.spans.iter().filter(|span| span.tone == Tone::Value) {
+                    let left = look.margin + u32::from(tab.column) * CELL_W;
+                    let len = vicity_core::i18n::display_width(&tab.text) as u32 * CELL_W;
+                    fill(px(left), y1.saturating_sub(2 * one), px(left + len), y1, t.accent_text);
+                }
+            }
+            Band::Selected => {
+                let x = px(look.margin / 2);
+                fill(x, y0, width - x, y1, card::mix(t.plate, t.accent_text, 0.10));
+                fill(x, y0, x + 3 * one, y1, t.accent_text);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
-                fill(px(look.margin), line, width - px(look.margin), line + one, palette().rule);
+                fill(px(look.margin), line, width - px(look.margin), line + one, t.edge);
             }
             Band::Bars(bars) => {
                 // A baseline, and the bars standing on it in slots of three
                 // (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, palette().rule);
+                fill(px(left), px(base), px(right), y1, t.track);
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
@@ -409,7 +383,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill(left, top, right, bottom, palette().rule);
+                fill(left, top, right, bottom, t.track);
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
@@ -419,7 +393,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 }
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
-                    fill(x, y0, x + one, y1, MARK);
+                    fill(x, y0, x + one, y1, t.ink);
                 }
                 y += rh;
                 continue;
@@ -691,12 +665,31 @@ fn text_scale(back_height: u32) -> f32 {
 /// the system's text), in eighths; smaller where the card would not fit
 /// (`card` wide and high, `inset` from the edges before scaling).
 fn card_scale(card: &card::Card, width: u32, height: u32) -> f32 {
-    let wanted = text_scale(height).max(height as f32 / 1080.0);
+    fit_scale(card, width, height, text_scale(height))
+}
+
+fn fit_scale(card: &card::Card, width: u32, height: u32, text: f32) -> f32 {
+    let wanted = text.max(height as f32 / 1080.0);
     let wanted = ((wanted * 8.0).round() / 8.0).clamp(0.5, 6.0);
     // A few pixels to spare for the rounding of the card's size and inset; in 64ths, down.
     let room = |out: u32, size: f32| (out.saturating_sub(4) as f32 / (size + 2.0 * CORNER_INSET as f32)).max(0.25);
     let s = wanted.min(room(width, card.width)).min(room(height, card.height));
     ((s * 64.0).floor() / 64.0).max(0.25)
+}
+
+// Reserve enough width for both uploads, including their insets. Keep the top card
+// centred whenever the actual corner picture leaves room (even during F3 changes).
+fn available_width(place: Place, width: u32, paired: bool) -> u32 {
+    let left = width / 5 * 2;
+    match (paired, place) {
+        (true, Place::Corner) => left,
+        (true, Place::Top) => width - left,
+        _ => width,
+    }
+}
+
+fn top_x(width: u32, card_width: u32, corner_right: u32) -> u32 {
+    ((width - card_width) / 2).max(corner_right)
 }
 
 /// The output's size the present last drew panels into (0 before), for the
@@ -726,11 +719,16 @@ fn picture(place: Place, drawn: u64, width: u32, height: u32) -> Option<(u64, Op
     };
     let (picture, inset) = match (&content, place) {
         (Content::Grid(panel), Place::Middle) => {
-            let s = scale(panel, width, height);
-            if s == 0 {
-                return Some((number, None));
+            if let Some(menu) = card::settings(panel) {
+                let s = card_scale(&menu, width, height);
+                (menu.raster(s), 0)
+            } else {
+                let s = scale(panel, width, height);
+                if s == 0 {
+                    return Some((number, None));
+                }
+                (raster(panel, Look::menu(s)), 0)
             }
-            (raster(panel, Look::menu(s)), 0)
         }
         (Content::Grid(panel), _) => {
             let look = Look::corner(corner_scale(height));
@@ -779,7 +777,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{OUTPUT, PLACES, SLOTS, Texel, encode, picture};
+    use super::{OUTPUT, PLACES, Place, SLOTS, Texel, available_width, encode, picture, top_x};
 
     /// What the present draws into: the back buffer's size and format, and
     /// how its texels are written.
@@ -789,6 +787,15 @@ mod copy {
         height: u32,
         format: i32,
         texel: Texel,
+        // A visibility change can alter both cards' scales even at the same resolution.
+        paired: bool,
+    }
+
+    impl Output {
+        // The middle menu's dimensions never depend on the corner or top card.
+        fn for_place(self, place: Place) -> Self {
+            Self { paired: self.paired && place != Place::Middle, ..self }
+        }
     }
 
     /// A place's panel drawn for an output: an upload buffer laid out as a
@@ -852,7 +859,10 @@ mod copy {
         // A ten-bit HDR10 back buffer holds PQ, so the panel's SDR values
         // are placed at paper white instead of written as PQ codes.
         let texel = if crate::hdr::hdr_active() && texel == Texel::Rgb10a2 { Texel::Rgb10a2Pq } else { texel };
-        let output = Output { width, height, format: format.0, texel };
+        // Use the same visibility snapshot when choosing the sizes and copying the pair.
+        let shown = PLACES.map(|p| SLOTS[p as usize].shown.load(Ordering::Acquire));
+        let paired = shown[Place::Corner as usize] && shown[Place::Top as usize];
+        let output = Output { width, height, format: format.0, texel, paired };
         {
             let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
             if *wanted != Some(output) {
@@ -863,11 +873,13 @@ mod copy {
             }
         }
         let mut buffers = Vec::new();
+        let mut corner_right = 0;
         for &place in &PLACES {
             let slot = &SLOTS[place as usize];
-            if !slot.shown.load(Ordering::Acquire) {
+            if !shown[place as usize] {
                 continue;
             }
+            let output = output.for_place(place);
             let drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
             let newest = slot.newest.load(Ordering::Acquire);
             let refused = *REFUSED[place as usize].lock().unwrap_or_else(|e| e.into_inner()) == Some((newest, output));
@@ -880,13 +892,20 @@ mod copy {
             if d.number != newest && !refused {
                 wake();
             }
-            copy_one(list, back, &d);
+            let mut at = d.at;
+            if place == Place::Corner {
+                // The reserved width includes an inset on each side.
+                corner_right = 2 * at.0 + d.footprint.Footprint.Width;
+            } else if place == Place::Top {
+                at.0 = top_x(width, d.footprint.Footprint.Width, corner_right);
+            }
+            copy_one(list, back, &d, at);
             buffers.push(d.buffer.clone());
         }
         (!buffers.is_empty()).then_some(buffers)
     }
 
-    fn copy_one(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, d: &Drawn) {
+    fn copy_one(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, d: &Drawn, (x, y): (u32, u32)) {
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(&d.buffer) },
@@ -899,7 +918,6 @@ mod copy {
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        let (x, y) = d.at;
         // SAFETY: an open list; the back buffer is a copy destination and
         // holds the footprint at (x, y) (checked when it was drawn, for this
         // output); the caller keeps the buffer until the list has run.
@@ -935,7 +953,7 @@ mod copy {
                     let Some(output) = *WANTED.lock().unwrap_or_else(|e| e.into_inner()) else { continue };
                     for &place in &PLACES {
                         if SLOTS[place as usize].shown.load(Ordering::Acquire) {
-                            draw(place, output);
+                            draw(place, output.for_place(place));
                         }
                     }
                 }
@@ -956,7 +974,8 @@ mod copy {
             .as_ref()
             .filter(|d| d.output == output)
             .map_or(0, |d| d.number);
-        let Some((number, drawn)) = picture(place, drawn, output.width, output.height) else { return };
+        let width = available_width(place, output.width, output.paired);
+        let Some((number, drawn)) = picture(place, drawn, width, output.height) else { return };
         let refuse = || *REFUSED[place as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some((number, output));
         let Some((picture, at)) = drawn else {
             refuse();

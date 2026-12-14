@@ -212,6 +212,15 @@ pub fn run(
     // The settings file before the hooks that read it.
     vicity_hle::settings::load(vicity_hle::runtime::title().settings_file());
     if let Some(res) = vicity_hle::settings::requested_resolution() {
+        if crate::hooks::use_native_scene(
+            res,
+            matches!(console, Console::SeriesS),
+            vicity_hle::dlss::wanted(),
+            vicity_hle::settings::native_scale_requested(),
+            std::env::var("VICITY_NATIVE_1080").ok().as_deref(),
+        ) {
+            crate::hooks::native_scene(&hash, image.base(), res)?;
+        }
         crate::hooks::ui_pool_for_resolution(
             &hash,
             image.base(),

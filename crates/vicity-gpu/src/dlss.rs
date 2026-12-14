@@ -856,13 +856,9 @@ static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The last dispatch's render and output size.
+/// The last attempted dispatch, including failures, for the diagnostics log.
+#[cfg(feature = "diagnostics")]
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
-
-/// The last upscaler dispatch's render width and height, then output width and height (0: none yet).
-pub(crate) fn sizes() -> [u32; 4] {
-    SIZES.each_ref().map(|s| s.load(Relaxed))
-}
 
 /// The upscaler that answers the title (the window's caption, `crate::caption`).
 #[derive(Clone, Debug, PartialEq)]
@@ -875,6 +871,8 @@ pub(crate) struct Answer {
     pub version: Option<String>,
     /// Its last dispatch's render and output width.
     pub widths: [u32; 2],
+    /// Matching heights from the same successful dispatch, for F3.
+    pub heights: [u32; 2],
 }
 
 /// The context whose last dispatch answered (recorded the upscale); `None` before one has, after its dispatch failed,
@@ -885,6 +883,7 @@ static ANSWER: Mutex<Option<Answer>> = Mutex::new(None);
 fn answered(ctx: &Context, upscaler: u32, ok: bool, render: [u32; 2], output: [u32; 2]) {
     let at = std::ptr::from_ref(ctx) as usize;
     let widths = [render[0], output[0]];
+    let heights = [render[1], output[1]];
     let mut answer = ANSWER.lock().unwrap_or_else(|e| e.into_inner());
     if !ok {
         if answer.as_ref().is_some_and(|a| a.ctx == at) {
@@ -894,6 +893,7 @@ fn answered(ctx: &Context, upscaler: u32, ok: bool, render: [u32; 2], output: [u
     }
     if let Some(a) = answer.as_mut().filter(|a| a.ctx == at && a.upscaler == upscaler) {
         a.widths = widths;
+        a.heights = heights;
         return;
     }
     let version = match upscaler {
@@ -901,7 +901,7 @@ fn answered(ctx: &Context, upscaler: u32, ok: bool, render: [u32; 2], output: [u
         XESS => crate::xess::version(),
         _ => None,
     };
-    *answer = Some(Answer { ctx: at, upscaler, version, widths });
+    *answer = Some(Answer { ctx: at, upscaler, version, widths, heights });
 }
 
 /// The upscaler that answers the title's live context: the one whose last dispatch recorded the upscale, until a
@@ -1351,6 +1351,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
     }
+    #[cfg(feature = "diagnostics")]
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }

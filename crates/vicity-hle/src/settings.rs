@@ -444,9 +444,6 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     }
 }
 
-/// Reads the settings file at `path`, writing it with its defaults first
-/// if there is none, and says in the log what it changes. Call before the
-/// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `VICITY_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
@@ -467,6 +464,38 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// The launcher writes scaling_mode=1/1 for Off and leaves it unset for
+/// Game. The effective title default can also read 1/1, so only consider
+/// an explicit choice here, before the first settings apply.
+pub fn native_scale_requested() -> bool {
+    state().as_ref().is_some_and(|s| s.opts.iter().any(is_native_scale))
+}
+
+fn is_native_scale(o: &Opt) -> bool {
+    o.def.key == "scaling_mode" && o.running.is_some_and(|i| o.def.choices[i].text == "1/1")
+}
+
+#[test]
+fn native_scale_is_a_request_not_a_title_default() {
+    let def = SETTINGS.iter().find(|s| s.key == "scaling_mode").unwrap();
+    let mut option = Opt {
+        def,
+        wanted: None,
+        running: None,
+        queued: None,
+        title: Some(0.0),
+        env: None,
+    };
+    assert!(!is_native_scale(&option));
+    for (value, native) in [("1/1", true), ("2/3", false), ("3/4", false), ("default", false)] {
+        option.running = parse(def, value).unwrap();
+        assert_eq!(is_native_scale(&option), native);
+    }
+}
+
+/// Reads the settings file at `path`, writing it with its defaults first
+/// if there is none, and says in the log what it changes. Call before the
+/// title runs.
 pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,

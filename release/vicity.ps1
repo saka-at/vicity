@@ -275,12 +275,137 @@ function Get-Hardware {
 
 $Defaults = [ordered]@{
     GameDir = ''; Profile = 'Auto'; Console = 'Profile'; Resolution = 'Profile'; Upscaler = 'Profile'; UpscaleQuality = 'Profile'
-    FrameRate = 'Profile'; FrameGen = 'Off'; AntiLag = 'Off'; CrashFix = 'Auto'; Compile = 'Smooth'; ModMenu = 'On'; Window = 'Borderless'
-    CrashReports = 'Ask'; TesterKey = ''; AutoHideHelp = 'Off'; ShowUltraPill = 'Off'; Controls = 'Auto'; Overlay = 'Off'; Intro = 'Skip'; Ultrawide = 'Off'; Prompts = 'Auto'; FirstPerson = 'Off'; Hdr = 'Off'; FsrVersion = 'Auto'; RayTracing = 'Profile'; CrashData = 'Off'; Extra = ''; Shortcut = ''; CacheDir = ''; SmoothOnce = ''; Theme = 'Purple'; Language = 'English'; UiScale = 'Auto'; CrashSeen = ''; StreamBudget = 'Auto'; Vignette = 'Off'; CompileThreads = 'Auto'; Multiplayer = 'Off'; DepthOfField = 'Off'; Ultimate = 'On'; Mods = 'On'; ShaderOptSeen = ''
+    FrameRate = 'Profile'; FrameGen = 'Off'; AntiLag = 'Off'; RecordingWorkers = 'Auto'; CrashFix = 'Auto'; Compile = 'Smooth'; ModMenu = 'On'; Window = 'Borderless'
+    CrashReports = 'Ask'; TesterKey = ''; AutoHideHelp = 'Off'; ShowUltraPill = 'Off'; Controls = 'Auto'; Overlay = 'Off'; Intro = 'Skip'; Ultrawide = 'Off'; Prompts = 'Auto'; FirstPerson = 'Off'; Hdr = 'Off'; FsrVersion = 'Auto'; RayTracing = 'Profile'; CrashData = 'Off'; Extra = ''; Shortcut = ''; CacheDir = ''; SmoothOnce = ''; Theme = 'Ember'; Anisotropy = 'Auto'; Language = 'English'; UiScale = 'Auto'; CrashSeen = ''; StreamBudget = 'Auto'; Vignette = 'Off'; CompileThreads = 'Auto'; Multiplayer = 'Off'; DepthOfField = 'Off'; Ultimate = 'On'; Mods = 'On'; ShaderOptSeen = ''
     D_texture_detail = 'Profile'; D_texture_streaming_quality = 'Profile'; D_lod_scale = 'Profile'; D_grass_lod = 'Profile'; D_small_cull_threshold = 'Profile'; D_directional_shadow_quality = 'Profile'; D_reflection_quality = 'Profile'; D_global_illumination_quality = 'Profile'; D_volumetrics_quality = 'Profile'; D_particle_quality = 'Profile'; D_hair_gpu_memory_budget = 'Profile'; D_rt_directional_shadows = 'Profile'; D_rt_dynamic_shadows = 'Profile'; D_motion_blur = 'Profile'; D_upscaler_sharpening = 'Profile'; D_exposure = 'Profile'
     DetailPreset = 'Profile'; RecommendSeen = ''
     D_fov_third_on_foot = 'Profile'; D_fov_third_vehicle = 'Profile'; D_fov_first_on_foot = 'Profile'; D_fov_first_vehicle = 'Profile'; D_film_grain = 'Profile'; D_lens_flares = 'Profile'; D_hdr_paper_white = 'Profile'; D_hdr_peak_nits = 'Profile'
+    D_manual_mip_bias = 'Profile'
+    D_max_tex_upgrades_per_frame = 'Profile'
+    D_ped_max_texture_quality = 'Profile'
+    D_ped_prop_max_texture_quality = 'Profile'
+    D_vehicle_max_texture_quality = 'Profile'
+    D_weapon_max_texture_quality = 'Profile'
+    D_decoration_resolution_shift = 'Profile'
+    D_pom_quality = 'Profile'
+    D_tex_lod_scale_global = 'Profile'
+    D_tex_lod_scale_buildings = 'Profile'
+    D_tex_lod_scale_objects = 'Profile'
+    D_tex_lod_scale_hd = 'Profile'
+    D_tex_lod_scale_orphan_hd = 'Profile'
+    D_tex_lod_scale_mat_high = 'Profile'
+    D_tex_lod_scale_mat_med = 'Profile'
+    D_tex_lod_scale_mat_low = 'Profile'
+    D_tex_lod_scale_lod = 'Profile'
+    D_tex_lod_scale_slod1 = 'Profile'
+    D_tex_lod_scale_slod2 = 'Profile'
+    D_tex_lod_scale_slod3 = 'Profile'
+    D_tex_lod_scale_slod4 = 'Profile'
+    D_tessellation = 'Profile'
+    D_tree_quality = 'Profile'
+    D_tree_tessellation_enabled = 'Profile'
+    D_imposter_quality = 'Profile'
+    D_vehicle_lod_bias = 'Profile'
+    D_vehicle_hd_count = 'Profile'
+    D_decal_quality = 'Profile'
+    D_deepsurface_quality = 'Profile'
+    D_fur_display_quality = 'Profile'
+    D_hair_simulation_quality = 'Profile'
+    D_lighting_quality = 'Profile'
+    D_local_shadow_quality = 'Profile'
+    D_directional_screen_space_shadow_quality = 'Profile'
+    D_shadow_soft_shadows = 'Profile'
+    D_shadow_grass_shadows = 'Profile'
+    D_shadow_long_shadows = 'Profile'
+    D_shadow_particle_shadows = 'Profile'
+    D_shadow_alpha_shadow_quality = 'Profile'
+    D_shadow_alpha_tinted_shadows = 'Profile'
+    D_world_height_shadow_quality = 'Profile'
+    D_rt_local_shadows = 'Profile'
+    D_rt_lod_light_shadows = 'Profile'
+    D_bvh_quality = 'Profile'
+    D_timecycle_quality = 'Profile'
+    D_volumetrics_lighting_quality = 'Profile'
+    D_volumetrics_raymarch_resolution_unclamped = 'Profile'
+    D_subsurface_scatter_quality = 'Profile'
+    D_alpha_transmission = 'Profile'
+    D_mirror_quality = 'Profile'
+    D_ssro_sample_count = 'Profile'
+    D_lens_flares_screen_res_div_exponent = 'Profile'
+    D_map_msaa = 'Profile'
+    D_water_quality = 'Profile'
+    D_water_lighting_quality = 'Profile'
+    D_water_reflection_res_x = 'Profile'
+    D_water_reflection_res_y = 'Profile'
+    D_water_reflection_ssr = 'Profile'
+    D_water_simulation_quality = 'Profile'
+    D_water_surface_wave_sim_quality = 'Profile'
+    D_water_tessellation_quality = 'Profile'
 }
+# Extra graphics controls stay independent of the detail presets.
+$AdvancedDetail = @(
+    'D_manual_mip_bias'
+    'D_max_tex_upgrades_per_frame'
+    'D_ped_max_texture_quality'
+    'D_ped_prop_max_texture_quality'
+    'D_vehicle_max_texture_quality'
+    'D_weapon_max_texture_quality'
+    'D_decoration_resolution_shift'
+    'D_pom_quality'
+    'D_tex_lod_scale_global'
+    'D_tex_lod_scale_buildings'
+    'D_tex_lod_scale_objects'
+    'D_tex_lod_scale_hd'
+    'D_tex_lod_scale_orphan_hd'
+    'D_tex_lod_scale_mat_high'
+    'D_tex_lod_scale_mat_med'
+    'D_tex_lod_scale_mat_low'
+    'D_tex_lod_scale_lod'
+    'D_tex_lod_scale_slod1'
+    'D_tex_lod_scale_slod2'
+    'D_tex_lod_scale_slod3'
+    'D_tex_lod_scale_slod4'
+    'D_tessellation'
+    'D_tree_quality'
+    'D_tree_tessellation_enabled'
+    'D_imposter_quality'
+    'D_vehicle_lod_bias'
+    'D_vehicle_hd_count'
+    'D_decal_quality'
+    'D_deepsurface_quality'
+    'D_fur_display_quality'
+    'D_hair_simulation_quality'
+    'D_lighting_quality'
+    'D_local_shadow_quality'
+    'D_directional_screen_space_shadow_quality'
+    'D_shadow_soft_shadows'
+    'D_shadow_grass_shadows'
+    'D_shadow_long_shadows'
+    'D_shadow_particle_shadows'
+    'D_shadow_alpha_shadow_quality'
+    'D_shadow_alpha_tinted_shadows'
+    'D_world_height_shadow_quality'
+    'D_rt_local_shadows'
+    'D_rt_lod_light_shadows'
+    'D_bvh_quality'
+    'D_timecycle_quality'
+    'D_volumetrics_lighting_quality'
+    'D_volumetrics_raymarch_resolution_unclamped'
+    'D_subsurface_scatter_quality'
+    'D_alpha_transmission'
+    'D_mirror_quality'
+    'D_ssro_sample_count'
+    'D_lens_flares_screen_res_div_exponent'
+    'D_map_msaa'
+    'D_water_quality'
+    'D_water_lighting_quality'
+    'D_water_reflection_res_x'
+    'D_water_reflection_res_y'
+    'D_water_reflection_ssr'
+    'D_water_simulation_quality'
+    'D_water_surface_wave_sim_quality'
+    'D_water_tessellation_quality'
+)
 
 # Shader and pipeline cache: one shared folder for every ViCity install and version (%LOCALAPPDATA%\vicity\cache, where
 # most Windows programs keep caches). Entries are named by a hash of the translator that made them, so versions
@@ -507,6 +632,8 @@ function Invoke-Tune($target) {
     if (Get-Process vicity-engine, jaxe -ErrorAction SilentlyContinue) { Show-Msg 'Close the game first.' 'OK' 'Warning' | Out-Null; return }
     if (-not $script:Tune -and (Show-Msg "BENCHMARK: this runs the game as a test, not to play.`n`nThe game starts and closes by itself up to $($TuneSteps.Count) times (about 3-4 minutes each, so up to 25 minutes). Each time it presses through the menus, loads your save and turns the camera around the busiest view, to find the most world detail that holds $target fps on this PC (your profile, 1080p and upscaler anti-aliasing stay).`n`nDon't touch the mouse, keyboard or controller until the result shows. Start?" 'YesNo' 'Warning') -ne 'Yes') { return }
     $keep = @{}; foreach ($k in @($s.Keys)) { $keep[$k] = $s[$k] }
+    # Match the native Tune. Advanced overrides and comfort settings stay selected.
+    $tunedKeys = @('DetailPreset', 'D_texture_detail', 'D_texture_streaming_quality', 'D_lod_scale', 'D_grass_lod', 'D_small_cull_threshold', 'D_directional_shadow_quality', 'D_reflection_quality', 'D_global_illumination_quality', 'D_volumetrics_quality', 'D_particle_quality', 'D_hair_gpu_memory_budget', 'D_rt_directional_shadows', 'D_rt_dynamic_shadows')
     $script = Join-Path $env:TEMP 'vicity-tune-input.txt'
     # A presses through the start screens (as the test runs: press to start, Continue), then the camera turns.
     Set-Content -LiteralPath $script -Value @('45s press A', '60s press A', '75s press A', '90s press A', '20s stick r 0.6 0') -Encoding ASCII
@@ -515,10 +642,10 @@ function Invoke-Tune($target) {
     try {
         foreach ($st in $TuneSteps) {
             foreach ($k in $keep.Keys) { $s[$k] = $keep[$k] }
-            foreach ($k in @($s.Keys)) { if ($k -like 'D_*' -or $k -eq 'DetailPreset') { $s[$k] = 'Profile' } }
+            foreach ($k in $tunedKeys) { $s[$k] = 'Profile' }
             $s.Resolution = '1080p'; $s.Upscaler = $(if ($hw.Rtx) { 'DLSS' } else { 'FSR' }); $s.UpscaleQuality = 'Native'; $s.FsrVersion = 'Auto'
             foreach ($k in $st.Keys) { if ($k -ne 'N') { $s[$k] = $st[$k] } }
-            $s.FrameRate = 'Uncapped'; $s.FrameGen = 'Off'
+            $s.FrameRate = 'Uncapped'; $s.FrameGen = 'Off'; $s.Intro = 'Skip'
             $s.Extra = (@($keep.Extra, "VICITY_INPUT_SCRIPT=$script") | Where-Object { $_ }) -join ';'
             $p = Start-Game $s $hw
             if (-not $p) { break }
@@ -543,7 +670,7 @@ function Invoke-Tune($target) {
         if ($f) { $f.Show() }
     }
     $last = if ($chosen) { $chosen } elseif ($best) { $best } else { $TuneSteps[0] }
-    foreach ($k in @($s.Keys)) { if ($k -like 'D_*' -or $k -eq 'DetailPreset') { $s[$k] = 'Profile' } }
+    foreach ($k in $tunedKeys) { $s[$k] = 'Profile' }
     $s.Resolution = '1080p'; $s.Upscaler = $(if ($hw.Rtx) { 'DLSS' } else { 'FSR' }); $s.UpscaleQuality = 'Native'
     foreach ($k in $last.Keys) { if ($k -ne 'N') { $s[$k] = $last[$k] } }
     $s.FrameRate = "$target"
@@ -570,9 +697,9 @@ function Get-Profile($hw, $s) {
 function Get-ThemeHex($name) {
     $tbl = @{
         Purple = @('#FFA846', '#3A1A5C'); Red = @('#ED1C24', '#161619'); Midnight = @('#38BDF8', '#131A24')
-        Santos = @('#34D399', '#161B19'); Gold = @('#EAB308', '#121216'); Synth = @('#EC4899', '#180E26'); Slate = @('#CBD5E1', '#1C1D21')
+        Santos = @('#34D399', '#161B19'); Gold = @('#EAB308', '#121216'); Synth = @('#EC4899', '#180E26'); Slate = @('#CBD5E1', '#1C1D21'); Mint = @('#62E7C5', '#0E1115'); Ember = @('#FF802B', '#101013')
     }
-    $v = if ($tbl.ContainsKey("$name")) { $tbl["$name"] } else { $tbl['Purple'] }
+    $v = if ($tbl.ContainsKey("$name")) { $tbl["$name"] } else { $tbl['Ember'] }
     [pscustomobject]@{ Accent = $v[0]; Bg = $v[1] }
 }
 # The engine's name of an Advanced switch typed as NAME, JAXE_NAME or VICITY_NAME, in any letter case: VICITY_NAME
@@ -597,6 +724,10 @@ function Get-Launch($hw, $s) {
     # Motion blur off by default on both profiles (players asked; it smears at these frame rates).
     $game['motion_blur'] = 'off'
     foreach ($k in @($s.Keys)) { if ($k -like 'D_*' -and $s[$k] -and $s[$k] -ne 'Profile') { $game[$k.Substring(2)] = (Remove-Star $s[$k]) } }
+    $af = Remove-Star $s.Anisotropy
+    if ($af -eq 'Original') { $e.VICITY_ANISOTROPY = '0' }
+    elseif ($af -match '^(1|2|4|8|16)x$') { $e.VICITY_ANISOTROPY = $Matches[1] }
+    elseif (($preset -eq 'Ultra' -or ($null -eq $pg -and $ultra)) -and $game.texture_detail -eq 'full') { $e.VICITY_ANISOTROPY = '16' }
     $pick = { param($v, $hi, $lo) if ($v -eq 'Profile') { if ($low) { $lo } else { $hi } } else { $v } }
     $console = Remove-Star (& $pick $s.Console 'Series X' 'Series S')
     if ($console -eq 'Ultra PC') { $console = 'Series X' }   # Ultra PC runs the game's native Series X mode
@@ -619,13 +750,7 @@ function Get-Launch($hw, $s) {
     # by Get-Dlss). DLSS picked on any other card: FSR, which runs everywhere.
     if ($s.Upscaler -eq 'Profile' -and $hw.Rtx) { $up = 'DLSS' }
     if ($up -eq 'DLSS' -and -not $hw.Rtx) { $up = 'FSR' }
-    # Low end renders at half size (FSR Performance), as up to 06.13: native at 1080p (07.2-08.1) drew 4x the pixels and
-    # weak cards lost the most there (players: 25-40 fps on 06.13, 17-23 after). High end keeps native (anti-aliasing only).
     $uq = & $pick $s.UpscaleQuality 'Quality' 'Performance'
-    # Native (anti-aliasing only) is the profiles' pick at 1080p. Above it FSR Quality: 4K renders at 1440p and 1440p
-    # at 960p, as before 07.2 (native 4K rendered 2.25x the pixels for a look players could not tell apart).
-    if (-not $low -and -not $ultra -and $s.UpscaleQuality -eq 'Profile' -and $res -notin '1080p', '936p', '720p') { $uq = 'Quality' }
-    if ($ultra -and $s.UpscaleQuality -eq 'Profile') { $uq = 'Ultra Quality' }   # Ultra: FSR Ultra Quality (0.77x), at every size
     # 30 game, 60 shown: the game runs at its own 30 (its clock steps in 1/30 s, so above 30 everything runs fast),
     # FSR frame generation shows 60. Needs an upscaler of ours; frame generation set here unless one was picked.
     $fg30 = $rate -eq '30 game, 60 shown'
@@ -635,10 +760,17 @@ function Get-Launch($hw, $s) {
     $uw = Get-UltrawideSize $s.Ultrawide
     if ($uw) { $e.VICITY_ULTRAWIDE_DLL = $UwDll; $res = "$uw ultrawide" }
     elseif ($res -ne 'Game') { $e.VICITY_RESOLUTION = switch ($res) { '4K' { '3840x2160' } '1440p' { '2560x1440' } '936p' { '1664x936' } '720p' { '1280x720' } default { '1920x1080' } } }
-    if ($up -in 'DLSS', 'FSR', 'XeSS') { $e.VICITY_UPSCALER = $up.ToLower(); if ($uq -ne 'Game') { $e.VICITY_UPSCALER_SCALE = switch ($uq) { 'Native' { '1.0' } 'Ultra Quality' { '0.77' } 'Quality' { '0.6667' } 'Balanced' { '0.58' } 'Ultra Performance' { '0.3333' } default { '0.5' } } } }
+    if ($ultra -and $s.UpscaleQuality -eq 'Profile') {
+        if ($res -eq '1080p') {
+            if ($s.Upscaler -eq 'Profile' -and $fgPick -eq 'Off') { $up = 'Off' }
+            $uq = 'Native'
+        } elseif ($res -eq '1440p') { $uq = '75%' }
+        elseif ($res -in '4K','Game') { $uq = 'Quality' }
+        else { $uq = 'Ultra Quality' }
+    }
+    if ($up -in 'DLSS', 'FSR', 'XeSS') { $e.VICITY_UPSCALER = $up.ToLower(); if ($uq -ne 'Game') { $e.VICITY_UPSCALER_SCALE = switch ($uq) { 'Native' { '1.0' } 'Ultra Quality' { '0.77' } '75%' { '0.75' } 'Quality' { '0.6667' } 'Balanced' { '0.58' } 'Ultra Performance' { '0.3333' } default { '0.5' } } } }
     else { $e.VICITY_UPSCALER = 'off' }  # Game or Off: none of ours
-    # Off: no upscaling at all, the game renders at the full output size (its own render scale 1/1; Game keeps its 2/3).
-    # (Anything else puts the game's own back: a 1/1 left from an Off pick kept rendering at full size.)
+    # scaling_mode controls the later output pass. Native 1080p also changes the scene scale below.
     $game['scaling_mode'] = if ($up -eq 'Off') { '1/1' } else { 'default' }
     # The game's TAA stays its own (0 under FSR in 06.14 left the picture black, blurry and pixelated: the upscaler
     # takes the game's jittered frames). A '0' an earlier version wrote goes back to the default.
@@ -654,6 +786,7 @@ function Get-Launch($hw, $s) {
         $e.VICITY_UPSCALER = 'fsr'; $up = 'FSR'
         if ($native) { $e.VICITY_UPSCALER_SCALE = '1.0'; $uq = 'Native' }
     }
+    if ($up -eq 'Off' -and $res -eq '1080p' -and $console -eq 'Series X') { $e.VICITY_NATIVE_1080 = '1' }
     # XeSS frame generation (and OptiFG -> XeFG) takes the frame's inputs only while the layer's own (FSR/DLSS) frame
     # generation is off: a frame_generation=2x left in the game's settings.ini from an earlier pick kept it running and
     # XeSS waiting (testers had to switch the F10 generator to DLSS to free it).
@@ -708,6 +841,7 @@ function Get-Launch($hw, $s) {
     # Anti-Lag 2: with our FSR frame generation too (it tells the driver each picture's kind and each frame's end,
     # as AMD's SDK asks); not with XeSS's or OptiScaler's, whose own swap chains send none.
     if ($s.AntiLag -eq 'On' -and $fgPick -in 'Off', 'FSR 2x') { $e.VICITY_ANTILAG2 = 1 }
+    if ($s.RecordingWorkers -in '5', '6', '7', '8') { $e.VICITY_SUBRENDER_WORKERS = $s.RecordingWorkers }
     # AMD crash fix (RX 6000 "device removed" seconds into the world; RX 7000/9000 gun shop, diving and shooting range
     # crashes): the game's three AMD workarounds (heap indices read as one value per wave, killed pixels leave at the
     # kill, coherent views in compute programs that share data across barriers), whose defaults the game picks by
@@ -771,10 +905,8 @@ function Get-Launch($hw, $s) {
     $e.VICITY_CAPTION_NOTE = if ($null -ne $pg) { "$prof, $preset detail" } else { "$prof" }
     # Advanced switches: NAME=value pairs separated by ';' (values may contain spaces), a name of ASCII letters, digits
     # and '_' given as the switch alone or with JAXE_ or VICITY_ before it; the later of two spellings wins.
-    foreach ($kv in ($s.Extra -split ';')) {
-        if ($kv.Trim() -cmatch '^([A-Za-z0-9_]+)=(.*)$') { $swV = $Matches[2].Trim(); $swK = Get-SwitchName $Matches[1]; if ($swK) { $e[$swK] = $swV } }
-    }
-    $e.Remove('VICITY_COOP')
+    # Keep the selected game FPS limit independent of refresh. Advanced switches take precedence.
+    if ($fgPick -ne 'Off') { $e.VICITY_FG_REFRESH_CAP = '0' }
     $cmd = @('--console', $(if ($console -eq 'Series S') { 'series-s' } else { 'series-x' }))
     # Streamed-memory pool, fixed by the card's size. The title's own pool (Series X 6236 MB, Series S 3977 MB) is
     # sized for a console that has all its memory to itself: on a 16 GB card it filled the card and spilled into
@@ -789,6 +921,10 @@ function Get-Launch($hw, $s) {
     # Auto: the game manages the pool by the card's memory, from the game's own down to a floor only while the card fills:
     # 3600 MB in Series X mode (2000 left ground and trees missing there), 2000 in Series S mode.
     if ($s.StreamBudget -eq 'Auto' -and $hw.VramGB -lt 10) { $e.VICITY_STREAM_AUTO = 1; $e.VICITY_STREAM_FLOOR_MB = $(if ($console -eq 'Series S') { 2000 } else { 3600 }) }
+    foreach ($kv in ($s.Extra -split ';')) {
+        if ($kv.Trim() -cmatch '^([A-Za-z0-9_]+)=(.*)$') { $swV = $Matches[2].Trim(); $swK = Get-SwitchName $Matches[1]; if ($swK) { $e[$swK] = $swV } }
+    }
+    $e.Remove('VICITY_COOP')
     if ($s.StreamBudget -match '^\d+$') { $budget = [int]$s.StreamBudget }
     elseif ($s.StreamBudget -match '^(\d+) MB') { $budget = [int]$Matches[1] }
     elseif ($s.StreamBudget -like "Game's own*") { $budget = 0 }
@@ -810,7 +946,7 @@ function Get-Launch($hw, $s) {
         # Held as the engine holds (frame.rs under_cap): n / refresh longer than 1 / rate by more than a 500th.
         if ($fgRate -eq 0 -or $fgRate * $fgN * 500000 -gt $fgMhz * 501) {
             $fgShown = [math]::Floor(($fgMhz + 500) / 1000)
-            if (([string]$e.VICITY_FG_REFRESH_CAP).Trim() -in '0', 'off', 'false') { $sum += ", more than this $fgShown Hz display shows (FG_REFRESH_CAP=0)" }
+            if (([string]$e.VICITY_FG_REFRESH_CAP).Trim() -in '0', 'off', 'false') { $sum += ", no refresh cap ($fgShown Hz display)" }
             else { $sum += ", game held to $([math]::Floor(([math]::Floor($fgMhz / $fgN) + 500) / 1000)) fps on this $fgShown Hz display" }
         }
     }
@@ -836,6 +972,14 @@ function Set-GameSettings($game) {
     $wrote = @{}
     if (Test-Path -LiteralPath $wroteFile) { foreach ($l in [IO.File]::ReadAllLines($wroteFile)) { if ($l -match '^(\w+)=(.*)$') { $wrote[$Matches[1]] = $Matches[2] } } }
     $taken = $false
+    # Revert an independent manual override only when F10 has not changed it.
+    foreach ($d in $AdvancedDetail) {
+        $k = $d.Substring(2)
+        if (-not $game.ContainsKey($k) -and $wrote.ContainsKey($k) -and $wrote[$k] -ne 'default' -and $s[$d] -eq 'Profile') {
+            $m = [regex]::Match($text, "(?m)^[ \t]*$k[ \t]*=[ \t]*([^\r\n]*?)[ \t]*\r?$")
+            if ($m.Success -and $m.Groups[1].Value -eq $wrote[$k]) { $game[$k] = 'default' }
+        }
+    }
     foreach ($k in @($game.Keys)) { $game[$k] = Remove-Star $game[$k] }
     foreach ($k in @($game.Keys)) {
         $pattern = "(?m)^[ \t]*$k[ \t]*=[ \t]*([^\r\n]*?)[ \t]*\r?$"
@@ -1125,21 +1269,37 @@ function Update-Sixm {
 # (b) Apex ANR FG V.B20 via FGInput=nvngxfg + FGNvngxReplacement. Loaded as winmm.dll beside the exe only while an
 # OptiScaler pick is on; its ini is written each start with no GPU spoofing (spoofed, the layer would take an AMD
 # card for another and drop its AMD crash fixes).
-# The MFG Unlocker that earlier packages shipped (optiscaler\plugins\MFGUnlocker.asi, copied to bin\OptiScaler\plugins\
-# for the XeSS 3x/4x picks) is no longer shipped or put in place: the launcher's copy goes, only that file at that path
-# and only while it is the file the launcher copied (its SHA-256). A player's own file there or under mods\ stays.
-$OldMfgUnlockerSha = 'AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C'
-function Remove-OldMfgUnlocker {
+$MfgUnlockerSha = 'AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C'
+# Only opt into ASI loading for the pinned MFG build in an otherwise empty plugin directory.
+function Enable-MfgUnlocker($src, $own) {
+    $from = Join-Path $src 'plugins\MFGUnlocker.asi'
+    $plugins = Join-Path $own 'plugins'
+    $to = Join-Path $plugins 'MFGUnlocker.asi'
+    try {
+        if (!(Test-Path -LiteralPath $from -PathType Leaf) -or (Get-FileHash -LiteralPath $from -ErrorAction Stop).Hash -ne $MfgUnlockerSha) { return $false }
+        if ((Get-Item -LiteralPath $own -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        New-Item -ItemType Directory -Force -Path $plugins -ErrorAction Stop | Out-Null
+        if ((Get-Item -LiteralPath $plugins -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        foreach ($file in Get-ChildItem -LiteralPath $plugins -Force -ErrorAction Stop) {
+            if ($file.PSIsContainer -or $file.Extension -eq '.asi') { return $false }
+        }
+        [IO.File]::Copy($from, $to, $false)
+        return (Get-FileHash -LiteralPath $to -ErrorAction Stop).Hash -eq $MfgUnlockerSha
+    } catch { return $false }
+}
+function Remove-MfgUnlocker {
     $asi = Join-Path $Bin 'OptiScaler\plugins\MFGUnlocker.asi'
     # Unreadable (in use): left, and tried again next time; it never stops Play.
     try {
-        if ((Test-Path -LiteralPath $asi -PathType Leaf) -and (Get-FileHash -LiteralPath $asi -Algorithm SHA256 -ErrorAction Stop).Hash -eq $OldMfgUnlockerSha) {
+        foreach ($folder in 'OptiScaler', 'OptiScaler\plugins') {
+            if ((Get-Item -LiteralPath (Join-Path $Bin $folder) -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+        }
+        if ((Test-Path -LiteralPath $asi -PathType Leaf) -and (Get-FileHash -LiteralPath $asi -Algorithm SHA256 -ErrorAction Stop).Hash -eq $MfgUnlockerSha) {
             Remove-Item -LiteralPath $asi -Force -ErrorAction SilentlyContinue
         }
     } catch { }
 }
 function Set-OptiScaler($opti) {
-    Remove-OldMfgUnlocker
     $src = Join-Path $Root 'optiscaler'
     $dll = Join-Path $Bin 'winmm.dll'
     $ini = Join-Path $Bin 'OptiScaler.ini'
@@ -1150,6 +1310,7 @@ function Set-OptiScaler($opti) {
         $script:OwnOpti = $true
         return $false
     }
+    Remove-MfgUnlocker
     if ($opti -and (Test-Path -LiteralPath (Join-Path $src 'OptiScaler.dll'))) {
         Copy-Item -LiteralPath (Join-Path $src 'OptiScaler.dll') $dll -Force
         $n = [int]$opti.Count - 1
@@ -1186,7 +1347,7 @@ function Set-OptiScaler($opti) {
             $set['Inputs'] = @{ EnableDlssInputs = 'false'; EnableXeSSInputs = 'false'; EnableFsr2Inputs = 'false'; EnableFsr3Inputs = 'false'; EnableFfxInputs = 'false' }
             # OptiScaler loads its own XeSS FG files from bin\OptiScaler\ (copies of ours), else its hooks never see
             # ViCity's calls and the 2x limit holds.
-            $set['Plugins'] = @{ LoadAsiPlugins = 'false' }
+            $set['Plugins'] = @{ LoadAsiPlugins = $(if ($opti.Mode -eq 'xefg' -and $n -in 2,3 -and (Enable-MfgUnlocker $src $own)) { 'true' } else { 'false' }) }
             foreach ($f in 'libxess_fg.dll', 'libxell.dll') {
                 $from = Join-Path $Bin "xess\$f"
                 if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath (Join-Path $own $f))) { Copy-Item -LiteralPath $from $own -Force }
@@ -1926,6 +2087,7 @@ $i18n['English'] = @{
     'play.tuneNote' = 'Tune runs a benchmark: the game restarts several times by itself (up to 25 min).'
     'search.found.one' = '{0} setting found in Graphics, Detail and System. Changes here are live.'
     'search.found.many' = '{0} settings found in Graphics, Detail and System. Changes here are live.'
+    'ui.render.async' = '5 + async compute'
     'lbl.UiScale' = 'UI scale'
     'help.UiScale' = 'Scales the entire launcher UI (fonts, row heights, sidebar, cards, and buttons) for 1080p, 1440p, or 4K displays. Auto scales smoothly with window width.'
     'tool.Copy Launch Info' = 'Copy Launch Info'; 'tooldesc.Copy Launch Info' = 'Copies your detected GPU/VRAM, active profile, resolution, upscaler, and VICITY_* switches to the clipboard for troubleshooting.'; 'msg.launchInfoCopied' = 'Launch info copied to clipboard!'
@@ -1993,11 +2155,76 @@ lbl.UpscaleQuality|Calidad de escalado
 lbl.Ultrawide|Ultrapanor\u00e1mico
 lbl.FrameRate|L\u00edmite de fps
 lbl.FrameGen|Generaci\u00f3n de fotogramas
+lbl.RecordingWorkers|Hilos de renderizado
+ui.render.async|5 + c\u00f3mputo as\u00edncrono
+help.RecordingWorkers|Auto deja que el motor elija. Con 5 hilos de CPU, la GPU puede realizar c\u00e1lculos mientras dibuja. Con 6\u20138, m\u00e1s hilos de CPU graban comandos de renderizado y se desactiva el c\u00f3mputo as\u00edncrono. Los ajustes avanzados tienen prioridad.
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|Memoria de streaming
 lbl.CrashFix|Correcci\u00f3n de fallos AMD
 lbl.DetailPreset|Preajuste de detalle
+lbl.Anisotropy|Filtrado anisotr\u00f3pico
+lbl.D_manual_mip_bias|Bias de nivel de textura
+lbl.D_max_tex_upgrades_per_frame|Mejoras de textura por fotograma
+lbl.D_ped_max_texture_quality|Texturas de personajes
+lbl.D_ped_prop_max_texture_quality|Texturas de accesorios
+lbl.D_vehicle_max_texture_quality|Texturas de veh\u00edculos
+lbl.D_weapon_max_texture_quality|Texturas de armas
+lbl.D_decoration_resolution_shift|Reducci\u00f3n de textura decorativa
+lbl.D_pom_quality|Oclusi\u00f3n por paralaje
+lbl.D_tex_lod_scale_global|Todas las texturas
+lbl.D_tex_lod_scale_buildings|Edificios
+lbl.D_tex_lod_scale_objects|Objetos
+lbl.D_tex_lod_scale_hd|Modelos HD
+lbl.D_tex_lod_scale_orphan_hd|Modelos HD sin padre
+lbl.D_tex_lod_scale_mat_high|Materiales de detalle alto
+lbl.D_tex_lod_scale_mat_med|Materiales de detalle medio
+lbl.D_tex_lod_scale_mat_low|Materiales de detalle bajo
+lbl.D_tex_lod_scale_lod|Modelos distantes
+lbl.D_tex_lod_scale_slod1|Distancia lejana 1
+lbl.D_tex_lod_scale_slod2|Distancia lejana 2
+lbl.D_tex_lod_scale_slod3|Distancia lejana 3
+lbl.D_tex_lod_scale_slod4|Distancia lejana 4
+lbl.D_tessellation|Teselaci\u00f3n
+lbl.D_tree_quality|Calidad de \u00e1rboles
+lbl.D_tree_tessellation_enabled|Teselaci\u00f3n de \u00e1rboles
+lbl.D_imposter_quality|Modelos planos a distancia
+lbl.D_vehicle_lod_bias|Sesgo de detalle de veh\u00edculos
+lbl.D_vehicle_hd_count|Veh\u00edculos en alta definici\u00f3n
+lbl.D_decal_quality|Calcoman\u00edas
+lbl.D_deepsurface_quality|Superficies deformables
+lbl.D_fur_display_quality|Pelaje
+lbl.D_hair_simulation_quality|Simulaci\u00f3n del pelo
+lbl.D_lighting_quality|Iluminaci\u00f3n
+lbl.D_local_shadow_quality|Sombras locales
+lbl.D_directional_screen_space_shadow_quality|Sombras solares en pantalla
+lbl.D_shadow_soft_shadows|Sombras suaves
+lbl.D_shadow_grass_shadows|Sombras de hierba
+lbl.D_shadow_long_shadows|Sombras largas
+lbl.D_shadow_particle_shadows|Sombras de part\u00edculas
+lbl.D_shadow_alpha_shadow_quality|Sombras transl\u00facidas
+lbl.D_shadow_alpha_tinted_shadows|Sombras transl\u00facidas de color
+lbl.D_world_height_shadow_quality|Sombras del relieve
+lbl.D_rt_local_shadows|Sombras locales con RT
+lbl.D_rt_lod_light_shadows|Sombras de luces distantes con RT
+lbl.D_bvh_quality|Estructuras de trazado de rayos
+lbl.D_timecycle_quality|Efectos seg\u00fan la hora
+lbl.D_volumetrics_lighting_quality|Iluminaci\u00f3n volum\u00e9trica
+lbl.D_volumetrics_raymarch_resolution_unclamped|Resoluci\u00f3n volum\u00e9trica completa
+lbl.D_subsurface_scatter_quality|Dispersi\u00f3n subsuperficial
+lbl.D_alpha_transmission|Transmisi\u00f3n de luz
+lbl.D_mirror_quality|Espejos
+lbl.D_ssro_sample_count|Muestras en pantalla
+lbl.D_lens_flares_screen_res_div_exponent|Reducci\u00f3n de destellos
+lbl.D_map_msaa|MSAA del mapa
+lbl.D_water_quality|Calidad del agua
+lbl.D_water_lighting_quality|Iluminaci\u00f3n del agua
+lbl.D_water_reflection_res_x|Ancho de los reflejos
+lbl.D_water_reflection_res_y|Altura de los reflejos
+lbl.D_water_reflection_ssr|Reflejos en pantalla
+lbl.D_water_simulation_quality|Simulaci\u00f3n del agua
+lbl.D_water_surface_wave_sim_quality|Simulaci\u00f3n de olas
+lbl.D_water_tessellation_quality|Teselaci\u00f3n del agua
 lbl.D_texture_detail|Texturas
 lbl.D_texture_streaming_quality|Streaming de texturas
 lbl.D_lod_scale|Detalle del mundo (LOD)
@@ -2040,7 +2267,7 @@ lbl.Extra|Variables avanzadas
 help.Console|Lo que el juego cree que es su plataforma. Series X: detalle completo (tarjetas de 12 GB+, 24 GB+ de RAM). Series S: menos memoria y tiempo de GPU (tarjetas de 8 GB+, 16 GB+ de RAM). Ultra (PC al m\u00e1ximo): Series X al m\u00e1ximo (16 GB+ de VRAM, 32 GB+ de RAM). El trazado de rayos sigue activo en todos: el juego lo necesita para su iluminaci\u00f3n.\nProfile: X con High end o Ultra, S con Low end. Se aplica en el pr\u00f3ximo inicio.
 help.Resolution|El tama\u00f1o al que el juego dibuja la imagen y el HUD.\nGame: el propio (4K en Series X). Los tama\u00f1os menores son m\u00e1s r\u00e1pidos. Monitor: el tama\u00f1o de este monitor (1440p en un monitor 1440p, como m\u00e1ximo 4K). Profile: Monitor con High end, 1080p con Low end.
 help.Upscaler|Lo que escala la imagen renderizada hasta la salida.\nDLSS: NVIDIA DLSS (solo GeForce RTX; se descarga de NVIDIA la primera vez). Game: el FSR integrado del juego. FSR: AMD FSR 4 (ML) en la serie RX 9000, o FSR 3.1 en RX 6000/7000, NVIDIA e Intel. XeSS: Intel XeSS (m\u00e1s n\u00edtido en Intel Arc, funciona en cualquier tarjeta). Off: salida nativa sin escalado.\nLa generaci\u00f3n de fotogramas requiere FSR o XeSS.
-help.UpscaleQuality|Escala de resoluci\u00f3n interna antes del escalado FSR o XeSS:\n- Native (1.0x): resoluci\u00f3n de salida completa (solo antialiasing \u2014 la imagen m\u00e1s n\u00edtida, mayor coste de GPU)\n- Ultra Quality (0.77x / escala 1.3x): claridad casi nativa con una ligera mejora de fps\n- Quality (0.67x / escala 1.5x): 2/3 por eje (1440p -> 960p, 4K -> 1440p) \u2014 el mejor equilibrio\n- Balanced (0.58x / escala 1.72x): buen punto medio para escenas exigentes\n- Performance (0.50x / escala 2.0x): mitad de resoluci\u00f3n por eje (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / escala 3.0x): un tercio por eje \u2014 m\u00e1ximos fps, imagen m\u00e1s suave\nSolo activo cuando Upscaler es FSR o XeSS. Predeterminado de Profile: Native a 1080p, Quality por encima de 1080p en High end; Performance en Low end.
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / escala 1.5x): 2/3 por eje (1440p -> 960p, 4K -> 1440p) \u2014 el mejor equilibrio\n- Balanced (0.58x / escala 1.72x): buen punto medio para escenas exigentes\n- Performance (0.50x / escala 2.0x): mitad de resoluci\u00f3n por eje (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / escala 3.0x): un tercio por eje \u2014 m\u00e1ximos fps, imagen m\u00e1s suave
 help.FsrVersion|Elige la versi\u00f3n de AMD FidelityFX Super Resolution usada por el escalado FSR y la generaci\u00f3n de fotogramas FSR 2x.\nAuto: usa FSR 4 en GPU RX 9000 y FSR 3.1 en todas las dem\u00e1s. Elegir 3.1 en una RX 9000 fuerza la ruta anal\u00edtica de shaders, m\u00e1s ligera, si prefieres m\u00e1s fps a la reconstrucci\u00f3n ML.
 help.FrameRate|El l\u00edmite de fotogramas. El juego va a velocidad normal con cualquier tasa (sus temporizadores siguen el tiempo real).\n60: predeterminado. Uncapped: lo m\u00e1s r\u00e1pido que d\u00e9 el PC. 30 game, 60 shown: el juego a 30 y generaci\u00f3n de fotogramas FSR hasta 60 (m\u00e1s fluido en PC modestos).\nProfile: 60.
 help.FrameGen|Fotogramas extra generados entre los del juego: movimiento m\u00e1s fluido, no m\u00e1s velocidad de juego ni de respuesta. \u00dasalo solo desde unos 40 fps reales; por debajo, emborrona.\nFSR 2x / XeSS 2x: cualquier tarjeta. XeSS 3x / 4x: solo Intel Arc (las dem\u00e1s obtienen 2x). XeSS 3x / 4x (OptiScaler): cualquier tarjeta mediante OptiFG -> XeFG con baja latencia XeLL (Insert abre el men\u00fa). ANR 2x / 3x / 4x (OptiScaler): Apex Neural Rendering FG, se descarga bajo demanda, cualquier tarjeta.\nActiva FSR si el escalador es Game. Desactiva Anti-Lag 2.
@@ -2053,12 +2280,74 @@ help.Window|Borderless: llena la pantalla sin cambiar el modo de pantalla (lo me
 help.Controls|Auto: rat\u00f3n y teclado con apuntado 1:1 hasta que se use un mando. Mouse and keyboard: siempre. Controller only: rat\u00f3n y teclado desactivados.\nF10 > Controls reasigna teclas en el juego.
 help.Overlay|Muestra el panel de rendimiento F3 desde el inicio (fps, escalador, generaci\u00f3n de fotogramas, RT, Anti-Lag, memoria). F3 lo activa o desactiva en el juego de todos modos.
 help.Compile|Un shader que se encuentra por primera vez mientras juegas.\nSmooth (predeterminado): sin esperas; los elementos pueden aparecer tarde y un efecto raro y puntual (cara, pelo) puede verse mal hasta repetirse.\nComplete: el juego lo espera: no falta nada, pero va a tirones hasta compilar todos los shaders (antes, Herramientas > Compilar shaders).
-help.Theme|Los colores de este launcher y del men\u00fa F10 y el panel F3 del juego.\nPurple: noche ne\u00f3n con siluetas de palmeras. Red: negro y rojo con un tenue tejido de carbono. Midnight: azul pizarra y cian el\u00e9ctrico con una cuadr\u00edcula de micropuntos. Santos: grafito y verde esmeralda con siluetas del horizonte de Los Santos a los lados. Gold: obsidiana y oro de lujo con un tenue patr\u00f3n dorado. Synth: ciruela medianoche y rosa ne\u00f3n con l\u00edneas de cuadr\u00edcula retro. Slate: gris de estudio neutro y limpio con acentos plateados fr\u00edos, sin patr\u00f3n. Red, Santos y Gold dan a los men\u00fas del juego el aspecto oscuro (VICITY_THEME red); los dem\u00e1s conservan los colores del juego. El launcher cambia de color al instante, sin reiniciar.
+help.Theme|Brasa combina naranja y gris carb\u00f3n. Este tema se aplica al panel F3 y al men\u00fa F10. El lanzador tiene su propio ajuste de apariencia.
 help.AutoHideHelp|Off (predeterminado): mantiene visible la barra de ayuda inferior en las pesta\u00f1as de ajustes. On: la oculta hasta que el rat\u00f3n pasa directamente sobre una opci\u00f3n.
 help.Language|El idioma de los textos del propio launcher: pesta\u00f1as, t\u00edtulos, etiquetas, ayuda y botones. Cambia al instante, sin reiniciar. Los textos que a\u00fan no tienen traducci\u00f3n siguen en ingl\u00e9s.
 help.ModMenu|Men\u00fa de mods VISE y extensor de scripts (de terceros, MIT; se descarga una vez). F4 o Insert lo abre. Incluye 3 mods Luau en bin\\scripts (Autosave cada 5 min, logros EarnedIt F5, Nap Mod en bancos/sillas; Herramientas > Abrir scripts de VISE). Solo un jugador sin conexi\u00f3n.\nOff: no se carga en absoluto.
 help.Ultrawide|Renderiza en tama\u00f1o ultrapanor\u00e1mico con el campo de visi\u00f3n y el HUD correctos (un mod gratuito de la comunidad, descargado una vez de su autor).\nAuto: el tama\u00f1o propio de este monitor (solo si es m\u00e1s ancho que 16:9). Off: 16:9 con barras negras a los lados. M\u00e1s pesado que 16:9: comb\u00ednalo con FSR o XeSS.\nPuede romper el mapa de pausa; ponlo en Off si algo se ve mal.
 help.DetailPreset|El detalle propio del juego en cinco pasos, en lugar del del perfil: Potato, Low (como Low end), Medium, High (el propio del juego), Ultra (como Ultra). Profile: el del perfil. Las filas de abajo siguen mandando sobre \u00e9l.
+help.Anisotropy|Auto usa 16\u00d7 con detalle Ultra y texturas completas. Original conserva los l\u00edmites del juego. Elige el m\u00e1ximo para las superficies en \u00e1ngulo. Los par\u00e1metros avanzados tienen prioridad.
+help.D_manual_mip_bias|Los valores negativos aumentan la nitidez y pueden provocar parpadeos. Los positivos suavizan la imagen.
+help.D_max_tex_upgrades_per_frame|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_ped_max_texture_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_ped_prop_max_texture_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_vehicle_max_texture_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_weapon_max_texture_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_decoration_resolution_shift|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_pom_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_tex_lod_scale_global|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_buildings|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_objects|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_hd|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_orphan_hd|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_mat_high|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_mat_med|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_mat_low|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_lod|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_slod1|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_slod2|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_slod3|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tex_lod_scale_slod4|Escala de distancia para estas texturas. Los valores altos pueden aumentar el uso de memoria de v\u00eddeo.
+help.D_tessellation|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_tree_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_tree_tessellation_enabled|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_imposter_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_vehicle_lod_bias|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_vehicle_hd_count|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_decal_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_deepsurface_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_fur_display_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_hair_simulation_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_lighting_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_local_shadow_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_directional_screen_space_shadow_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_shadow_soft_shadows|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_shadow_grass_shadows|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_shadow_long_shadows|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_shadow_particle_shadows|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_shadow_alpha_shadow_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_shadow_alpha_tinted_shadows|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_world_height_shadow_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_rt_local_shadows|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_rt_lod_light_shadows|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_bvh_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_timecycle_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_volumetrics_lighting_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_volumetrics_raymarch_resolution_unclamped|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_subsurface_scatter_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_alpha_transmission|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_mirror_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_ssro_sample_count|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_lens_flares_screen_res_div_exponent|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_map_msaa|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_water_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_water_lighting_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_water_reflection_res_x|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_water_reflection_res_y|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_water_reflection_ssr|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_water_simulation_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_water_surface_wave_sim_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
+help.D_water_tessellation_quality|Ajuste experimental del men\u00fa F10. Usa Profile para quitar el ajuste manual.
 help.D_texture_detail|Nitidez de las texturas. Menos ahorra memoria de v\u00eddeo (tarjetas de 8 GB: 1 nivel menos).
 help.D_texture_streaming_quality|Con qu\u00e9 rapidez y cantidad el juego carga texturas. M\u00e1s requiere m\u00e1s memoria de v\u00eddeo y velocidad de disco.
 help.D_lod_scale|A qu\u00e9 distancia los edificios y objetos conservan todo su detalle. Menos es m\u00e1s r\u00e1pido (0.5 = +2 a 3 fps).
@@ -2309,11 +2598,76 @@ lbl.UpscaleQuality|Qualit\u00e9 d'upscaling
 lbl.Ultrawide|Ultra-large
 lbl.FrameRate|Limite de FPS
 lbl.FrameGen|G\u00e9n\u00e9ration d'images
+lbl.RecordingWorkers|Threads de rendu
+ui.render.async|5 + calcul asynchrone
+help.RecordingWorkers|En mode Auto, le moteur d\u00e9cide. Avec 5 threads CPU, le GPU peut effectuer des calculs en parall\u00e8le du rendu. Avec 6 \u00e0 8, davantage de threads CPU enregistrent les commandes de rendu et le calcul asynchrone est d\u00e9sactiv\u00e9. Les options avanc\u00e9es sont prioritaires.
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|M\u00e9moire de streaming
 lbl.CrashFix|Correctif plantages AMD
 lbl.DetailPreset|Pr\u00e9r\u00e9glage de d\u00e9tail
+lbl.Anisotropy|Filtrage anisotrope
+lbl.D_manual_mip_bias|Biais mip textures
+lbl.D_max_tex_upgrades_per_frame|Hausses texture/image
+lbl.D_ped_max_texture_quality|Textures personnages
+lbl.D_ped_prop_max_texture_quality|Textures accessoires
+lbl.D_vehicle_max_texture_quality|Textures v\u00e9hicules
+lbl.D_weapon_max_texture_quality|Textures armes
+lbl.D_decoration_resolution_shift|R\u00e9duction textures d\u00e9co
+lbl.D_pom_quality|Qualit\u00e9 POM
+lbl.D_tex_lod_scale_global|Dist. textures, toutes
+lbl.D_tex_lod_scale_buildings|Dist. textures, b\u00e2t.
+lbl.D_tex_lod_scale_objects|Dist. textures, objets
+lbl.D_tex_lod_scale_hd|Dist. textures, HD
+lbl.D_tex_lod_scale_orphan_hd|Dist. tex., HD isol\u00e9s
+lbl.D_tex_lod_scale_mat_high|Dist. tex., mat. haut
+lbl.D_tex_lod_scale_mat_med|Dist. tex., mat. moy.
+lbl.D_tex_lod_scale_mat_low|Dist. tex., mat. bas
+lbl.D_tex_lod_scale_lod|Dist. textures, loin
+lbl.D_tex_lod_scale_slod1|Dist. tex., loin 1
+lbl.D_tex_lod_scale_slod2|Dist. tex., loin 2
+lbl.D_tex_lod_scale_slod3|Dist. tex., loin 3
+lbl.D_tex_lod_scale_slod4|Dist. tex., loin 4
+lbl.D_tessellation|Tessellation
+lbl.D_tree_quality|Qualit\u00e9 des arbres
+lbl.D_tree_tessellation_enabled|Tessellation arbres
+lbl.D_imposter_quality|Qualit\u00e9 imposteurs
+lbl.D_vehicle_lod_bias|Biais LOD v\u00e9hicules
+lbl.D_vehicle_hd_count|V\u00e9hicules HD
+lbl.D_decal_quality|Qualit\u00e9 d\u00e9calcomanies
+lbl.D_deepsurface_quality|Surfaces profondes
+lbl.D_fur_display_quality|Qualit\u00e9 fourrure
+lbl.D_hair_simulation_quality|Simulation cheveux
+lbl.D_lighting_quality|Qualit\u00e9 \u00e9clairage
+lbl.D_local_shadow_quality|Ombres locales
+lbl.D_directional_screen_space_shadow_quality|Ombres solaires \u00e9cran
+lbl.D_shadow_soft_shadows|Ombres douces
+lbl.D_shadow_grass_shadows|Ombres de l'herbe
+lbl.D_shadow_long_shadows|Ombres longues
+lbl.D_shadow_particle_shadows|Ombres particules
+lbl.D_shadow_alpha_shadow_quality|Ombres translucides
+lbl.D_shadow_alpha_tinted_shadows|Ombres teint\u00e9es alpha
+lbl.D_world_height_shadow_quality|Ombres relief monde
+lbl.D_rt_local_shadows|Ombres locales RT
+lbl.D_rt_lod_light_shadows|Lumi\u00e8res lointaines RT
+lbl.D_bvh_quality|Structure ray tracing
+lbl.D_timecycle_quality|Qualit\u00e9 cycle jour/nuit
+lbl.D_volumetrics_lighting_quality|\u00c9clairage volum\u00e9trique
+lbl.D_volumetrics_raymarch_resolution_unclamped|Volum\u00e9trie pleine r\u00e9s.
+lbl.D_subsurface_scatter_quality|Diffusion sous-surf.
+lbl.D_alpha_transmission|Lumi\u00e8re surfaces fines
+lbl.D_mirror_quality|Qualit\u00e9 miroirs
+lbl.D_ssro_sample_count|\u00c9chantillons SSRO
+lbl.D_lens_flares_screen_res_div_exponent|R\u00e9solution lens flare
+lbl.D_map_msaa|MSAA carte
+lbl.D_water_quality|Qualit\u00e9 de l'eau
+lbl.D_water_lighting_quality|\u00c9clairage de l'eau
+lbl.D_water_reflection_res_x|Larg. reflets eau
+lbl.D_water_reflection_res_y|Haut. reflets eau
+lbl.D_water_reflection_ssr|SSR sur l'eau
+lbl.D_water_simulation_quality|Simulation de l'eau
+lbl.D_water_surface_wave_sim_quality|Simulation des vagues
+lbl.D_water_tessellation_quality|Tessellation de l'eau
 lbl.D_texture_detail|Textures
 lbl.D_texture_streaming_quality|Streaming des textures
 lbl.D_lod_scale|D\u00e9tail du monde (LOD)
@@ -2356,7 +2710,7 @@ lbl.Extra|Variables avanc\u00e9es
 help.Console|Ce que le jeu croit \u00eatre sa plateforme. Series X : d\u00e9tail complet (cartes 12 Go+, 24 Go+ de RAM). Series S : moins de m\u00e9moire et de temps GPU (cartes 8 Go+, 16 Go+ de RAM). Ultra (PC au maximum) : Series X pouss\u00e9e \u00e0 fond (16 Go+ de VRAM, 32 Go+ de RAM). Le ray tracing reste activ\u00e9 partout : le jeu en a besoin pour son \u00e9clairage.\nProfile : X avec High end ou Ultra, S avec Low end. Pris en compte au prochain d\u00e9marrage.
 help.Resolution|La taille \u00e0 laquelle le jeu dessine l'image et le HUD.\nGame : celle du jeu (4K sur Series X). Les tailles plus petites sont plus rapides. Monitor : la taille de cet \u00e9cran (1440p sur un \u00e9cran 1440p, 4K maximum). Profile : Monitor avec High end, 1080p avec Low end.
 help.Upscaler|Ce qui agrandit l'image rendue jusqu'\u00e0 la sortie.\nDLSS : NVIDIA DLSS (GeForce RTX uniquement ; t\u00e9l\u00e9charg\u00e9 depuis NVIDIA la premi\u00e8re fois). Game : le FSR int\u00e9gr\u00e9 au jeu. FSR : AMD FSR 4 (ML) sur la s\u00e9rie RX 9000, ou FSR 3.1 sur RX 6000/7000, NVIDIA et Intel. XeSS : Intel XeSS (plus net sur Intel Arc, fonctionne sur toute carte). Off : sortie native, sans upscaling.\nLa g\u00e9n\u00e9ration d'images exige FSR ou XeSS.
-help.UpscaleQuality|\u00c9chelle de la r\u00e9solution interne avant l'upscaling FSR ou XeSS :\n- Native (1.0x) : r\u00e9solution de sortie compl\u00e8te (anti-aliasing seul \u2014 l'image la plus nette, co\u00fbt GPU maximal)\n- Ultra Quality (0.77x / \u00e9chelle 1.3x) : clart\u00e9 quasi native avec un l\u00e9ger gain de FPS\n- Quality (0.67x / \u00e9chelle 1.5x) : 2/3 par axe (1440p -> 960p, 4K -> 1440p) \u2014 le meilleur compromis\n- Balanced (0.58x / \u00e9chelle 1.72x) : bon compromis pour les sc\u00e8nes exigeantes\n- Performance (0.50x / \u00e9chelle 2.0x) : la moiti\u00e9 de la r\u00e9solution par axe (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / \u00e9chelle 3.0x) : un tiers par axe \u2014 FPS maximaux, image la plus douce\nActif seulement si l'Upscaler est sur FSR ou XeSS. Par d\u00e9faut du profil : Native en 1080p, Quality au-dessus de 1080p en High end ; Performance en Low end.
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / \u00e9chelle 1.5x) : 2/3 par axe (1440p -> 960p, 4K -> 1440p) \u2014 le meilleur compromis\n- Balanced (0.58x / \u00e9chelle 1.72x) : bon compromis pour les sc\u00e8nes exigeantes\n- Performance (0.50x / \u00e9chelle 2.0x) : la moiti\u00e9 de la r\u00e9solution par axe (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / \u00e9chelle 3.0x) : un tiers par axe \u2014 FPS maximaux, image la plus douce
 help.FsrVersion|Choisit la version d'AMD FidelityFX Super Resolution utilis\u00e9e pour l'upscaling FSR et la g\u00e9n\u00e9ration d'images FSR 2x.\nAuto : FSR 4 sur les GPU RX 9000, FSR 3.1 sur tous les autres. Choisir 3.1 sur une RX 9000 force le chemin analytique, plus l\u00e9ger, si vous pr\u00e9f\u00e9rez plus de FPS \u00e0 la reconstruction ML.
 help.FrameRate|La limite d'images par seconde. Le jeu tourne \u00e0 vitesse normale \u00e0 n'importe quelle cadence (ses minuteurs suivent le temps r\u00e9el).\n60 : par d\u00e9faut. Uncapped : aussi vite que le PC le peut. 30 game, 60 shown : le jeu \u00e0 30 et la g\u00e9n\u00e9ration d'images FSR jusqu'\u00e0 60 (plus fluide sur les PC modestes).\nProfile : 60.
 help.FrameGen|Images suppl\u00e9mentaires g\u00e9n\u00e9r\u00e9es entre celles du jeu : mouvement plus fluide, pas de vitesse de jeu ni de r\u00e9activit\u00e9 en plus. \u00c0 utiliser seulement \u00e0 partir d'environ 40 FPS r\u00e9els ; en dessous, l'image bave.\nFSR 2x / XeSS 2x : toute carte. XeSS 3x / 4x : Intel Arc uniquement (les autres obtiennent 2x). XeSS 3x / 4x (OptiScaler) : toute carte via OptiFG -> XeFG avec faible latence XeLL (Insert ouvre le menu). ANR 2x / 3x / 4x (OptiScaler) : Apex Neural Rendering FG, t\u00e9l\u00e9charg\u00e9 \u00e0 la demande, toute carte.\nActive FSR si l'upscaler est Game. D\u00e9sactive Anti-Lag 2.
@@ -2369,12 +2723,74 @@ help.Window|Borderless : remplit l'\u00e9cran sans changer le mode d'affichage (
 help.Controls|Auto : souris et clavier avec vis\u00e9e 1:1 jusqu'\u00e0 l'usage d'une manette. Mouse and keyboard : toujours. Controller only : souris et clavier d\u00e9sactiv\u00e9s.\nF10 > Controls r\u00e9assigne les touches en jeu.
 help.Overlay|Affiche le panneau de performance F3 d\u00e8s le d\u00e9but (FPS, upscaler, g\u00e9n\u00e9ration d'images, RT, Anti-Lag, m\u00e9moire). F3 l'active ou le d\u00e9sactive de toute fa\u00e7on en jeu.
 help.Compile|Un shader rencontr\u00e9 pour la premi\u00e8re fois en jouant.\nSmooth (par d\u00e9faut) : aucune attente ; des \u00e9l\u00e9ments peuvent appara\u00eetre en retard, et un effet rare et unique (visage, cheveux) peut sembler faux jusqu'\u00e0 sa r\u00e9p\u00e9tition.\nComplete : le jeu l'attend : rien ne manque, mais \u00e7a saccade jusqu'\u00e0 la compilation de tous les shaders (avant, Outils > Compiler les shaders).
-help.Theme|Les couleurs de ce launcher, du menu F10 et du panneau F3 du jeu.\nPurple : nuit n\u00e9on avec silhouettes de palmiers. Red : noir et rouge avec un l\u00e9ger tramage carbone. Midnight : bleu ardoise et cyan \u00e9lectrique avec une grille de micro-points. Santos : graphite et vert \u00e9meraude avec des silhouettes de l'horizon de Los Santos sur les c\u00f4t\u00e9s. Gold : obsidienne et or luxueux avec un motif dor\u00e9 discret. Synth : prune nocturne et rose n\u00e9on avec des lignes de grille r\u00e9tro. Slate : gris studio neutre et net avec des accents argent\u00e9s froids, sans motif. Red, Santos et Gold donnent aux menus du jeu l'aspect sombre (VICITY_THEME red) ; les autres gardent les couleurs du jeu. Le launcher change de couleur aussit\u00f4t, sans red\u00e9marrer.
+help.Theme|Braise associe des accents orange au gris anthracite. Ce th\u00e8me colore le panneau F3 et le menu F10. Le lanceur a son propre r\u00e9glage d\u2019apparence.
 help.AutoHideHelp|Off (par d\u00e9faut) : garde la barre d'aide du bas visible sur les onglets de r\u00e9glages. On : la masque jusqu'\u00e0 ce que la souris survole directement une option.
 help.Language|La langue des textes du launcher lui-m\u00eame : onglets, titres, libell\u00e9s, aide et boutons. Elle change aussit\u00f4t, sans red\u00e9marrer. Les textes sans traduction restent en anglais.
 help.ModMenu|Menu de mods VISE et extension de scripts (tiers, MIT ; t\u00e9l\u00e9charg\u00e9 une fois). F4 ou Insert l'ouvre. Inclut 3 mods Luau dans bin\\scripts (Autosave toutes les 5 min, succ\u00e8s EarnedIt F5, Nap Mod sur bancs/chaises ; Outils > Ouvrir les scripts VISE). Solo hors ligne uniquement.\nOff : pas charg\u00e9 du tout.
 help.Ultrawide|Rend en taille ultra-large avec le bon champ de vision et le bon HUD (un mod communautaire gratuit, t\u00e9l\u00e9charg\u00e9 une fois depuis son auteur).\nAuto : la taille de cet \u00e9cran (seulement s'il est plus large que 16:9). Off : 16:9 avec bandes noires sur les c\u00f4t\u00e9s. Plus lourd que le 16:9 : \u00e0 associer \u00e0 FSR ou XeSS.\nPeut casser la carte de pause ; mettez Off si quelque chose semble anormal.
 help.DetailPreset|Le d\u00e9tail propre du jeu en cinq paliers, \u00e0 la place de celui du profil : Potato, Low (comme Low end), Medium, High (celui du jeu), Ultra (comme Ultra). Profile : celui du profil. Les lignes ci-dessous l'emportent toujours.
+help.Anisotropy|Auto applique 16\u00d7 avec les d\u00e9tails Ultra et les textures compl\u00e8tes. Original conserve les limites du jeu. Choisissez un maximum pour les surfaces obliques. Les options avanc\u00e9es restent prioritaires.
+help.D_manual_mip_bias|Biais manuel de niveau de texture (n\u00e9gatif plus net, positif plus flou).
+help.D_max_tex_upgrades_per_frame|Nombre maximal de hausses de niveau de texture par image.
+help.D_ped_max_texture_quality|Qualit\u00e9 maximale des textures des personnages.
+help.D_ped_prop_max_texture_quality|Qualit\u00e9 maximale des textures d'accessoires des personnages.
+help.D_vehicle_max_texture_quality|Qualit\u00e9 maximale des textures des v\u00e9hicules.
+help.D_weapon_max_texture_quality|Qualit\u00e9 maximale des textures des armes.
+help.D_decoration_resolution_shift|R\u00e9solution des textures d\u00e9coratives, r\u00e9duite en puissance de deux.
+help.D_pom_quality|Qualit\u00e9 du Parallax Occlusion Mapping.
+help.D_tex_lod_scale_global|\u00c9chelle de distance des d\u00e9tails pour toutes les textures.
+help.D_tex_lod_scale_buildings|\u00c9chelle de distance des textures des b\u00e2timents.
+help.D_tex_lod_scale_objects|\u00c9chelle de distance des textures des objets.
+help.D_tex_lod_scale_hd|\u00c9chelle de distance des textures pour mod\u00e8les HD.
+help.D_tex_lod_scale_orphan_hd|\u00c9chelle de distance pour mod\u00e8les HD sans parent.
+help.D_tex_lod_scale_mat_high|\u00c9chelle de distance pour mat\u00e9riaux haute qualit\u00e9.
+help.D_tex_lod_scale_mat_med|\u00c9chelle de distance pour mat\u00e9riaux qualit\u00e9 moyenne.
+help.D_tex_lod_scale_mat_low|\u00c9chelle de distance pour mat\u00e9riaux basse qualit\u00e9.
+help.D_tex_lod_scale_lod|\u00c9chelle de distance des textures pour mod\u00e8les lointains.
+help.D_tex_lod_scale_slod1|\u00c9chelle de distance pour mod\u00e8les tr\u00e8s lointains, niv. 1.
+help.D_tex_lod_scale_slod2|\u00c9chelle de distance pour mod\u00e8les tr\u00e8s lointains, niv. 2.
+help.D_tex_lod_scale_slod3|\u00c9chelle de distance pour mod\u00e8les tr\u00e8s lointains, niv. 3.
+help.D_tex_lod_scale_slod4|\u00c9chelle de distance pour mod\u00e8les tr\u00e8s lointains, niv. 4.
+help.D_tessellation|Niveau de tessellation.
+help.D_tree_quality|Qualit\u00e9 des arbres.
+help.D_tree_tessellation_enabled|Tessellation des arbres.
+help.D_imposter_quality|Qualit\u00e9 des imposteurs (substituts plats pour objets lointains).
+help.D_vehicle_lod_bias|Biais de d\u00e9tail des v\u00e9hicules.
+help.D_vehicle_hd_count|V\u00e9hicules en haute d\u00e9finition simultan\u00e9ment.
+help.D_decal_quality|Qualit\u00e9 des d\u00e9calcomanies.
+help.D_deepsurface_quality|Qualit\u00e9 des surfaces profondes (neige, boue, sable d\u00e9formable).
+help.D_fur_display_quality|Qualit\u00e9 de la fourrure.
+help.D_hair_simulation_quality|Qualit\u00e9 de la simulation des cheveux.
+help.D_lighting_quality|Qualit\u00e9 de l'\u00e9clairage.
+help.D_local_shadow_quality|Qualit\u00e9 des ombres des lumi\u00e8res locales.
+help.D_directional_screen_space_shadow_quality|Qualit\u00e9 des ombres solaires en espace \u00e9cran.
+help.D_shadow_soft_shadows|Ombres douces.
+help.D_shadow_grass_shadows|Qualit\u00e9 des ombres de l'herbe.
+help.D_shadow_long_shadows|Ombres longues.
+help.D_shadow_particle_shadows|Ombres des particules.
+help.D_shadow_alpha_shadow_quality|Qualit\u00e9 des ombres des surfaces translucides.
+help.D_shadow_alpha_tinted_shadows|Ombres teint\u00e9es des surfaces translucides.
+help.D_world_height_shadow_quality|Qualit\u00e9 des ombres de carte de hauteur.
+help.D_rt_local_shadows|Ombres en ray tracing des lumi\u00e8res locales.
+help.D_rt_lod_light_shadows|Ombres en ray tracing des lumi\u00e8res lointaines.
+help.D_bvh_quality|Qualit\u00e9 des structures de ray tracing.
+help.D_timecycle_quality|Qualit\u00e9 des effets du cycle jour/nuit.
+help.D_volumetrics_lighting_quality|Qualit\u00e9 d'\u00e9clairage des effets volum\u00e9triques.
+help.D_volumetrics_raymarch_resolution_unclamped|Ray marching volum\u00e9trique \u00e0 r\u00e9solution non brid\u00e9e.
+help.D_subsurface_scatter_quality|Qualit\u00e9 de la diffusion sous-surfacique (peau, etc.).
+help.D_alpha_transmission|Qualit\u00e9 de la lumi\u00e8re traversant les surfaces fines (feuilles, tissu).
+help.D_mirror_quality|Qualit\u00e9 des reflets dans les miroirs.
+help.D_ssro_sample_count|\u00c9chantillons pour la r\u00e9flexion et l'occlusion en espace \u00e9cran.
+help.D_lens_flares_screen_res_div_exponent|R\u00e9solution des reflets optiques, en division par puissance de deux.
+help.D_map_msaa|Multi-\u00e9chantillonnage de la carte.
+help.D_water_quality|Qualit\u00e9 de l'eau.
+help.D_water_lighting_quality|Qualit\u00e9 de l'\u00e9clairage de l'eau.
+help.D_water_reflection_res_x|Largeur des reflets sur l'eau.
+help.D_water_reflection_res_y|Hauteur des reflets sur l'eau.
+help.D_water_reflection_ssr|Reflets en espace \u00e9cran sur l'eau.
+help.D_water_simulation_quality|Qualit\u00e9 de la simulation de l'eau.
+help.D_water_surface_wave_sim_quality|Qualit\u00e9 de la simulation des vagues.
+help.D_water_tessellation_quality|Tessellation de l'eau.
 help.D_texture_detail|Nettet\u00e9 des textures. Moins \u00e9conomise la m\u00e9moire vid\u00e9o (cartes 8 Go : 1 niveau en dessous).
 help.D_texture_streaming_quality|Vitesse et quantit\u00e9 de textures charg\u00e9es en continu. Plus exige plus de m\u00e9moire vid\u00e9o et de vitesse de disque.
 help.D_lod_scale|\u00c0 quelle distance les b\u00e2timents et objets gardent leur plein d\u00e9tail. Moins est plus rapide (0.5 = +2 \u00e0 3 FPS).
@@ -2625,11 +3041,76 @@ lbl.UpscaleQuality|Qualidade do upscale
 lbl.Ultrawide|Ultrawide
 lbl.FrameRate|Limite de FPS
 lbl.FrameGen|Gera\u00e7\u00e3o de quadros
+lbl.RecordingWorkers|Threads de renderiza\u00e7\u00e3o
+ui.render.async|5 + computa\u00e7\u00e3o ass\u00edncrona
+help.RecordingWorkers|Em Auto, o motor escolhe. Com 5 threads de CPU, a GPU pode fazer c\u00e1lculos enquanto renderiza. Com 6 a 8, mais threads de CPU gravam comandos de renderiza\u00e7\u00e3o e a computa\u00e7\u00e3o ass\u00edncrona \u00e9 desativada. As op\u00e7\u00f5es avan\u00e7adas t\u00eam prioridade.
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|Mem\u00f3ria de streaming
 lbl.CrashFix|Corre\u00e7\u00e3o de falhas AMD
 lbl.DetailPreset|Predefini\u00e7\u00e3o de detalhe
+lbl.Anisotropy|Filtragem anisotr\u00f3pica
+lbl.D_manual_mip_bias|Vi\u00e9s do n\u00edvel de textura
+lbl.D_max_tex_upgrades_per_frame|Melhorias de textura por quadro
+lbl.D_ped_max_texture_quality|Texturas de personagens
+lbl.D_ped_prop_max_texture_quality|Texturas de acess\u00f3rios
+lbl.D_vehicle_max_texture_quality|Texturas de ve\u00edculos
+lbl.D_weapon_max_texture_quality|Texturas de armas
+lbl.D_decoration_resolution_shift|Redu\u00e7\u00e3o das texturas decorativas
+lbl.D_pom_quality|Oclus\u00e3o por paralaxe
+lbl.D_tex_lod_scale_global|Todas as texturas
+lbl.D_tex_lod_scale_buildings|Edif\u00edcios
+lbl.D_tex_lod_scale_objects|Objetos
+lbl.D_tex_lod_scale_hd|Modelos HD
+lbl.D_tex_lod_scale_orphan_hd|Modelos HD sem pai
+lbl.D_tex_lod_scale_mat_high|Materiais de alto detalhe
+lbl.D_tex_lod_scale_mat_med|Materiais de m\u00e9dio detalhe
+lbl.D_tex_lod_scale_mat_low|Materiais de baixo detalhe
+lbl.D_tex_lod_scale_lod|Modelos distantes
+lbl.D_tex_lod_scale_slod1|Dist\u00e2ncia longa 1
+lbl.D_tex_lod_scale_slod2|Dist\u00e2ncia longa 2
+lbl.D_tex_lod_scale_slod3|Dist\u00e2ncia longa 3
+lbl.D_tex_lod_scale_slod4|Dist\u00e2ncia longa 4
+lbl.D_tessellation|Tessela\u00e7\u00e3o
+lbl.D_tree_quality|\u00c1rvores
+lbl.D_tree_tessellation_enabled|Tessela\u00e7\u00e3o de \u00e1rvores
+lbl.D_imposter_quality|Modelos planos distantes
+lbl.D_vehicle_lod_bias|Vi\u00e9s de detalhe de ve\u00edculos
+lbl.D_vehicle_hd_count|Ve\u00edculos em alta defini\u00e7\u00e3o
+lbl.D_decal_quality|Decalques
+lbl.D_deepsurface_quality|Superf\u00edcies deform\u00e1veis
+lbl.D_fur_display_quality|Pelagem
+lbl.D_hair_simulation_quality|Simula\u00e7\u00e3o de cabelo
+lbl.D_lighting_quality|Ilumina\u00e7\u00e3o
+lbl.D_local_shadow_quality|Sombras locais
+lbl.D_directional_screen_space_shadow_quality|Sombras solares na tela
+lbl.D_shadow_soft_shadows|Sombras suaves
+lbl.D_shadow_grass_shadows|Sombras de grama
+lbl.D_shadow_long_shadows|Sombras longas
+lbl.D_shadow_particle_shadows|Sombras de part\u00edculas
+lbl.D_shadow_alpha_shadow_quality|Sombras transl\u00facidas
+lbl.D_shadow_alpha_tinted_shadows|Sombras transl\u00facidas coloridas
+lbl.D_world_height_shadow_quality|Sombras do relevo
+lbl.D_rt_local_shadows|Sombras locais com RT
+lbl.D_rt_lod_light_shadows|Sombras de luzes distantes com RT
+lbl.D_bvh_quality|Estruturas de tra\u00e7ado de raios
+lbl.D_timecycle_quality|Efeitos conforme o hor\u00e1rio
+lbl.D_volumetrics_lighting_quality|Ilumina\u00e7\u00e3o volum\u00e9trica
+lbl.D_volumetrics_raymarch_resolution_unclamped|Resolu\u00e7\u00e3o volum\u00e9trica total
+lbl.D_subsurface_scatter_quality|Dispers\u00e3o subsuperficial
+lbl.D_alpha_transmission|Transmiss\u00e3o de luz
+lbl.D_mirror_quality|Espelhos
+lbl.D_ssro_sample_count|Amostras na tela
+lbl.D_lens_flares_screen_res_div_exponent|Redu\u00e7\u00e3o de reflexos de lente
+lbl.D_map_msaa|MSAA do mapa
+lbl.D_water_quality|Qualidade da \u00e1gua
+lbl.D_water_lighting_quality|Ilumina\u00e7\u00e3o da \u00e1gua
+lbl.D_water_reflection_res_x|Largura dos reflexos
+lbl.D_water_reflection_res_y|Altura dos reflexos
+lbl.D_water_reflection_ssr|Reflexos na tela
+lbl.D_water_simulation_quality|Simula\u00e7\u00e3o da \u00e1gua
+lbl.D_water_surface_wave_sim_quality|Simula\u00e7\u00e3o de ondas
+lbl.D_water_tessellation_quality|Tessela\u00e7\u00e3o da \u00e1gua
 lbl.D_texture_detail|Texturas
 lbl.D_texture_streaming_quality|Streaming de texturas
 lbl.D_lod_scale|Detalhe do mundo (LOD)
@@ -2672,7 +3153,7 @@ lbl.Extra|Vari\u00e1veis avan\u00e7adas
 help.Console|O que o jogo acha que \u00e9 a sua plataforma. Series X: detalhe total (placas de 12 GB+, 24 GB+ de RAM). Series S: menos mem\u00f3ria e menos tempo de GPU (placas de 8 GB+, 16 GB+ de RAM). Ultra (PC no m\u00e1ximo): Series X no m\u00e1ximo (16 GB+ de VRAM, 32 GB+ de RAM). O ray tracing continua ativo em todos: o jogo precisa dele para a ilumina\u00e7\u00e3o.\nProfile: X com High end ou Ultra, S com Low end. Vale a partir da pr\u00f3xima inicializa\u00e7\u00e3o.
 help.Resolution|O tamanho em que o jogo desenha a imagem e a HUD.\nGame: o do pr\u00f3prio jogo (4K no Series X). Tamanhos menores s\u00e3o mais r\u00e1pidos. Monitor: o tamanho deste monitor (1440p num monitor 1440p, no m\u00e1ximo 4K). Profile: Monitor com High end, 1080p com Low end.
 help.Upscaler|O que amplia a imagem renderizada at\u00e9 a sa\u00edda.\nDLSS: NVIDIA DLSS (s\u00f3 GeForce RTX; baixado da NVIDIA na primeira vez). Game: o FSR embutido do jogo. FSR: AMD FSR 4 (ML) na s\u00e9rie RX 9000, ou FSR 3.1 em RX 6000/7000, NVIDIA e Intel. XeSS: Intel XeSS (mais n\u00edtido em Intel Arc, funciona em qualquer placa). Off: sa\u00edda nativa, sem upscaling.\nA gera\u00e7\u00e3o de quadros exige FSR ou XeSS.
-help.UpscaleQuality|Escala da resolu\u00e7\u00e3o interna antes do upscaling FSR ou XeSS:\n- Native (1.0x): resolu\u00e7\u00e3o de sa\u00edda completa (s\u00f3 antialiasing \u2014 a imagem mais n\u00edtida, maior custo de GPU)\n- Ultra Quality (0.77x / escala 1.3x): clareza quase nativa com um pequeno ganho de FPS\n- Quality (0.67x / escala 1.5x): 2/3 por eixo (1440p -> 960p, 4K -> 1440p) \u2014 o melhor equil\u00edbrio\n- Balanced (0.58x / escala 1.72x): bom meio-termo para cenas pesadas\n- Performance (0.50x / escala 2.0x): metade da resolu\u00e7\u00e3o por eixo (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / escala 3.0x): um ter\u00e7o por eixo \u2014 FPS m\u00e1ximo, imagem mais suave\nS\u00f3 vale com o Upscaler em FSR ou XeSS. Padr\u00e3o do Profile: Native em 1080p, Quality acima de 1080p no High end; Performance no Low end.
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / escala 1.5x): 2/3 por eixo (1440p -> 960p, 4K -> 1440p) \u2014 o melhor equil\u00edbrio\n- Balanced (0.58x / escala 1.72x): bom meio-termo para cenas pesadas\n- Performance (0.50x / escala 2.0x): metade da resolu\u00e7\u00e3o por eixo (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / escala 3.0x): um ter\u00e7o por eixo \u2014 FPS m\u00e1ximo, imagem mais suave
 help.FsrVersion|Escolhe a vers\u00e3o do AMD FidelityFX Super Resolution usada no upscaling FSR e na gera\u00e7\u00e3o de quadros FSR 2x.\nAuto: usa FSR 4 em GPUs RX 9000 e FSR 3.1 em todas as outras. Escolher 3.1 numa RX 9000 for\u00e7a o caminho anal\u00edtico, mais leve, se voc\u00ea prefere mais FPS \u00e0 reconstru\u00e7\u00e3o ML.
 help.FrameRate|O limite de quadros. O jogo roda em velocidade normal em qualquer taxa (seus timers seguem o tempo real).\n60: padr\u00e3o. Uncapped: o mais r\u00e1pido que o PC aguentar. 30 game, 60 shown: o jogo a 30 e gera\u00e7\u00e3o de quadros FSR at\u00e9 60 (mais fluido em PCs fracos).\nProfile: 60.
 help.FrameGen|Quadros extras gerados entre os do jogo: movimento mais fluido, n\u00e3o mais velocidade nem resposta. Use s\u00f3 a partir de uns 40 FPS reais; abaixo disso borra.\nFSR 2x / XeSS 2x: qualquer placa. XeSS 3x / 4x: s\u00f3 Intel Arc (as demais recebem 2x). XeSS 3x / 4x (OptiScaler): qualquer placa via OptiFG -> XeFG com baixa lat\u00eancia XeLL (Insert abre o menu). ANR 2x / 3x / 4x (OptiScaler): Apex Neural Rendering FG, baixado sob demanda, qualquer placa.\nLiga o FSR se o upscaler for Game. Desliga o Anti-Lag 2.
@@ -2685,12 +3166,74 @@ help.Window|Borderless: preenche a tela sem trocar o modo de v\u00eddeo (melhor 
 help.Controls|Auto: mouse e teclado com mira 1:1 at\u00e9 usar um controle. Mouse and keyboard: sempre. Controller only: mouse e teclado desligados.\nF10 > Controls reatribui as teclas no jogo.
 help.Overlay|Mostra o painel de desempenho F3 desde o in\u00edcio (FPS, upscaler, gera\u00e7\u00e3o de quadros, RT, Anti-Lag, mem\u00f3ria). O F3 liga e desliga no jogo de qualquer forma.
 help.Compile|Um shader encontrado pela primeira vez durante o jogo.\nSmooth (padr\u00e3o): sem esperas; coisas podem aparecer tarde e um efeito raro e \u00fanico (rosto, cabelo) pode ficar errado at\u00e9 se repetir.\nComplete: o jogo espera por ele: nada falta, mas engasga at\u00e9 compilar todos os shaders (antes, Ferramentas > Compilar shaders).
-help.Theme|As cores deste launcher e do menu F10 e do painel F3 do jogo.\nPurple: noite neon com silhuetas de palmeiras. Red: preto e vermelho com uma trama de carbono discreta. Midnight: azul-ard\u00f3sia e ciano el\u00e9trico com grade de micropontos. Santos: grafite e verde-esmeralda com silhuetas do horizonte de Los Santos nas laterais. Gold: obsidiana e dourado de luxo com padr\u00e3o dourado discreto. Synth: ameixa da meia-noite e rosa neon com linhas de grade retr\u00f4. Slate: cinza de est\u00fadio neutro e limpo com detalhes prateados frios, sem padr\u00e3o. Red, Santos e Gold d\u00e3o aos menus do jogo o visual escuro (VICITY_THEME red); os demais mant\u00eam as cores do jogo. O launcher muda de cor na hora, sem reiniciar.
+help.Theme|Brasa combina laranja com cinza carv\u00e3o. Este tema controla o painel F3 e o menu F10. O iniciador tem sua pr\u00f3pria op\u00e7\u00e3o de apar\u00eancia.
 help.AutoHideHelp|Off (padr\u00e3o): mant\u00e9m a barra de ajuda inferior vis\u00edvel nas abas de ajustes. On: oculta a barra at\u00e9 o mouse passar diretamente sobre uma op\u00e7\u00e3o.
 help.Language|O idioma dos textos do pr\u00f3prio launcher: abas, t\u00edtulos, r\u00f3tulos, ajuda e bot\u00f5es. Muda na hora, sem reiniciar. Textos ainda sem tradu\u00e7\u00e3o continuam em ingl\u00eas.
 help.ModMenu|Menu de mods VISE e extensor de scripts (de terceiros, MIT; baixado uma vez). F4 ou Insert abre. Inclui 3 mods Luau em bin\\scripts (Autosave a cada 5 min, conquistas EarnedIt F5, Nap Mod em bancos/cadeiras; Ferramentas > Abrir scripts VISE). S\u00f3 single player offline.\nOff: n\u00e3o carrega de jeito nenhum.
 help.Ultrawide|Renderiza em tamanho ultrawide com o campo de vis\u00e3o e a HUD corretos (um mod gratuito da comunidade, baixado uma vez do autor).\nAuto: o tamanho deste monitor (s\u00f3 se for mais largo que 16:9). Off: 16:9 com barras pretas nas laterais. Mais pesado que 16:9: combine com FSR ou XeSS.\nPode quebrar o mapa de pausa; deixe em Off se algo parecer errado.
 help.DetailPreset|O detalhe do pr\u00f3prio jogo em cinco n\u00edveis, no lugar do perfil: Potato, Low (como Low end), Medium, High (o do jogo), Ultra (como Ultra). Profile: o do perfil. As linhas abaixo continuam valendo sobre ele.
+help.Anisotropy|Auto usa 16\u00d7 com detalhes Ultra e texturas completas. Original preserva os limites do jogo. Escolha um m\u00e1ximo para superf\u00edcies em \u00e2ngulo. Os par\u00e2metros avan\u00e7ados t\u00eam prioridade.
+help.D_manual_mip_bias|Valores negativos aumentam a nitidez e podem causar cintila\u00e7\u00e3o. Valores positivos suavizam a imagem.
+help.D_max_tex_upgrades_per_frame|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_ped_max_texture_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_ped_prop_max_texture_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_vehicle_max_texture_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_weapon_max_texture_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_decoration_resolution_shift|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_pom_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_tex_lod_scale_global|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_buildings|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_objects|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_hd|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_orphan_hd|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_mat_high|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_mat_med|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_mat_low|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_lod|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_slod1|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_slod2|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_slod3|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tex_lod_scale_slod4|Escala de dist\u00e2ncia dessas texturas. Valores altos podem aumentar o uso de mem\u00f3ria de v\u00eddeo.
+help.D_tessellation|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_tree_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_tree_tessellation_enabled|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_imposter_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_vehicle_lod_bias|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_vehicle_hd_count|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_decal_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_deepsurface_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_fur_display_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_hair_simulation_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_lighting_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_local_shadow_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_directional_screen_space_shadow_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_shadow_soft_shadows|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_shadow_grass_shadows|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_shadow_long_shadows|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_shadow_particle_shadows|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_shadow_alpha_shadow_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_shadow_alpha_tinted_shadows|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_world_height_shadow_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_rt_local_shadows|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_rt_lod_light_shadows|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_bvh_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_timecycle_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_volumetrics_lighting_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_volumetrics_raymarch_resolution_unclamped|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_subsurface_scatter_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_alpha_transmission|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_mirror_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_ssro_sample_count|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_lens_flares_screen_res_div_exponent|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_map_msaa|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_water_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_water_lighting_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_water_reflection_res_x|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_water_reflection_res_y|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_water_reflection_ssr|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_water_simulation_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_water_surface_wave_sim_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
+help.D_water_tessellation_quality|Ajuste experimental do menu F10. Use Profile para remover o ajuste manual.
 help.D_texture_detail|Nitidez das texturas. Menos economiza mem\u00f3ria de v\u00eddeo (placas de 8 GB: 1 n\u00edvel abaixo).
 help.D_texture_streaming_quality|Com que rapidez e quantidade o jogo carrega texturas. Mais exige mais mem\u00f3ria de v\u00eddeo e velocidade de disco.
 help.D_lod_scale|A que dist\u00e2ncia pr\u00e9dios e objetos mant\u00eam o detalhe total. Menos \u00e9 mais r\u00e1pido (0.5 = +2 a 3 FPS).
@@ -2941,11 +3484,76 @@ lbl.UpscaleQuality|\u8d85\u5206\u8d28\u91cf
 lbl.Ultrawide|\u8d85\u5bbd\u5c4f
 lbl.FrameRate|\u5e27\u7387\u4e0a\u9650
 lbl.FrameGen|\u5e27\u751f\u6210
+lbl.RecordingWorkers|\u6e32\u67d3\u7ebf\u7a0b\u6570
+ui.render.async|5 + \u5f02\u6b65\u8ba1\u7b97
+help.RecordingWorkers|Auto \u7531\u5f15\u64ce\u81ea\u52a8\u9009\u62e9\u3002\u4f7f\u7528 5 \u4e2a CPU \u7ebf\u7a0b\u65f6\uff0cGPU \u53ef\u540c\u65f6\u6267\u884c\u8ba1\u7b97\u548c\u56fe\u5f62\u6e32\u67d3\u3002\u9009\u62e9 6\u20138 \u65f6\uff0c\u66f4\u591a CPU \u7ebf\u7a0b\u4f1a\u5f55\u5236\u6e32\u67d3\u547d\u4ee4\uff0c\u5f02\u6b65\u8ba1\u7b97\u5c06\u5173\u95ed\u3002\u9ad8\u7ea7\u5f00\u5173\u4f18\u5148\u3002
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|\u6d41\u5f0f\u5185\u5b58
 lbl.CrashFix|AMD \u5d29\u6e83\u4fee\u590d
 lbl.DetailPreset|\u7ec6\u8282\u9884\u8bbe
+lbl.Anisotropy|\u5404\u5411\u5f02\u6027\u8fc7\u6ee4
+lbl.D_manual_mip_bias|\u7eb9\u7406\u5c42\u7ea7\u504f\u79fb
+lbl.D_max_tex_upgrades_per_frame|\u6bcf\u5e27\u7eb9\u7406\u5347\u7ea7\u6570
+lbl.D_ped_max_texture_quality|\u884c\u4eba\u7eb9\u7406\u4e0a\u9650
+lbl.D_ped_prop_max_texture_quality|\u884c\u4eba\u914d\u9970\u7eb9\u7406
+lbl.D_vehicle_max_texture_quality|\u8f7d\u5177\u7eb9\u7406\u4e0a\u9650
+lbl.D_weapon_max_texture_quality|\u6b66\u5668\u7eb9\u7406\u4e0a\u9650
+lbl.D_decoration_resolution_shift|\u88c5\u9970\u7eb9\u7406\u964d\u7ea7
+lbl.D_pom_quality|\u89c6\u5dee\u906e\u853d\u54c1\u8d28
+lbl.D_tex_lod_scale_global|\u7eb9\u7406\u8ddd\u79bb (\u5168\u90e8)
+lbl.D_tex_lod_scale_buildings|\u7eb9\u7406\u8ddd\u79bb (\u5efa\u7b51)
+lbl.D_tex_lod_scale_objects|\u7eb9\u7406\u8ddd\u79bb (\u7269\u4f53)
+lbl.D_tex_lod_scale_hd|\u7eb9\u7406\u8ddd\u79bb (\u9ad8\u6e05)
+lbl.D_tex_lod_scale_orphan_hd|\u7eb9\u7406\u8ddd\u79bb (\u72ec\u7acb\u9ad8\u6e05)
+lbl.D_tex_lod_scale_mat_high|\u7eb9\u7406\u8ddd\u79bb (\u9ad8\u6750\u8d28)
+lbl.D_tex_lod_scale_mat_med|\u7eb9\u7406\u8ddd\u79bb (\u4e2d\u6750\u8d28)
+lbl.D_tex_lod_scale_mat_low|\u7eb9\u7406\u8ddd\u79bb (\u4f4e\u6750\u8d28)
+lbl.D_tex_lod_scale_lod|\u7eb9\u7406\u8ddd\u79bb (\u8fdc\u666f)
+lbl.D_tex_lod_scale_slod1|\u7eb9\u7406\u8ddd\u79bb (\u8d85\u8fdc 1)
+lbl.D_tex_lod_scale_slod2|\u7eb9\u7406\u8ddd\u79bb (\u8d85\u8fdc 2)
+lbl.D_tex_lod_scale_slod3|\u7eb9\u7406\u8ddd\u79bb (\u8d85\u8fdc 3)
+lbl.D_tex_lod_scale_slod4|\u7eb9\u7406\u8ddd\u79bb (\u8d85\u8fdc 4)
+lbl.D_tessellation|\u66f2\u9762\u7ec6\u5206
+lbl.D_tree_quality|\u6811\u6728\u54c1\u8d28
+lbl.D_tree_tessellation_enabled|\u6811\u6728\u66f2\u9762\u7ec6\u5206
+lbl.D_imposter_quality|\u8fdc\u666f\u66ff\u4ee3\u4f53\u54c1\u8d28
+lbl.D_vehicle_lod_bias|\u8f7d\u5177\u7ec6\u8282\u504f\u79fb
+lbl.D_vehicle_hd_count|\u9ad8\u7cbe\u5ea6\u8f7d\u5177\u6570
+lbl.D_decal_quality|\u8d34\u82b1\u54c1\u8d28
+lbl.D_deepsurface_quality|\u6df1\u5c42\u5730\u8868\u54c1\u8d28
+lbl.D_fur_display_quality|\u6bdb\u53d1\u663e\u793a\u54c1\u8d28
+lbl.D_hair_simulation_quality|\u6bdb\u53d1\u6a21\u62df\u54c1\u8d28
+lbl.D_lighting_quality|\u5149\u7167\u54c1\u8d28
+lbl.D_local_shadow_quality|\u5c40\u90e8\u9634\u5f71\u54c1\u8d28
+lbl.D_directional_screen_space_shadow_quality|\u592a\u9633\u5c4f\u5e55\u9634\u5f71
+lbl.D_shadow_soft_shadows|\u8f6f\u9634\u5f71
+lbl.D_shadow_grass_shadows|\u8349\u5730\u9634\u5f71
+lbl.D_shadow_long_shadows|\u957f\u9634\u5f71
+lbl.D_shadow_particle_shadows|\u7c92\u5b50\u9634\u5f71
+lbl.D_shadow_alpha_shadow_quality|\u534a\u900f\u660e\u9634\u5f71\u54c1\u8d28
+lbl.D_shadow_alpha_tinted_shadows|\u534a\u900f\u660e\u67d3\u8272\u9634\u5f71
+lbl.D_world_height_shadow_quality|\u9ad8\u5ea6\u56fe\u9634\u5f71\u54c1\u8d28
+lbl.D_rt_local_shadows|\u5149\u8ffd\u5c40\u90e8\u9634\u5f71
+lbl.D_rt_lod_light_shadows|\u5149\u8ffd\u8fdc\u666f\u706f\u5149
+lbl.D_bvh_quality|\u5149\u8ffd\u7ed3\u6784\u54c1\u8d28
+lbl.D_timecycle_quality|\u663c\u591c\u6548\u679c\u54c1\u8d28
+lbl.D_volumetrics_lighting_quality|\u4f53\u79ef\u5149\u7167\u54c1\u8d28
+lbl.D_volumetrics_raymarch_resolution_unclamped|\u4f53\u79ef\u5168\u5206\u8fa8\u7387
+lbl.D_subsurface_scatter_quality|\u6b21\u8868\u9762\u6563\u5c04
+lbl.D_alpha_transmission|\u8584\u8868\u9762\u900f\u5149
+lbl.D_mirror_quality|\u955c\u9762\u53cd\u5c04\u54c1\u8d28
+lbl.D_ssro_sample_count|\u5c4f\u5e55\u7a7a\u95f4\u91c7\u6837
+lbl.D_lens_flares_screen_res_div_exponent|\u955c\u5934\u5149\u6655\u5206\u8fa8\u7387
+lbl.D_map_msaa|\u5730\u56fe\u6297\u952f\u9f7f
+lbl.D_water_quality|\u6c34\u9762\u54c1\u8d28
+lbl.D_water_lighting_quality|\u6c34\u9762\u5149\u7167\u54c1\u8d28
+lbl.D_water_reflection_res_x|\u6c34\u9762\u53cd\u5c04\u5bbd\u5ea6
+lbl.D_water_reflection_res_y|\u6c34\u9762\u53cd\u5c04\u9ad8\u5ea6
+lbl.D_water_reflection_ssr|\u6c34\u9762\u5c4f\u5e55\u53cd\u5c04
+lbl.D_water_simulation_quality|\u6c34\u4f53\u6a21\u62df\u54c1\u8d28
+lbl.D_water_surface_wave_sim_quality|\u6c34\u9762\u6ce2\u6d6a\u6a21\u62df
+lbl.D_water_tessellation_quality|\u6c34\u9762\u66f2\u9762\u7ec6\u5206
 lbl.D_texture_detail|\u7eb9\u7406
 lbl.D_texture_streaming_quality|\u7eb9\u7406\u6d41\u9001
 lbl.D_lod_scale|\u4e16\u754c\u7ec6\u8282 (LOD)
@@ -3001,7 +3609,7 @@ $ZhSP2Data = @'
 help.Console|\u6e38\u620f\u8ba4\u4e3a\u81ea\u5df1\u8fd0\u884c\u5728\u4ec0\u4e48\u4e3b\u673a\u4e0a\u3002Series X\uff1a\u5b8c\u6574\u7ec6\u8282\uff0812 GB+ \u663e\u5361\u300124 GB+ \u5185\u5b58\uff09\u3002Series S\uff1a\u5360\u7528\u66f4\u5c11\u663e\u5b58\u548c GPU \u65f6\u95f4\uff088 GB+ \u663e\u5361\u300116 GB+ \u5185\u5b58\uff09\u3002Ultra\uff08\u9876\u914d PC\uff09\uff1a\u62c9\u6ee1\u7684 Series X\uff0816 GB+ \u663e\u5b58\u300132 GB+ \u5185\u5b58\uff09\u3002\u6240\u6709\u9009\u9879\u4e0b\u5149\u7ebf\u8ffd\u8e2a\u90fd\u4fdd\u6301\u5f00\u542f\uff1a\u6e38\u620f\u7684\u5149\u7167\u9700\u8981\u5b83\u3002\nProfile\uff1aHigh end \u6216 Ultra \u7528 X\uff0cLow end \u7528 S\u3002\u4e0b\u6b21\u542f\u52a8\u65f6\u751f\u6548\u3002
 help.Resolution|\u6e38\u620f\u6e32\u67d3\u753b\u9762\u548c HUD \u6240\u7528\u7684\u5c3a\u5bf8\u3002\nGame\uff1a\u6e38\u620f\u81ea\u8eab\u7684\u5c3a\u5bf8\uff08Series X \u4e0a\u4e3a 4K\uff09\u3002\u5c3a\u5bf8\u8d8a\u5c0f\u8d8a\u5feb\u3002Monitor\uff1a\u672c\u663e\u793a\u5668\u7684\u5c3a\u5bf8\uff081440p \u663e\u793a\u5668\u5373 1440p\uff0c\u6700\u9ad8 4K\uff09\u3002Profile\uff1aHigh end \u7528 Monitor\uff0cLow end \u7528 1080p\u3002
 help.Upscaler|\u628a\u6e32\u67d3\u753b\u9762\u653e\u5927\u5230\u8f93\u51fa\u5c3a\u5bf8\u6240\u7528\u7684\u65b9\u5f0f\u3002\nDLSS\uff1aNVIDIA DLSS\uff08\u4ec5\u9650 GeForce RTX\uff1b\u9996\u6b21\u4f7f\u7528\u65f6\u4ece NVIDIA \u4e0b\u8f7d\uff09\u3002Game\uff1a\u6e38\u620f\u5185\u7f6e\u7684 FSR\u3002FSR\uff1aRX 9000 \u7cfb\u5217\u7528 AMD FSR 4 (ML)\uff0cRX 6000/7000\u3001NVIDIA \u548c Intel \u663e\u5361\u7528 FSR 3.1\u3002XeSS\uff1aIntel XeSS\uff08\u5728 Intel Arc \u4e0a\u6700\u9510\u5229\uff0c\u4efb\u4f55\u663e\u5361\u90fd\u80fd\u8fd0\u884c\uff09\u3002Off\uff1a\u539f\u751f\u8f93\u51fa\uff0c\u4e0d\u505a\u653e\u5927\u3002\n\u5e27\u751f\u6210\u9700\u8981 FSR \u6216 XeSS\u3002
-help.UpscaleQuality|FSR \u6216 XeSS \u653e\u5927\u4e4b\u524d\u7684\u5185\u90e8\u6e32\u67d3\u5206\u8fa8\u7387\u6bd4\u4f8b\uff1a\n- Native (1.0x)\uff1a\u5b8c\u6574\u8f93\u51fa\u5206\u8fa8\u7387\uff08\u4ec5\u6297\u952f\u9f7f\u2014\u753b\u9762\u6700\u9510\u5229\uff0cGPU \u5f00\u9500\u6700\u9ad8\uff09\n- Ultra Quality (0.77x / 1.3x \u7f29\u653e)\uff1a\u63a5\u8fd1\u539f\u751f\u7684\u6e05\u6670\u5ea6\uff0c\u5e27\u6570\u7565\u6709\u63d0\u5347\n- Quality (0.67x / 1.5x \u7f29\u653e)\uff1a\u6bcf\u8f74 2/3\uff081440p -> 960p\uff0c4K -> 1440p\uff09\u2014\u6700\u4f73\u5e73\u8861\n- Balanced (0.58x / 1.72x \u7f29\u653e)\uff1a\u9762\u5bf9\u5403\u914d\u7f6e\u7684\u573a\u666f\u662f\u4e0d\u9519\u7684\u6298\u4e2d\n- Performance (0.50x / 2.0x \u7f29\u653e)\uff1a\u6bcf\u8f74\u4e00\u534a\u5206\u8fa8\u7387\uff081080p -> 540p\uff0c4K -> 1080p\uff09\n- Ultra Performance (0.33x / 3.0x \u7f29\u653e)\uff1a\u6bcf\u8f74\u4e09\u5206\u4e4b\u4e00\u2014\u5e27\u6570\u6700\u9ad8\uff0c\u753b\u9762\u6700\u8f6f\n\u4ec5\u5728\u653e\u5927\u5668\u8bbe\u4e3a FSR \u6216 XeSS \u65f6\u751f\u6548\u3002Profile \u9ed8\u8ba4\uff1aHigh end \u5728 1080p \u4e0b\u7528 Native\uff0c\u9ad8\u4e8e 1080p \u7528 Quality\uff1bLow end \u7528 Performance\u3002
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / 1.5x \u7f29\u653e)\uff1a\u6bcf\u8f74 2/3\uff081440p -> 960p\uff0c4K -> 1440p\uff09\u2014\u6700\u4f73\u5e73\u8861\n- Balanced (0.58x / 1.72x \u7f29\u653e)\uff1a\u9762\u5bf9\u5403\u914d\u7f6e\u7684\u573a\u666f\u662f\u4e0d\u9519\u7684\u6298\u4e2d\n- Performance (0.50x / 2.0x \u7f29\u653e)\uff1a\u6bcf\u8f74\u4e00\u534a\u5206\u8fa8\u7387\uff081080p -> 540p\uff0c4K -> 1080p\uff09\n- Ultra Performance (0.33x / 3.0x \u7f29\u653e)\uff1a\u6bcf\u8f74\u4e09\u5206\u4e4b\u4e00\u2014\u5e27\u6570\u6700\u9ad8\uff0c\u753b\u9762\u6700\u8f6f
 help.FsrVersion|\u9009\u62e9 FSR \u653e\u5927\u548c FSR 2x \u5e27\u751f\u6210\u6240\u4f7f\u7528\u7684 AMD FidelityFX Super Resolution \u7248\u672c\u3002\nAuto\uff1aRX 9000 \u663e\u5361\u7528 FSR 4\uff0c\u5176\u4ed6\u663e\u5361\u7528 FSR 3.1\u3002\u5728 RX 9000 \u4e0a\u9009 3.1 \u4f1a\u5f3a\u5236\u8d70\u66f4\u8f7b\u91cf\u7684\u89e3\u6790\u7740\u8272\u5668\u8def\u5f84\uff0c\u9002\u5408\u60f3\u7528 ML \u91cd\u5efa\u6362\u53d6\u66f4\u9ad8\u5e27\u6570\u7684\u60c5\u51b5\u3002
 help.FrameRate|\u5e27\u7387\u4e0a\u9650\u3002\u6e38\u620f\u5728\u4efb\u4f55\u5e27\u7387\u4e0b\u90fd\u4ee5\u6b63\u5e38\u901f\u5ea6\u8fd0\u884c\uff08\u5176\u8ba1\u65f6\u5668\u8ddf\u968f\u771f\u5b9e\u65f6\u95f4\uff09\u3002\n60\uff1a\u9ed8\u8ba4\u3002Uncapped\uff1a\u7535\u8111\u80fd\u8dd1\u591a\u5feb\u5c31\u591a\u5feb\u300230 game, 60 shown\uff1a\u6e38\u620f\u4ee5 30 \u5e27\u8fd0\u884c\uff0c\u518d\u7528 FSR \u5e27\u751f\u6210\u8865\u5230 60\uff08\u914d\u7f6e\u8f83\u5f31\u7684\u7535\u8111\u4e0a\u66f4\u6d41\u7545\uff09\u3002\nProfile\uff1a60\u3002
 help.FrameGen|\u5728\u6e38\u620f\u81ea\u8eab\u7684\u5e27\u4e4b\u95f4\u63d2\u5165\u989d\u5916\u751f\u6210\u7684\u5e27\uff1a\u52a8\u4f5c\u66f4\u6d41\u7545\uff0c\u4f46\u4e0d\u4f1a\u52a0\u5feb\u6e38\u620f\u901f\u5ea6\u6216\u964d\u4f4e\u8f93\u5165\u5ef6\u8fdf\u3002\u771f\u5b9e\u5e27\u6570\u7ea6 40 fps \u4ee5\u4e0a\u518d\u7528\uff0c\u4f4e\u4e8e\u6b64\u4f1a\u4ea7\u751f\u62d6\u5f71\u3002\nFSR 2x / XeSS 2x\uff1a\u4efb\u4f55\u663e\u5361\u3002XeSS 3x / 4x\uff1a\u4ec5\u9650 Intel Arc\uff08\u5176\u4ed6\u663e\u5361\u4e3a 2x\uff09\u3002XeSS 3x / 4x (OptiScaler)\uff1a\u4efb\u4f55\u663e\u5361\uff0c\u7ecf OptiFG -> XeFG \u5e76\u914d\u5408 XeLL \u4f4e\u5ef6\u8fdf\uff08Insert \u6253\u5f00\u83dc\u5355\uff09\u3002ANR 2x / 3x / 4x (OptiScaler)\uff1aApex Neural Rendering FG\uff0c\u6309\u9700\u4e0b\u8f7d\uff0c\u4efb\u4f55\u663e\u5361\u3002\n\u653e\u5927\u5668\u4e3a Game \u65f6\u4f1a\u6253\u5f00 FSR\u3002\u4f1a\u5173\u95ed Anti-Lag 2\u3002
@@ -3014,13 +3622,75 @@ help.Window|Borderless\uff1a\u94fa\u6ee1\u5c4f\u5e55\u4e14\u4e0d\u6539\u53d8\u66
 help.Controls|Auto\uff1a\u9f20\u6807\u952e\u76d8 1:1 \u7784\u51c6\uff0c\u76f4\u5230\u4f7f\u7528\u624b\u67c4\u4e3a\u6b62\u3002Mouse and keyboard\uff1a\u59cb\u7ec8\u4f7f\u7528\u9f20\u6807\u952e\u76d8\u3002Controller only\uff1a\u5173\u95ed\u9f20\u6807\u952e\u76d8\u3002\nF10 > Controls \u53ef\u5728\u6e38\u620f\u4e2d\u91cd\u65b0\u7ed1\u5b9a\u6309\u952e\u3002
 help.Overlay|\u542f\u52a8\u65f6\u5c31\u663e\u793a F3 \u6027\u80fd\u9762\u677f\uff08\u5e27\u7387\u3001\u653e\u5927\u5668\u3001\u5e27\u751f\u6210\u3001RT\u3001Anti-Lag\u3001\u5185\u5b58\uff09\u3002\u65e0\u8bba\u5982\u4f55\uff0c\u6e38\u620f\u4e2d\u90fd\u53ef\u7528 F3 \u5207\u6362\u3002
 help.Compile|\u6e38\u620f\u8fc7\u7a0b\u4e2d\u7b2c\u4e00\u6b21\u9047\u5230\u7684\u7740\u8272\u5668\u3002\nSmooth\uff08\u9ed8\u8ba4\uff09\uff1a\u4e0d\u7b49\u5f85\uff1b\u7269\u4f53\u53ef\u80fd\u665a\u4e9b\u624d\u51fa\u73b0\uff0c\u5076\u53d1\u7684\u4e00\u6b21\u6027\u6548\u679c\uff08\u8138\u3001\u5934\u53d1\uff09\u5728\u91cd\u65b0\u5904\u7406\u524d\u53ef\u80fd\u663e\u793a\u5f02\u5e38\u3002\nComplete\uff1a\u6e38\u620f\u4f1a\u7b49\u5f85\u5b83\uff1a\u4e0d\u4f1a\u7f3a\u4e1c\u897f\uff0c\u4f46\u5728\u6240\u6709\u7740\u8272\u5668\u7f16\u8bd1\u5b8c\u4e4b\u524d\u4f1a\u5361\u987f\uff08\u5efa\u8bae\u5148\u7528 \u5de5\u5177 > \u7f16\u8bd1\u7740\u8272\u5668\uff09\u3002
-help.Theme|\u6b64\u542f\u52a8\u5668\u4ee5\u53ca\u6e38\u620f F10 \u83dc\u5355\u548c F3 \u9762\u677f\u7684\u914d\u8272\u3002\nPurple\uff1a\u9713\u8679\u591c\u8272\u4e0e\u68d5\u6988\u6811\u526a\u5f71\u3002Red\uff1a\u9ed1\u7ea2\u914d\u8272\uff0c\u5e26\u6de1\u6de1\u7684\u78b3\u7ea4\u7ef4\u7eb9\u7406\u3002Midnight\uff1a\u677f\u5ca9\u6df1\u84dd\u4e0e\u7535\u5149\u9752\uff0c\u5e26\u5fae\u70b9\u9635\u7f51\u683c\u3002Santos\uff1a\u77f3\u58a8\u7070\u4e0e\u7fe0\u7eff\uff0c\u4e24\u4fa7\u6709\u6d1b\u5723\u90fd\u5929\u9645\u7ebf\u526a\u5f71\u3002Gold\uff1a\u9ed1\u66dc\u77f3\u4e0e\u5962\u534e\u91d1\uff0c\u5e26\u6de1\u6de1\u7684\u91d1\u8272\u56fe\u6848\u3002Synth\uff1a\u5348\u591c\u7d2b\u7ea2\u4e0e\u9713\u8679\u73ab\u7ea2\uff0c\u5e26\u590d\u53e4\u7f51\u683c\u7ebf\u3002Slate\uff1a\u5e72\u51c0\u7684\u4e2d\u6027\u5de5\u4f5c\u5ba4\u7070\uff0c\u642d\u914d\u51b7\u94f6\u8272\u70b9\u7f00\uff0c\u65e0\u56fe\u6848\u3002Red\u3001Santos \u548c Gold \u4f1a\u8ba9\u6e38\u620f\u83dc\u5355\u5448\u73b0\u6df1\u8272\u5916\u89c2 (VICITY_THEME red)\uff1b\u5176\u4ed6\u4e3b\u9898\u4fdd\u7559\u6e38\u620f\u81ea\u5e26\u7684\u989c\u8272\u3002\u542f\u52a8\u5668\u4f1a\u7acb\u5373\u6362\u8272\uff0c\u65e0\u9700\u91cd\u542f\u3002
+help.Theme|\u4f59\u70ec\u4e3b\u9898\u91c7\u7528\u70ad\u7070\u8272\u80cc\u666f\u548c\u6a59\u8272\u9ad8\u4eae\u3002\u6b64\u4e3b\u9898\u63a7\u5236\u6e38\u620f\u5185 F3 \u9762\u677f\u548c F10 \u83dc\u5355\u7684\u989c\u8272\uff0c\u542f\u52a8\u5668\u5916\u89c2\u53ef\u5355\u72ec\u8bbe\u7f6e\u3002
 help.AutoHideHelp|Off\uff08\u9ed8\u8ba4\uff09\uff1a\u8bbe\u7f6e\u9875\u5e95\u90e8\u7684\u5e2e\u52a9\u680f\u59cb\u7ec8\u53ef\u89c1\u3002On\uff1a\u9690\u85cf\u5e95\u90e8\u5e2e\u52a9\u680f\uff0c\u76f4\u5230\u9f20\u6807\u60ac\u505c\u5728\u67d0\u4e2a\u8bbe\u7f6e\u9879\u4e0a\u3002
 help.Language|\u542f\u52a8\u5668\u81ea\u8eab\u6587\u5b57\u7684\u8bed\u8a00\uff1a\u6807\u7b7e\u9875\u3001\u6807\u9898\u3001\u6807\u7b7e\u3001\u5e2e\u52a9\u548c\u6309\u94ae\u3002\u7acb\u5373\u751f\u6548\uff0c\u65e0\u9700\u91cd\u542f\u3002\u5c1a\u65e0\u7ffb\u8bd1\u7684\u6587\u5b57\u4ecd\u663e\u793a\u82f1\u6587\u3002
 help.UiScale|\u7f29\u653e\u6574\u4e2a\u542f\u52a8\u5668\u754c\u9762\uff08\u5b57\u4f53\u3001\u884c\u9ad8\u3001\u4fa7\u8fb9\u680f\u3001\u5361\u7247\u548c\u6309\u94ae\uff09\uff0c\u9002\u914d 1080p\u30011440p \u6216 4K \u663e\u793a\u5668\u3002Auto \u4f1a\u968f\u7a97\u53e3\u5bbd\u5ea6\u5e73\u6ed1\u7f29\u653e\u3002
 help.ModMenu|VISE \u6a21\u7ec4\u83dc\u5355\u4e0e\u811a\u672c\u6269\u5c55\u5668\uff08\u7b2c\u4e09\u65b9\uff0cMIT \u534f\u8bae\uff1b\u4ec5\u4e0b\u8f7d\u4e00\u6b21\uff09\u3002\u6309 F4 \u6216 Insert \u6253\u5f00\u3002\u5185\u542b 3 \u4e2a\u6346\u7ed1\u7684 Luau \u6a21\u7ec4\uff0c\u4f4d\u4e8e bin\\scripts\uff08\u6bcf 5 \u5206\u949f Autosave\u3001EarnedIt F5 \u6210\u5c31\u3001\u957f\u6905/\u6905\u5b50\u4e0a\u7684 Nap Mod\uff1b\u5de5\u5177 > \u6253\u5f00 VISE \u811a\u672c\u6587\u4ef6\u5939\uff09\u3002\u4ec5\u9650\u79bb\u7ebf\u5355\u4eba\u6e38\u620f\u3002\nOff\uff1a\u5b8c\u5168\u4e0d\u52a0\u8f7d\u3002
 help.Ultrawide|\u4ee5\u8d85\u5bbd\u5c3a\u5bf8\u6e32\u67d3\uff0c\u5e76\u4f7f\u7528\u6b63\u786e\u7684\u89c6\u91ce\u548c HUD\uff08\u514d\u8d39\u7684\u793e\u533a\u6a21\u7ec4\uff0c\u4ece\u4f5c\u8005\u5904\u4e0b\u8f7d\u4e00\u6b21\uff09\u3002\nAuto\uff1a\u4f7f\u7528\u672c\u663e\u793a\u5668\u81ea\u8eab\u7684\u5c3a\u5bf8\uff08\u4ec5\u5f53\u6bd4 16:9 \u66f4\u5bbd\u65f6\uff09\u3002Off\uff1a16:9\uff0c\u4e24\u4fa7\u7559\u9ed1\u8fb9\u3002\u6bd4 16:9 \u66f4\u5403\u6027\u80fd\uff1a\u5efa\u8bae\u642d\u914d FSR \u6216 XeSS\u3002\n\u53ef\u80fd\u4f1a\u7834\u574f\u6682\u505c\u5730\u56fe\uff1b\u5982\u679c\u663e\u793a\u5f02\u5e38\u8bf7\u8bbe\u4e3a Off\u3002
 help.DetailPreset|\u6e38\u620f\u81ea\u8eab\u7ec6\u8282\u7684\u4e94\u6863\u9884\u8bbe\uff0c\u66ff\u4ee3\u914d\u7f6e\u6863\u7684\u7ec6\u8282\uff1aPotato\u3001Low\uff08\u540c Low end\uff09\u3001Medium\u3001High\uff08\u6e38\u620f\u81ea\u8eab\uff09\u3001Ultra\uff08\u540c Ultra\uff09\u3002Profile\uff1a\u4f7f\u7528\u914d\u7f6e\u6863\u7684\u3002\u4e0b\u65b9\u5404\u9879\u4ecd\u4f18\u5148\u4e8e\u5b83\u3002
+help.Anisotropy|\u9009\u62e9 Auto \u65f6\uff0c\u8d85\u9ad8\u7ec6\u8282\u548c\u5168\u5206\u8fa8\u7387\u7eb9\u7406\u5c06\u4f7f\u7528 16\u00d7\u3002Original \u4fdd\u7559\u6e38\u620f\u539f\u6709\u4e0a\u9650\u3002\u53ef\u624b\u52a8\u8bbe\u7f6e\u503e\u659c\u8868\u9762\u7684\u8fc7\u6ee4\u4e0a\u9650\u3002\u9ad8\u7ea7\u5f00\u5173\u4f18\u5148\u3002
+help.D_manual_mip_bias|\u624b\u52a8\u6dfb\u52a0\u7684\u7eb9\u7406\u5c42\u7ea7\u504f\u79fb\uff08\u5c0f\u4e8e 0 \u66f4\u9510\u5229\uff0c\u5927\u4e8e 0 \u66f4\u6a21\u7cca\uff09\u3002
+help.D_max_tex_upgrades_per_frame|\u6d41\u5f0f\u52a0\u8f7d\u5668\u6bcf\u5e27\u6700\u591a\u6267\u884c\u7684\u7eb9\u7406\u7ec6\u8282\u5347\u7ea7\u6b21\u6570\u3002
+help.D_ped_max_texture_quality|\u884c\u4eba\u6700\u9ad8\u7eb9\u7406\u54c1\u8d28\u3002
+help.D_ped_prop_max_texture_quality|\u884c\u4eba\u914d\u9970\u6700\u9ad8\u7eb9\u7406\u54c1\u8d28\u3002
+help.D_vehicle_max_texture_quality|\u8f7d\u5177\u6700\u9ad8\u7eb9\u7406\u54c1\u8d28\u3002
+help.D_weapon_max_texture_quality|\u6b66\u5668\u6700\u9ad8\u7eb9\u7406\u54c1\u8d28\u3002
+help.D_decoration_resolution_shift|\u88c5\u9970\u7eb9\u7406\u5206\u8fa8\u7387\u7684 2 \u7684\u5e42\u6b21\u964d\u7ea7\u3002
+help.D_pom_quality|\u89c6\u5dee\u906e\u853d\u8d34\u56fe\u54c1\u8d28\u3002
+help.D_tex_lod_scale_global|\u6240\u6709\u7eb9\u7406\u7684\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_buildings|\u5efa\u7b51\u7eb9\u7406\u7684\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_objects|\u7269\u4f53\u7eb9\u7406\u7684\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_hd|\u9ad8\u7cbe\u5ea6\u6a21\u578b\u7684\u7eb9\u7406\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_orphan_hd|\u65e0\u7236\u7ea7\u9ad8\u7cbe\u5ea6\u6a21\u578b\u7684\u7eb9\u7406\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_mat_high|\u9ad8\u7ec6\u8282\u6750\u8d28\u7684\u7eb9\u7406\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_mat_med|\u4e2d\u7ec6\u8282\u6750\u8d28\u7684\u7eb9\u7406\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_mat_low|\u4f4e\u7ec6\u8282\u6750\u8d28\u7684\u7eb9\u7406\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_lod|\u8fdc\u666f\u6a21\u578b\u7684\u7eb9\u7406\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_slod1|\u8d85\u8fdc\u666f\u6a21\u578b 1 \u7ea7\u7eb9\u7406\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_slod2|\u8d85\u8fdc\u666f\u6a21\u578b 2 \u7ea7\u7eb9\u7406\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_slod3|\u8d85\u8fdc\u666f\u6a21\u578b 3 \u7ea7\u7eb9\u7406\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tex_lod_scale_slod4|\u8d85\u8fdc\u666f\u6a21\u578b 4 \u7ea7\u7eb9\u7406\u7ec6\u8282\u8ddd\u79bb\u7f29\u653e\u3002
+help.D_tessellation|\u66f2\u9762\u7ec6\u5206\u7ea7\u522b\u3002
+help.D_tree_quality|\u6811\u6728\u54c1\u8d28\u3002
+help.D_tree_tessellation_enabled|\u6811\u6728\u66f2\u9762\u7ec6\u5206\u3002
+help.D_imposter_quality|\u8fdc\u666f\u5e73\u9762\u66ff\u4ee3\u4f53\uff08Imposter\uff09\u7684\u54c1\u8d28\u3002
+help.D_vehicle_lod_bias|\u8f7d\u5177\u7ec6\u8282\u504f\u79fb\u3002
+help.D_vehicle_hd_count|\u540c\u65f6\u4fdd\u6301\u9ad8\u7cbe\u5ea6\u6a21\u578b\u7684\u8f7d\u5177\u6570\u91cf\u3002
+help.D_decal_quality|\u8d34\u82b1\u54c1\u8d28\u3002
+help.D_deepsurface_quality|\u6df1\u5c42\u5730\u8868\uff08\u96ea\u5730\u3001\u6ce5\u6cde\u3001\u6c99\u5730\u53d8\u5f62\uff09\u7684\u54c1\u8d28\u3002
+help.D_fur_display_quality|\u6bdb\u53d1\u663e\u793a\u54c1\u8d28\u3002
+help.D_hair_simulation_quality|\u6bdb\u53d1\u7269\u7406\u6a21\u62df\u54c1\u8d28\u3002
+help.D_lighting_quality|\u5149\u7167\u54c1\u8d28\u3002
+help.D_local_shadow_quality|\u5c40\u90e8\u5149\u6e90\u9634\u5f71\u54c1\u8d28\u3002
+help.D_directional_screen_space_shadow_quality|\u592a\u9633\u5c4f\u5e55\u7a7a\u95f4\u9634\u5f71\u7684\u54c1\u8d28\u3002
+help.D_shadow_soft_shadows|\u67d4\u548c\u9634\u5f71\u3002
+help.D_shadow_grass_shadows|\u8349\u5730\u9634\u5f71\u54c1\u8d28\u3002
+help.D_shadow_long_shadows|\u957f\u8ddd\u79bb\u9634\u5f71\u3002
+help.D_shadow_particle_shadows|\u7c92\u5b50\u9634\u5f71\u3002
+help.D_shadow_alpha_shadow_quality|\u534a\u900f\u660e\u8868\u9762\u7684\u9634\u5f71\u54c1\u8d28\u3002
+help.D_shadow_alpha_tinted_shadows|\u534a\u900f\u660e\u8868\u9762\u7684\u67d3\u8272\u9634\u5f71\u3002
+help.D_world_height_shadow_quality|\u4e16\u754c\u9ad8\u5ea6\u56fe\u9634\u5f71\u54c1\u8d28\u3002
+help.D_rt_local_shadows|\u5c40\u90e8\u5149\u6e90\u7684\u5149\u7ebf\u8ffd\u8e2a\u9634\u5f71\u3002
+help.D_rt_lod_light_shadows|\u8fdc\u666f\u706f\u5149\u7684\u5149\u7ebf\u8ffd\u8e2a\u9634\u5f71\u3002
+help.D_bvh_quality|\u5149\u7ebf\u8ffd\u8e2a\u52a0\u901f\u7ed3\u6784\u7684\u54c1\u8d28\u3002
+help.D_timecycle_quality|\u663c\u591c\u65f6\u95f4\u5faa\u73af\u6548\u679c\u54c1\u8d28\u3002
+help.D_volumetrics_lighting_quality|\u4f53\u79ef\u6548\u679c\u5149\u7167\u54c1\u8d28\u3002
+help.D_volumetrics_raymarch_resolution_unclamped|\u4ee5\u672a\u9650\u5236\u5206\u8fa8\u7387\u6267\u884c\u4f53\u79ef\u5149\u7ebf\u6b65\u8fdb\u3002
+help.D_subsurface_scatter_quality|\u6b21\u8868\u9762\u6563\u5c04\u54c1\u8d28\uff08\u76ae\u80a4\u7b49\u6750\u8d28\uff09\u3002
+help.D_alpha_transmission|\u5149\u7ebf\u7a7f\u900f\u8584\u8868\u9762\uff08\u6811\u53f6\u3001\u5e03\u6599\uff09\u7684\u54c1\u8d28\u3002
+help.D_mirror_quality|\u955c\u9762\u53cd\u5c04\u54c1\u8d28\u3002
+help.D_ssro_sample_count|\u5c4f\u5e55\u7a7a\u95f4\u53cd\u5c04\u4e0e\u906e\u853d\u7684\u91c7\u6837\u6570\u3002
+help.D_lens_flares_screen_res_div_exponent|\u955c\u5934\u5149\u6655\u5206\u8fa8\u7387\uff0c\u6309\u5c4f\u5e55\u7684 2 \u7684\u5e42\u6b21\u7f29\u653e\u3002
+help.D_map_msaa|\u5730\u56fe\u591a\u91cd\u91c7\u6837\u6297\u952f\u9f7f\u3002
+help.D_water_quality|\u6c34\u9762\u54c1\u8d28\u3002
+help.D_water_lighting_quality|\u6c34\u9762\u5149\u7167\u54c1\u8d28\u3002
+help.D_water_reflection_res_x|\u6c34\u9762\u53cd\u5c04\u5bbd\u5ea6\u3002
+help.D_water_reflection_res_y|\u6c34\u9762\u53cd\u5c04\u9ad8\u5ea6\u3002
+help.D_water_reflection_ssr|\u6c34\u9762\u5c4f\u5e55\u7a7a\u95f4\u53cd\u5c04\u3002
+help.D_water_simulation_quality|\u6c34\u4f53\u6a21\u62df\u54c1\u8d28\u3002
+help.D_water_surface_wave_sim_quality|\u6c34\u9762\u6ce2\u6d6a\u6a21\u62df\u54c1\u8d28\u3002
+help.D_water_tessellation_quality|\u6c34\u9762\u66f2\u9762\u7ec6\u5206\u3002
 help.D_texture_detail|\u7eb9\u7406\u6e05\u6670\u5ea6\u3002\u8c03\u4f4e\u53ef\u8282\u7701\u663e\u5b58\uff088 GB \u663e\u5361\uff1a\u964d\u4e00\u7ea7\uff09\u3002
 help.D_texture_streaming_quality|\u6e38\u620f\u6d41\u9001\u7eb9\u7406\u7684\u901f\u5ea6\u548c\u6570\u91cf\u3002\u8d8a\u9ad8\u8d8a\u9700\u8981\u66f4\u591a\u663e\u5b58\u548c\u78c1\u76d8\u901f\u5ea6\u3002
 help.D_lod_scale|\u5efa\u7b51\u548c\u7269\u4f53\u5728\u591a\u8fdc\u5904\u4fdd\u6301\u5b8c\u6574\u7ec6\u8282\u3002\u8d8a\u4f4e\u8d8a\u5feb\uff080.5 = \u7ea6 +2 \u5230 3 fps\uff09\u3002
@@ -3260,11 +3930,76 @@ lbl.UpscaleQuality|\u8d85\u89e3\u6790\u54c1\u8cea
 lbl.Ultrawide|\u8d85\u5bec\u87a2\u5e55
 lbl.FrameRate|\u5e40\u7387\u4e0a\u9650
 lbl.FrameGen|\u5e40\u751f\u6210
+lbl.RecordingWorkers|\u7b97\u7e6a\u57f7\u884c\u7dd2\u6578
+ui.render.async|5 + \u975e\u540c\u6b65\u904b\u7b97
+help.RecordingWorkers|Auto \u7531\u5f15\u64ce\u81ea\u52d5\u9078\u64c7\u3002\u4f7f\u7528 5 \u500b CPU \u57f7\u884c\u7dd2\u6642\uff0cGPU \u53ef\u540c\u6642\u9032\u884c\u904b\u7b97\u548c\u5716\u5f62\u7b97\u7e6a\u3002\u9078\u64c7 6\u20138 \u6642\uff0c\u6703\u4f7f\u7528\u66f4\u591a CPU \u57f7\u884c\u7dd2\u9304\u88fd\u7b97\u7e6a\u547d\u4ee4\uff0c\u4e26\u95dc\u9589\u975e\u540c\u6b65\u904b\u7b97\u3002\u9032\u968e\u958b\u95dc\u512a\u5148\u3002
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|\u4e32\u6d41\u8a18\u61b6\u9ad4
 lbl.CrashFix|AMD \u5d29\u6f70\u4fee\u6b63
 lbl.DetailPreset|\u7d30\u7bc0\u9810\u8a2d
+lbl.Anisotropy|\u975e\u7b49\u5411\u6027\u904e\u6ffe
+lbl.D_manual_mip_bias|\u7d0b\u7406\u5c64\u7d1a\u504f\u79fb
+lbl.D_max_tex_upgrades_per_frame|\u6bcf\u5e40\u7d0b\u7406\u5347\u7d1a\u6578
+lbl.D_ped_max_texture_quality|\u884c\u4eba\u7d0b\u7406\u4e0a\u9650
+lbl.D_ped_prop_max_texture_quality|\u884c\u4eba\u914d\u4ef6\u7d0b\u7406
+lbl.D_vehicle_max_texture_quality|\u8f09\u5177\u7d0b\u7406\u4e0a\u9650
+lbl.D_weapon_max_texture_quality|\u6b66\u5668\u7d0b\u7406\u4e0a\u9650
+lbl.D_decoration_resolution_shift|\u88dd\u98fe\u7d0b\u7406\u964d\u7d1a
+lbl.D_pom_quality|\u8996\u5dee\u906e\u853d\u54c1\u8cea
+lbl.D_tex_lod_scale_global|\u7d0b\u7406\u8ddd\u96e2 (\u5168\u90e8)
+lbl.D_tex_lod_scale_buildings|\u7d0b\u7406\u8ddd\u96e2 (\u5efa\u7bc9)
+lbl.D_tex_lod_scale_objects|\u7d0b\u7406\u8ddd\u96e2 (\u7269\u4ef6)
+lbl.D_tex_lod_scale_hd|\u7d0b\u7406\u8ddd\u96e2 (\u9ad8\u756b\u8cea)
+lbl.D_tex_lod_scale_orphan_hd|\u7d0b\u7406\u8ddd\u96e2 (\u7368\u7acb\u9ad8\u6e05)
+lbl.D_tex_lod_scale_mat_high|\u7d0b\u7406\u8ddd\u96e2 (\u9ad8\u6750\u8cea)
+lbl.D_tex_lod_scale_mat_med|\u7d0b\u7406\u8ddd\u96e2 (\u4e2d\u6750\u8cea)
+lbl.D_tex_lod_scale_mat_low|\u7d0b\u7406\u8ddd\u96e2 (\u4f4e\u6750\u8cea)
+lbl.D_tex_lod_scale_lod|\u7d0b\u7406\u8ddd\u96e2 (\u9060\u666f)
+lbl.D_tex_lod_scale_slod1|\u7d0b\u7406\u8ddd\u96e2 (\u8d85\u9060 1)
+lbl.D_tex_lod_scale_slod2|\u7d0b\u7406\u8ddd\u96e2 (\u8d85\u9060 2)
+lbl.D_tex_lod_scale_slod3|\u7d0b\u7406\u8ddd\u96e2 (\u8d85\u9060 3)
+lbl.D_tex_lod_scale_slod4|\u7d0b\u7406\u8ddd\u96e2 (\u8d85\u9060 4)
+lbl.D_tessellation|\u66f2\u9762\u7d30\u5206
+lbl.D_tree_quality|\u6a39\u6728\u54c1\u8cea
+lbl.D_tree_tessellation_enabled|\u6a39\u6728\u66f2\u9762\u7d30\u5206
+lbl.D_imposter_quality|\u9060\u666f\u66ff\u4ee3\u9ad4\u54c1\u8cea
+lbl.D_vehicle_lod_bias|\u8f09\u5177\u7d30\u7bc0\u504f\u79fb
+lbl.D_vehicle_hd_count|\u9ad8\u7cbe\u5ea6\u8f09\u5177\u6578
+lbl.D_decal_quality|\u8cbc\u82b1\u54c1\u8cea
+lbl.D_deepsurface_quality|\u6df1\u5c64\u5730\u8868\u54c1\u8cea
+lbl.D_fur_display_quality|\u6bdb\u9aee\u986f\u793a\u54c1\u8cea
+lbl.D_hair_simulation_quality|\u6bdb\u9aee\u6a21\u64ec\u54c1\u8cea
+lbl.D_lighting_quality|\u5149\u7167\u54c1\u8cea
+lbl.D_local_shadow_quality|\u5c40\u90e8\u9670\u5f71\u54c1\u8cea
+lbl.D_directional_screen_space_shadow_quality|\u592a\u967d\u87a2\u5e55\u9670\u5f71
+lbl.D_shadow_soft_shadows|\u67d4\u9670\u5f71
+lbl.D_shadow_grass_shadows|\u8349\u5730\u9670\u5f71
+lbl.D_shadow_long_shadows|\u9577\u9670\u5f71
+lbl.D_shadow_particle_shadows|\u7c92\u5b50\u9670\u5f71
+lbl.D_shadow_alpha_shadow_quality|\u534a\u900f\u660e\u9670\u5f71\u54c1\u8cea
+lbl.D_shadow_alpha_tinted_shadows|\u534a\u900f\u660e\u67d3\u8272\u9670\u5f71
+lbl.D_world_height_shadow_quality|\u9ad8\u5ea6\u5716\u9670\u5f71\u54c1\u8cea
+lbl.D_rt_local_shadows|\u5149\u8ffd\u5c40\u90e8\u9670\u5f71
+lbl.D_rt_lod_light_shadows|\u5149\u8ffd\u9060\u666f\u71c8\u5149
+lbl.D_bvh_quality|\u5149\u8ffd\u7d50\u69cb\u54c1\u8cea
+lbl.D_timecycle_quality|\u665d\u591c\u6548\u679c\u54c1\u8cea
+lbl.D_volumetrics_lighting_quality|\u9ad4\u7a4d\u5149\u7167\u54c1\u8cea
+lbl.D_volumetrics_raymarch_resolution_unclamped|\u9ad4\u7a4d\u5168\u89e3\u6790\u5ea6
+lbl.D_subsurface_scatter_quality|\u6b21\u8868\u9762\u6563\u5c04
+lbl.D_alpha_transmission|\u8584\u8868\u9762\u900f\u5149
+lbl.D_mirror_quality|\u93e1\u9762\u53cd\u5c04\u54c1\u8cea
+lbl.D_ssro_sample_count|\u87a2\u5e55\u7a7a\u9593\u53d6\u6a23
+lbl.D_lens_flares_screen_res_div_exponent|\u93e1\u982d\u5149\u6688\u89e3\u6790\u5ea6
+lbl.D_map_msaa|\u5730\u5716\u53cd\u92f8\u9f52
+lbl.D_water_quality|\u6c34\u9762\u54c1\u8cea
+lbl.D_water_lighting_quality|\u6c34\u9762\u5149\u7167\u54c1\u8cea
+lbl.D_water_reflection_res_x|\u6c34\u9762\u53cd\u5c04\u5bec\u5ea6
+lbl.D_water_reflection_res_y|\u6c34\u9762\u53cd\u5c04\u9ad8\u5ea6
+lbl.D_water_reflection_ssr|\u6c34\u9762\u87a2\u5e55\u53cd\u5c04
+lbl.D_water_simulation_quality|\u6c34\u9ad4\u6a21\u64ec\u54c1\u8cea
+lbl.D_water_surface_wave_sim_quality|\u6c34\u9762\u6ce2\u6d6a\u6a21\u64ec
+lbl.D_water_tessellation_quality|\u6c34\u9762\u66f2\u9762\u7d30\u5206
 lbl.D_texture_detail|\u6750\u8cea
 lbl.D_texture_streaming_quality|\u6750\u8cea\u4e32\u6d41
 lbl.D_lod_scale|\u4e16\u754c\u7d30\u7bc0 (LOD)
@@ -3320,7 +4055,7 @@ $ZhTP2Data = @'
 help.Console|\u904a\u6232\u8a8d\u70ba\u81ea\u5df1\u57f7\u884c\u5728\u4ec0\u9ebc\u4e3b\u6a5f\u4e0a\u3002Series X\uff1a\u5b8c\u6574\u7d30\u7bc0\uff0812 GB+ \u986f\u793a\u5361\u300124 GB+ \u8a18\u61b6\u9ad4\uff09\u3002Series S\uff1a\u4f7f\u7528\u8f03\u5c11\u8a18\u61b6\u9ad4\u8207 GPU \u6642\u9593\uff088 GB+ \u986f\u793a\u5361\u300116 GB+ \u8a18\u61b6\u9ad4\uff09\u3002Ultra\uff08\u9802\u898f PC\uff09\uff1a\u62c9\u5230\u6700\u9ad8\u7684 Series X\uff0816 GB+ \u986f\u793a\u8a18\u61b6\u9ad4\u300132 GB+ \u8a18\u61b6\u9ad4\uff09\u3002\u6240\u6709\u9078\u9805\u4e0b\u5149\u7dda\u8ffd\u8e64\u90fd\u4fdd\u6301\u958b\u555f\uff1a\u904a\u6232\u7684\u5149\u7167\u9700\u8981\u5b83\u3002\nProfile\uff1aHigh end \u6216 Ultra \u7528 X\uff0cLow end \u7528 S\u3002\u4e0b\u6b21\u555f\u52d5\u6642\u751f\u6548\u3002
 help.Resolution|\u904a\u6232\u6e32\u67d3\u756b\u9762\u548c HUD \u6240\u7528\u7684\u5c3a\u5bf8\u3002\nGame\uff1a\u904a\u6232\u81ea\u8eab\u7684\u5c3a\u5bf8\uff08Series X \u4e0a\u70ba 4K\uff09\u3002\u5c3a\u5bf8\u8d8a\u5c0f\u8d8a\u5feb\u3002Monitor\uff1a\u672c\u87a2\u5e55\u7684\u5c3a\u5bf8\uff081440p \u87a2\u5e55\u5373 1440p\uff0c\u6700\u9ad8 4K\uff09\u3002Profile\uff1aHigh end \u7528 Monitor\uff0cLow end \u7528 1080p\u3002
 help.Upscaler|\u628a\u6e32\u67d3\u756b\u9762\u653e\u5927\u5230\u8f38\u51fa\u5c3a\u5bf8\u6240\u7528\u7684\u65b9\u5f0f\u3002\nDLSS\uff1aNVIDIA DLSS\uff08\u50c5\u9650 GeForce RTX\uff1b\u9996\u6b21\u4f7f\u7528\u6642\u5f9e NVIDIA \u4e0b\u8f09\uff09\u3002Game\uff1a\u904a\u6232\u5167\u5efa\u7684 FSR\u3002FSR\uff1aRX 9000 \u7cfb\u5217\u7528 AMD FSR 4 (ML)\uff0cRX 6000/7000\u3001NVIDIA \u548c Intel \u986f\u793a\u5361\u7528 FSR 3.1\u3002XeSS\uff1aIntel XeSS\uff08\u5728 Intel Arc \u4e0a\u6700\u92b3\u5229\uff0c\u4efb\u4f55\u986f\u793a\u5361\u90fd\u80fd\u57f7\u884c\uff09\u3002Off\uff1a\u539f\u751f\u8f38\u51fa\uff0c\u4e0d\u505a\u653e\u5927\u3002\n\u5e40\u751f\u6210\u9700\u8981 FSR \u6216 XeSS\u3002
-help.UpscaleQuality|FSR \u6216 XeSS \u653e\u5927\u4e4b\u524d\u7684\u5167\u90e8\u6e32\u67d3\u89e3\u6790\u5ea6\u6bd4\u4f8b\uff1a\n- Native (1.0x)\uff1a\u5b8c\u6574\u8f38\u51fa\u89e3\u6790\u5ea6\uff08\u50c5\u6297\u92f8\u9f52\u2014\u756b\u9762\u6700\u92b3\u5229\uff0cGPU \u958b\u92b7\u6700\u9ad8\uff09\n- Ultra Quality (0.77x / 1.3x \u7e2e\u653e)\uff1a\u63a5\u8fd1\u539f\u751f\u7684\u6e05\u6670\u5ea6\uff0c\u5e40\u6578\u7565\u6709\u63d0\u5347\n- Quality (0.67x / 1.5x \u7e2e\u653e)\uff1a\u6bcf\u8ef8 2/3\uff081440p -> 960p\uff0c4K -> 1440p\uff09\u2014\u6700\u4f73\u5e73\u8861\n- Balanced (0.58x / 1.72x \u7e2e\u653e)\uff1a\u9762\u5c0d\u5403\u914d\u7f6e\u7684\u5834\u666f\u662f\u4e0d\u932f\u7684\u6298\u4e2d\n- Performance (0.50x / 2.0x \u7e2e\u653e)\uff1a\u6bcf\u8ef8\u4e00\u534a\u89e3\u6790\u5ea6\uff081080p -> 540p\uff0c4K -> 1080p\uff09\n- Ultra Performance (0.33x / 3.0x \u7e2e\u653e)\uff1a\u6bcf\u8ef8\u4e09\u5206\u4e4b\u4e00\u2014\u5e40\u6578\u6700\u9ad8\uff0c\u756b\u9762\u6700\u8edf\n\u50c5\u5728\u653e\u5927\u5668\u8a2d\u70ba FSR \u6216 XeSS \u6642\u751f\u6548\u3002Profile \u9810\u8a2d\uff1aHigh end \u5728 1080p \u4e0b\u7528 Native\uff0c\u9ad8\u65bc 1080p \u7528 Quality\uff1bLow end \u7528 Performance\u3002
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / 1.5x \u7e2e\u653e)\uff1a\u6bcf\u8ef8 2/3\uff081440p -> 960p\uff0c4K -> 1440p\uff09\u2014 \u6700\u4f73\u5e73\u8861\n- Balanced (0.58x / 1.72x \u7e2e\u653e)\uff1a\u9762\u5c0d\u5403\u914d\u7f6e\u7684\u5834\u666f\u662f\u4e0d\u932f\u7684\u6298\u4e2d\n- Performance (0.50x / 2.0x \u7e2e\u653e)\uff1a\u6bcf\u8ef8\u4e00\u534a\u89e3\u6790\u5ea6\uff081080p -> 540p\uff0c4K -> 1080p\uff09\n- Ultra Performance (0.33x / 3.0x \u7e2e\u653e)\uff1a\u6bcf\u8ef8\u4e09\u5206\u4e4b\u4e00 \u2014 \u5e40\u6578\u6700\u9ad8\uff0c\u756b\u9762\u6700\u8edf
 help.FsrVersion|\u9078\u64c7 FSR \u653e\u5927\u548c FSR 2x \u5e40\u751f\u6210\u6240\u4f7f\u7528\u7684 AMD FidelityFX Super Resolution \u7248\u672c\u3002\nAuto\uff1aRX 9000 \u986f\u793a\u5361\u7528 FSR 4\uff0c\u5176\u4ed6\u986f\u793a\u5361\u7528 FSR 3.1\u3002\u5728 RX 9000 \u4e0a\u9078 3.1 \u6703\u5f37\u5236\u8d70\u66f4\u8f15\u91cf\u7684\u89e3\u6790\u8457\u8272\u5668\u8def\u5f91\uff0c\u9069\u5408\u60f3\u7528 ML \u91cd\u5efa\u63db\u53d6\u66f4\u9ad8\u5e40\u6578\u7684\u60c5\u6cc1\u3002
 help.FrameRate|\u5e40\u7387\u4e0a\u9650\u3002\u904a\u6232\u5728\u4efb\u4f55\u5e40\u7387\u4e0b\u90fd\u4ee5\u6b63\u5e38\u901f\u5ea6\u57f7\u884c\uff08\u5176\u8a08\u6642\u5668\u8ddf\u96a8\u771f\u5373\u6642\u9593\uff09\u3002\n60\uff1a\u9810\u8a2d\u3002Uncapped\uff1a\u96fb\u8166\u80fd\u8dd1\u591a\u5feb\u5c31\u591a\u5feb\u300230 game, 60 shown\uff1a\u904a\u6232\u4ee5 30 \u5e40\u57f7\u884c\uff0c\u518d\u7528 FSR \u5e40\u751f\u6210\u88dc\u5230 60\uff08\u914d\u7f6e\u8f03\u5f31\u7684\u96fb\u8166\u4e0a\u66f4\u6d41\u66a2\uff09\u3002\nProfile\uff1a60\u3002
 help.FrameGen|\u5728\u904a\u6232\u81ea\u8eab\u7684\u5e40\u4e4b\u9593\u63d2\u5165\u984d\u5916\u751f\u6210\u7684\u5e40\uff1a\u52d5\u4f5c\u66f4\u6d41\u66a2\uff0c\u4f46\u4e0d\u6703\u52a0\u5feb\u904a\u6232\u901f\u5ea6\u6216\u964d\u4f4e\u8f38\u5165\u5ef6\u9072\u3002\u771f\u5be6\u5e40\u6578\u7d04 40 fps \u4ee5\u4e0a\u518d\u7528\uff0c\u4f4e\u65bc\u6b64\u6703\u7522\u751f\u62d6\u5f71\u3002\nFSR 2x / XeSS 2x\uff1a\u4efb\u4f55\u986f\u793a\u5361\u3002XeSS 3x / 4x\uff1a\u50c5\u9650 Intel Arc\uff08\u5176\u4ed6\u986f\u793a\u5361\u70ba 2x\uff09\u3002XeSS 3x / 4x (OptiScaler)\uff1a\u4efb\u4f55\u986f\u793a\u5361\uff0c\u7d93 OptiFG -> XeFG \u4e26\u914d\u5408 XeLL \u4f4e\u5ef6\u9072\uff08Insert \u958b\u555f\u9078\u55ae\uff09\u3002ANR 2x / 3x / 4x (OptiScaler)\uff1aApex Neural Rendering FG\uff0c\u6309\u9700\u4e0b\u8f09\uff0c\u4efb\u4f55\u986f\u793a\u5361\u3002\n\u653e\u5927\u5668\u70ba Game \u6642\u6703\u958b\u555f FSR\u3002\u6703\u95dc\u9589 Anti-Lag 2\u3002
@@ -3333,13 +4068,75 @@ help.Window|Borderless\uff1a\u92ea\u6eff\u87a2\u5e55\u4e14\u4e0d\u6539\u8b8a\u98
 help.Controls|Auto\uff1a\u6ed1\u9f20\u9375\u76e4 1:1 \u7784\u6e96\uff0c\u76f4\u5230\u4f7f\u7528\u63a7\u5236\u5668\u70ba\u6b62\u3002Mouse and keyboard\uff1a\u59cb\u7d42\u4f7f\u7528\u6ed1\u9f20\u9375\u76e4\u3002Controller only\uff1a\u95dc\u9589\u6ed1\u9f20\u9375\u76e4\u3002\nF10 > Controls \u53ef\u5728\u904a\u6232\u4e2d\u91cd\u65b0\u7d81\u5b9a\u6309\u9375\u3002
 help.Overlay|\u555f\u52d5\u6642\u5c31\u986f\u793a F3 \u6548\u80fd\u9762\u677f\uff08\u5e40\u7387\u3001\u653e\u5927\u5668\u3001\u5e40\u751f\u6210\u3001RT\u3001Anti-Lag\u3001\u8a18\u61b6\u9ad4\uff09\u3002\u7121\u8ad6\u5982\u4f55\uff0c\u904a\u6232\u4e2d\u90fd\u53ef\u7528 F3 \u5207\u63db\u3002
 help.Compile|\u904a\u6232\u904e\u7a0b\u4e2d\u7b2c\u4e00\u6b21\u9047\u5230\u7684\u8457\u8272\u5668\u3002\nSmooth\uff08\u9810\u8a2d\uff09\uff1a\u4e0d\u7b49\u5f85\uff1b\u7269\u4ef6\u53ef\u80fd\u665a\u4e9b\u624d\u51fa\u73fe\uff0c\u5076\u767c\u7684\u4e00\u6b21\u6027\u6548\u679c\uff08\u81c9\u3001\u982d\u9aee\uff09\u5728\u91cd\u65b0\u8655\u7406\u524d\u53ef\u80fd\u986f\u793a\u7570\u5e38\u3002\nComplete\uff1a\u904a\u6232\u6703\u7b49\u5f85\u5b83\uff1a\u4e0d\u6703\u7f3a\u6771\u897f\uff0c\u4f46\u5728\u6240\u6709\u8457\u8272\u5668\u7de8\u8b6f\u5b8c\u4e4b\u524d\u6703\u5361\u9813\uff08\u5efa\u8b70\u5148\u7528 \u5de5\u5177 > \u7de8\u8b6f\u8457\u8272\u5668\uff09\u3002
-help.Theme|\u6b64\u555f\u52d5\u5668\u4ee5\u53ca\u904a\u6232 F10 \u9078\u55ae\u548c F3 \u9762\u677f\u7684\u914d\u8272\u3002\nPurple\uff1a\u9713\u8679\u591c\u8272\u8207\u68d5\u6ada\u6a39\u526a\u5f71\u3002Red\uff1a\u9ed1\u7d05\u914d\u8272\uff0c\u5e36\u6de1\u6de1\u7684\u78b3\u7e96\u7dad\u6750\u8cea\u3002Midnight\uff1a\u677f\u5ca9\u6df1\u85cd\u8207\u96fb\u5149\u9752\uff0c\u5e36\u5fae\u9ede\u9663\u7db2\u683c\u3002Santos\uff1a\u77f3\u58a8\u7070\u8207\u7fe0\u7da0\uff0c\u5169\u5074\u6709\u6d1b\u8056\u90fd\u5929\u969b\u7dda\u526a\u5f71\u3002Gold\uff1a\u9ed1\u66dc\u77f3\u8207\u5962\u83ef\u91d1\uff0c\u5e36\u6de1\u6de1\u7684\u91d1\u8272\u5716\u6848\u3002Synth\uff1a\u5348\u591c\u7d2b\u7d05\u8207\u9713\u8679\u73ab\u7d05\uff0c\u5e36\u5fa9\u53e4\u7db2\u683c\u7dda\u3002Slate\uff1a\u4e7e\u6de8\u7684\u4e2d\u6027\u5de5\u4f5c\u5ba4\u7070\uff0c\u642d\u914d\u51b7\u9280\u8272\u9ede\u7db4\uff0c\u7121\u5716\u6848\u3002Red\u3001Santos \u548c Gold \u6703\u8b93\u904a\u6232\u9078\u55ae\u5448\u73fe\u6df1\u8272\u5916\u89c0 (VICITY_THEME red)\uff1b\u5176\u4ed6\u4e3b\u984c\u4fdd\u7559\u904a\u6232\u81ea\u5e36\u7684\u984f\u8272\u3002\u555f\u52d5\u5668\u6703\u7acb\u5373\u63db\u8272\uff0c\u7121\u9700\u91cd\u65b0\u555f\u52d5\u3002
+help.Theme|\u9918\u71fc\u4e3b\u984c\u63a1\u7528\u70ad\u7070\u8272\u80cc\u666f\u8207\u6a58\u8272\u5f37\u8abf\u8272\u3002\u6b64\u4e3b\u984c\u63a7\u5236\u904a\u6232\u5167 F3 \u9762\u677f\u53ca F10 \u9078\u55ae\u7684\u984f\u8272\uff0c\u555f\u52d5\u5668\u5916\u89c0\u53ef\u55ae\u7368\u8a2d\u5b9a\u3002
 help.AutoHideHelp|Off\uff08\u9810\u8a2d\uff09\uff1a\u8a2d\u5b9a\u9801\u5e95\u90e8\u7684\u8aaa\u660e\u5217\u59cb\u7d42\u53ef\u898b\u3002On\uff1a\u96b1\u85cf\u5e95\u90e8\u8aaa\u660e\u5217\uff0c\u76f4\u5230\u6ed1\u9f20\u61f8\u505c\u5728\u67d0\u500b\u8a2d\u5b9a\u9805\u4e0a\u3002
 help.Language|\u555f\u52d5\u5668\u81ea\u8eab\u6587\u5b57\u7684\u8a9e\u8a00\uff1a\u6a19\u7c64\u9801\u3001\u6a19\u984c\u3001\u6a19\u7c64\u3001\u8aaa\u660e\u548c\u6309\u9215\u3002\u7acb\u5373\u751f\u6548\uff0c\u7121\u9700\u91cd\u65b0\u555f\u52d5\u3002\u5c1a\u7121\u7ffb\u8b6f\u7684\u6587\u5b57\u4ecd\u986f\u793a\u82f1\u6587\u3002
 help.UiScale|\u7e2e\u653e\u6574\u500b\u555f\u52d5\u5668\u4ecb\u9762\uff08\u5b57\u578b\u3001\u884c\u9ad8\u3001\u5074\u908a\u6b04\u3001\u5361\u7247\u548c\u6309\u9215\uff09\uff0c\u9069\u914d 1080p\u30011440p \u6216 4K \u87a2\u5e55\u3002Auto \u6703\u96a8\u8996\u7a97\u5bec\u5ea6\u5e73\u6ed1\u7e2e\u653e\u3002
 help.ModMenu|VISE \u6a21\u7d44\u9078\u55ae\u8207\u8173\u672c\u64f4\u5145\u5668\uff08\u7b2c\u4e09\u65b9\uff0cMIT \u6388\u6b0a\uff1b\u50c5\u4e0b\u8f09\u4e00\u6b21\uff09\u3002\u6309 F4 \u6216 Insert \u958b\u555f\u3002\u5167\u542b 3 \u500b\u6346\u7d81\u7684 Luau \u6a21\u7d44\uff0c\u4f4d\u65bc bin\\scripts\uff08\u6bcf 5 \u5206\u9418 Autosave\u3001EarnedIt F5 \u6210\u5c31\u3001\u9577\u6905/\u6905\u5b50\u4e0a\u7684 Nap Mod\uff1b\u5de5\u5177 > \u958b\u555f VISE \u8173\u672c\u8cc7\u6599\u593e\uff09\u3002\u50c5\u9650\u96e2\u7dda\u55ae\u4eba\u904a\u6232\u3002\nOff\uff1a\u5b8c\u5168\u4e0d\u8f09\u5165\u3002
 help.Ultrawide|\u4ee5\u8d85\u5bec\u5c3a\u5bf8\u6e32\u67d3\uff0c\u4e26\u4f7f\u7528\u6b63\u78ba\u7684\u8996\u91ce\u548c HUD\uff08\u514d\u8cbb\u7684\u793e\u7fa4\u6a21\u7d44\uff0c\u5f9e\u4f5c\u8005\u8655\u4e0b\u8f09\u4e00\u6b21\uff09\u3002\nAuto\uff1a\u4f7f\u7528\u672c\u87a2\u5e55\u81ea\u8eab\u7684\u5c3a\u5bf8\uff08\u50c5\u7576\u6bd4 16:9 \u66f4\u5bec\u6642\uff09\u3002Off\uff1a16:9\uff0c\u5169\u5074\u7559\u9ed1\u908a\u3002\u6bd4 16:9 \u66f4\u5403\u6548\u80fd\uff1a\u5efa\u8b70\u642d\u914d FSR \u6216 XeSS\u3002\n\u53ef\u80fd\u6703\u7834\u58de\u66ab\u505c\u5730\u5716\uff1b\u5982\u679c\u986f\u793a\u7570\u5e38\u8acb\u8a2d\u70ba Off\u3002
 help.DetailPreset|\u904a\u6232\u672c\u8eab\u7d30\u7bc0\u7684\u4e94\u6a94\u9810\u8a2d\uff0c\u53d6\u4ee3\u8a2d\u5b9a\u6a94\u7684\u7d30\u7bc0\uff1aPotato\u3001Low\uff08\u540c Low end\uff09\u3001Medium\u3001High\uff08\u904a\u6232\u672c\u8eab\uff09\u3001Ultra\uff08\u540c Ultra\uff09\u3002Profile\uff1a\u4f7f\u7528\u8a2d\u5b9a\u6a94\u7684\u3002\u4e0b\u65b9\u5404\u9805\u4ecd\u512a\u5148\u65bc\u5b83\u3002
+help.Anisotropy|\u9078\u64c7 Auto \u6642\uff0c\u8d85\u9ad8\u7d30\u7bc0\u548c\u5b8c\u6574\u89e3\u6790\u5ea6\u6750\u8cea\u6703\u4f7f\u7528 16\u00d7\u3002Original \u4fdd\u7559\u904a\u6232\u539f\u6709\u4e0a\u9650\u3002\u53ef\u624b\u52d5\u8a2d\u5b9a\u50be\u659c\u8868\u9762\u7684\u904e\u6ffe\u4e0a\u9650\u3002\u9032\u968e\u958b\u95dc\u512a\u5148\u3002
+help.D_manual_mip_bias|\u624b\u52d5\u52a0\u5165\u7684\u7d0b\u7406\u5c64\u7d1a\u504f\u79fb\uff08\u5c0f\u65bc 0 \u66f4\u92b3\u5229\uff0c\u5927\u65bc 0 \u66f4\u6a21\u7cca\uff09\u3002
+help.D_max_tex_upgrades_per_frame|\u4e32\u6d41\u8f09\u5165\u5668\u6bcf\u5e40\u6700\u591a\u57f7\u884c\u7684\u7d0b\u7406\u7d30\u7bc0\u5347\u7d1a\u6b21\u6578\u3002
+help.D_ped_max_texture_quality|\u884c\u4eba\u6700\u9ad8\u7d0b\u7406\u54c1\u8cea\u3002
+help.D_ped_prop_max_texture_quality|\u884c\u4eba\u914d\u4ef6\u6700\u9ad8\u7d0b\u7406\u54c1\u8cea\u3002
+help.D_vehicle_max_texture_quality|\u8f09\u5177\u6700\u9ad8\u7d0b\u7406\u54c1\u8cea\u3002
+help.D_weapon_max_texture_quality|\u6b66\u5668\u6700\u9ad8\u7d0b\u7406\u54c1\u8cea\u3002
+help.D_decoration_resolution_shift|\u88dd\u98fe\u7d0b\u7406\u89e3\u6790\u5ea6\u7684 2 \u7684\u51aa\u6b21\u964d\u7d1a\u3002
+help.D_pom_quality|\u8996\u5dee\u906e\u853d\u8cbc\u5716\u54c1\u8cea\u3002
+help.D_tex_lod_scale_global|\u6240\u6709\u7d0b\u7406\u7684\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_buildings|\u5efa\u7bc9\u7d0b\u7406\u7684\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_objects|\u7269\u4ef6\u7d0b\u7406\u7684\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_hd|\u9ad8\u7cbe\u5ea6\u6a21\u578b\u7684\u7d0b\u7406\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_orphan_hd|\u7121\u7236\u7d1a\u9ad8\u7cbe\u5ea6\u6a21\u578b\u7684\u7d0b\u7406\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_mat_high|\u9ad8\u7d30\u7bc0\u6750\u8cea\u7684\u7d0b\u7406\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_mat_med|\u4e2d\u7d30\u7bc0\u6750\u8cea\u7684\u7d0b\u7406\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_mat_low|\u4f4e\u7d30\u7bc0\u6750\u8cea\u7684\u7d0b\u7406\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_lod|\u9060\u666f\u6a21\u578b\u7684\u7d0b\u7406\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_slod1|\u8d85\u9060\u666f\u6a21\u578b 1 \u7d1a\u7d0b\u7406\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_slod2|\u8d85\u9060\u666f\u6a21\u578b 2 \u7d1a\u7d0b\u7406\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_slod3|\u8d85\u9060\u666f\u6a21\u578b 3 \u7d1a\u7d0b\u7406\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tex_lod_scale_slod4|\u8d85\u9060\u666f\u6a21\u578b 4 \u7d1a\u7d0b\u7406\u7d30\u7bc0\u8ddd\u96e2\u7e2e\u653e\u3002
+help.D_tessellation|\u66f2\u9762\u7d30\u5206\u5c64\u7d1a\u3002
+help.D_tree_quality|\u6a39\u6728\u54c1\u8cea\u3002
+help.D_tree_tessellation_enabled|\u6a39\u6728\u66f2\u9762\u7d30\u5206\u3002
+help.D_imposter_quality|\u9060\u666f\u5e73\u9762\u66ff\u4ee3\u9ad4\uff08Imposter\uff09\u7684\u54c1\u8cea\u3002
+help.D_vehicle_lod_bias|\u8f09\u5177\u7d30\u7bc0\u504f\u79fb\u3002
+help.D_vehicle_hd_count|\u540c\u6642\u7dad\u6301\u9ad8\u7cbe\u5ea6\u6a21\u578b\u7684\u8f09\u5177\u6578\u91cf\u3002
+help.D_decal_quality|\u8cbc\u82b1\u54c1\u8cea\u3002
+help.D_deepsurface_quality|\u6df1\u5c64\u5730\u8868\uff08\u96ea\u5730\u3001\u6ce5\u6fd8\u3001\u6c99\u5730\u8b8a\u5f62\uff09\u7684\u54c1\u8cea\u3002
+help.D_fur_display_quality|\u6bdb\u9aee\u986f\u793a\u54c1\u8cea\u3002
+help.D_hair_simulation_quality|\u6bdb\u9aee\u7269\u7406\u6a21\u64ec\u54c1\u8cea\u3002
+help.D_lighting_quality|\u5149\u7167\u54c1\u8cea\u3002
+help.D_local_shadow_quality|\u5c40\u90e8\u5149\u6e90\u9670\u5f71\u54c1\u8cea\u3002
+help.D_directional_screen_space_shadow_quality|\u592a\u967d\u87a2\u5e55\u7a7a\u9593\u9670\u5f71\u7684\u54c1\u8cea\u3002
+help.D_shadow_soft_shadows|\u67d4\u548c\u9670\u5f71\u3002
+help.D_shadow_grass_shadows|\u8349\u5730\u9670\u5f71\u54c1\u8cea\u3002
+help.D_shadow_long_shadows|\u9577\u8ddd\u96e2\u9670\u5f71\u3002
+help.D_shadow_particle_shadows|\u7c92\u5b50\u9670\u5f71\u3002
+help.D_shadow_alpha_shadow_quality|\u534a\u900f\u660e\u8868\u9762\u7684\u9670\u5f71\u54c1\u8cea\u3002
+help.D_shadow_alpha_tinted_shadows|\u534a\u900f\u660e\u8868\u9762\u7684\u67d3\u8272\u9670\u5f71\u3002
+help.D_world_height_shadow_quality|\u4e16\u754c\u9ad8\u5ea6\u5716\u9670\u5f71\u54c1\u8cea\u3002
+help.D_rt_local_shadows|\u5c40\u90e8\u5149\u6e90\u7684\u5149\u7dda\u8ffd\u8e64\u9670\u5f71\u3002
+help.D_rt_lod_light_shadows|\u9060\u666f\u71c8\u5149\u7684\u5149\u7dda\u8ffd\u8e64\u9670\u5f71\u3002
+help.D_bvh_quality|\u5149\u7dda\u8ffd\u8e64\u52a0\u901f\u7d50\u69cb\u7684\u54c1\u8cea\u3002
+help.D_timecycle_quality|\u665d\u591c\u6642\u9593\u5faa\u74b0\u6548\u679c\u54c1\u8cea\u3002
+help.D_volumetrics_lighting_quality|\u9ad4\u7a4d\u6548\u679c\u5149\u7167\u54c1\u8cea\u3002
+help.D_volumetrics_raymarch_resolution_unclamped|\u4ee5\u672a\u9650\u5236\u89e3\u6790\u5ea6\u57f7\u884c\u9ad4\u7a4d\u5149\u7dda\u6b65\u9032\u3002
+help.D_subsurface_scatter_quality|\u6b21\u8868\u9762\u6563\u5c04\u54c1\u8cea\uff08\u76ae\u819a\u7b49\u6750\u8cea\uff09\u3002
+help.D_alpha_transmission|\u5149\u7dda\u7a7f\u900f\u8584\u8868\u9762\uff08\u6a39\u8449\u3001\u5e03\u6599\uff09\u7684\u54c1\u8cea\u3002
+help.D_mirror_quality|\u93e1\u9762\u53cd\u5c04\u54c1\u8cea\u3002
+help.D_ssro_sample_count|\u87a2\u5e55\u7a7a\u9593\u53cd\u5c04\u8207\u906e\u853d\u7684\u53d6\u6a23\u6578\u3002
+help.D_lens_flares_screen_res_div_exponent|\u93e1\u982d\u5149\u6688\u89e3\u6790\u5ea6\uff0c\u4f9d\u87a2\u5e55\u7684 2 \u7684\u51aa\u6b21\u7e2e\u653e\u3002
+help.D_map_msaa|\u5730\u5716\u591a\u91cd\u53d6\u6a23\u53cd\u92f8\u9f52\u3002
+help.D_water_quality|\u6c34\u9762\u54c1\u8cea\u3002
+help.D_water_lighting_quality|\u6c34\u9762\u5149\u7167\u54c1\u8cea\u3002
+help.D_water_reflection_res_x|\u6c34\u9762\u53cd\u5c04\u5bec\u5ea6\u3002
+help.D_water_reflection_res_y|\u6c34\u9762\u53cd\u5c04\u9ad8\u5ea6\u3002
+help.D_water_reflection_ssr|\u6c34\u9762\u87a2\u5e55\u7a7a\u9593\u53cd\u5c04\u3002
+help.D_water_simulation_quality|\u6c34\u9ad4\u6a21\u64ec\u54c1\u8cea\u3002
+help.D_water_surface_wave_sim_quality|\u6c34\u9762\u6ce2\u6d6a\u6a21\u64ec\u54c1\u8cea\u3002
+help.D_water_tessellation_quality|\u6c34\u9762\u66f2\u9762\u7d30\u5206\u3002
 help.D_texture_detail|\u6750\u8cea\u6e05\u6670\u5ea6\u3002\u8abf\u4f4e\u53ef\u7bc0\u7701\u986f\u793a\u8a18\u61b6\u9ad4\uff088 GB \u986f\u793a\u5361\uff1a\u964d\u4e00\u7d1a\uff09\u3002
 help.D_texture_streaming_quality|\u904a\u6232\u4e32\u6d41\u6750\u8cea\u7684\u901f\u5ea6\u548c\u6578\u91cf\u3002\u8d8a\u9ad8\u8d8a\u9700\u8981\u66f4\u591a\u986f\u793a\u8a18\u61b6\u9ad4\u548c\u78c1\u789f\u901f\u5ea6\u3002
 help.D_lod_scale|\u5efa\u7bc9\u548c\u7269\u4ef6\u5728\u591a\u9060\u8655\u4fdd\u6301\u5b8c\u6574\u7d30\u7bc0\u3002\u8d8a\u4f4e\u8d8a\u5feb\uff080.5 = \u7d04 +2 \u5230 3 fps\uff09\u3002
@@ -3580,11 +4377,76 @@ lbl.UpscaleQuality|\uc5c5\uc2a4\ucf00\uc77c \ud488\uc9c8
 lbl.Ultrawide|\uc6b8\ud2b8\ub77c\uc640\uc774\ub4dc
 lbl.FrameRate|\ud504\ub808\uc784 \uc81c\ud55c
 lbl.FrameGen|\ud504\ub808\uc784 \uc0dd\uc131
+lbl.RecordingWorkers|\ub80c\ub354\ub9c1 \uc2a4\ub808\ub4dc
+ui.render.async|5 + \ube44\ub3d9\uae30 \uc5f0\uc0b0
+help.RecordingWorkers|Auto\uc5d0\uc11c\ub294 \uc5d4\uc9c4\uc774 \uc120\ud0dd\ud569\ub2c8\ub2e4. CPU \uc2a4\ub808\ub4dc\uac00 5\uac1c\uc774\uba74 GPU\uac00 \uadf8\ub798\ud53d \ucc98\ub9ac\uc640 \uc5f0\uc0b0\uc744 \ub3d9\uc2dc\uc5d0 \uc218\ud589\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4. 6~8\uac1c\ub97c \uc120\ud0dd\ud558\uba74 \ub354 \ub9ce\uc740 CPU \uc2a4\ub808\ub4dc\uac00 \ub80c\ub354\ub9c1 \uba85\ub839\uc744 \uae30\ub85d\ud558\uace0 \ube44\ub3d9\uae30 \uc5f0\uc0b0\uc774 \uaebc\uc9d1\ub2c8\ub2e4. \uace0\uae09 \uc635\uc158\uc774 \uc6b0\uc120\ud569\ub2c8\ub2e4.
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|\uc2a4\ud2b8\ub9ac\ubc0d \uba54\ubaa8\ub9ac
 lbl.CrashFix|AMD \ud06c\ub798\uc2dc \uc218\uc815
 lbl.DetailPreset|\ub514\ud14c\uc77c \ud504\ub9ac\uc14b
+lbl.Anisotropy|\uc774\ubc29\uc131 \ud544\ud130\ub9c1
+lbl.D_manual_mip_bias|\ud14d\uc2a4\ucc98 \ubc09 \ubc14\uc774\uc5b4\uc2a4
+lbl.D_max_tex_upgrades_per_frame|\ud504\ub808\uc784\ub2f9 \ud14d\uc2a4\ucc98 \uac1c\uc120 \uc218
+lbl.D_ped_max_texture_quality|\uc778\ubb3c \ud14d\uc2a4\ucc98
+lbl.D_ped_prop_max_texture_quality|\uc18c\ud488 \ud14d\uc2a4\ucc98
+lbl.D_vehicle_max_texture_quality|\ucc28\ub7c9 \ud14d\uc2a4\ucc98
+lbl.D_weapon_max_texture_quality|\ubb34\uae30 \ud14d\uc2a4\ucc98
+lbl.D_decoration_resolution_shift|\uc7a5\uc2dd \ud14d\uc2a4\ucc98 \ud574\uc0c1\ub3c4 \uac10\uc18c
+lbl.D_pom_quality|\uc2dc\ucc28 \uc624\ud074\ub8e8\uc804
+lbl.D_tex_lod_scale_global|\uc804\uccb4 \ud14d\uc2a4\ucc98
+lbl.D_tex_lod_scale_buildings|\uac74\ubb3c
+lbl.D_tex_lod_scale_objects|\uc624\ube0c\uc81d\ud2b8
+lbl.D_tex_lod_scale_hd|\uace0\ud574\uc0c1\ub3c4 \ubaa8\ub378
+lbl.D_tex_lod_scale_orphan_hd|\ub3c5\ub9bd \uace0\ud574\uc0c1\ub3c4 \ubaa8\ub378
+lbl.D_tex_lod_scale_mat_high|\uace0\ud488\uc9c8 \uc7ac\uc9c8
+lbl.D_tex_lod_scale_mat_med|\uc911\uac04 \ud488\uc9c8 \uc7ac\uc9c8
+lbl.D_tex_lod_scale_mat_low|\uc800\ud488\uc9c8 \uc7ac\uc9c8
+lbl.D_tex_lod_scale_lod|\uc6d0\uac70\ub9ac \ubaa8\ub378
+lbl.D_tex_lod_scale_slod1|\uc6d0\uacbd \ub2e8\uacc4 1
+lbl.D_tex_lod_scale_slod2|\uc6d0\uacbd \ub2e8\uacc4 2
+lbl.D_tex_lod_scale_slod3|\uc6d0\uacbd \ub2e8\uacc4 3
+lbl.D_tex_lod_scale_slod4|\uc6d0\uacbd \ub2e8\uacc4 4
+lbl.D_tessellation|\ud14c\uc140\ub808\uc774\uc158
+lbl.D_tree_quality|\ub098\ubb34
+lbl.D_tree_tessellation_enabled|\ub098\ubb34 \ud14c\uc140\ub808\uc774\uc158
+lbl.D_imposter_quality|\uc6d0\uac70\ub9ac \ud3c9\uba74 \ubaa8\ub378
+lbl.D_vehicle_lod_bias|\ucc28\ub7c9 \uc138\ubd80 \ubb18\uc0ac \ubc14\uc774\uc5b4\uc2a4
+lbl.D_vehicle_hd_count|\uace0\ud574\uc0c1\ub3c4 \ucc28\ub7c9 \uc218
+lbl.D_decal_quality|\ub370\uce7c
+lbl.D_deepsurface_quality|\ubcc0\ud615\ub418\ub294 \uc9c0\uba74
+lbl.D_fur_display_quality|\ud138
+lbl.D_hair_simulation_quality|\uba38\ub9ac\uce74\ub77d \uc2dc\ubbac\ub808\uc774\uc158
+lbl.D_lighting_quality|\uc870\uba85
+lbl.D_local_shadow_quality|\uc9c0\uc5ed \uadf8\ub9bc\uc790
+lbl.D_directional_screen_space_shadow_quality|\ud654\uba74 \uacf5\uac04 \ud0dc\uc591 \uadf8\ub9bc\uc790
+lbl.D_shadow_soft_shadows|\ubd80\ub4dc\ub7ec\uc6b4 \uadf8\ub9bc\uc790
+lbl.D_shadow_grass_shadows|\uc794\ub514 \uadf8\ub9bc\uc790
+lbl.D_shadow_long_shadows|\uae34 \uadf8\ub9bc\uc790
+lbl.D_shadow_particle_shadows|\uc785\uc790 \uadf8\ub9bc\uc790
+lbl.D_shadow_alpha_shadow_quality|\ubc18\ud22c\uba85 \uadf8\ub9bc\uc790
+lbl.D_shadow_alpha_tinted_shadows|\uc0c9\uc774 \uc788\ub294 \ubc18\ud22c\uba85 \uadf8\ub9bc\uc790
+lbl.D_world_height_shadow_quality|\uc9c0\ud615 \uadf8\ub9bc\uc790
+lbl.D_rt_local_shadows|RT \uc9c0\uc5ed \uadf8\ub9bc\uc790
+lbl.D_rt_lod_light_shadows|RT \uc6d0\uac70\ub9ac \uc870\uba85 \uadf8\ub9bc\uc790
+lbl.D_bvh_quality|\ub808\uc774 \ud2b8\ub808\uc774\uc2f1 \uad6c\uc870
+lbl.D_timecycle_quality|\uc2dc\uac04\ub300 \ud6a8\uacfc
+lbl.D_volumetrics_lighting_quality|\ubcfc\ub958\uba54\ud2b8\ub9ad \uc870\uba85
+lbl.D_volumetrics_raymarch_resolution_unclamped|\ubcfc\ub958\uba54\ud2b8\ub9ad \uc804\uccb4 \ud574\uc0c1\ub3c4
+lbl.D_subsurface_scatter_quality|\ud45c\uba74 \uc544\ub798 \uc0b0\ub780
+lbl.D_alpha_transmission|\uad11\uc120 \ud22c\uacfc
+lbl.D_mirror_quality|\uac70\uc6b8
+lbl.D_ssro_sample_count|\ud654\uba74 \uacf5\uac04 \uc0d8\ud50c \uc218
+lbl.D_lens_flares_screen_res_div_exponent|\ub80c\uc988 \ud50c\ub808\uc5b4 \ud574\uc0c1\ub3c4 \uac10\uc18c
+lbl.D_map_msaa|\uc9c0\ub3c4 MSAA
+lbl.D_water_quality|\ubb3c \ud488\uc9c8
+lbl.D_water_lighting_quality|\ubb3c \uc870\uba85
+lbl.D_water_reflection_res_x|\ubc18\uc0ac \ub108\ube44
+lbl.D_water_reflection_res_y|\ubc18\uc0ac \ub192\uc774
+lbl.D_water_reflection_ssr|\ud654\uba74 \uacf5\uac04 \ubc18\uc0ac
+lbl.D_water_simulation_quality|\ubb3c \uc2dc\ubbac\ub808\uc774\uc158
+lbl.D_water_surface_wave_sim_quality|\ud30c\ub3c4 \uc2dc\ubbac\ub808\uc774\uc158
+lbl.D_water_tessellation_quality|\ubb3c \ud14c\uc140\ub808\uc774\uc158
 lbl.D_texture_detail|\ud14d\uc2a4\ucc98
 lbl.D_texture_streaming_quality|\ud14d\uc2a4\ucc98 \uc2a4\ud2b8\ub9ac\ubc0d
 lbl.D_lod_scale|\uc6d4\ub4dc \ub514\ud14c\uc77c (LOD)
@@ -3640,7 +4502,7 @@ $KoP2Data = @'
 help.Console|\uac8c\uc784\uc774 \uc790\uc2e0\uc774 \uc5b4\ub5a4 \uae30\uae30\uc5d0\uc11c \uc2e4\ud589 \uc911\uc774\ub77c\uace0 \uc778\uc2dd\ud560\uc9c0 \uc815\ud569\ub2c8\ub2e4. Series X: \uc804\uccb4 \ub514\ud14c\uc77c(12GB+ \uadf8\ub798\ud53d \uce74\ub4dc, 24GB+ RAM). Series S: \uba54\ubaa8\ub9ac\uc640 GPU \uc2dc\uac04 \uc808\uc57d(8GB+ \uadf8\ub798\ud53d \uce74\ub4dc, 16GB+ RAM). Ultra(\ub9e5\uc2a4 PC): \ucd5c\ub300\ub85c \ub04c\uc5b4\uc62c\ub9b0 Series X(16GB+ VRAM, 32GB+ RAM). \ub808\uc774 \ud2b8\ub808\uc774\uc2f1\uc740 \ubaa8\ub4e0 \uc635\uc158\uc5d0\uc11c \ucf1c\uc9c4 \uc0c1\ud0dc\ub85c \uc720\uc9c0\ub429\ub2c8\ub2e4. \uac8c\uc784 \uc870\uba85\uc5d0 \ud544\uc694\ud558\uae30 \ub54c\ubb38\uc785\ub2c8\ub2e4.\nProfile: High end \ub610\ub294 Ultra\ub294 X, Low end\ub294 S. \ub2e4\uc74c \uc2dc\uc791 \ub54c \uc801\uc6a9\ub429\ub2c8\ub2e4.
 help.Resolution|\uac8c\uc784\uc774 \ud654\uba74\uacfc HUD\ub97c \ub80c\ub354\ub9c1\ud558\ub294 \ud06c\uae30\uc785\ub2c8\ub2e4.\nGame: \uac8c\uc784 \uc790\uccb4 \ud06c\uae30(Series X\uc5d0\uc11c\ub294 4K). \ud06c\uae30\uac00 \uc791\uc744\uc218\ub85d \ube60\ub985\ub2c8\ub2e4. Monitor: \uc774 \ubaa8\ub2c8\ud130\uc758 \ud06c\uae30(1440p \ubaa8\ub2c8\ud130\uc5d0\uc11c\ub294 1440p, \ucd5c\ub300 4K). Profile: \ud558\uc774\uc5d4\ub4dc\ub294 Monitor, \ub85c\uc6b0\uc5d4\ub4dc\ub294 1080p.
 help.Upscaler|\ub80c\ub354\ub9c1\ub41c \ud654\uba74\uc744 \ucd9c\ub825 \ud574\uc0c1\ub3c4\ub85c \ud0a4\uc6b0\ub294 \ubc29\uc2dd\uc785\ub2c8\ub2e4.\nDLSS: NVIDIA DLSS(GeForce RTX \uc804\uc6a9, \ucc98\uc74c \uc0ac\uc6a9\ud560 \ub54c NVIDIA\uc5d0\uc11c \ub2e4\uc6b4\ub85c\ub4dc). Game: \uac8c\uc784 \uc790\uccb4 \ub0b4\uc7a5 FSR. FSR: RX 9000 \uc2dc\ub9ac\uc988\ub294 AMD FSR 4 (ML), RX 6000/7000\u00b7NVIDIA\u00b7Intel \uadf8\ub798\ud53d\uce74\ub4dc\ub294 FSR 3.1. XeSS: Intel XeSS(Intel Arc\uc5d0\uc11c \uac00\uc7a5 \uc120\uba85\ud558\uba70 \ubaa8\ub4e0 \uadf8\ub798\ud53d\uce74\ub4dc\uc5d0\uc11c \ub3d9\uc791). Off: \uc5c5\uc2a4\ucf00\uc77c \uc5c6\uc774 \ub124\uc774\ud2f0\ube0c \ucd9c\ub825.\n\ud504\ub808\uc784 \uc0dd\uc131\uc5d0\ub294 FSR \ub610\ub294 XeSS\uac00 \ud544\uc694\ud569\ub2c8\ub2e4.
-help.UpscaleQuality|FSR \ub610\ub294 XeSS \uc5c5\uc2a4\ucf00\uc77c \uc804\uc758 \ub0b4\ubd80 \ub80c\ub354\ub9c1 \ud574\uc0c1\ub3c4 \ube44\uc728\uc785\ub2c8\ub2e4.\n- Native (1.0x): \ucd9c\ub825 \ud574\uc0c1\ub3c4 \uadf8\ub300\ub85c(\uc548\ud2f0\uc568\ub9ac\uc5b4\uc2f1\ub9cc \uc801\uc6a9. \uac00\uc7a5 \uc120\uba85\ud558\uc9c0\ub9cc GPU \ubd80\ub2f4 \ucd5c\ub300)\n- Ultra Quality (0.77x / 1.3x \ubc30\uc728): \ub124\uc774\ud2f0\ube0c\uc5d0 \uac00\uae4c\uc6b4 \uc120\uba85\ub3c4\uc5d0 \uc57d\uac04\uc758 FPS \ud5a5\uc0c1\n- Quality (0.67x / 1.5x \ubc30\uc728): \ucd95\ub9c8\ub2e4 2/3(1440p -> 960p, 4K -> 1440p). \uac00\uc7a5 \uade0\ud615 \uc7a1\ud78c \uc120\ud0dd\n- Balanced (0.58x / 1.72x \ubc30\uc728): \ubb34\uac70\uc6b4 \uc7a5\uba74\uc5d0 \uc54c\ub9de\uc740 \uc808\ucda9\uc548\n- Performance (0.50x / 2.0x \ubc30\uc728): \ucd95\ub9c8\ub2e4 \uc808\ubc18(1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / 3.0x \ubc30\uc728): \ucd95\ub9c8\ub2e4 1/3. FPS \ucd5c\ub300, \ud654\uba74\uc740 \uac00\uc7a5 \ud750\ub9bc\nUpscaler\uac00 FSR \ub610\ub294 XeSS\uc77c \ub54c\ub9cc \uc801\uc6a9\ub429\ub2c8\ub2e4. Profile \uae30\ubcf8\uac12: \ud558\uc774\uc5d4\ub4dc\ub294 1080p\uc5d0\uc11c Native, 1080p \ucd08\uacfc\uc5d0\uc11c\ub294 Quality, \ub85c\uc6b0\uc5d4\ub4dc\ub294 Performance.
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / 1.5x \ubc30\uc728): \ucd95\ub9c8\ub2e4 2/3(1440p -> 960p, 4K -> 1440p). \uac00\uc7a5 \uade0\ud615 \uc7a1\ud78c \uc120\ud0dd\n- Balanced (0.58x / 1.72x \ubc30\uc728): \ubb34\uac70\uc6b4 \uc7a5\uba74\uc5d0 \uc54c\ub9de\uc740 \uc808\ucda9\uc548\n- Performance (0.50x / 2.0x \ubc30\uc728): \ucd95\ub9c8\ub2e4 \uc808\ubc18(1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / 3.0x \ubc30\uc728): \ucd95\ub9c8\ub2e4 1/3. FPS \ucd5c\ub300, \ud654\uba74\uc740 \uac00\uc7a5 \ud750\ub9bc
 help.FsrVersion|FSR \uc5c5\uc2a4\ucf00\uc77c\uacfc FSR 2x \ud504\ub808\uc784 \uc0dd\uc131\uc5d0 \uc0ac\uc6a9\ud560 AMD FidelityFX Super Resolution \ubc84\uc804\uc744 \uace0\ub985\ub2c8\ub2e4.\nAuto: RX 9000 GPU\ub294 FSR 4, \uadf8 \uc678 GPU\ub294 FSR 3.1\uc744 \uc0ac\uc6a9\ud569\ub2c8\ub2e4. RX 9000\uc5d0\uc11c 3.1\uc744 \uace0\ub974\uba74 ML \ubcf5\uc6d0 \ub300\uc2e0 \ub354 \uac00\ubcbc\uc6b4 \ubd84\uc11d\ud615 \uc170\uc774\ub354 \uacbd\ub85c\ub97c \uac15\uc81c\ub85c \uc0ac\uc6a9\ud558\ubbc0\ub85c, \ub354 \ub192\uc740 FPS\uac00 \ud544\uc694\ud560 \ub54c \uc720\uc6a9\ud569\ub2c8\ub2e4.
 help.FrameRate|\ud504\ub808\uc784 \uc81c\ud55c\uc785\ub2c8\ub2e4. \uac8c\uc784\uc740 \uc5b4\ub5a4 \ud504\ub808\uc784 \ub808\uc774\ud2b8\uc5d0\uc11c\ub3c4 \uc815\uc0c1 \uc18d\ub3c4\ub85c \ub3d9\uc791\ud569\ub2c8\ub2e4(\ud0c0\uc774\uba38\uac00 \uc2e4\uc81c \uc2dc\uac04\uc744 \ub530\ub77c\uac11\ub2c8\ub2e4).\n60: \uae30\ubcf8\uac12. Uncapped: PC\uac00 \ub0bc \uc218 \uc788\ub294 \ucd5c\ub300 \uc18d\ub3c4. 30 game, 60 shown: \uac8c\uc784\uc740 30 \ud504\ub808\uc784\uc73c\ub85c \ub3cc\ub9ac\uace0 FSR \ud504\ub808\uc784 \uc0dd\uc131\uc73c\ub85c 60\uae4c\uc9c0 \ub04c\uc5b4\uc62c\ub9bd\ub2c8\ub2e4(\uc0ac\uc591\uc774 \ub0ae\uc740 PC\uc5d0\uc11c \ub354 \ubd80\ub4dc\ub7ec\uc6c0).\nProfile: 60.
 help.FrameGen|\uac8c\uc784 \uace0\uc720 \ud504\ub808\uc784 \uc0ac\uc774\uc5d0 \uc0dd\uc131\ub41c \ud504\ub808\uc784\uc744 \ucd94\uac00\ud569\ub2c8\ub2e4. \uc6c0\uc9c1\uc784\uc740 \ubd80\ub4dc\ub7ec\uc6cc\uc9c0\uc9c0\ub9cc \uac8c\uc784 \uc18d\ub3c4\ub098 \uc785\ub825 \ubc18\uc751\uc740 \ube68\ub77c\uc9c0\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4. \uc2e4\uc81c \ud504\ub808\uc784\uc774 \uc57d 40 fps \uc774\uc0c1\uc77c \ub54c\ub9cc \uc0ac\uc6a9\ud558\uc138\uc694. \uadf8\ubcf4\ub2e4 \ub0ae\uc73c\uba74 \uc794\uc0c1\uc774 \uc0dd\uae41\ub2c8\ub2e4.\nFSR 2x / XeSS 2x: \ubaa8\ub4e0 \uadf8\ub798\ud53d\uce74\ub4dc. XeSS 3x / 4x: Intel Arc \uc804\uc6a9(\ub2e4\ub978 \uadf8\ub798\ud53d\uce74\ub4dc\ub294 2x). XeSS 3x / 4x (OptiScaler): \ubaa8\ub4e0 \uadf8\ub798\ud53d\uce74\ub4dc, OptiFG -> XeFG\uc640 XeLL \uc800\uc9c0\uc5f0 \uc0ac\uc6a9(Insert\ub85c \uba54\ub274 \uc5f4\uae30). ANR 2x / 3x / 4x (OptiScaler): Apex Neural Rendering FG, \ud544\uc694\ud560 \ub54c \ub2e4\uc6b4\ub85c\ub4dc\ub418\uba70 \ubaa8\ub4e0 \uadf8\ub798\ud53d\uce74\ub4dc\uc5d0\uc11c \uc0ac\uc6a9 \uac00\ub2a5.\n\uc5c5\uc2a4\ucf00\uc77c\ub7ec\uac00 Game\uc774\uba74 FSR\uc744 \ucf2d\ub2c8\ub2e4. Anti-Lag 2\ub294 \ub055\ub2c8\ub2e4.
@@ -3653,13 +4515,75 @@ help.Window|Borderless: \ub514\uc2a4\ud50c\ub808\uc774 \ubaa8\ub4dc\ub97c \ubc14
 help.Controls|Auto: \ucee8\ud2b8\ub864\ub7ec\ub97c \uc0ac\uc6a9\ud558\uae30 \uc804\uae4c\uc9c0\ub294 \ub9c8\uc6b0\uc2a4\uc640 \ud0a4\ubcf4\ub4dc\ub85c 1:1 \uc870\uc900\ud569\ub2c8\ub2e4. Mouse and keyboard: \ud56d\uc0c1 \ub9c8\uc6b0\uc2a4\uc640 \ud0a4\ubcf4\ub4dc. Controller only: \ub9c8\uc6b0\uc2a4\uc640 \ud0a4\ubcf4\ub4dc \ub054.\n\uac8c\uc784\uc5d0\uc11c F10 > Controls\ub85c \ud0a4\ub97c \ub2e4\uc2dc \uc9c0\uc815\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
 help.Overlay|\uc2dc\uc791\ud560 \ub54c\ubd80\ud130 F3 \uc131\ub2a5 \uc624\ubc84\ub808\uc774\ub97c \ud45c\uc2dc\ud569\ub2c8\ub2e4(\ud504\ub808\uc784 \ub808\uc774\ud2b8, \uc5c5\uc2a4\ucf00\uc77c\ub7ec, \ud504\ub808\uc784 \uc0dd\uc131, RT, Anti-Lag, \uba54\ubaa8\ub9ac). \uc5b4\ub290 \ucabd\uc774\ub4e0 \uac8c\uc784 \uc911 F3\uc73c\ub85c \ucf1c\uace0 \ub04c \uc218 \uc788\uc2b5\ub2c8\ub2e4.
 help.Compile|\ud50c\ub808\uc774 \uc911 \ucc98\uc74c \ub9c8\uc8fc\uce58\ub294 \uc170\uc774\ub354\ub97c \ucc98\ub9ac\ud558\ub294 \ubc29\uc2dd\uc785\ub2c8\ub2e4.\nSmooth(\uae30\ubcf8\uac12): \uae30\ub2e4\ub9ac\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4. \uc624\ube0c\uc81d\ud2b8\uac00 \ub2a6\uac8c \ub098\ud0c0\ub0a0 \uc218 \uc788\uace0, \ub4dc\ubb3c\uac8c \ud55c \ubc88\ub9cc \ub098\uc624\ub294 \ud6a8\uacfc(\uc5bc\uad74, \ud5e4\uc5b4)\ub294 \ub2e4\uc2dc \ucc98\ub9ac\ub418\uae30 \uc804\uae4c\uc9c0 \uc774\uc0c1\ud558\uac8c \ubcf4\uc77c \uc218 \uc788\uc2b5\ub2c8\ub2e4.\nComplete: \uac8c\uc784\uc774 \ucef4\ud30c\uc77c\uc744 \uae30\ub2e4\ub9bd\ub2c8\ub2e4. \ube60\uc9c0\ub294 \uac83\uc740 \uc5c6\uc9c0\ub9cc \ubaa8\ub4e0 \uc170\uc774\ub354\uac00 \ucef4\ud30c\uc77c\ub420 \ub54c\uae4c\uc9c0 \ub04a\uae40\uc774 \uc0dd\uae41\ub2c8\ub2e4(\uba3c\uc800 \ub3c4\uad6c > \uc170\uc774\ub354 \ucef4\ud30c\uc77c\uc744 \uc2e4\ud589\ud558\uc138\uc694).
-help.Theme|\uc774 \ub7f0\ucc98\uc640 \uac8c\uc784\uc758 F10 \uba54\ub274, F3 \ud328\ub110\uc758 \uc0c9\uc0c1\uc785\ub2c8\ub2e4.\nPurple: \ub124\uc628 \ub098\uc774\ud2b8\uc640 \uc57c\uc790\uc218 \uc2e4\ub8e8\uc5e3. Red: \ube14\ub799 & \ub808\ub4dc\uc5d0 \uc740\uc740\ud55c \uce74\ubcf8 \ubb34\ub2ac. Midnight: \uc2ac\ub808\uc774\ud2b8 \ub124\uc774\ube44\uc640 \uc77c\ub809\ud2b8\ub9ad \uc2dc\uc548, \ubbf8\uc138 \ub3c4\ud2b8 \uadf8\ub9ac\ub4dc. Santos: \uadf8\ub798\ud30c\uc774\ud2b8\uc640 \uc5d0\uba54\ub784\ub4dc \uadf8\ub9b0, \uc591\uc606\uc5d0 \ub85c\uc2a4 \uc0b0\ud1a0\uc2a4 \uc2a4\uce74\uc774\ub77c\uc778 \uc2e4\ub8e8\uc5e3. Gold: \uc635\uc2dc\ub514\uc5b8\uacfc \ub7ed\uc154\ub9ac \uace8\ub4dc, \uc740\uc740\ud55c \uace8\ub4dc \ud328\ud134. Synth: \ubbf8\ub4dc\ub098\uc774\ud2b8 \ud50c\ub7fc\uacfc \ub124\uc628 \ub85c\uc988, \ub808\ud2b8\ub85c \uadf8\ub9ac\ub4dc \ub77c\uc778. Slate: \uae54\ub054\ud55c \ub274\ud2b8\ub7f4 \uc2a4\ud29c\ub514\uc624 \uadf8\ub808\uc774\uc640 \ucfe8 \uc2e4\ubc84 \ud3ec\uc778\ud2b8, \ud328\ud134 \uc5c6\uc74c. Red, Santos, Gold\ub294 \uac8c\uc784 \uba54\ub274\ub97c \uc5b4\ub450\uc6b4 \ubaa8\uc2b5\uc73c\ub85c \ubc14\uafc9\ub2c8\ub2e4(VICITY_THEME red). \ub098\uba38\uc9c0\ub294 \uac8c\uc784 \uace0\uc720\uc758 \uc0c9\uc744 \uc720\uc9c0\ud569\ub2c8\ub2e4. \ub7f0\ucc98\uc758 \uc0c9\uc740 \uc7ac\uc2dc\uc791 \uc5c6\uc774 \uc989\uc2dc \ubc14\ub01d\ub2c8\ub2e4.
+help.Theme|\uc794\ubd88\uc740 \uc9d9\uc740 \ud68c\uc0c9 \ubc30\uacbd\uc5d0 \uc8fc\ud669\uc0c9\uc744 \uac15\uc870\ud569\ub2c8\ub2e4. \uac8c\uc784 \ub0b4 F3 \ud328\ub110\uacfc F10 \uba54\ub274\uc5d0 \uc801\uc6a9\ub418\uba70 \ub7f0\ucc98 \ubaa8\uc591\uc740 \ub530\ub85c \uc124\uc815\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
 help.AutoHideHelp|Off(\uae30\ubcf8\uac12): \uc124\uc815 \ud0ed\uc5d0\uc11c \ud558\ub2e8 \ub3c4\uc6c0\ub9d0 \ubc14\ub97c \ud56d\uc0c1 \ud45c\uc2dc\ud569\ub2c8\ub2e4. On: \ub9c8\uc6b0\uc2a4\ub97c \uc124\uc815 \uc635\uc158 \ubc14\ub85c \uc704\uc5d0 \uc62c\ub9ac\uae30 \uc804\uae4c\uc9c0 \ud558\ub2e8 \ub3c4\uc6c0\ub9d0 \ubc14\ub97c \uc228\uae41\ub2c8\ub2e4.
 help.Language|\ub7f0\ucc98 \uc790\uccb4 \ud14d\uc2a4\ud2b8(\ud0ed, \uc81c\ubaa9, \ub77c\ubca8, \ub3c4\uc6c0\ub9d0, \ubc84\ud2bc)\uc758 \uc5b8\uc5b4\uc785\ub2c8\ub2e4. \uc7ac\uc2dc\uc791 \uc5c6\uc774 \uc989\uc2dc \ubc14\ub01d\ub2c8\ub2e4. \uc544\uc9c1 \ubc88\uc5ed\ub418\uc9c0 \uc54a\uc740 \ud14d\uc2a4\ud2b8\ub294 \uc601\uc5b4\ub85c \ud45c\uc2dc\ub429\ub2c8\ub2e4.
 help.UiScale|1080p, 1440p, 4K \ub514\uc2a4\ud50c\ub808\uc774\uc5d0 \ub9de\uac8c \ub7f0\ucc98 UI \uc804\uccb4(\uae00\uaf34, \ud589 \ub192\uc774, \uc0ac\uc774\ub4dc\ubc14, \uce74\ub4dc, \ubc84\ud2bc)\uc758 \ud06c\uae30\ub97c \uc870\uc808\ud569\ub2c8\ub2e4. Auto\ub294 \ucc3d \ub108\ube44\uc5d0 \ub530\ub77c \ubd80\ub4dc\ub7fd\uac8c \uc870\uc808\ub429\ub2c8\ub2e4.
 help.ModMenu|VISE \ubaa8\ub4dc \uba54\ub274 \ubc0f \uc2a4\ud06c\ub9bd\ud2b8 \ud655\uc7a5\uae30\uc785\ub2c8\ub2e4(\uc11c\ub4dc\ud30c\ud2f0, MIT \ub77c\uc774\uc120\uc2a4. \ud55c \ubc88\ub9cc \ub2e4\uc6b4\ub85c\ub4dc). F4 \ub610\ub294 Insert\ub85c \uc5fd\ub2c8\ub2e4. bin\\scripts\uc5d0 Luau \ubaa8\ub4dc 3\uac1c\uac00 \ud3ec\ud568\ub418\uc5b4 \uc788\uc2b5\ub2c8\ub2e4(5\ubd84\ub9c8\ub2e4 Autosave, EarnedIt F5 \uc5c5\uc801, \ubca4\uce58/\uc758\uc790\uc5d0\uc11c \uc4f0\ub294 Nap Mod. \ub3c4\uad6c > VISE \uc2a4\ud06c\ub9bd\ud2b8 \ud3f4\ub354 \uc5f4\uae30). \uc624\ud504\ub77c\uc778 \uc2f1\uae00 \ud50c\ub808\uc774 \uc804\uc6a9\uc785\ub2c8\ub2e4.\nOff: \uc544\uc608 \ubd88\ub7ec\uc624\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4.
 help.Ultrawide|\uc62c\ubc14\ub978 \uc2dc\uc57c\uac01\uacfc HUD\ub85c \uc6b8\ud2b8\ub77c\uc640\uc774\ub4dc \ud06c\uae30\uc5d0\uc11c \ub80c\ub354\ub9c1\ud569\ub2c8\ub2e4(\ubb34\ub8cc \ucee4\ubba4\ub2c8\ud2f0 \ubaa8\ub4dc\uc774\uba70 \uc81c\uc791\uc790 \uc0ac\uc774\ud2b8\uc5d0\uc11c \ud55c \ubc88 \ub2e4\uc6b4\ub85c\ub4dc).\nAuto: \uc774 \ubaa8\ub2c8\ud130 \uc790\uccb4 \ud06c\uae30\ub97c \uc0ac\uc6a9\ud569\ub2c8\ub2e4(16:9\ubcf4\ub2e4 \ub113\uc744 \ub54c\ub9cc). Off: 16:9, \uc591\uc606\uc5d0 \uac80\uc740 \ub760. 16:9\ubcf4\ub2e4 \ubd80\ub2f4\uc774 \ud06c\ubbc0\ub85c FSR \ub610\ub294 XeSS\uc640 \ud568\uaed8 \uc4f0\uc138\uc694.\n\uc77c\uc2dc\uc815\uc9c0 \uc9c0\ub3c4\uac00 \uae68\uc9c8 \uc218 \uc788\uc2b5\ub2c8\ub2e4. \uc774\uc0c1\ud558\uac8c \ubcf4\uc774\uba74 Off\ub85c \ubc14\uafb8\uc138\uc694.
 help.DetailPreset|\ud504\ub85c\ud544 \ub300\uc2e0 \uac8c\uc784 \uc790\uccb4 \ub514\ud14c\uc77c\uc744 \ub2e4\uc12f \ub2e8\uacc4\ub85c \uc124\uc815\ud569\ub2c8\ub2e4: Potato, Low(Low end\uc640 \uac19\uc74c), Medium, High(\uac8c\uc784 \uae30\ubcf8\uac12), Ultra(Ultra\uc640 \uac19\uc74c). Profile: \ud504\ub85c\ud544\uc758 \uac12. \uc544\ub798 \ud56d\ubaa9\uc774 \uc5ec\uc804\ud788 \uc6b0\uc120\ud569\ub2c8\ub2e4.
+help.Anisotropy|Auto\ub294 Ultra \uc138\ubd80 \uc124\uc815\uacfc \uc6d0\ubcf8 \ud574\uc0c1\ub3c4 \ud14d\uc2a4\ucc98\uc5d0\uc11c 16\u00d7\ub97c \uc0ac\uc6a9\ud569\ub2c8\ub2e4. Original\uc740 \uac8c\uc784\uc758 \uae30\uc874 \ud55c\ub3c4\ub97c \uc720\uc9c0\ud569\ub2c8\ub2e4. \ube44\uc2a4\ub4ec\ud55c \ud45c\uba74\uc5d0 \uc801\uc6a9\ud560 \ucd5c\ub300\uac12\uc744 \uc120\ud0dd\ud558\uc138\uc694. \uace0\uae09 \uc2a4\uc704\uce58\uac00 \uc6b0\uc120\ud569\ub2c8\ub2e4.
+help.D_manual_mip_bias|\uc74c\uc218\ub294 \uc120\uba85\ub3c4\ub97c \ub192\uc774\uc9c0\ub9cc \uae5c\ubc15\uc784\uc774 \ubc1c\uc0dd\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4. \uc591\uc218\ub294 \uc601\uc0c1\uc744 \ubd80\ub4dc\ub7fd\uac8c \ud569\ub2c8\ub2e4.
+help.D_max_tex_upgrades_per_frame|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_ped_max_texture_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_ped_prop_max_texture_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_vehicle_max_texture_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_weapon_max_texture_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_decoration_resolution_shift|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_pom_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_tex_lod_scale_global|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_buildings|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_objects|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_hd|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_orphan_hd|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_mat_high|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_mat_med|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_mat_low|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_lod|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_slod1|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_slod2|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_slod3|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tex_lod_scale_slod4|\ud14d\uc2a4\ucc98 \uac70\ub9ac \ubc30\uc728\uc785\ub2c8\ub2e4. \uac12\uc744 \ub192\uc774\uba74 \ube44\ub514\uc624 \uba54\ubaa8\ub9ac \uc0ac\uc6a9\ub7c9\uc774 \uc99d\uac00\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4.
+help.D_tessellation|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_tree_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_tree_tessellation_enabled|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_imposter_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_vehicle_lod_bias|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_vehicle_hd_count|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_decal_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_deepsurface_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_fur_display_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_hair_simulation_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_lighting_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_local_shadow_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_directional_screen_space_shadow_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_shadow_soft_shadows|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_shadow_grass_shadows|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_shadow_long_shadows|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_shadow_particle_shadows|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_shadow_alpha_shadow_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_shadow_alpha_tinted_shadows|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_world_height_shadow_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_rt_local_shadows|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_rt_lod_light_shadows|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_bvh_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_timecycle_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_volumetrics_lighting_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_volumetrics_raymarch_resolution_unclamped|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_subsurface_scatter_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_alpha_transmission|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_mirror_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_ssro_sample_count|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_lens_flares_screen_res_div_exponent|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_map_msaa|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_water_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_water_lighting_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_water_reflection_res_x|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_water_reflection_res_y|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_water_reflection_ssr|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_water_simulation_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_water_surface_wave_sim_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
+help.D_water_tessellation_quality|F10\uc758 \uc2e4\ud5d8\uc801\uc778 \uc124\uc815\uc785\ub2c8\ub2e4. Profile\uc744 \uc120\ud0dd\ud558\uba74 \uc218\ub3d9 \uc124\uc815\uc744 \ud574\uc81c\ud569\ub2c8\ub2e4.
 help.D_texture_detail|\ud14d\uc2a4\ucc98 \uc120\uba85\ub3c4\uc785\ub2c8\ub2e4. \ub0ae\ucd9c\uc218\ub85d \ube44\ub514\uc624 \uba54\ubaa8\ub9ac\ub97c \uc544\ub08d\ub2c8\ub2e4(VRAM 8 GB \uadf8\ub798\ud53d\uce74\ub4dc: \ud55c \ub2e8\uacc4 \ub0ae\ucda4).
 help.D_texture_streaming_quality|\uac8c\uc784\uc774 \ud14d\uc2a4\ucc98\ub97c \uc5bc\ub9c8\ub098 \ube60\ub974\uac8c, \uc5bc\ub9c8\ub098 \ub9ce\uc774 \uc2a4\ud2b8\ub9ac\ubc0d\ud558\ub294\uc9c0 \uc815\ud569\ub2c8\ub2e4. \ub192\uc744\uc218\ub85d \ube44\ub514\uc624 \uba54\ubaa8\ub9ac\uc640 \ub514\uc2a4\ud06c \uc18d\ub3c4\uac00 \ub354 \ud544\uc694\ud569\ub2c8\ub2e4.
 help.D_lod_scale|\uac74\ubb3c\uacfc \uc624\ube0c\uc81d\ud2b8\uac00 \uc5b4\ub290 \uac70\ub9ac\uae4c\uc9c0 \uc804\uccb4 \ub514\ud14c\uc77c\uc744 \uc720\uc9c0\ud558\ub294\uc9c0 \uc815\ud569\ub2c8\ub2e4. \ub0ae\uc744\uc218\ub85d \ube60\ub985\ub2c8\ub2e4(0.5 = \uc57d +2~3 fps).
@@ -3899,11 +4823,76 @@ lbl.UpscaleQuality|\u30a2\u30c3\u30d7\u30b9\u30b1\u30fc\u30eb\u54c1\u8cea
 lbl.Ultrawide|\u30a6\u30eb\u30c8\u30e9\u30ef\u30a4\u30c9
 lbl.FrameRate|\u30d5\u30ec\u30fc\u30e0\u30ec\u30fc\u30c8\u4e0a\u9650
 lbl.FrameGen|\u30d5\u30ec\u30fc\u30e0\u751f\u6210
+lbl.RecordingWorkers|\u63cf\u753b\u30b9\u30ec\u30c3\u30c9\u6570
+ui.render.async|5 + \u975e\u540c\u671f\u8a08\u7b97
+help.RecordingWorkers|Auto \u3067\u306f\u30a8\u30f3\u30b8\u30f3\u304c\u6c7a\u5b9a\u3057\u307e\u3059\u3002CPU \u30b9\u30ec\u30c3\u30c9\u304c 5 \u672c\u306e\u5834\u5408\u3001GPU \u306f\u63cf\u753b\u3068\u8a08\u7b97\u3092\u4e26\u884c\u3057\u3066\u884c\u3048\u307e\u3059\u30026\uff5e8 \u672c\u306b\u3059\u308b\u3068\u63cf\u753b\u30b3\u30de\u30f3\u30c9\u3092\u8a18\u9332\u3059\u308b CPU \u30b9\u30ec\u30c3\u30c9\u304c\u5897\u3048\u3001\u975e\u540c\u671f\u8a08\u7b97\u306f\u7121\u52b9\u306b\u306a\u308a\u307e\u3059\u3002\u8a73\u7d30\u8a2d\u5b9a\u306e\u30b9\u30a4\u30c3\u30c1\u304c\u512a\u5148\u3055\u308c\u307e\u3059\u3002
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|\u30b9\u30c8\u30ea\u30fc\u30df\u30f3\u30b0\u30e1\u30e2\u30ea
 lbl.CrashFix|AMD\u30af\u30e9\u30c3\u30b7\u30e5\u4fee\u6b63
 lbl.DetailPreset|\u30c7\u30a3\u30c6\u30fc\u30eb\u30d7\u30ea\u30bb\u30c3\u30c8
+lbl.Anisotropy|\u7570\u65b9\u6027\u30d5\u30a3\u30eb\u30bf\u30ea\u30f3\u30b0
+lbl.D_manual_mip_bias|\u30df\u30c3\u30d7\u30d0\u30a4\u30a2\u30b9
+lbl.D_max_tex_upgrades_per_frame|\u30d5\u30ec\u30fc\u30e0\u3054\u3068\u306e\u30c6\u30af\u30b9\u30c1\u30e3\u66f4\u65b0\u4e0a\u9650
+lbl.D_ped_max_texture_quality|\u4eba\u7269\u306e\u30c6\u30af\u30b9\u30c1\u30e3
+lbl.D_ped_prop_max_texture_quality|\u88c5\u98fe\u54c1\u306e\u30c6\u30af\u30b9\u30c1\u30e3
+lbl.D_vehicle_max_texture_quality|\u8eca\u4e21\u306e\u30c6\u30af\u30b9\u30c1\u30e3
+lbl.D_weapon_max_texture_quality|\u6b66\u5668\u306e\u30c6\u30af\u30b9\u30c1\u30e3
+lbl.D_decoration_resolution_shift|\u88c5\u98fe\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u89e3\u50cf\u5ea6\u4f4e\u6e1b
+lbl.D_pom_quality|\u8996\u5dee\u30aa\u30af\u30eb\u30fc\u30b8\u30e7\u30f3
+lbl.D_tex_lod_scale_global|\u3059\u3079\u3066\u306e\u30c6\u30af\u30b9\u30c1\u30e3
+lbl.D_tex_lod_scale_buildings|\u5efa\u7269
+lbl.D_tex_lod_scale_objects|\u30aa\u30d6\u30b8\u30a7\u30af\u30c8
+lbl.D_tex_lod_scale_hd|\u9ad8\u7cbe\u7d30\u30e2\u30c7\u30eb
+lbl.D_tex_lod_scale_orphan_hd|\u5358\u72ec\u306e\u9ad8\u7cbe\u7d30\u30e2\u30c7\u30eb
+lbl.D_tex_lod_scale_mat_high|\u9ad8\u7cbe\u7d30\u30de\u30c6\u30ea\u30a2\u30eb
+lbl.D_tex_lod_scale_mat_med|\u4e2d\u7cbe\u7d30\u30de\u30c6\u30ea\u30a2\u30eb
+lbl.D_tex_lod_scale_mat_low|\u4f4e\u7cbe\u7d30\u30de\u30c6\u30ea\u30a2\u30eb
+lbl.D_tex_lod_scale_lod|\u9060\u666f\u30e2\u30c7\u30eb
+lbl.D_tex_lod_scale_slod1|\u9060\u666f\u30ec\u30d9\u30eb 1
+lbl.D_tex_lod_scale_slod2|\u9060\u666f\u30ec\u30d9\u30eb 2
+lbl.D_tex_lod_scale_slod3|\u9060\u666f\u30ec\u30d9\u30eb 3
+lbl.D_tex_lod_scale_slod4|\u9060\u666f\u30ec\u30d9\u30eb 4
+lbl.D_tessellation|\u30c6\u30c3\u30bb\u30ec\u30fc\u30b7\u30e7\u30f3
+lbl.D_tree_quality|\u6a39\u6728
+lbl.D_tree_tessellation_enabled|\u6a39\u6728\u306e\u30c6\u30c3\u30bb\u30ec\u30fc\u30b7\u30e7\u30f3
+lbl.D_imposter_quality|\u9060\u666f\u306e\u5e73\u9762\u30e2\u30c7\u30eb
+lbl.D_vehicle_lod_bias|\u8eca\u4e21\u306e\u8a73\u7d30\u5ea6\u30d0\u30a4\u30a2\u30b9
+lbl.D_vehicle_hd_count|\u9ad8\u7cbe\u7d30\u306a\u8eca\u4e21\u306e\u6570
+lbl.D_decal_quality|\u30c7\u30ab\u30fc\u30eb
+lbl.D_deepsurface_quality|\u5909\u5f62\u3059\u308b\u5730\u8868
+lbl.D_fur_display_quality|\u6bdb\u76ae
+lbl.D_hair_simulation_quality|\u9aea\u306e\u30b7\u30df\u30e5\u30ec\u30fc\u30b7\u30e7\u30f3
+lbl.D_lighting_quality|\u30e9\u30a4\u30c6\u30a3\u30f3\u30b0
+lbl.D_local_shadow_quality|\u30ed\u30fc\u30ab\u30eb\u30b7\u30e3\u30c9\u30a6
+lbl.D_directional_screen_space_shadow_quality|\u592a\u967d\u306e\u30b9\u30af\u30ea\u30fc\u30f3\u30b9\u30da\u30fc\u30b9\u30b7\u30e3\u30c9\u30a6
+lbl.D_shadow_soft_shadows|\u30bd\u30d5\u30c8\u30b7\u30e3\u30c9\u30a6
+lbl.D_shadow_grass_shadows|\u8349\u306e\u5f71
+lbl.D_shadow_long_shadows|\u9577\u3044\u5f71
+lbl.D_shadow_particle_shadows|\u30d1\u30fc\u30c6\u30a3\u30af\u30eb\u306e\u5f71
+lbl.D_shadow_alpha_shadow_quality|\u534a\u900f\u660e\u306e\u5f71
+lbl.D_shadow_alpha_tinted_shadows|\u8272\u4ed8\u304d\u306e\u534a\u900f\u660e\u306e\u5f71
+lbl.D_world_height_shadow_quality|\u5730\u5f62\u306e\u5f71
+lbl.D_rt_local_shadows|RT \u30ed\u30fc\u30ab\u30eb\u30b7\u30e3\u30c9\u30a6
+lbl.D_rt_lod_light_shadows|RT \u9060\u65b9\u306e\u7167\u660e\u306e\u5f71
+lbl.D_bvh_quality|\u30ec\u30a4\u30c8\u30ec\u30fc\u30b7\u30f3\u30b0\u69cb\u9020
+lbl.D_timecycle_quality|\u6642\u9593\u5e2f\u306b\u3088\u308b\u52b9\u679c
+lbl.D_volumetrics_lighting_quality|\u30dc\u30ea\u30e5\u30fc\u30e0\u30e9\u30a4\u30c6\u30a3\u30f3\u30b0
+lbl.D_volumetrics_raymarch_resolution_unclamped|\u30dc\u30ea\u30e5\u30fc\u30e0\u52b9\u679c\u306e\u30d5\u30eb\u89e3\u50cf\u5ea6
+lbl.D_subsurface_scatter_quality|\u8868\u9762\u4e0b\u6563\u4e71
+lbl.D_alpha_transmission|\u5149\u306e\u900f\u904e
+lbl.D_mirror_quality|\u93e1
+lbl.D_ssro_sample_count|\u30b9\u30af\u30ea\u30fc\u30f3\u30b9\u30da\u30fc\u30b9\u30b5\u30f3\u30d7\u30eb
+lbl.D_lens_flares_screen_res_div_exponent|\u30ec\u30f3\u30ba\u30d5\u30ec\u30a2\u306e\u89e3\u50cf\u5ea6\u4f4e\u6e1b
+lbl.D_map_msaa|\u30de\u30c3\u30d7\u306e MSAA
+lbl.D_water_quality|\u6c34\u306e\u54c1\u8cea
+lbl.D_water_lighting_quality|\u6c34\u9762\u306e\u30e9\u30a4\u30c6\u30a3\u30f3\u30b0
+lbl.D_water_reflection_res_x|\u53cd\u5c04\u306e\u5e45
+lbl.D_water_reflection_res_y|\u53cd\u5c04\u306e\u9ad8\u3055
+lbl.D_water_reflection_ssr|\u30b9\u30af\u30ea\u30fc\u30f3\u30b9\u30da\u30fc\u30b9\u53cd\u5c04
+lbl.D_water_simulation_quality|\u6c34\u306e\u30b7\u30df\u30e5\u30ec\u30fc\u30b7\u30e7\u30f3
+lbl.D_water_surface_wave_sim_quality|\u6ce2\u306e\u30b7\u30df\u30e5\u30ec\u30fc\u30b7\u30e7\u30f3
+lbl.D_water_tessellation_quality|\u6c34\u9762\u306e\u30c6\u30c3\u30bb\u30ec\u30fc\u30b7\u30e7\u30f3
 lbl.D_texture_detail|\u30c6\u30af\u30b9\u30c1\u30e3
 lbl.D_texture_streaming_quality|\u30c6\u30af\u30b9\u30c1\u30e3\u30b9\u30c8\u30ea\u30fc\u30df\u30f3\u30b0
 lbl.D_lod_scale|\u30ef\u30fc\u30eb\u30c9\u8a73\u7d30 (LOD)
@@ -3959,7 +4948,7 @@ $JaP2Data = @'
 help.Console|\u30b2\u30fc\u30e0\u304c\u81ea\u5206\u306e\u52d5\u4f5c\u74b0\u5883\u3092\u3069\u3046\u8a8d\u8b58\u3059\u308b\u304b\u3092\u6c7a\u3081\u307e\u3059\u3002Series X: \u30d5\u30eb\u30c7\u30a3\u30c6\u30fc\u30eb\uff0812 GB\u4ee5\u4e0a\u306e\u30ab\u30fc\u30c9\u300124 GB\u4ee5\u4e0a\u306eRAM\uff09\u3002Series S: \u30e1\u30e2\u30ea\u3068GPU\u6642\u9593\u3092\u7bc0\u7d04\uff088 GB\u4ee5\u4e0a\u306e\u30ab\u30fc\u30c9\u300116 GB\u4ee5\u4e0a\u306eRAM\uff09\u3002Ultra\uff08Maxed PC\uff09: \u9650\u754c\u307e\u3067\u5f15\u304d\u4e0a\u3052\u305fSeries X\uff0816 GB\u4ee5\u4e0a\u306eVRAM\u300132 GB\u4ee5\u4e0a\u306eRAM\uff09\u3002\u30ec\u30a4\u30c8\u30ec\u30fc\u30b7\u30f3\u30b0\u306f\u3059\u3079\u3066\u3067\u30aa\u30f3\u306e\u307e\u307e\u3067\u3059\u3002\u30b2\u30fc\u30e0\u306e\u30e9\u30a4\u30c6\u30a3\u30f3\u30b0\u306b\u5fc5\u8981\u306a\u305f\u3081\u3067\u3059\u3002\nProfile: High end\u307e\u305f\u306fUltra\u306fX\u3001Low end\u306fS\u3002\u6b21\u56de\u306e\u8d77\u52d5\u6642\u306b\u53cd\u6620\u3055\u308c\u307e\u3059\u3002
 help.Resolution|\u30b2\u30fc\u30e0\u304c\u6620\u50cf\u3068HUD\u3092\u63cf\u753b\u3059\u308b\u30b5\u30a4\u30ba\u3067\u3059\u3002\nGame: \u30b2\u30fc\u30e0\u672c\u6765\u306e\u30b5\u30a4\u30ba\uff08Series X \u3067\u306f 4K\uff09\u3002\u5c0f\u3055\u3044\u307b\u3069\u9ad8\u901f\u3067\u3059\u3002Monitor: \u3053\u306e\u30e2\u30cb\u30bf\u30fc\u306e\u30b5\u30a4\u30ba\uff081440p\u30e2\u30cb\u30bf\u30fc\u306a\u30891440p\u3001\u6700\u59274K\uff09\u3002Profile: \u30cf\u30a4\u30a8\u30f3\u30c9\u306f Monitor\u3001\u30ed\u30fc\u30a8\u30f3\u30c9\u306f1080p\u3002
 help.Upscaler|\u63cf\u753b\u3057\u305f\u6620\u50cf\u3092\u51fa\u529b\u30b5\u30a4\u30ba\u306b\u62e1\u5927\u3059\u308b\u65b9\u5f0f\u3067\u3059\u3002\nDLSS: NVIDIA DLSS\uff08GeForce RTX \u306e\u307f\u3002\u521d\u56de\u306b NVIDIA \u304b\u3089\u30c0\u30a6\u30f3\u30ed\u30fc\u30c9\uff09\u3002Game: \u30b2\u30fc\u30e0\u5185\u8535\u306eFSR\u3002FSR: RX 9000 \u30b7\u30ea\u30fc\u30ba\u306f AMD FSR 4 (ML)\u3001RX 6000/7000\u30fbNVIDIA\u30fbIntel \u306e\u30ab\u30fc\u30c9\u306f FSR 3.1\u3002XeSS: Intel XeSS\uff08Intel Arc \u3067\u6700\u3082\u30b7\u30e3\u30fc\u30d7\u3001\u3069\u306e\u30ab\u30fc\u30c9\u3067\u3082\u52d5\u4f5c\uff09\u3002Off: \u30a2\u30c3\u30d7\u30b9\u30b1\u30fc\u30eb\u306a\u3057\u306e\u30cd\u30a4\u30c6\u30a3\u30d6\u51fa\u529b\u3002\n\u30d5\u30ec\u30fc\u30e0\u751f\u6210\u306b\u306f FSR \u307e\u305f\u306f XeSS \u304c\u5fc5\u8981\u3067\u3059\u3002
-help.UpscaleQuality|FSR \u307e\u305f\u306f XeSS \u3067\u30a2\u30c3\u30d7\u30b9\u30b1\u30fc\u30eb\u3059\u308b\u524d\u306e\u5185\u90e8\u63cf\u753b\u89e3\u50cf\u5ea6\u306e\u6bd4\u7387\u3067\u3059\u3002\n- Native (1.0x): \u51fa\u529b\u89e3\u50cf\u5ea6\u305d\u306e\u307e\u307e\uff08\u30a2\u30f3\u30c1\u30a8\u30a4\u30ea\u30a2\u30b9\u306e\u307f\u3002\u6700\u3082\u30b7\u30e3\u30fc\u30d7\u3060\u304cGPU\u8ca0\u8377\u306f\u6700\u5927\uff09\n- Ultra Quality (0.77x / 1.3x \u62e1\u5927): \u30cd\u30a4\u30c6\u30a3\u30d6\u306b\u8fd1\u3044\u9bae\u660e\u3055\u3067\u3001FPS\u304c\u5c11\u3057\u5411\u4e0a\n- Quality (0.67x / 1.5x \u62e1\u5927): \u5404\u8ef8 2/3\uff081440p -> 960p\u30014K -> 1440p\uff09\u3002\u6700\u3082\u30d0\u30e9\u30f3\u30b9\u304c\u826f\u3044\u8a2d\u5b9a\n- Balanced (0.58x / 1.72x \u62e1\u5927): \u8ca0\u8377\u306e\u9ad8\u3044\u30b7\u30fc\u30f3\u5411\u3051\u306e\u307b\u3069\u3088\u3044\u59a5\u5354\u70b9\n- Performance (0.50x / 2.0x \u62e1\u5927): \u5404\u8ef8 \u534a\u5206\uff081080p -> 540p\u30014K -> 1080p\uff09\n- Ultra Performance (0.33x / 3.0x \u62e1\u5927): \u5404\u8ef8 1/3\u3002FPS\u6700\u5927\u3001\u6620\u50cf\u306f\u6700\u3082\u307c\u3084\u3051\u308b\nUpscaler \u304c FSR \u307e\u305f\u306f XeSS \u306e\u3068\u304d\u306e\u307f\u6709\u52b9\u3067\u3059\u3002Profile \u306e\u65e2\u5b9a\u5024: \u30cf\u30a4\u30a8\u30f3\u30c9\u306f1080p\u3067Native\u30011080p\u8d85\u3067Quality\u3002\u30ed\u30fc\u30a8\u30f3\u30c9\u306fPerformance\u3002
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / 1.5x \u62e1\u5927): \u5404\u8ef8 2/3\uff081440p -> 960p\u30014K -> 1440p\uff09 \u2014 \u6700\u3082\u30d0\u30e9\u30f3\u30b9\u304c\u826f\u3044\u8a2d\u5b9a\n- Balanced (0.58x / 1.72x \u62e1\u5927): \u8ca0\u8377\u306e\u9ad8\u3044\u30b7\u30fc\u30f3\u5411\u3051\u306e\u307b\u3069\u3088\u3044\u59a5\u5354\u70b9\n- Performance (0.50x / 2.0x \u62e1\u5927): \u5404\u8ef8 \u534a\u5206\uff081080p -> 540p\u30014K -> 1080p\uff09\n- Ultra Performance (0.33x / 3.0x \u62e1\u5927): \u5404\u8ef8 1/3 \u2014 FPS\u6700\u5927\u3001\u6620\u50cf\u306f\u6700\u3082\u307c\u3084\u3051\u308b
 help.FsrVersion|FSR \u30a2\u30c3\u30d7\u30b9\u30b1\u30fc\u30eb\u3068 FSR 2x \u30d5\u30ec\u30fc\u30e0\u751f\u6210\u3067\u4f7f\u3046 AMD FidelityFX Super Resolution \u306e\u30d0\u30fc\u30b8\u30e7\u30f3\u3092\u9078\u3073\u307e\u3059\u3002\nAuto: RX 9000 \u306e GPU \u306f FSR 4\u3001\u305d\u308c\u4ee5\u5916\u306e GPU \u306f FSR 3.1 \u3092\u4f7f\u7528\u3057\u307e\u3059\u3002RX 9000 \u3067 3.1 \u3092\u9078\u3076\u3068\u3001ML \u518d\u69cb\u6210\u306e\u4ee3\u308f\u308a\u306b\u8efd\u91cf\u306a\u89e3\u6790\u7684\u30b7\u30a7\u30fc\u30c0\u30fc\u7d4c\u8def\u3092\u5f37\u5236\u3059\u308b\u305f\u3081\u3001FPS\u3092\u512a\u5148\u3057\u305f\u3044\u3068\u304d\u306b\u6709\u52b9\u3067\u3059\u3002
 help.FrameRate|\u30d5\u30ec\u30fc\u30e0\u30ec\u30fc\u30c8\u306e\u4e0a\u9650\u3067\u3059\u3002\u30b2\u30fc\u30e0\u306f\u3069\u306e\u30d5\u30ec\u30fc\u30e0\u30ec\u30fc\u30c8\u3067\u3082\u901a\u5e38\u306e\u901f\u5ea6\u3067\u52d5\u4f5c\u3057\u307e\u3059\uff08\u30bf\u30a4\u30de\u30fc\u306f\u5b9f\u6642\u9593\u306b\u8ffd\u5f93\u3057\u307e\u3059\uff09\u3002\n60: \u65e2\u5b9a\u5024\u3002Uncapped: PC\u306e\u9650\u754c\u307e\u3067\u300230 game, 60 shown: \u30b2\u30fc\u30e0\u306f30\u3067\u52d5\u304b\u3057\u3001FSR \u30d5\u30ec\u30fc\u30e0\u751f\u6210\u306760\u307e\u3067\u5f15\u304d\u4e0a\u3052\u307e\u3059\uff08\u4f4e\u30b9\u30da\u30c3\u30afPC\u3067\u3088\u308a\u6ed1\u3089\u304b\uff09\u3002\nProfile: 60\u3002
 help.FrameGen|\u30b2\u30fc\u30e0\u672c\u6765\u306e\u30d5\u30ec\u30fc\u30e0\u306e\u9593\u306b\u751f\u6210\u30d5\u30ec\u30fc\u30e0\u3092\u633f\u5165\u3057\u307e\u3059\u3002\u52d5\u304d\u306f\u6ed1\u3089\u304b\u306b\u306a\u308a\u307e\u3059\u304c\u3001\u30b2\u30fc\u30e0\u901f\u5ea6\u3084\u5165\u529b\u306e\u53cd\u5fdc\u306f\u901f\u304f\u306a\u308a\u307e\u305b\u3093\u3002\u5b9f\u30d5\u30ec\u30fc\u30e0\u304c\u7d04 40 fps \u4ee5\u4e0a\u306e\u3068\u304d\u3060\u3051\u4f7f\u3063\u3066\u304f\u3060\u3055\u3044\u3002\u305d\u308c\u672a\u6e80\u3067\u306f\u6b8b\u50cf\u304c\u51fa\u307e\u3059\u3002\nFSR 2x / XeSS 2x: \u3069\u306e\u30ab\u30fc\u30c9\u3067\u3082\u53ef\u3002XeSS 3x / 4x: Intel Arc \u5c02\u7528\uff08\u4ed6\u306e\u30ab\u30fc\u30c9\u306f 2x\uff09\u3002XeSS 3x / 4x (OptiScaler): \u3069\u306e\u30ab\u30fc\u30c9\u3067\u3082\u53ef\u3002OptiFG -> XeFG \u3068 XeLL \u4f4e\u9045\u5ef6\u3092\u4f7f\u7528\uff08Insert \u3067\u30e1\u30cb\u30e5\u30fc\u3092\u958b\u304f\uff09\u3002ANR 2x / 3x / 4x (OptiScaler): Apex Neural Rendering FG\u3002\u5fc5\u8981\u6642\u306b\u30c0\u30a6\u30f3\u30ed\u30fc\u30c9\u3055\u308c\u3001\u3069\u306e\u30ab\u30fc\u30c9\u3067\u3082\u53ef\u3002\n\u30a2\u30c3\u30d7\u30b9\u30b1\u30fc\u30e9\u30fc\u304c Game \u306e\u5834\u5408\u306f FSR \u3092\u30aa\u30f3\u306b\u3057\u307e\u3059\u3002Anti-Lag 2 \u306f\u30aa\u30d5\u306b\u3057\u307e\u3059\u3002
@@ -3972,13 +4961,75 @@ help.Window|Borderless: \u30c7\u30a3\u30b9\u30d7\u30ec\u30a4\u30e2\u30fc\u30c9\u
 help.Controls|Auto: \u30b3\u30f3\u30c8\u30ed\u30fc\u30e9\u30fc\u3092\u4f7f\u3046\u307e\u3067\u306f\u3001\u30de\u30a6\u30b9\u3068\u30ad\u30fc\u30dc\u30fc\u30c9\u3067 1:1 \u30a8\u30a4\u30e0\u3002Mouse and keyboard: \u5e38\u306b\u30de\u30a6\u30b9\u3068\u30ad\u30fc\u30dc\u30fc\u30c9\u3002Controller only: \u30de\u30a6\u30b9\u3068\u30ad\u30fc\u30dc\u30fc\u30c9\u3092\u30aa\u30d5\u3002\n\u30b2\u30fc\u30e0\u5185\u306e F10 > Controls \u3067\u30ad\u30fc\u5272\u308a\u5f53\u3066\u3092\u5909\u66f4\u3067\u304d\u307e\u3059\u3002
 help.Overlay|\u8d77\u52d5\u6642\u304b\u3089 F3 \u30d1\u30d5\u30a9\u30fc\u30de\u30f3\u30b9\u30aa\u30fc\u30d0\u30fc\u30ec\u30a4\u3092\u8868\u793a\u3057\u307e\u3059\uff08\u30d5\u30ec\u30fc\u30e0\u30ec\u30fc\u30c8\u3001\u30a2\u30c3\u30d7\u30b9\u30b1\u30fc\u30e9\u30fc\u3001\u30d5\u30ec\u30fc\u30e0\u751f\u6210\u3001RT\u3001Anti-Lag\u3001\u30e1\u30e2\u30ea\uff09\u3002\u3069\u3061\u3089\u306e\u8a2d\u5b9a\u3067\u3082\u3001\u30b2\u30fc\u30e0\u4e2d\u306f F3 \u3067\u5207\u308a\u66ff\u3048\u3089\u308c\u307e\u3059\u3002
 help.Compile|\u30d7\u30ec\u30a4\u4e2d\u306b\u521d\u3081\u3066\u51fa\u4f1a\u3046\u30b7\u30a7\u30fc\u30c0\u30fc\u306e\u6271\u3044\u3067\u3059\u3002\nSmooth\uff08\u65e2\u5b9a\uff09: \u5f85\u305f\u305a\u306b\u9032\u307f\u307e\u3059\u3002\u30aa\u30d6\u30b8\u30a7\u30af\u30c8\u304c\u9045\u308c\u3066\u73fe\u308c\u305f\u308a\u3001\u307e\u308c\u306b\u4e00\u5ea6\u304d\u308a\u306e\u52b9\u679c\uff08\u9854\u3001\u9aea\uff09\u304c\u4f5c\u308a\u76f4\u3055\u308c\u308b\u307e\u3067\u4e71\u308c\u3066\u898b\u3048\u305f\u308a\u3059\u308b\u3053\u3068\u304c\u3042\u308a\u307e\u3059\u3002\nComplete: \u30b2\u30fc\u30e0\u304c\u30b3\u30f3\u30d1\u30a4\u30eb\u3092\u5f85\u3061\u307e\u3059\u3002\u6b20\u3051\u308b\u3082\u306e\u306f\u3042\u308a\u307e\u305b\u3093\u304c\u3001\u3059\u3079\u3066\u306e\u30b7\u30a7\u30fc\u30c0\u30fc\u306e\u30b3\u30f3\u30d1\u30a4\u30eb\u304c\u7d42\u308f\u308b\u307e\u3067\u30ab\u30af\u3064\u304d\u307e\u3059\uff08\u5148\u306b \u30c4\u30fc\u30eb > \u30b7\u30a7\u30fc\u30c0\u30fc\u3092\u30b3\u30f3\u30d1\u30a4\u30eb \u3092\u5b9f\u884c\u3057\u3066\u304f\u3060\u3055\u3044\uff09\u3002
-help.Theme|\u3053\u306e\u30e9\u30f3\u30c1\u30e3\u30fc\u3068\u3001\u30b2\u30fc\u30e0\u306e F10 \u30e1\u30cb\u30e5\u30fc\u30fbF3 \u30d1\u30cd\u30eb\u306e\u914d\u8272\u3067\u3059\u3002\nPurple: \u30cd\u30aa\u30f3\u30ca\u30a4\u30c8\u3068\u30e4\u30b7\u306e\u6728\u306e\u30b7\u30eb\u30a8\u30c3\u30c8\u3002Red: \u30d6\u30e9\u30c3\u30af\uff06\u30ec\u30c3\u30c9\u306b\u3046\u3063\u3059\u3089\u30ab\u30fc\u30dc\u30f3\u67c4\u3002Midnight: \u30b9\u30ec\u30fc\u30c8\u30cd\u30a4\u30d3\u30fc\u3068\u30a8\u30ec\u30af\u30c8\u30ea\u30c3\u30af\u30b7\u30a2\u30f3\u3001\u5fae\u7d30\u306a\u30c9\u30c3\u30c8\u30b0\u30ea\u30c3\u30c9\u3002Santos: \u30b0\u30e9\u30d5\u30a1\u30a4\u30c8\u3068\u30a8\u30e1\u30e9\u30eb\u30c9\u30b0\u30ea\u30fc\u30f3\u3001\u4e21\u5074\u306b\u30ed\u30b9\u30b5\u30f3\u30c8\u30b9\u306e\u30b9\u30ab\u30a4\u30e9\u30a4\u30f3\u3002Gold: \u30aa\u30d6\u30b7\u30c7\u30a3\u30a2\u30f3\u3068\u30e9\u30b0\u30b8\u30e5\u30a2\u30ea\u30fc\u30b4\u30fc\u30eb\u30c9\u3001\u3046\u3063\u3059\u3089\u30b4\u30fc\u30eb\u30c9\u306e\u67c4\u3002Synth: \u30df\u30c3\u30c9\u30ca\u30a4\u30c8\u30d7\u30e9\u30e0\u3068\u30cd\u30aa\u30f3\u30ed\u30fc\u30ba\u3001\u30ec\u30c8\u30ed\u306a\u30b0\u30ea\u30c3\u30c9\u7dda\u3002Slate: \u3059\u3063\u304d\u308a\u3057\u305f\u30cb\u30e5\u30fc\u30c8\u30e9\u30eb\u306a\u30b9\u30bf\u30b8\u30aa\u30b0\u30ec\u30fc\u3068\u30af\u30fc\u30eb\u30b7\u30eb\u30d0\u30fc\u3001\u67c4\u306a\u3057\u3002Red\u3001Santos\u3001Gold \u306f\u30b2\u30fc\u30e0\u306e\u30e1\u30cb\u30e5\u30fc\u3092\u30c0\u30fc\u30af\u306a\u898b\u305f\u76ee\u306b\u3057\u307e\u3059\uff08VICITY_THEME red\uff09\u3002\u305d\u308c\u4ee5\u5916\u306f\u30b2\u30fc\u30e0\u672c\u6765\u306e\u8272\u306e\u307e\u307e\u3067\u3059\u3002\u30e9\u30f3\u30c1\u30e3\u30fc\u306e\u8272\u306f\u518d\u8d77\u52d5\u306a\u3057\u3067\u3059\u3050\u306b\u5909\u308f\u308a\u307e\u3059\u3002
+help.Theme|\u6b8b\u308a\u706b\u306f\u30c1\u30e3\u30b3\u30fc\u30eb\u306b\u30aa\u30ec\u30f3\u30b8\u3092\u5408\u308f\u305b\u305f\u30c6\u30fc\u30de\u3067\u3059\u3002\u30b2\u30fc\u30e0\u5185\u306e F3 \u30d1\u30cd\u30eb\u3068 F10 \u30e1\u30cb\u30e5\u30fc\u306b\u9069\u7528\u3055\u308c\u307e\u3059\u3002\u30e9\u30f3\u30c1\u30e3\u30fc\u306e\u5916\u89b3\u306f\u500b\u5225\u306b\u9078\u3079\u307e\u3059\u3002
 help.AutoHideHelp|Off\uff08\u65e2\u5b9a\uff09: \u8a2d\u5b9a\u30bf\u30d6\u306e\u4e0b\u90e8\u30d8\u30eb\u30d7\u30d0\u30fc\u3092\u5e38\u306b\u8868\u793a\u3057\u307e\u3059\u3002On: \u30de\u30a6\u30b9\u304c\u8a2d\u5b9a\u9805\u76ee\u306e\u771f\u4e0a\u306b\u6765\u308b\u307e\u3067\u4e0b\u90e8\u30d8\u30eb\u30d7\u30d0\u30fc\u3092\u96a0\u3057\u307e\u3059\u3002
 help.Language|\u30e9\u30f3\u30c1\u30e3\u30fc\u81ea\u8eab\u306e\u6587\u5b57\uff08\u30bf\u30d6\u3001\u30bf\u30a4\u30c8\u30eb\u3001\u30e9\u30d9\u30eb\u3001\u30d8\u30eb\u30d7\u3001\u30dc\u30bf\u30f3\uff09\u306e\u8a00\u8a9e\u3067\u3059\u3002\u518d\u8d77\u52d5\u306a\u3057\u3067\u3059\u3050\u306b\u5207\u308a\u66ff\u308f\u308a\u307e\u3059\u3002\u672a\u7ffb\u8a33\u306e\u30c6\u30ad\u30b9\u30c8\u306f\u82f1\u8a9e\u306e\u307e\u307e\u3067\u3059\u3002
 help.UiScale|1080p\u30011440p\u30014K \u30c7\u30a3\u30b9\u30d7\u30ec\u30a4\u306b\u5408\u308f\u305b\u3066\u3001\u30e9\u30f3\u30c1\u30e3\u30fcUI\u5168\u4f53\uff08\u30d5\u30a9\u30f3\u30c8\u3001\u884c\u306e\u9ad8\u3055\u3001\u30b5\u30a4\u30c9\u30d0\u30fc\u3001\u30ab\u30fc\u30c9\u3001\u30dc\u30bf\u30f3\uff09\u3092\u62e1\u5927\u7e2e\u5c0f\u3057\u307e\u3059\u3002Auto \u306f\u30a6\u30a3\u30f3\u30c9\u30a6\u5e45\u306b\u5408\u308f\u305b\u3066\u6ed1\u3089\u304b\u306b\u62e1\u5927\u7e2e\u5c0f\u3057\u307e\u3059\u3002
 help.ModMenu|VISE Mod\u30e1\u30cb\u30e5\u30fc\u3068\u30b9\u30af\u30ea\u30d7\u30c8\u30a8\u30af\u30b9\u30c6\u30f3\u30c0\u30fc\u3067\u3059\uff08\u30b5\u30fc\u30c9\u30d1\u30fc\u30c6\u30a3\u88fd\u3001MIT \u30e9\u30a4\u30bb\u30f3\u30b9\u3002\u4e00\u5ea6\u3060\u3051\u30c0\u30a6\u30f3\u30ed\u30fc\u30c9\uff09\u3002F4 \u307e\u305f\u306f Insert \u3067\u958b\u304d\u307e\u3059\u3002bin\\scripts \u306b Luau Mod \u304c3\u3064\u4ed8\u5c5e\u3057\u3066\u3044\u307e\u3059\uff085\u5206\u3054\u3068\u306e Autosave\u3001EarnedIt F5 \u5b9f\u7e3e\u3001\u30d9\u30f3\u30c1\u3084\u6905\u5b50\u3067\u4f7f\u3046 Nap Mod\u3002\u30c4\u30fc\u30eb > VISE\u30b9\u30af\u30ea\u30d7\u30c8\uff09\u3002\u30aa\u30d5\u30e9\u30a4\u30f3\u306e\u30b7\u30f3\u30b0\u30eb\u30d7\u30ec\u30a4\u5c02\u7528\u3067\u3059\u3002\nOff: \u307e\u3063\u305f\u304f\u8aad\u307f\u8fbc\u307f\u307e\u305b\u3093\u3002
 help.Ultrawide|\u6b63\u3057\u3044\u8996\u91ce\u89d2\u3068HUD\u3067\u30a6\u30eb\u30c8\u30e9\u30ef\u30a4\u30c9\u30b5\u30a4\u30ba\u306b\u63cf\u753b\u3057\u307e\u3059\uff08\u7121\u6599\u306e\u30b3\u30df\u30e5\u30cb\u30c6\u30a3 Mod \u3067\u3001\u4f5c\u8005\u306e\u30b5\u30a4\u30c8\u304b\u3089\u4e00\u5ea6\u3060\u3051\u30c0\u30a6\u30f3\u30ed\u30fc\u30c9\uff09\u3002\nAuto: \u3053\u306e\u30e2\u30cb\u30bf\u30fc\u81ea\u8eab\u306e\u30b5\u30a4\u30ba\u3092\u4f7f\u7528\uff0816:9 \u3088\u308a\u6a2a\u9577\u306e\u5834\u5408\u306e\u307f\uff09\u3002Off: 16:9\u3001\u5de6\u53f3\u306b\u9ed2\u5e2f\u300216:9 \u3088\u308a\u8ca0\u8377\u304c\u9ad8\u3044\u305f\u3081\u3001FSR \u307e\u305f\u306f XeSS \u3068\u306e\u4f75\u7528\u3092\u304a\u3059\u3059\u3081\u3057\u307e\u3059\u3002\n\u30dd\u30fc\u30ba\u753b\u9762\u306e\u30de\u30c3\u30d7\u304c\u5d29\u308c\u308b\u3053\u3068\u304c\u3042\u308a\u307e\u3059\u3002\u304a\u304b\u3057\u3044\u5834\u5408\u306f Off \u306b\u3057\u3066\u304f\u3060\u3055\u3044\u3002
 help.DetailPreset|\u30d7\u30ed\u30d5\u30a1\u30a4\u30eb\u306e\u4ee3\u308f\u308a\u306b\u30b2\u30fc\u30e0\u672c\u6765\u306e\u30c7\u30a3\u30c6\u30fc\u30eb\u30925\u6bb5\u968e\u3067\u8a2d\u5b9a\u3057\u307e\u3059: Potato\u3001Low (Low end \u3068\u540c\u3058)\u3001Medium\u3001High (\u30b2\u30fc\u30e0\u672c\u6765)\u3001Ultra (Ultra \u3068\u540c\u3058)\u3002Profile: \u30d7\u30ed\u30d5\u30a1\u30a4\u30eb\u306e\u5024\u3002\u4e0b\u306e\u5404\u9805\u76ee\u304c\u5f15\u304d\u7d9a\u304d\u512a\u5148\u3055\u308c\u307e\u3059\u3002
+help.Anisotropy|Auto \u306f Ultra \u3068\u30d5\u30eb\u89e3\u50cf\u5ea6\u306e\u30c6\u30af\u30b9\u30c1\u30e3\u3067 16\u00d7 \u3092\u4f7f\u7528\u3057\u307e\u3059\u3002Original \u306f\u30b2\u30fc\u30e0\u672c\u6765\u306e\u4e0a\u9650\u3092\u7dad\u6301\u3057\u307e\u3059\u3002\u659c\u3081\u306e\u9762\u306b\u9069\u7528\u3059\u308b\u4e0a\u9650\u3092\u9078\u3079\u307e\u3059\u3002\u9ad8\u5ea6\u306a\u30b9\u30a4\u30c3\u30c1\u304c\u512a\u5148\u3055\u308c\u307e\u3059\u3002
+help.D_manual_mip_bias|\u8ca0\u306e\u5024\u306f\u9bae\u660e\u306b\u306a\u308a\u307e\u3059\u304c\u3001\u3061\u3089\u3064\u304d\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002\u6b63\u306e\u5024\u306f\u6ed1\u3089\u304b\u306b\u306a\u308a\u307e\u3059\u3002
+help.D_max_tex_upgrades_per_frame|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_ped_max_texture_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_ped_prop_max_texture_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_vehicle_max_texture_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_weapon_max_texture_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_decoration_resolution_shift|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_pom_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_tex_lod_scale_global|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_buildings|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_objects|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_hd|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_orphan_hd|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_mat_high|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_mat_med|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_mat_low|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_lod|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_slod1|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_slod2|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_slod3|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tex_lod_scale_slod4|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u8ddd\u96e2\u500d\u7387\u3067\u3059\u3002\u5927\u304d\u3044\u5024\u306f\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u306e\u4f7f\u7528\u91cf\u304c\u5897\u3048\u308b\u5834\u5408\u304c\u3042\u308a\u307e\u3059\u3002
+help.D_tessellation|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_tree_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_tree_tessellation_enabled|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_imposter_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_vehicle_lod_bias|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_vehicle_hd_count|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_decal_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_deepsurface_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_fur_display_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_hair_simulation_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_lighting_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_local_shadow_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_directional_screen_space_shadow_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_shadow_soft_shadows|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_shadow_grass_shadows|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_shadow_long_shadows|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_shadow_particle_shadows|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_shadow_alpha_shadow_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_shadow_alpha_tinted_shadows|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_world_height_shadow_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_rt_local_shadows|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_rt_lod_light_shadows|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_bvh_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_timecycle_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_volumetrics_lighting_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_volumetrics_raymarch_resolution_unclamped|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_subsurface_scatter_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_alpha_transmission|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_mirror_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_ssro_sample_count|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_lens_flares_screen_res_div_exponent|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_map_msaa|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_water_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_water_lighting_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_water_reflection_res_x|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_water_reflection_res_y|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_water_reflection_ssr|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_water_simulation_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_water_surface_wave_sim_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
+help.D_water_tessellation_quality|F10 \u306e\u8a66\u9a13\u7684\u306a\u8a2d\u5b9a\u3067\u3059\u3002Profile \u3067\u624b\u52d5\u8a2d\u5b9a\u3092\u89e3\u9664\u3057\u307e\u3059\u3002
 help.D_texture_detail|\u30c6\u30af\u30b9\u30c1\u30e3\u306e\u9bae\u660e\u3055\u3067\u3059\u3002\u4e0b\u3052\u308b\u3068\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u3092\u7bc0\u7d04\u3067\u304d\u307e\u3059\uff08VRAM 8 GB \u306e\u30ab\u30fc\u30c9: 1\u6bb5\u968e\u4e0b\u3052\u308b\uff09\u3002
 help.D_texture_streaming_quality|\u30b2\u30fc\u30e0\u304c\u30c6\u30af\u30b9\u30c1\u30e3\u3092\u3069\u308c\u3060\u3051\u901f\u304f\u3001\u3069\u308c\u3060\u3051\u591a\u304f\u30b9\u30c8\u30ea\u30fc\u30df\u30f3\u30b0\u3059\u308b\u304b\u3092\u6c7a\u3081\u307e\u3059\u3002\u9ad8\u3044\u307b\u3069\u30d3\u30c7\u30aa\u30e1\u30e2\u30ea\u3068\u30c7\u30a3\u30b9\u30af\u901f\u5ea6\u304c\u5fc5\u8981\u3067\u3059\u3002
 help.D_lod_scale|\u5efa\u7269\u3084\u30aa\u30d6\u30b8\u30a7\u30af\u30c8\u304c\u3069\u306e\u8ddd\u96e2\u307e\u3067\u30d5\u30eb\u30c7\u30a3\u30c6\u30fc\u30eb\u3092\u4fdd\u3064\u304b\u3092\u6c7a\u3081\u307e\u3059\u3002\u4f4e\u3044\u307b\u3069\u9ad8\u901f\u3067\u3059\uff080.5 = \u7d04 +2\u301c3 fps\uff09\u3002
@@ -4219,11 +5270,76 @@ lbl.UpscaleQuality|\u041a\u0430\u0447\u0435\u0441\u0442\u0432\u043e \u0430\u043f
 lbl.Ultrawide|\u0423\u043b\u044c\u0442\u0440\u0430\u0448\u0438\u0440\u043e\u043a\u0438\u0439
 lbl.FrameRate|\u041b\u0438\u043c\u0438\u0442 FPS
 lbl.FrameGen|\u0413\u0435\u043d\u0435\u0440\u0430\u0446\u0438\u044f \u043a\u0430\u0434\u0440\u043e\u0432
+lbl.RecordingWorkers|\u041f\u043e\u0442\u043e\u043a\u0438 \u0440\u0435\u043d\u0434\u0435\u0440\u0438\u043d\u0433\u0430
+ui.render.async|5 + \u0430\u0441\u0438\u043d\u0445\u0440\u043e\u043d\u043d\u044b\u0435 \u0432\u044b\u0447\u0438\u0441\u043b\u0435\u043d\u0438\u044f
+help.RecordingWorkers|\u0412 \u0440\u0435\u0436\u0438\u043c\u0435 Auto \u0447\u0438\u0441\u043b\u043e \u043f\u043e\u0442\u043e\u043a\u043e\u0432 \u0432\u044b\u0431\u0438\u0440\u0430\u0435\u0442 \u0434\u0432\u0438\u0436\u043e\u043a. \u041f\u0440\u0438 5 \u043f\u043e\u0442\u043e\u043a\u0430\u0445 \u0426\u041f \u0432\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u0430 \u043c\u043e\u0436\u0435\u0442 \u0432\u044b\u043f\u043e\u043b\u043d\u044f\u0442\u044c \u0432\u044b\u0447\u0438\u0441\u043b\u0435\u043d\u0438\u044f \u043f\u0430\u0440\u0430\u043b\u043b\u0435\u043b\u044c\u043d\u043e \u0441 \u043e\u0442\u0440\u0438\u0441\u043e\u0432\u043a\u043e\u0439. \u041f\u0440\u0438 6\u20138 \u043f\u043e\u0442\u043e\u043a\u0430\u0445 \u0431\u043e\u043b\u044c\u0448\u0435 \u043f\u043e\u0442\u043e\u043a\u043e\u0432 \u0426\u041f \u0437\u0430\u043f\u0438\u0441\u044b\u0432\u0430\u044e\u0442 \u043a\u043e\u043c\u0430\u043d\u0434\u044b \u043e\u0442\u0440\u0438\u0441\u043e\u0432\u043a\u0438, \u0430 \u0430\u0441\u0438\u043d\u0445\u0440\u043e\u043d\u043d\u044b\u0435 \u0432\u044b\u0447\u0438\u0441\u043b\u0435\u043d\u0438\u044f \u043e\u0442\u043a\u043b\u044e\u0447\u0430\u044e\u0442\u0441\u044f. \u0420\u0430\u0441\u0448\u0438\u0440\u0435\u043d\u043d\u044b\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u0438\u043c\u0435\u044e\u0442 \u043f\u0440\u0438\u043e\u0440\u0438\u0442\u0435\u0442.
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|\u041f\u0430\u043c\u044f\u0442\u044c \u0441\u0442\u0440\u0438\u043c\u0438\u043d\u0433\u0430
 lbl.CrashFix|\u0424\u0438\u043a\u0441 \u0441\u0431\u043e\u0435\u0432 AMD
 lbl.DetailPreset|\u041f\u0440\u0435\u0441\u0435\u0442 \u0434\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u0438
+lbl.Anisotropy|\u0410\u043d\u0438\u0437\u043e\u0442\u0440\u043e\u043f\u043d\u0430\u044f \u0444\u0438\u043b\u044c\u0442\u0440\u0430\u0446\u0438\u044f
+lbl.D_manual_mip_bias|\u0421\u043c\u0435\u0449\u0435\u043d\u0438\u0435 \u0443\u0440\u043e\u0432\u043d\u044f \u0442\u0435\u043a\u0441\u0442\u0443\u0440
+lbl.D_max_tex_upgrades_per_frame|\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f \u0442\u0435\u043a\u0441\u0442\u0443\u0440 \u0437\u0430 \u043a\u0430\u0434\u0440
+lbl.D_ped_max_texture_quality|\u0422\u0435\u043a\u0441\u0442\u0443\u0440\u044b \u043f\u0435\u0440\u0441\u043e\u043d\u0430\u0436\u0435\u0439
+lbl.D_ped_prop_max_texture_quality|\u0422\u0435\u043a\u0441\u0442\u0443\u0440\u044b \u0430\u043a\u0441\u0435\u0441\u0441\u0443\u0430\u0440\u043e\u0432
+lbl.D_vehicle_max_texture_quality|\u0422\u0435\u043a\u0441\u0442\u0443\u0440\u044b \u0442\u0440\u0430\u043d\u0441\u043f\u043e\u0440\u0442\u0430
+lbl.D_weapon_max_texture_quality|\u0422\u0435\u043a\u0441\u0442\u0443\u0440\u044b \u043e\u0440\u0443\u0436\u0438\u044f
+lbl.D_decoration_resolution_shift|\u0421\u043d\u0438\u0436\u0435\u043d\u0438\u0435 \u0434\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u0438 \u0434\u0435\u043a\u043e\u0440\u0430
+lbl.D_pom_quality|\u041f\u0430\u0440\u0430\u043b\u043b\u0430\u043a\u0441 \u043f\u043e\u0432\u0435\u0440\u0445\u043d\u043e\u0441\u0442\u0435\u0439
+lbl.D_tex_lod_scale_global|\u0412\u0441\u0435 \u0442\u0435\u043a\u0441\u0442\u0443\u0440\u044b
+lbl.D_tex_lod_scale_buildings|\u0417\u0434\u0430\u043d\u0438\u044f
+lbl.D_tex_lod_scale_objects|\u041e\u0431\u044a\u0435\u043a\u0442\u044b
+lbl.D_tex_lod_scale_hd|\u041c\u043e\u0434\u0435\u043b\u0438 HD
+lbl.D_tex_lod_scale_orphan_hd|\u041e\u0442\u0434\u0435\u043b\u044c\u043d\u044b\u0435 \u043c\u043e\u0434\u0435\u043b\u0438 HD
+lbl.D_tex_lod_scale_mat_high|\u041c\u0430\u0442\u0435\u0440\u0438\u0430\u043b\u044b \u0432\u044b\u0441\u043e\u043a\u043e\u0439 \u0434\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u0438
+lbl.D_tex_lod_scale_mat_med|\u041c\u0430\u0442\u0435\u0440\u0438\u0430\u043b\u044b \u0441\u0440\u0435\u0434\u043d\u0435\u0439 \u0434\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u0438
+lbl.D_tex_lod_scale_mat_low|\u041c\u0430\u0442\u0435\u0440\u0438\u0430\u043b\u044b \u043d\u0438\u0437\u043a\u043e\u0439 \u0434\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u0438
+lbl.D_tex_lod_scale_lod|\u0423\u0434\u0430\u043b\u0451\u043d\u043d\u044b\u0435 \u043c\u043e\u0434\u0435\u043b\u0438
+lbl.D_tex_lod_scale_slod1|\u0414\u0430\u043b\u044c\u043d\u0438\u0439 \u043f\u043b\u0430\u043d 1
+lbl.D_tex_lod_scale_slod2|\u0414\u0430\u043b\u044c\u043d\u0438\u0439 \u043f\u043b\u0430\u043d 2
+lbl.D_tex_lod_scale_slod3|\u0414\u0430\u043b\u044c\u043d\u0438\u0439 \u043f\u043b\u0430\u043d 3
+lbl.D_tex_lod_scale_slod4|\u0414\u0430\u043b\u044c\u043d\u0438\u0439 \u043f\u043b\u0430\u043d 4
+lbl.D_tessellation|\u0422\u0435\u0441\u0441\u0435\u043b\u044f\u0446\u0438\u044f
+lbl.D_tree_quality|\u0414\u0435\u0440\u0435\u0432\u044c\u044f
+lbl.D_tree_tessellation_enabled|\u0422\u0435\u0441\u0441\u0435\u043b\u044f\u0446\u0438\u044f \u0434\u0435\u0440\u0435\u0432\u044c\u0435\u0432
+lbl.D_imposter_quality|\u041f\u043b\u043e\u0441\u043a\u0438\u0435 \u0434\u0430\u043b\u044c\u043d\u0438\u0435 \u043c\u043e\u0434\u0435\u043b\u0438
+lbl.D_vehicle_lod_bias|\u0421\u043c\u0435\u0449\u0435\u043d\u0438\u0435 \u0434\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u0438 \u043c\u0430\u0448\u0438\u043d
+lbl.D_vehicle_hd_count|\u041c\u0430\u0448\u0438\u043d\u044b \u0432 \u0432\u044b\u0441\u043e\u043a\u043e\u043c \u043a\u0430\u0447\u0435\u0441\u0442\u0432\u0435
+lbl.D_decal_quality|\u0414\u0435\u043a\u0430\u043b\u0438
+lbl.D_deepsurface_quality|\u0414\u0435\u0444\u043e\u0440\u043c\u0438\u0440\u0443\u0435\u043c\u044b\u0435 \u043f\u043e\u0432\u0435\u0440\u0445\u043d\u043e\u0441\u0442\u0438
+lbl.D_fur_display_quality|\u041c\u0435\u0445
+lbl.D_hair_simulation_quality|\u0421\u0438\u043c\u0443\u043b\u044f\u0446\u0438\u044f \u0432\u043e\u043b\u043e\u0441
+lbl.D_lighting_quality|\u041e\u0441\u0432\u0435\u0449\u0435\u043d\u0438\u0435
+lbl.D_local_shadow_quality|\u041b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0435 \u0442\u0435\u043d\u0438
+lbl.D_directional_screen_space_shadow_quality|\u042d\u043a\u0440\u0430\u043d\u043d\u044b\u0435 \u0442\u0435\u043d\u0438 \u043e\u0442 \u0441\u043e\u043b\u043d\u0446\u0430
+lbl.D_shadow_soft_shadows|\u041c\u044f\u0433\u043a\u0438\u0435 \u0442\u0435\u043d\u0438
+lbl.D_shadow_grass_shadows|\u0422\u0435\u043d\u0438 \u0442\u0440\u0430\u0432\u044b
+lbl.D_shadow_long_shadows|\u0414\u043b\u0438\u043d\u043d\u044b\u0435 \u0442\u0435\u043d\u0438
+lbl.D_shadow_particle_shadows|\u0422\u0435\u043d\u0438 \u0447\u0430\u0441\u0442\u0438\u0446
+lbl.D_shadow_alpha_shadow_quality|\u041f\u043e\u043b\u0443\u043f\u0440\u043e\u0437\u0440\u0430\u0447\u043d\u044b\u0435 \u0442\u0435\u043d\u0438
+lbl.D_shadow_alpha_tinted_shadows|\u0426\u0432\u0435\u0442\u043d\u044b\u0435 \u043f\u043e\u043b\u0443\u043f\u0440\u043e\u0437\u0440\u0430\u0447\u043d\u044b\u0435 \u0442\u0435\u043d\u0438
+lbl.D_world_height_shadow_quality|\u0422\u0435\u043d\u0438 \u0440\u0435\u043b\u044c\u0435\u0444\u0430
+lbl.D_rt_local_shadows|\u041b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0435 \u0442\u0435\u043d\u0438 RT
+lbl.D_rt_lod_light_shadows|\u0422\u0435\u043d\u0438 \u0434\u0430\u043b\u044c\u043d\u0438\u0445 \u0438\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u043e\u0432 RT
+lbl.D_bvh_quality|\u0421\u0442\u0440\u0443\u043a\u0442\u0443\u0440\u044b \u0442\u0440\u0430\u0441\u0441\u0438\u0440\u043e\u0432\u043a\u0438 \u043b\u0443\u0447\u0435\u0439
+lbl.D_timecycle_quality|\u042d\u0444\u0444\u0435\u043a\u0442\u044b \u0432\u0440\u0435\u043c\u0435\u043d\u0438 \u0441\u0443\u0442\u043e\u043a
+lbl.D_volumetrics_lighting_quality|\u041e\u0431\u044a\u0451\u043c\u043d\u043e\u0435 \u043e\u0441\u0432\u0435\u0449\u0435\u043d\u0438\u0435
+lbl.D_volumetrics_raymarch_resolution_unclamped|\u041f\u043e\u043b\u043d\u043e\u0435 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043d\u0438\u0435 \u043e\u0431\u044a\u0451\u043c\u043d\u044b\u0445 \u044d\u0444\u0444\u0435\u043a\u0442\u043e\u0432
+lbl.D_subsurface_scatter_quality|\u041f\u043e\u0434\u043f\u043e\u0432\u0435\u0440\u0445\u043d\u043e\u0441\u0442\u043d\u043e\u0435 \u0440\u0430\u0441\u0441\u0435\u0438\u0432\u0430\u043d\u0438\u0435
+lbl.D_alpha_transmission|\u0421\u0432\u0435\u0442\u043e\u043f\u0440\u043e\u043f\u0443\u0441\u043a\u0430\u043d\u0438\u0435
+lbl.D_mirror_quality|\u0417\u0435\u0440\u043a\u0430\u043b\u0430
+lbl.D_ssro_sample_count|\u042d\u043a\u0440\u0430\u043d\u043d\u044b\u0435 \u0432\u044b\u0431\u043e\u0440\u043a\u0438
+lbl.D_lens_flares_screen_res_div_exponent|\u0421\u043d\u0438\u0436\u0435\u043d\u0438\u0435 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043d\u0438\u044f \u0431\u043b\u0438\u043a\u043e\u0432
+lbl.D_map_msaa|MSAA \u043a\u0430\u0440\u0442\u044b
+lbl.D_water_quality|\u041a\u0430\u0447\u0435\u0441\u0442\u0432\u043e \u0432\u043e\u0434\u044b
+lbl.D_water_lighting_quality|\u041e\u0441\u0432\u0435\u0449\u0435\u043d\u0438\u0435 \u0432\u043e\u0434\u044b
+lbl.D_water_reflection_res_x|\u0428\u0438\u0440\u0438\u043d\u0430 \u043e\u0442\u0440\u0430\u0436\u0435\u043d\u0438\u0439
+lbl.D_water_reflection_res_y|\u0412\u044b\u0441\u043e\u0442\u0430 \u043e\u0442\u0440\u0430\u0436\u0435\u043d\u0438\u0439
+lbl.D_water_reflection_ssr|\u042d\u043a\u0440\u0430\u043d\u043d\u044b\u0435 \u043e\u0442\u0440\u0430\u0436\u0435\u043d\u0438\u044f
+lbl.D_water_simulation_quality|\u0421\u0438\u043c\u0443\u043b\u044f\u0446\u0438\u044f \u0432\u043e\u0434\u044b
+lbl.D_water_surface_wave_sim_quality|\u0421\u0438\u043c\u0443\u043b\u044f\u0446\u0438\u044f \u0432\u043e\u043b\u043d
+lbl.D_water_tessellation_quality|\u0422\u0435\u0441\u0441\u0435\u043b\u044f\u0446\u0438\u044f \u0432\u043e\u0434\u044b
 lbl.D_texture_detail|\u0422\u0435\u043a\u0441\u0442\u0443\u0440\u044b
 lbl.D_texture_streaming_quality|\u0421\u0442\u0440\u0438\u043c\u0438\u043d\u0433 \u0442\u0435\u043a\u0441\u0442\u0443\u0440
 lbl.D_lod_scale|\u0414\u0435\u0442\u0430\u043b\u0438 \u043c\u0438\u0440\u0430 (LOD)
@@ -4280,7 +5396,7 @@ help.UiScale|\u041c\u0430\u0441\u0448\u0442\u0430\u0431\u0438\u0440\u0443\u0435\
 help.Console|\u0427\u0442\u043e \u0438\u0433\u0440\u0430 \u0441\u0447\u0438\u0442\u0430\u0435\u0442 \u0441\u0432\u043e\u0435\u0439 \u043f\u043b\u0430\u0442\u0444\u043e\u0440\u043c\u043e\u0439. Series X: \u043f\u043e\u043b\u043d\u0430\u044f \u0434\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u044f (\u0432\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u044b \u043e\u0442 12 \u0413\u0411, \u043e\u0442 24 \u0413\u0411 \u041e\u0417\u0423). Series S: \u043c\u0435\u043d\u044c\u0448\u0435 \u043f\u0430\u043c\u044f\u0442\u0438 \u0438 \u0432\u0440\u0435\u043c\u0435\u043d\u0438 GPU (\u0432\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u044b \u043e\u0442 8 \u0413\u0411, \u043e\u0442 16 \u0413\u0411 \u041e\u0417\u0423). Ultra (\u043c\u0430\u043a\u0441\u0438\u043c\u0430\u043b\u044c\u043d\u044b\u0439 \u041f\u041a): Series X \u043d\u0430 \u043c\u0430\u043a\u0441\u0438\u043c\u0443\u043c\u0435 (\u043e\u0442 16 \u0413\u0411 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438, \u043e\u0442 32 \u0413\u0411 \u041e\u0417\u0423). \u0422\u0440\u0430\u0441\u0441\u0438\u0440\u043e\u0432\u043a\u0430 \u043b\u0443\u0447\u0435\u0439 \u043e\u0441\u0442\u0430\u0451\u0442\u0441\u044f \u0432\u043a\u043b\u044e\u0447\u0451\u043d\u043d\u043e\u0439 \u0432\u0435\u0437\u0434\u0435: \u0438\u0433\u0440\u0435 \u043e\u043d\u0430 \u043d\u0443\u0436\u043d\u0430 \u0434\u043b\u044f \u043e\u0441\u0432\u0435\u0449\u0435\u043d\u0438\u044f.\nProfile: X \u043f\u0440\u0438 High end \u0438\u043b\u0438 Ultra, S \u043f\u0440\u0438 Low end. \u041f\u0440\u0438\u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f \u043f\u0440\u0438 \u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0435\u043c \u0437\u0430\u043f\u0443\u0441\u043a\u0435.
 help.Resolution|\u0420\u0430\u0437\u043c\u0435\u0440, \u0432 \u043a\u043e\u0442\u043e\u0440\u043e\u043c \u0438\u0433\u0440\u0430 \u0440\u0435\u043d\u0434\u0435\u0440\u0438\u0442 \u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0443 \u0438 HUD.\nGame: \u0441\u043e\u0431\u0441\u0442\u0432\u0435\u043d\u043d\u044b\u0439 \u0440\u0430\u0437\u043c\u0435\u0440 \u0438\u0433\u0440\u044b (4K \u043d\u0430 Series X). \u041c\u0435\u043d\u044c\u0448\u0435 \u2014 \u0431\u044b\u0441\u0442\u0440\u0435\u0435. Monitor: \u0440\u0430\u0437\u043c\u0435\u0440 \u044d\u0442\u043e\u0433\u043e \u043c\u043e\u043d\u0438\u0442\u043e\u0440\u0430 (1440p \u043d\u0430 \u043c\u043e\u043d\u0438\u0442\u043e\u0440\u0435 1440p, \u043c\u0430\u043a\u0441\u0438\u043c\u0443\u043c 4K). Profile: Monitor \u043f\u0440\u0438 High end, 1080p \u043f\u0440\u0438 Low end.
 help.Upscaler|\u0427\u0442\u043e \u0440\u0430\u0441\u0442\u044f\u0433\u0438\u0432\u0430\u0435\u0442 \u043e\u0442\u0440\u0435\u043d\u0434\u0435\u0440\u0435\u043d\u043d\u0443\u044e \u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0443 \u0434\u043e \u0432\u044b\u0445\u043e\u0434\u043d\u043e\u0433\u043e \u0440\u0430\u0437\u043c\u0435\u0440\u0430.\nDLSS: NVIDIA DLSS (\u0442\u043e\u043b\u044c\u043a\u043e GeForce RTX; \u0441\u043a\u0430\u0447\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u0441 NVIDIA \u043f\u0440\u0438 \u043f\u0435\u0440\u0432\u043e\u043c \u0437\u0430\u043f\u0443\u0441\u043a\u0435). Game: \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u044b\u0439 FSR \u0438\u0433\u0440\u044b. FSR: AMD FSR 4 (ML) \u043d\u0430 RX 9000, \u043b\u0438\u0431\u043e FSR 3.1 \u043d\u0430 RX 6000/7000, NVIDIA \u0438 Intel. XeSS: Intel XeSS (\u0441\u0430\u043c\u044b\u0439 \u0447\u0451\u0442\u043a\u0438\u0439 \u043d\u0430 Intel Arc, \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 \u043d\u0430 \u043b\u044e\u0431\u043e\u0439 \u0432\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u0435). Off: \u043d\u0430\u0442\u0438\u0432\u043d\u044b\u0439 \u0432\u044b\u0432\u043e\u0434 \u0431\u0435\u0437 \u0430\u043f\u0441\u043a\u0435\u0439\u043b\u0430.\n\u0413\u0435\u043d\u0435\u0440\u0430\u0446\u0438\u0438 \u043a\u0430\u0434\u0440\u043e\u0432 \u043d\u0443\u0436\u0435\u043d FSR \u0438\u043b\u0438 XeSS.
-help.UpscaleQuality|\u0412\u043d\u0443\u0442\u0440\u0435\u043d\u043d\u0438\u0439 \u043c\u0430\u0441\u0448\u0442\u0430\u0431 \u0440\u0435\u043d\u0434\u0435\u0440\u0430 \u043f\u0435\u0440\u0435\u0434 \u0430\u043f\u0441\u043a\u0435\u0439\u043b\u043e\u043c FSR \u0438\u043b\u0438 XeSS:\n- Native (1.0x): \u043f\u043e\u043b\u043d\u043e\u0435 \u0432\u044b\u0445\u043e\u0434\u043d\u043e\u0435 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043d\u0438\u0435 (\u0442\u043e\u043b\u044c\u043a\u043e \u0441\u0433\u043b\u0430\u0436\u0438\u0432\u0430\u043d\u0438\u0435) \u2014 \u0441\u0430\u043c\u0430\u044f \u0447\u0451\u0442\u043a\u0430\u044f \u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0430, \u043c\u0430\u043a\u0441\u0438\u043c\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u043d\u0430 GPU\n- Ultra Quality (0.77x / \u043c\u0430\u0441\u0448\u0442\u0430\u0431 1.3x): \u043f\u043e\u0447\u0442\u0438 \u043d\u0430\u0442\u0438\u0432\u043d\u0430\u044f \u0447\u0451\u0442\u043a\u043e\u0441\u0442\u044c \u0441 \u043d\u0435\u0431\u043e\u043b\u044c\u0448\u0438\u043c \u043f\u0440\u0438\u0440\u043e\u0441\u0442\u043e\u043c FPS\n- Quality (0.67x / \u043c\u0430\u0441\u0448\u0442\u0430\u0431 1.5x): 2/3 \u043f\u043e \u043a\u0430\u0436\u0434\u043e\u0439 \u043e\u0441\u0438 (1440p -> 960p, 4K -> 1440p) \u2014 \u043b\u0443\u0447\u0448\u0438\u0439 \u0431\u0430\u043b\u0430\u043d\u0441\n- Balanced (0.58x / \u043c\u0430\u0441\u0448\u0442\u0430\u0431 1.72x): \u0445\u043e\u0440\u043e\u0448\u0438\u0439 \u043a\u043e\u043c\u043f\u0440\u043e\u043c\u0438\u0441\u0441 \u0434\u043b\u044f \u0442\u044f\u0436\u0451\u043b\u044b\u0445 \u0441\u0446\u0435\u043d\n- Performance (0.50x / \u043c\u0430\u0441\u0448\u0442\u0430\u0431 2.0x): \u043f\u043e\u043b\u043e\u0432\u0438\u043d\u0430 \u043f\u043e \u043a\u0430\u0436\u0434\u043e\u0439 \u043e\u0441\u0438 (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / \u043c\u0430\u0441\u0448\u0442\u0430\u0431 3.0x): \u0442\u0440\u0435\u0442\u044c \u043f\u043e \u043a\u0430\u0436\u0434\u043e\u0439 \u043e\u0441\u0438 \u2014 \u043c\u0430\u043a\u0441\u0438\u043c\u0443\u043c FPS, \u0441\u0430\u043c\u0430\u044f \u043c\u044f\u0433\u043a\u0430\u044f \u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0430\n\u0420\u0430\u0431\u043e\u0442\u0430\u0435\u0442, \u0442\u043e\u043b\u044c\u043a\u043e \u0435\u0441\u043b\u0438 Upscaler \u2014 FSR \u0438\u043b\u0438 XeSS. \u041f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e \u0432 Profile: Native \u043d\u0430 1080p, Quality \u0432\u044b\u0448\u0435 1080p \u043f\u0440\u0438 High end; Performance \u043f\u0440\u0438 Low end.
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / \u043c\u0430\u0441\u0448\u0442\u0430\u0431 1.5x): 2/3 \u043f\u043e \u043a\u0430\u0436\u0434\u043e\u0439 \u043e\u0441\u0438 (1440p -> 960p, 4K -> 1440p) \u2014 \u043b\u0443\u0447\u0448\u0438\u0439 \u0431\u0430\u043b\u0430\u043d\u0441\n- Balanced (0.58x / \u043c\u0430\u0441\u0448\u0442\u0430\u0431 1.72x): \u0445\u043e\u0440\u043e\u0448\u0438\u0439 \u043a\u043e\u043c\u043f\u0440\u043e\u043c\u0438\u0441\u0441 \u0434\u043b\u044f \u0442\u044f\u0436\u0451\u043b\u044b\u0445 \u0441\u0446\u0435\u043d\n- Performance (0.50x / \u043c\u0430\u0441\u0448\u0442\u0430\u0431 2.0x): \u043f\u043e\u043b\u043e\u0432\u0438\u043d\u0430 \u043f\u043e \u043a\u0430\u0436\u0434\u043e\u0439 \u043e\u0441\u0438 (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / \u043c\u0430\u0441\u0448\u0442\u0430\u0431 3.0x): \u0442\u0440\u0435\u0442\u044c \u043f\u043e \u043a\u0430\u0436\u0434\u043e\u0439 \u043e\u0441\u0438 \u2014 \u043c\u0430\u043a\u0441\u0438\u043c\u0443\u043c FPS, \u0441\u0430\u043c\u0430\u044f \u043c\u044f\u0433\u043a\u0430\u044f \u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0430
 help.FsrVersion|\u0412\u0435\u0440\u0441\u0438\u044f AMD FidelityFX Super Resolution \u0434\u043b\u044f \u0430\u043f\u0441\u043a\u0435\u0439\u043b\u0430 FSR \u0438 \u0433\u0435\u043d\u0435\u0440\u0430\u0446\u0438\u0438 \u043a\u0430\u0434\u0440\u043e\u0432 FSR 2x.\nAuto: FSR 4 \u043d\u0430 RX 9000 \u0438 FSR 3.1 \u043d\u0430 \u0432\u0441\u0435\u0445 \u043e\u0441\u0442\u0430\u043b\u044c\u043d\u044b\u0445 GPU. \u0412\u044b\u0431\u043e\u0440 3.1 \u043d\u0430 RX 9000 \u0432\u043a\u043b\u044e\u0447\u0430\u0435\u0442 \u0431\u043e\u043b\u0435\u0435 \u043b\u0451\u0433\u043a\u0438\u0439 \u0430\u043d\u0430\u043b\u0438\u0442\u0438\u0447\u0435\u0441\u043a\u0438\u0439 \u0448\u0435\u0439\u0434\u0435\u0440\u043d\u044b\u0439 \u043f\u0443\u0442\u044c \u2014 \u0434\u043b\u044f \u0431\u043e\u043b\u044c\u0448\u0435\u0433\u043e FPS \u0432\u043c\u0435\u0441\u0442\u043e ML-\u0440\u0435\u043a\u043e\u043d\u0441\u0442\u0440\u0443\u043a\u0446\u0438\u0438.
 help.FrameRate|\u041b\u0438\u043c\u0438\u0442 \u0447\u0430\u0441\u0442\u043e\u0442\u044b \u043a\u0430\u0434\u0440\u043e\u0432. \u0418\u0433\u0440\u0430 \u0438\u0434\u0451\u0442 \u0441 \u043d\u043e\u0440\u043c\u0430\u043b\u044c\u043d\u043e\u0439 \u0441\u043a\u043e\u0440\u043e\u0441\u0442\u044c\u044e \u043f\u0440\u0438 \u043b\u044e\u0431\u043e\u043c FPS (\u0435\u0451 \u0442\u0430\u0439\u043c\u0435\u0440\u044b \u0441\u043b\u0435\u0434\u0443\u044e\u0442 \u0440\u0435\u0430\u043b\u044c\u043d\u043e\u043c\u0443 \u0432\u0440\u0435\u043c\u0435\u043d\u0438).\n60: \u043f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e. Uncapped: \u043a\u0430\u043a \u043c\u043e\u0436\u043d\u043e \u0431\u044b\u0441\u0442\u0440\u0435\u0435. 30 game, 60 shown: \u0438\u0433\u0440\u0430 \u043d\u0430 30 \u0438 \u0433\u0435\u043d\u0435\u0440\u0430\u0446\u0438\u044f \u043a\u0430\u0434\u0440\u043e\u0432 FSR \u0434\u043e 60 (\u043f\u043b\u0430\u0432\u043d\u0435\u0435 \u043d\u0430 \u0441\u043b\u0430\u0431\u044b\u0445 \u041f\u041a).\nProfile: 60.
 help.FrameGen|\u0414\u043e\u043f\u043e\u043b\u043d\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0435 \u043a\u0430\u0434\u0440\u044b \u043c\u0435\u0436\u0434\u0443 \u043a\u0430\u0434\u0440\u0430\u043c\u0438 \u0441\u0430\u043c\u043e\u0439 \u0438\u0433\u0440\u044b: \u0434\u0432\u0438\u0436\u0435\u043d\u0438\u0435 \u043f\u043b\u0430\u0432\u043d\u0435\u0435, \u043d\u043e \u0441\u043a\u043e\u0440\u043e\u0441\u0442\u044c \u0438\u0433\u0440\u044b \u0438 \u043e\u0442\u043a\u043b\u0438\u043a \u0432\u0432\u043e\u0434\u0430 \u043d\u0435 \u0440\u0430\u0441\u0442\u0443\u0442. \u0412\u043a\u043b\u044e\u0447\u0430\u0439\u0442\u0435 \u043e\u0442 \u043f\u0440\u0438\u043c\u0435\u0440\u043d\u043e 40 \u0440\u0435\u0430\u043b\u044c\u043d\u044b\u0445 fps; \u043d\u0438\u0436\u0435 \u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0430 \u0441\u043c\u0430\u0437\u044b\u0432\u0430\u0435\u0442\u0441\u044f.\nFSR 2x / XeSS 2x: \u043b\u044e\u0431\u0430\u044f \u0432\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u0430. XeSS 3x / 4x: \u0442\u043e\u043b\u044c\u043a\u043e Intel Arc (\u043d\u0430 \u0434\u0440\u0443\u0433\u0438\u0445 \u043a\u0430\u0440\u0442\u0430\u0445 \u0431\u0443\u0434\u0435\u0442 2x). XeSS 3x / 4x (OptiScaler): \u043b\u044e\u0431\u0430\u044f \u0432\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u0430 \u0447\u0435\u0440\u0435\u0437 OptiFG -> XeFG \u0441 \u043d\u0438\u0437\u043a\u043e\u0439 \u0437\u0430\u0434\u0435\u0440\u0436\u043a\u043e\u0439 XeLL (Insert \u043e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442 \u043c\u0435\u043d\u044e). ANR 2x / 3x / 4x (OptiScaler): Apex Neural Rendering FG, \u0441\u043a\u0430\u0447\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u043f\u043e \u0437\u0430\u043f\u0440\u043e\u0441\u0443, \u043b\u044e\u0431\u0430\u044f \u0432\u0438\u0434\u0435\u043e\u043a\u0430\u0440\u0442\u0430.\n\u0412\u043a\u043b\u044e\u0447\u0430\u0435\u0442 FSR, \u0435\u0441\u043b\u0438 \u0430\u043f\u0441\u043a\u0435\u0439\u043b\u0435\u0440 \u2014 Game. \u041e\u0442\u043a\u043b\u044e\u0447\u0430\u0435\u0442 Anti-Lag 2.
@@ -4293,12 +5409,74 @@ help.Window|Borderless: \u0437\u0430\u043f\u043e\u043b\u043d\u044f\u0435\u0442 \
 help.Controls|Auto: \u043c\u044b\u0448\u044c \u0438 \u043a\u043b\u0430\u0432\u0438\u0430\u0442\u0443\u0440\u0430 \u0441 \u043f\u0440\u0438\u0446\u0435\u043b\u043e\u043c 1:1, \u043f\u043e\u043a\u0430 \u043d\u0435 \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u0443\u0435\u0442\u0441\u044f \u0433\u0435\u0439\u043c\u043f\u0430\u0434. Mouse and keyboard: \u0432\u0441\u0435\u0433\u0434\u0430. Controller only: \u043c\u044b\u0448\u044c \u0438 \u043a\u043b\u0430\u0432\u0438\u0430\u0442\u0443\u0440\u0430 \u043e\u0442\u043a\u043b\u044e\u0447\u0435\u043d\u044b.\nF10 > Controls \u043f\u0435\u0440\u0435\u043d\u0430\u0437\u043d\u0430\u0447\u0430\u0435\u0442 \u043a\u043b\u0430\u0432\u0438\u0448\u0438 \u0432 \u0438\u0433\u0440\u0435.
 help.Overlay|\u041f\u043e\u043a\u0430\u0437\u044b\u0432\u0430\u0435\u0442 \u043e\u0432\u0435\u0440\u043b\u0435\u0439 \u043f\u0440\u043e\u0438\u0437\u0432\u043e\u0434\u0438\u0442\u0435\u043b\u044c\u043d\u043e\u0441\u0442\u0438 F3 \u0441 \u0441\u0430\u043c\u043e\u0433\u043e \u043d\u0430\u0447\u0430\u043b\u0430 (\u0447\u0430\u0441\u0442\u043e\u0442\u0430 \u043a\u0430\u0434\u0440\u043e\u0432, \u0430\u043f\u0441\u043a\u0435\u0439\u043b\u0435\u0440, \u0433\u0435\u043d\u0435\u0440\u0430\u0446\u0438\u044f \u043a\u0430\u0434\u0440\u043e\u0432, RT, Anti-Lag, \u043f\u0430\u043c\u044f\u0442\u044c). \u0412 \u0438\u0433\u0440\u0435 F3 \u0432\u043a\u043b\u044e\u0447\u0430\u0435\u0442 \u0438 \u0432\u044b\u043a\u043b\u044e\u0447\u0430\u0435\u0442 \u0435\u0433\u043e \u0432 \u043b\u044e\u0431\u043e\u043c \u0441\u043b\u0443\u0447\u0430\u0435.
 help.Compile|\u0428\u0435\u0439\u0434\u0435\u0440, \u0432\u0441\u0442\u0440\u0435\u0447\u0435\u043d\u043d\u044b\u0439 \u0432\u043f\u0435\u0440\u0432\u044b\u0435 \u0432\u043e \u0432\u0440\u0435\u043c\u044f \u0438\u0433\u0440\u044b.\nSmooth (\u043f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e): \u0431\u0435\u0437 \u043e\u0436\u0438\u0434\u0430\u043d\u0438\u0439; \u043e\u0431\u044a\u0435\u043a\u0442\u044b \u043c\u043e\u0433\u0443\u0442 \u043f\u043e\u0434\u0433\u0440\u0443\u0436\u0430\u0442\u044c\u0441\u044f \u0441 \u043e\u043f\u043e\u0437\u0434\u0430\u043d\u0438\u0435\u043c, \u0430 \u0440\u0435\u0434\u043a\u0438\u0439 \u0440\u0430\u0437\u043e\u0432\u044b\u0439 \u044d\u0444\u0444\u0435\u043a\u0442 (\u043b\u0438\u0446\u043e, \u0432\u043e\u043b\u043e\u0441\u044b) \u043c\u043e\u0436\u0435\u0442 \u0432\u044b\u0433\u043b\u044f\u0434\u0435\u0442\u044c \u043d\u0435\u0432\u0435\u0440\u043d\u043e, \u043f\u043e\u043a\u0430 \u043d\u0435 \u043f\u0435\u0440\u0435\u0440\u0438\u0441\u0443\u0435\u0442\u0441\u044f.\nComplete: \u0438\u0433\u0440\u0430 \u0436\u0434\u0451\u0442 \u0448\u0435\u0439\u0434\u0435\u0440: \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043f\u0440\u043e\u043f\u0430\u0434\u0430\u0435\u0442, \u043d\u043e \u0431\u0443\u0434\u0443\u0442 \u043f\u043e\u0434\u0432\u0438\u0441\u0430\u043d\u0438\u044f, \u043f\u043e\u043a\u0430 \u0432\u0441\u0435 \u0448\u0435\u0439\u0434\u0435\u0440\u044b \u043d\u0435 \u0441\u043a\u043e\u043c\u043f\u0438\u043b\u0438\u0440\u043e\u0432\u0430\u043d\u044b (\u0441\u043d\u0430\u0447\u0430\u043b\u0430 \u0418\u043d\u0441\u0442\u0440\u0443\u043c\u0435\u043d\u0442\u044b > \u041a\u043e\u043c\u043f\u0438\u043b\u044f\u0446\u0438\u044f \u0448\u0435\u0439\u0434\u0435\u0440\u043e\u0432).
-help.Theme|\u0426\u0432\u0435\u0442\u0430 \u044d\u0442\u043e\u0433\u043e \u043b\u0430\u0443\u043d\u0447\u0435\u0440\u0430, \u0430 \u0442\u0430\u043a\u0436\u0435 \u0438\u0433\u0440\u043e\u0432\u043e\u0433\u043e \u043c\u0435\u043d\u044e F10 \u0438 \u043f\u0430\u043d\u0435\u043b\u0438 F3.\nPurple: \u043d\u0435\u043e\u043d\u043e\u0432\u0430\u044f \u043d\u043e\u0447\u044c \u0441 \u0441\u0438\u043b\u0443\u044d\u0442\u0430\u043c\u0438 \u043f\u0430\u043b\u044c\u043c. Red: \u0447\u0451\u0440\u043d\u044b\u0439 \u0441 \u043a\u0440\u0430\u0441\u043d\u044b\u043c \u0438 \u043b\u0451\u0433\u043a\u0438\u043c \u043a\u0430\u0440\u0431\u043e\u043d\u043e\u0432\u044b\u043c \u043f\u043b\u0435\u0442\u0435\u043d\u0438\u0435\u043c. Midnight: \u0442\u0451\u043c\u043d\u043e-\u0441\u0438\u043d\u0438\u0439 \u0441\u043b\u0430\u043d\u0435\u0446 \u0438 \u044d\u043b\u0435\u043a\u0442\u0440\u0438\u043a-\u0446\u0438\u0430\u043d \u0441 \u0441\u0435\u0442\u043a\u043e\u0439 \u0438\u0437 \u043c\u0438\u043a\u0440\u043e\u0442\u043e\u0447\u0435\u043a. Santos: \u0433\u0440\u0430\u0444\u0438\u0442 \u0438 \u0438\u0437\u0443\u043c\u0440\u0443\u0434\u043d\u043e-\u0437\u0435\u043b\u0451\u043d\u044b\u0439 \u0441 \u0441\u0438\u043b\u0443\u044d\u0442\u0430\u043c\u0438 \u0433\u043e\u0440\u043e\u0434\u0441\u043a\u043e\u0433\u043e \u0433\u043e\u0440\u0438\u0437\u043e\u043d\u0442\u0430 \u041b\u043e\u0441-\u0421\u0430\u043d\u0442\u043e\u0441\u0430 \u043f\u043e \u0431\u043e\u043a\u0430\u043c. Gold: \u043e\u0431\u0441\u0438\u0434\u0438\u0430\u043d \u0438 \u0440\u043e\u0441\u043a\u043e\u0448\u043d\u043e\u0435 \u0437\u043e\u043b\u043e\u0442\u043e \u0441 \u043b\u0451\u0433\u043a\u0438\u043c \u0437\u043e\u043b\u043e\u0442\u044b\u043c \u0443\u0437\u043e\u0440\u043e\u043c. Synth: \u043f\u043e\u043b\u0443\u043d\u043e\u0447\u043d\u0430\u044f \u0441\u043b\u0438\u0432\u0430 \u0438 \u043d\u0435\u043e\u043d\u043e\u0432\u043e-\u0440\u043e\u0437\u043e\u0432\u044b\u0439 \u0441 \u0440\u0435\u0442\u0440\u043e-\u0441\u0435\u0442\u043a\u043e\u0439. Slate: \u0447\u0438\u0441\u0442\u044b\u0439 \u043d\u0435\u0439\u0442\u0440\u0430\u043b\u044c\u043d\u044b\u0439 \u0441\u0442\u0443\u0434\u0438\u0439\u043d\u044b\u0439 \u0441\u0435\u0440\u044b\u0439 \u0441 \u0445\u043e\u043b\u043e\u0434\u043d\u044b\u043c\u0438 \u0441\u0435\u0440\u0435\u0431\u0440\u0438\u0441\u0442\u044b\u043c\u0438 \u0430\u043a\u0446\u0435\u043d\u0442\u0430\u043c\u0438, \u0431\u0435\u0437 \u0443\u0437\u043e\u0440\u0430. Red, Santos \u0438 Gold \u043f\u0440\u0438\u0434\u0430\u044e\u0442 \u043c\u0435\u043d\u044e \u0438\u0433\u0440\u044b \u0442\u0451\u043c\u043d\u044b\u0439 \u0432\u0438\u0434 (VICITY_THEME red); \u043e\u0441\u0442\u0430\u043b\u044c\u043d\u044b\u0435 \u043e\u0441\u0442\u0430\u0432\u043b\u044f\u044e\u0442 \u0446\u0432\u0435\u0442\u0430 \u0438\u0433\u0440\u044b. \u041b\u0430\u0443\u043d\u0447\u0435\u0440 \u043c\u0435\u043d\u044f\u0435\u0442 \u0446\u0432\u0435\u0442 \u0441\u0440\u0430\u0437\u0443, \u0431\u0435\u0437 \u043f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u043a\u0430.
+help.Theme|\u0422\u0435\u043c\u0430 \u00ab\u0423\u0433\u043b\u0438\u00bb \u0441\u043e\u0447\u0435\u0442\u0430\u0435\u0442 \u043e\u0440\u0430\u043d\u0436\u0435\u0432\u044b\u0439 \u0441 \u0433\u0440\u0430\u0444\u0438\u0442\u043e\u0432\u044b\u043c. \u041e\u043d\u0430 \u0437\u0430\u0434\u0430\u0451\u0442 \u0446\u0432\u0435\u0442\u0430 \u043f\u0430\u043d\u0435\u043b\u0438 F3 \u0438 \u043c\u0435\u043d\u044e F10. \u0412\u043d\u0435\u0448\u043d\u0438\u0439 \u0432\u0438\u0434 \u043f\u0440\u043e\u0433\u0440\u0430\u043c\u043c\u044b \u0437\u0430\u043f\u0443\u0441\u043a\u0430 \u043d\u0430\u0441\u0442\u0440\u0430\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e.
 help.AutoHideHelp|Off (\u043f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e): \u043d\u0438\u0436\u043d\u044f\u044f \u043f\u0430\u043d\u0435\u043b\u044c \u043f\u043e\u0434\u0441\u043a\u0430\u0437\u043e\u043a \u0432\u0441\u0435\u0433\u0434\u0430 \u0432\u0438\u0434\u043d\u0430 \u043d\u0430 \u0432\u043a\u043b\u0430\u0434\u043a\u0430\u0445 \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a. On: \u043f\u0430\u043d\u0435\u043b\u044c \u0441\u043a\u0440\u044b\u0442\u0430, \u043f\u043e\u043a\u0430 \u043a\u0443\u0440\u0441\u043e\u0440 \u043d\u0435 \u043e\u043a\u0430\u0436\u0435\u0442\u0441\u044f \u043f\u0440\u044f\u043c\u043e \u043d\u0430\u0434 \u043f\u0430\u0440\u0430\u043c\u0435\u0442\u0440\u043e\u043c.
 help.Language|\u042f\u0437\u044b\u043a \u0441\u043e\u0431\u0441\u0442\u0432\u0435\u043d\u043d\u044b\u0445 \u0442\u0435\u043a\u0441\u0442\u043e\u0432 \u043b\u0430\u0443\u043d\u0447\u0435\u0440\u0430: \u0432\u043a\u043b\u0430\u0434\u043a\u0438, \u0437\u0430\u0433\u043e\u043b\u043e\u0432\u043a\u0438, \u043f\u043e\u0434\u043f\u0438\u0441\u0438, \u043f\u043e\u0434\u0441\u043a\u0430\u0437\u043a\u0438 \u0438 \u043a\u043d\u043e\u043f\u043a\u0438. \u041c\u0435\u043d\u044f\u0435\u0442\u0441\u044f \u0441\u0440\u0430\u0437\u0443, \u0431\u0435\u0437 \u043f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u043a\u0430. \u0422\u0435\u043a\u0441\u0442\u044b, \u0443 \u043a\u043e\u0442\u043e\u0440\u044b\u0445 \u0435\u0449\u0451 \u043d\u0435\u0442 \u043f\u0435\u0440\u0435\u0432\u043e\u0434\u0430, \u043e\u0441\u0442\u0430\u044e\u0442\u0441\u044f \u043d\u0430 \u0430\u043d\u0433\u043b\u0438\u0439\u0441\u043a\u043e\u043c.
 help.ModMenu|\u041c\u043e\u0434-\u043c\u0435\u043d\u044e VISE \u0438 \u0440\u0430\u0441\u0448\u0438\u0440\u0438\u0442\u0435\u043b\u044c \u0441\u043a\u0440\u0438\u043f\u0442\u043e\u0432 (\u0441\u0442\u043e\u0440\u043e\u043d\u043d\u0438\u0439, MIT; \u0441\u043a\u0430\u0447\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u043e\u0434\u0438\u043d \u0440\u0430\u0437). \u041e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442\u0441\u044f \u043f\u043e F4 \u0438\u043b\u0438 Insert. \u0412\u043a\u043b\u044e\u0447\u0430\u0435\u0442 3 \u0432\u0441\u0442\u0440\u043e\u0435\u043d\u043d\u044b\u0445 Luau-\u043c\u043e\u0434\u0430 \u0432 bin\\scripts (Autosave \u043a\u0430\u0436\u0434\u044b\u0435 5 \u043c\u0438\u043d, \u0434\u043e\u0441\u0442\u0438\u0436\u0435\u043d\u0438\u044f EarnedIt \u043d\u0430 F5, Nap Mod \u043d\u0430 \u0441\u043a\u0430\u043c\u0435\u0439\u043a\u0430\u0445/\u0441\u0442\u0443\u043b\u044c\u044f\u0445; \u0418\u043d\u0441\u0442\u0440\u0443\u043c\u0435\u043d\u0442\u044b > \u041e\u0442\u043a\u0440\u044b\u0442\u044c \u0441\u043a\u0440\u0438\u043f\u0442\u044b VISE). \u0422\u043e\u043b\u044c\u043a\u043e \u043e\u0444\u043b\u0430\u0439\u043d-\u043e\u0434\u0438\u043d\u043e\u0447\u043d\u0430\u044f \u0438\u0433\u0440\u0430.\nOff: \u043d\u0435 \u0437\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u0442\u0441\u044f \u0432\u043e\u043e\u0431\u0449\u0435.
 help.Ultrawide|\u0420\u0435\u043d\u0434\u0435\u0440 \u0432 \u0443\u043b\u044c\u0442\u0440\u0430\u0448\u0438\u0440\u043e\u043a\u0438\u0439 \u0440\u0430\u0437\u043c\u0435\u0440 \u0441 \u043f\u0440\u0430\u0432\u0438\u043b\u044c\u043d\u044b\u043c \u043f\u043e\u043b\u0435\u043c \u0437\u0440\u0435\u043d\u0438\u044f \u0438 HUD (\u0431\u0435\u0441\u043f\u043b\u0430\u0442\u043d\u044b\u0439 \u043c\u043e\u0434 \u0441\u043e\u043e\u0431\u0449\u0435\u0441\u0442\u0432\u0430, \u0441\u043a\u0430\u0447\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u043e\u0434\u0438\u043d \u0440\u0430\u0437 \u0443 \u0430\u0432\u0442\u043e\u0440\u0430).\nAuto: \u0441\u043e\u0431\u0441\u0442\u0432\u0435\u043d\u043d\u044b\u0439 \u0440\u0430\u0437\u043c\u0435\u0440 \u044d\u0442\u043e\u0433\u043e \u043c\u043e\u043d\u0438\u0442\u043e\u0440\u0430 (\u0442\u043e\u043b\u044c\u043a\u043e \u0435\u0441\u043b\u0438 \u0448\u0438\u0440\u0435 16:9). Off: 16:9 \u0441 \u0447\u0451\u0440\u043d\u044b\u043c\u0438 \u043f\u043e\u043b\u043e\u0441\u0430\u043c\u0438 \u043f\u043e \u0431\u043e\u043a\u0430\u043c. \u0422\u044f\u0436\u0435\u043b\u0435\u0435, \u0447\u0435\u043c 16:9: \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u0443\u0439\u0442\u0435 \u0432\u043c\u0435\u0441\u0442\u0435 \u0441 FSR \u0438\u043b\u0438 XeSS.\n\u041c\u043e\u0436\u0435\u0442 \u043b\u043e\u043c\u0430\u0442\u044c \u043a\u0430\u0440\u0442\u0443 \u0432 \u043c\u0435\u043d\u044e \u043f\u0430\u0443\u0437\u044b; \u0435\u0441\u043b\u0438 \u0447\u0442\u043e-\u0442\u043e \u0432\u044b\u0433\u043b\u044f\u0434\u0438\u0442 \u043d\u0435\u0432\u0435\u0440\u043d\u043e, \u043f\u043e\u0441\u0442\u0430\u0432\u044c\u0442\u0435 Off.
 help.DetailPreset|\u0414\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u044f \u0441\u0430\u043c\u043e\u0439 \u0438\u0433\u0440\u044b \u0432 \u043f\u044f\u0442\u0438 \u0441\u0442\u0443\u043f\u0435\u043d\u044f\u0445 \u0432\u043c\u0435\u0441\u0442\u043e \u043f\u0440\u043e\u0444\u0438\u043b\u044f: Potato, Low (\u043a\u0430\u043a Low end), Medium, High (\u0440\u043e\u0434\u043d\u0430\u044f \u0438\u0433\u0440\u044b), Ultra (\u043a\u0430\u043a Ultra). Profile: \u0438\u0437 \u043f\u0440\u043e\u0444\u0438\u043b\u044f. \u0421\u0442\u0440\u043e\u043a\u0438 \u043d\u0438\u0436\u0435 \u043f\u043e-\u043f\u0440\u0435\u0436\u043d\u0435\u043c\u0443 \u0432\u0430\u0436\u043d\u0435\u0435.
+help.Anisotropy|Auto \u0437\u0430\u0434\u0430\u0451\u0442 16\u00d7 \u043f\u0440\u0438 \u0434\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u0438 Ultra \u0438 \u043f\u043e\u043b\u043d\u043e\u043c \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043d\u0438\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. Original \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u0435\u0442 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u044f \u0438\u0433\u0440\u044b. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043f\u0440\u0435\u0434\u0435\u043b \u0434\u043b\u044f \u043f\u043e\u0432\u0435\u0440\u0445\u043d\u043e\u0441\u0442\u0435\u0439 \u043f\u043e\u0434 \u0443\u0433\u043b\u043e\u043c. \u0414\u043e\u043f\u043e\u043b\u043d\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0435 \u043f\u0430\u0440\u0430\u043c\u0435\u0442\u0440\u044b \u0438\u043c\u0435\u044e\u0442 \u043f\u0440\u0438\u043e\u0440\u0438\u0442\u0435\u0442.
+help.D_manual_mip_bias|\u041e\u0442\u0440\u0438\u0446\u0430\u0442\u0435\u043b\u044c\u043d\u044b\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u044f \u043f\u043e\u0432\u044b\u0448\u0430\u044e\u0442 \u0440\u0435\u0437\u043a\u043e\u0441\u0442\u044c \u0438 \u043c\u043e\u0433\u0443\u0442 \u0432\u044b\u0437\u0432\u0430\u0442\u044c \u043c\u0435\u0440\u0446\u0430\u043d\u0438\u0435. \u041f\u043e\u043b\u043e\u0436\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0435 \u0441\u043c\u044f\u0433\u0447\u0430\u044e\u0442 \u0438\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0435.
+help.D_max_tex_upgrades_per_frame|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_ped_max_texture_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_ped_prop_max_texture_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_vehicle_max_texture_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_weapon_max_texture_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_decoration_resolution_shift|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_pom_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_tex_lod_scale_global|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_buildings|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_objects|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_hd|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_orphan_hd|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_mat_high|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_mat_med|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_mat_low|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_lod|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_slod1|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_slod2|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_slod3|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tex_lod_scale_slod4|\u041a\u043e\u044d\u0444\u0444\u0438\u0446\u0438\u0435\u043d\u0442 \u0434\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041f\u043e\u0432\u044b\u0448\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u0443\u0432\u0435\u043b\u0438\u0447\u0438\u0442\u044c \u0440\u0430\u0441\u0445\u043e\u0434 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438.
+help.D_tessellation|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_tree_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_tree_tessellation_enabled|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_imposter_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_vehicle_lod_bias|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_vehicle_hd_count|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_decal_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_deepsurface_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_fur_display_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_hair_simulation_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_lighting_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_local_shadow_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_directional_screen_space_shadow_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_shadow_soft_shadows|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_shadow_grass_shadows|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_shadow_long_shadows|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_shadow_particle_shadows|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_shadow_alpha_shadow_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_shadow_alpha_tinted_shadows|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_world_height_shadow_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_rt_local_shadows|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_rt_lod_light_shadows|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_bvh_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_timecycle_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_volumetrics_lighting_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_volumetrics_raymarch_resolution_unclamped|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_subsurface_scatter_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_alpha_transmission|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_mirror_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_ssro_sample_count|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_lens_flares_screen_res_div_exponent|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_map_msaa|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_water_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_water_lighting_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_water_reflection_res_x|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_water_reflection_res_y|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_water_reflection_ssr|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_water_simulation_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_water_surface_wave_sim_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
+help.D_water_tessellation_quality|\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c\u0435\u043d\u0442\u0430\u043b\u044c\u043d\u0430\u044f \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u0438\u0437 F10. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 Profile \u0434\u043b\u044f \u043e\u0442\u043c\u0435\u043d\u044b \u0440\u0443\u0447\u043d\u043e\u0439 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438.
 help.D_texture_detail|\u0427\u0451\u0442\u043a\u043e\u0441\u0442\u044c \u0442\u0435\u043a\u0441\u0442\u0443\u0440. \u041d\u0438\u0436\u0435 \u2014 \u044d\u043a\u043e\u043d\u043e\u043c\u0438\u0442 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u044c (\u043a\u0430\u0440\u0442\u044b 8 \u0413\u0411: \u043d\u0430 1 \u0443\u0440\u043e\u0432\u0435\u043d\u044c \u043d\u0438\u0436\u0435).
 help.D_texture_streaming_quality|\u041a\u0430\u043a \u0431\u044b\u0441\u0442\u0440\u043e \u0438 \u0432 \u043a\u0430\u043a\u043e\u043c \u043e\u0431\u044a\u0451\u043c\u0435 \u0438\u0433\u0440\u0430 \u043f\u043e\u0434\u0433\u0440\u0443\u0436\u0430\u0435\u0442 \u0442\u0435\u043a\u0441\u0442\u0443\u0440\u044b. \u0412\u044b\u0448\u0435 \u2014 \u043d\u0443\u0436\u043d\u043e \u0431\u043e\u043b\u044c\u0448\u0435 \u0432\u0438\u0434\u0435\u043e\u043f\u0430\u043c\u044f\u0442\u0438 \u0438 \u0441\u043a\u043e\u0440\u043e\u0441\u0442\u0438 \u0434\u0438\u0441\u043a\u0430.
 help.D_lod_scale|\u041d\u0430 \u043a\u0430\u043a\u043e\u043c \u0440\u0430\u0441\u0441\u0442\u043e\u044f\u043d\u0438\u0438 \u0437\u0434\u0430\u043d\u0438\u044f \u0438 \u043e\u0431\u044a\u0435\u043a\u0442\u044b \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u044e\u0442 \u043f\u043e\u043b\u043d\u0443\u044e \u0434\u0435\u0442\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u044e. \u041d\u0438\u0436\u0435 \u2014 \u0431\u044b\u0441\u0442\u0440\u0435\u0435 (0.5 = +2\u20133 fps).
@@ -4538,11 +5716,76 @@ lbl.UpscaleQuality|Upscale-Qualit\u00e4t
 lbl.Ultrawide|Ultrawide
 lbl.FrameRate|FPS-Limit
 lbl.FrameGen|Frame Generation
+lbl.RecordingWorkers|Render-Threads
+ui.render.async|5 + Async Compute
+help.RecordingWorkers|Bei Auto entscheidet die Engine. Mit 5 CPU-Threads kann die GPU parallel zur Grafikberechnung weitere Berechnungen ausf\u00fchren. Mit 6\u20138 zeichnen mehr CPU-Threads Renderbefehle auf und Async Compute wird deaktiviert. Erweiterte Schalter haben Vorrang.
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|Streaming-Speicher
 lbl.CrashFix|AMD-Absturzfix
 lbl.DetailPreset|Detail-Voreinstellung
+lbl.Anisotropy|Anisotrope Filterung
+lbl.D_manual_mip_bias|Textur-Mip-Bias
+lbl.D_max_tex_upgrades_per_frame|Textur-Upgrades/Frame
+lbl.D_ped_max_texture_quality|Personen-Texturen
+lbl.D_ped_prop_max_texture_quality|Accessoire-Texturen
+lbl.D_vehicle_max_texture_quality|Fahrzeug-Texturen
+lbl.D_weapon_max_texture_quality|Waffen-Texturen
+lbl.D_decoration_resolution_shift|Dekor-Textur-Stufe
+lbl.D_pom_quality|POM-Qualit\u00e4t
+lbl.D_tex_lod_scale_global|Texturdistanz, alle
+lbl.D_tex_lod_scale_buildings|Texturdistanz, Geb\u00e4ude
+lbl.D_tex_lod_scale_objects|Texturdistanz, Objekte
+lbl.D_tex_lod_scale_hd|Texturdistanz, HD
+lbl.D_tex_lod_scale_orphan_hd|Texturdistanz, Solo-HD
+lbl.D_tex_lod_scale_mat_high|Texturdistanz, hoch Mat.
+lbl.D_tex_lod_scale_mat_med|Texturdistanz, mittl. Mat.
+lbl.D_tex_lod_scale_mat_low|Texturdistanz, niedr. Mat.
+lbl.D_tex_lod_scale_lod|Texturdistanz, fern
+lbl.D_tex_lod_scale_slod1|Texturdistanz, fern 1
+lbl.D_tex_lod_scale_slod2|Texturdistanz, fern 2
+lbl.D_tex_lod_scale_slod3|Texturdistanz, fern 3
+lbl.D_tex_lod_scale_slod4|Texturdistanz, fern 4
+lbl.D_tessellation|Tessellation
+lbl.D_tree_quality|Baumqualit\u00e4t
+lbl.D_tree_tessellation_enabled|Baum-Tessellation
+lbl.D_imposter_quality|Imposter-Qualit\u00e4t
+lbl.D_vehicle_lod_bias|Fahrzeug-LOD-Bias
+lbl.D_vehicle_hd_count|HD-Fahrzeuge
+lbl.D_decal_quality|Decal-Qualit\u00e4t
+lbl.D_deepsurface_quality|Tiefe Oberfl\u00e4chen
+lbl.D_fur_display_quality|Fellqualit\u00e4t
+lbl.D_hair_simulation_quality|Haarsimulation
+lbl.D_lighting_quality|Beleuchtungsqualit\u00e4t
+lbl.D_local_shadow_quality|Lokale Schatten
+lbl.D_directional_screen_space_shadow_quality|Sonnen-SS-Schatten
+lbl.D_shadow_soft_shadows|Weiche Schatten
+lbl.D_shadow_grass_shadows|Grasschatten
+lbl.D_shadow_long_shadows|Lange Schatten
+lbl.D_shadow_particle_shadows|Partikelschatten
+lbl.D_shadow_alpha_shadow_quality|Alpha-Schattenqualit\u00e4t
+lbl.D_shadow_alpha_tinted_shadows|Gef\u00e4rbte Alpha-Schatten
+lbl.D_world_height_shadow_quality|H\u00f6henkarten-Schatten
+lbl.D_rt_local_shadows|RT-Lokalschatten
+lbl.D_rt_lod_light_shadows|RT-Fernlichter
+lbl.D_bvh_quality|Raytracing-Struktur
+lbl.D_timecycle_quality|Tageszeit-Qualit\u00e4t
+lbl.D_volumetrics_lighting_quality|Volumen-Beleuchtung
+lbl.D_volumetrics_raymarch_resolution_unclamped|Volumen volle Aufl\u00f6s.
+lbl.D_subsurface_scatter_quality|Subsurface Scattering
+lbl.D_alpha_transmission|Lichtdurchl\u00e4ssigkeit
+lbl.D_mirror_quality|Spiegelqualit\u00e4t
+lbl.D_ssro_sample_count|SSRO-Samples
+lbl.D_lens_flares_screen_res_div_exponent|Lens-Flare-Aufl\u00f6sung
+lbl.D_map_msaa|Karten-MSAA
+lbl.D_water_quality|Wasserqualit\u00e4t
+lbl.D_water_lighting_quality|Wasser-Beleuchtung
+lbl.D_water_reflection_res_x|Wasserreflexion Breite
+lbl.D_water_reflection_res_y|Wasserreflexion H\u00f6he
+lbl.D_water_reflection_ssr|Wasser-SSR
+lbl.D_water_simulation_quality|Wassersimulation
+lbl.D_water_surface_wave_sim_quality|Wasserwellen-Sim.
+lbl.D_water_tessellation_quality|Wasser-Tessellation
 lbl.D_texture_detail|Texturen
 lbl.D_texture_streaming_quality|Textur-Streaming
 lbl.D_lod_scale|Weltdetails (LOD)
@@ -4599,7 +5842,7 @@ help.UiScale|Skaliert die gesamte Launcher-Oberfl\u00e4che (Schriften, Zeilenh\u
 help.Console|Was das Spiel f\u00fcr seine Plattform h\u00e4lt. Series X: volle Details (Karten ab 12 GB, ab 24 GB RAM). Series S: weniger Speicher und GPU-Zeit (Karten ab 8 GB, ab 16 GB RAM). Ultra (Maxed PC): Series X voll ausgereizt (ab 16 GB VRAM, ab 32 GB RAM). Raytracing bleibt \u00fcberall aktiviert: Das Spiel braucht es f\u00fcr seine Beleuchtung.\nProfile: X bei High end oder Ultra, S bei Low end. Gilt ab dem n\u00e4chsten Start.
 help.Resolution|Die Gr\u00f6\u00dfe, in der das Spiel Bild und HUD rendert.\nGame: die eigene (4K auf Series X). Kleinere Gr\u00f6\u00dfen sind schneller. Monitor: die Gr\u00f6\u00dfe dieses Monitors (1440p auf einem 1440p-Monitor, h\u00f6chstens 4K). Profile: Monitor bei High end, 1080p bei Low end.
 help.Upscaler|Was das gerenderte Bild auf die Ausgabegr\u00f6\u00dfe hochskaliert.\nDLSS: NVIDIA DLSS (nur GeForce RTX; wird beim ersten Mal von NVIDIA geladen). Game: das eingebaute FSR des Spiels. FSR: AMD FSR 4 (ML) auf RX 9000, oder FSR 3.1 auf RX 6000/7000, NVIDIA und Intel. XeSS: Intel XeSS (am sch\u00e4rfsten auf Intel Arc, l\u00e4uft auf jeder Karte). Off: native Ausgabe ohne Upscaling.\nFrame Generation braucht FSR oder XeSS.
-help.UpscaleQuality|Interne Render-Skalierung vor dem FSR- oder XeSS-Upscaling:\n- Native (1.0x): volle Ausgabeaufl\u00f6sung (nur Kantengl\u00e4ttung) \u2014 sch\u00e4rfstes Bild, h\u00f6chste GPU-Last\n- Ultra Quality (0.77x / 1.3x Skalierung): fast native Sch\u00e4rfe mit leichtem FPS-Plus\n- Quality (0.67x / 1.5x Skalierung): 2/3 pro Achse (1440p -> 960p, 4K -> 1440p) \u2014 beste Balance\n- Balanced (0.58x / 1.72x Skalierung): guter Mittelweg f\u00fcr fordernde Szenen\n- Performance (0.50x / 2.0x Skalierung): halbe Aufl\u00f6sung pro Achse (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / 3.0x Skalierung): ein Drittel pro Achse \u2014 maximale FPS, weichstes Bild\nNur aktiv, wenn Upscaler auf FSR oder XeSS steht. Profile-Standard: Native bei 1080p, Quality \u00fcber 1080p bei High end; Performance bei Low end.
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / 1.5x Skalierung): 2/3 pro Achse (1440p -> 960p, 4K -> 1440p) \u2014 beste Balance\n- Balanced (0.58x / 1.72x Skalierung): guter Mittelweg f\u00fcr fordernde Szenen\n- Performance (0.50x / 2.0x Skalierung): halbe Aufl\u00f6sung pro Achse (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / 3.0x Skalierung): ein Drittel pro Achse \u2014 maximale FPS, weichstes Bild
 help.FsrVersion|W\u00e4hlt die AMD-FidelityFX-Super-Resolution-Version f\u00fcr FSR-Upscaling und FSR-2x-Frame-Generation.\nAuto: FSR 4 auf RX-9000-GPUs und FSR 3.1 auf allen anderen. Wer auf einer RX 9000 3.1 w\u00e4hlt, erzwingt den leichteren analytischen Shader-Pfad, falls du mehr FPS statt ML-Rekonstruktion willst.
 help.FrameRate|Das Bildraten-Limit. Das Spiel l\u00e4uft bei jeder Bildrate mit normaler Geschwindigkeit (seine Timer folgen der Echtzeit).\n60: Standard. Uncapped: so schnell der PC kann. 30 game, 60 shown: das Spiel mit 30 und FSR Frame Generation auf 60 (fl\u00fcssiger auf schwachen PCs).\nProfile: 60.
 help.FrameGen|Zus\u00e4tzlich erzeugte Bilder zwischen den eigenen des Spiels: fl\u00fcssigere Bewegung, aber weder h\u00f6heres Spieltempo noch weniger Eingabeverz\u00f6gerung. Erst ab etwa 40 echten fps nutzen; darunter verschmiert das Bild.\nFSR 2x / XeSS 2x: jede Karte. XeSS 3x / 4x: nur Intel Arc (andere Karten bekommen 2x). XeSS 3x / 4x (OptiScaler): jede Karte \u00fcber OptiFG -> XeFG mit XeLL-Low-Latency (Einfg \u00f6ffnet das Men\u00fc). ANR 2x / 3x / 4x (OptiScaler): Apex Neural Rendering FG, wird bei Bedarf geladen, jede Karte.\nSchaltet FSR ein, wenn der Upscaler Game ist. Schaltet Anti-Lag 2 aus.
@@ -4612,12 +5855,74 @@ help.Window|Borderless: f\u00fcllt den Bildschirm, ohne den Anzeigemodus zu \u00
 help.Controls|Auto: Maus und Tastatur mit 1:1-Zielen, bis ein Controller benutzt wird. Mouse and keyboard: immer. Controller only: Maus und Tastatur aus.\nF10 > Controls belegt Tasten im Spiel neu.
 help.Overlay|Zeigt das F3-Leistungs-Overlay von Anfang an (Bildrate, Upscaler, Frame Generation, RT, Anti-Lag, Speicher). F3 schaltet es im Spiel in jedem Fall um.
 help.Compile|Ein Shader, dem das Spiel zum ersten Mal begegnet.\nSmooth (Standard): keine Wartezeiten; Dinge k\u00f6nnen versp\u00e4tet aufpoppen, ein seltener einmaliger Effekt (Gesicht, Haare) kann falsch aussehen, bis er neu gezeichnet wird.\nComplete: Das Spiel wartet darauf: nichts fehlt, aber es ruckelt, bis alle Shader kompiliert sind (vorher Tools > Shader kompilieren).
-help.Theme|Die Farben dieses Launchers sowie des F10-Men\u00fcs und F3-Panels im Spiel.\nPurple: Neonnacht mit Palmensilhouetten. Red: Schwarz und Rot mit schwachem Carbon-Geflecht. Midnight: Schiefer-Marineblau und elektrisches Cyan mit Mikropunkt-Raster. Santos: Graphit und Smaragdgr\u00fcn mit Los-Santos-Skyline-Silhouetten an den Seiten. Gold: Obsidian und edles Gold mit schwachem Goldmuster. Synth: Mitternachtspflaume und Neonrosa mit Retro-Gitterlinien. Slate: sauberes neutrales Studiograu mit k\u00fchlen Silberakzenten, ohne Muster. Red, Santos und Gold geben den Spielmen\u00fcs den dunklen Look (VICITY_THEME red); die anderen behalten die Farben des Spiels. Der Launcher wechselt die Farbe sofort, ohne Neustart.
+help.Theme|Glut kombiniert Orange mit Anthrazit. Dieses Farbschema gilt f\u00fcr die F3-Anzeige und das F10-Men\u00fc. Der Launcher hat eine eigene Einstellung f\u00fcr sein Aussehen.
 help.AutoHideHelp|Off (Standard): Die untere Hilfeleiste bleibt auf den Einstellungs-Tabs sichtbar. On: Sie bleibt ausgeblendet, bis die Maus direkt \u00fcber einer Einstellung steht.
 help.Language|Die Sprache der Launcher-Texte: Tabs, Titel, Beschriftungen, Hilfe und Buttons. Sie wechselt sofort, ohne Neustart. Texte ohne \u00dcbersetzung bleiben auf Englisch.
 help.ModMenu|VISE-Mod-Men\u00fc und Script-Extender (von Dritten, MIT; wird einmal geladen). F4 oder Einfg \u00f6ffnet es. Enth\u00e4lt 3 mitgelieferte Luau-Mods in bin\\scripts (Autosave alle 5 Min., EarnedIt-F5-Erfolge, Nap Mod auf B\u00e4nken/St\u00fchlen; Tools > VISE-Skripte \u00f6ffnen). Nur Offline-Einzelspieler.\nOff: wird gar nicht geladen.
 help.Ultrawide|Rendert in Ultrawide-Gr\u00f6\u00dfe mit passendem Sichtfeld und HUD (eine kostenlose Community-Mod, wird einmal vom Autor geladen).\nAuto: die eigene Gr\u00f6\u00dfe dieses Monitors (nur wenn breiter als 16:9). Off: 16:9 mit schwarzen Balken an den Seiten. Schwerer als 16:9: mit FSR oder XeSS kombinieren.\nKann die Pausenkarte kaputt machen; bei Auff\u00e4lligkeiten auf Off stellen.
 help.DetailPreset|Die Details des Spiels in f\u00fcnf Stufen statt der des Profils: Potato, Low (wie Low end), Medium, High (die des Spiels), Ultra (wie Ultra). Profile: die des Profils. Die Zeilen darunter haben weiter Vorrang.
+help.Anisotropy|Auto nutzt 16\u00d7 bei Ultra-Details mit voller Texturaufl\u00f6sung. Original beh\u00e4lt die Werte des Spiels. F\u00fcr schr\u00e4g betrachtete Fl\u00e4chen l\u00e4sst sich ein H\u00f6chstwert festlegen. Erweiterte Schalter haben Vorrang.
+help.D_manual_mip_bias|Manueller Texturstufen-Versatz (unter 0 sch\u00e4rfer, \u00fcber 0 weicher).
+help.D_max_tex_upgrades_per_frame|Maximale Textur-Detailstufen-Upgrades pro Frame durch den Streamer.
+help.D_ped_max_texture_quality|H\u00f6chste Texturqualit\u00e4t von Personen.
+help.D_ped_prop_max_texture_quality|H\u00f6chste Texturqualit\u00e4t von Accessoires.
+help.D_vehicle_max_texture_quality|H\u00f6chste Texturqualit\u00e4t von Fahrzeugen.
+help.D_weapon_max_texture_quality|H\u00f6chste Texturqualit\u00e4t von Waffen.
+help.D_decoration_resolution_shift|Aufl\u00f6sung von Dekorationstexturen als Zweierpotenz-Reduktion.
+help.D_pom_quality|Qualit\u00e4t des Parallax Occlusion Mapping.
+help.D_tex_lod_scale_global|Texturdetail-Distanzskala f\u00fcr alle Texturen.
+help.D_tex_lod_scale_buildings|Texturdetail-Distanzskala f\u00fcr Geb\u00e4ude.
+help.D_tex_lod_scale_objects|Texturdetail-Distanzskala f\u00fcr Objekte.
+help.D_tex_lod_scale_hd|Texturdetail-Distanzskala f\u00fcr HD-Modelle.
+help.D_tex_lod_scale_orphan_hd|Texturdetail-Distanzskala f\u00fcr alleinstehende HD-Modelle.
+help.D_tex_lod_scale_mat_high|Texturdetail-Distanzskala f\u00fcr hochdetaillierte Materialien.
+help.D_tex_lod_scale_mat_med|Texturdetail-Distanzskala f\u00fcr mitteldetaillierte Materialien.
+help.D_tex_lod_scale_mat_low|Texturdetail-Distanzskala f\u00fcr niedrigdetaillierte Materialien.
+help.D_tex_lod_scale_lod|Texturdetail-Distanzskala f\u00fcr ferne Modelle.
+help.D_tex_lod_scale_slod1|Texturdetail-Distanzskala f\u00fcr sehr ferne Modelle, Stufe 1.
+help.D_tex_lod_scale_slod2|Texturdetail-Distanzskala f\u00fcr sehr ferne Modelle, Stufe 2.
+help.D_tex_lod_scale_slod3|Texturdetail-Distanzskala f\u00fcr sehr ferne Modelle, Stufe 3.
+help.D_tex_lod_scale_slod4|Texturdetail-Distanzskala f\u00fcr sehr ferne Modelle, Stufe 4.
+help.D_tessellation|Tessellation-Stufe.
+help.D_tree_quality|Qualit\u00e4t von B\u00e4umen.
+help.D_tree_tessellation_enabled|Tessellation von B\u00e4umen.
+help.D_imposter_quality|Qualit\u00e4t von Impostern (flache Platzhalter f\u00fcr ferne Objekte).
+help.D_vehicle_lod_bias|Detail-Bias f\u00fcr Fahrzeuge.
+help.D_vehicle_hd_count|Gleichzeitige Fahrzeuge in hoher Detailstufe.
+help.D_decal_quality|Qualit\u00e4t von Decals.
+help.D_deepsurface_quality|Qualit\u00e4t tiefer Oberfl\u00e4chen (verformbarer Schnee, Schlamm, Sand).
+help.D_fur_display_quality|Qualit\u00e4t von Fell.
+help.D_hair_simulation_quality|Qualit\u00e4t der Haarsimulation.
+help.D_lighting_quality|Qualit\u00e4t der Beleuchtung.
+help.D_local_shadow_quality|Qualit\u00e4t der Schatten lokaler Lichter.
+help.D_directional_screen_space_shadow_quality|Qualit\u00e4t der Bildschirmraum-Sonnenschatten.
+help.D_shadow_soft_shadows|Weiche Schatten.
+help.D_shadow_grass_shadows|Qualit\u00e4t der Grasschatten.
+help.D_shadow_long_shadows|Lange Schatten.
+help.D_shadow_particle_shadows|Schatten von Partikeln.
+help.D_shadow_alpha_shadow_quality|Schattenqualit\u00e4t durchsichtiger Oberfl\u00e4chen.
+help.D_shadow_alpha_tinted_shadows|Gef\u00e4rbte Schatten durchsichtiger Oberfl\u00e4chen.
+help.D_world_height_shadow_quality|Qualit\u00e4t der Welt-H\u00f6henkarten-Schatten.
+help.D_rt_local_shadows|Raytracing-Schatten lokaler Lichter.
+help.D_rt_lod_light_shadows|Raytracing-Schatten ferner Lichter.
+help.D_bvh_quality|Qualit\u00e4t der Raytracing-Strukturen.
+help.D_timecycle_quality|Qualit\u00e4t der Tageszeit-Effekte.
+help.D_volumetrics_lighting_quality|Beleuchtungsqualit\u00e4t volumetrischer Effekte.
+help.D_volumetrics_raymarch_resolution_unclamped|Raymarching volumetrischer Effekte in unbegrenzter Aufl\u00f6sung.
+help.D_subsurface_scatter_quality|Qualit\u00e4t der Subsurface Scattering (Haut usw.).
+help.D_alpha_transmission|Qualit\u00e4t des Lichts durch d\u00fcnne Oberfl\u00e4chen (Bl\u00e4tter, Stoff).
+help.D_mirror_quality|Qualit\u00e4t von Spiegelreflexionen.
+help.D_ssro_sample_count|Samples f\u00fcr Bildschirmraum-Reflexion und -Verdeckung.
+help.D_lens_flares_screen_res_div_exponent|Aufl\u00f6sung der Blendenflecke als Zweierpotenz-Teilung des Bildschirms.
+help.D_map_msaa|Multisampling der Karte.
+help.D_water_quality|Qualit\u00e4t von Wasser.
+help.D_water_lighting_quality|Beleuchtungsqualit\u00e4t von Wasser.
+help.D_water_reflection_res_x|Breite der Wasserreflexion.
+help.D_water_reflection_res_y|H\u00f6he der Wasserreflexion.
+help.D_water_reflection_ssr|Bildschirmraum-Reflexionen auf Wasser.
+help.D_water_simulation_quality|Qualit\u00e4t der Wassersimulation.
+help.D_water_surface_wave_sim_quality|Qualit\u00e4t der Wasseroberfl\u00e4chen-Wellensimulation.
+help.D_water_tessellation_quality|Tessellation von Wasser.
 help.D_texture_detail|Textursch\u00e4rfe. Niedriger spart Videospeicher (8-GB-Karten: 1 Stufe runter).
 help.D_texture_streaming_quality|Wie schnell und wie viel das Spiel Texturen nachl\u00e4dt. H\u00f6her braucht mehr Videospeicher und Festplattentempo.
 help.D_lod_scale|Wie weit entfernt Geb\u00e4ude und Objekte ihre vollen Details behalten. Niedriger ist schneller (0.5 = +2 bis 3 fps).
@@ -4859,11 +6164,76 @@ lbl.UpscaleQuality|\u00d6l\u00e7ekleme kalitesi
 lbl.Ultrawide|Ultra geni\u015f
 lbl.FrameRate|FPS s\u0131n\u0131r\u0131
 lbl.FrameGen|Kare \u00fcretimi
+lbl.RecordingWorkers|\u0130\u015fleme i\u015f par\u00e7ac\u0131klar\u0131
+ui.render.async|5 + e\u015fzamans\u0131z hesaplama
+help.RecordingWorkers|Auto modunda oyun motoru se\u00e7er. 5 CPU i\u015f par\u00e7ac\u0131\u011f\u0131yla GPU, g\u00f6r\u00fcnt\u00fcy\u00fc i\u015flerken hesaplama da yapabilir. 6\u20138 se\u00e7ildi\u011finde daha fazla CPU i\u015f par\u00e7ac\u0131\u011f\u0131 \u00e7izim komutlar\u0131n\u0131 kaydeder ve e\u015fzamans\u0131z hesaplama kapan\u0131r. Geli\u015fmi\u015f se\u00e7enekler \u00f6nceliklidir.
 lbl.AntiLag|Anti-Lag 2 (AMD)
 lbl.Hdr|HDR
 lbl.StreamBudget|Ak\u0131\u015f belle\u011fi
 lbl.CrashFix|AMD \u00e7\u00f6kme d\u00fczeltmesi
 lbl.DetailPreset|Ayr\u0131nt\u0131 \u00f6n ayar\u0131
+lbl.Anisotropy|Anizotropik filtreleme
+lbl.D_manual_mip_bias|Doku mip sapmas\u0131
+lbl.D_max_tex_upgrades_per_frame|Kare ba\u015f\u0131 doku y\u00fcks.
+lbl.D_ped_max_texture_quality|Karakter doku s\u0131n\u0131r\u0131
+lbl.D_ped_prop_max_texture_quality|Aksesuar doku s\u0131n\u0131r\u0131
+lbl.D_vehicle_max_texture_quality|Ara\u00e7 doku s\u0131n\u0131r\u0131
+lbl.D_weapon_max_texture_quality|Silah doku s\u0131n\u0131r\u0131
+lbl.D_decoration_resolution_shift|Dekor doku \u00f6l\u00e7e\u011fi
+lbl.D_pom_quality|POM kalitesi
+lbl.D_tex_lod_scale_global|Doku mesafesi, t\u00fcm\u00fc
+lbl.D_tex_lod_scale_buildings|Doku mesafesi, bina
+lbl.D_tex_lod_scale_objects|Doku mesafesi, nesne
+lbl.D_tex_lod_scale_hd|Doku mesafesi, HD
+lbl.D_tex_lod_scale_orphan_hd|Doku mes., tekil HD
+lbl.D_tex_lod_scale_mat_high|Doku mes., y\u00fck. malz.
+lbl.D_tex_lod_scale_mat_med|Doku mes., ort. malz.
+lbl.D_tex_lod_scale_mat_low|Doku mes., d\u00fc\u015f. malz.
+lbl.D_tex_lod_scale_lod|Doku mesafesi, uzak
+lbl.D_tex_lod_scale_slod1|Doku mes., uzak 1
+lbl.D_tex_lod_scale_slod2|Doku mes., uzak 2
+lbl.D_tex_lod_scale_slod3|Doku mes., uzak 3
+lbl.D_tex_lod_scale_slod4|Doku mes., uzak 4
+lbl.D_tessellation|Mozaikleme
+lbl.D_tree_quality|A\u011fa\u00e7 kalitesi
+lbl.D_tree_tessellation_enabled|A\u011fa\u00e7 mozaiklemesi
+lbl.D_imposter_quality|Imposter kalitesi
+lbl.D_vehicle_lod_bias|Ara\u00e7 LOD sapmas\u0131
+lbl.D_vehicle_hd_count|HD ara\u00e7 say\u0131s\u0131
+lbl.D_decal_quality|\u00c7\u0131kartma kalitesi
+lbl.D_deepsurface_quality|Derin y\u00fczey kalitesi
+lbl.D_fur_display_quality|K\u00fcrk kalitesi
+lbl.D_hair_simulation_quality|Sa\u00e7 sim\u00fclasyonu
+lbl.D_lighting_quality|Ayd\u0131nlatma kalitesi
+lbl.D_local_shadow_quality|Yerel g\u00f6lge kalitesi
+lbl.D_directional_screen_space_shadow_quality|G\u00fcne\u015f ekran g\u00f6lgeleri
+lbl.D_shadow_soft_shadows|Yumu\u015fak g\u00f6lgeler
+lbl.D_shadow_grass_shadows|\u00c7imen g\u00f6lgeleri
+lbl.D_shadow_long_shadows|Uzun g\u00f6lgeler
+lbl.D_shadow_particle_shadows|Par\u00e7ac\u0131k g\u00f6lgeleri
+lbl.D_shadow_alpha_shadow_quality|Saydam g\u00f6lge kalitesi
+lbl.D_shadow_alpha_tinted_shadows|Renkli alfa g\u00f6lgeler
+lbl.D_world_height_shadow_quality|Y\u00fckseklik g\u00f6lgeleri
+lbl.D_rt_local_shadows|RT yerel g\u00f6lgeler
+lbl.D_rt_lod_light_shadows|RT uzak \u0131\u015f\u0131klar
+lbl.D_bvh_quality|I\u015f\u0131n izleme yap\u0131s\u0131
+lbl.D_timecycle_quality|G\u00fcn\u00fcn saati kalitesi
+lbl.D_volumetrics_lighting_quality|Hacimsel ayd\u0131nlatma
+lbl.D_volumetrics_raymarch_resolution_unclamped|Hacimsel tam \u00e7\u00f6z.
+lbl.D_subsurface_scatter_quality|Y\u00fczey alt\u0131 sa\u00e7\u0131l\u0131m
+lbl.D_alpha_transmission|\u0130nce y\u00fczey \u0131\u015f\u0131\u011f\u0131
+lbl.D_mirror_quality|Ayna kalitesi
+lbl.D_ssro_sample_count|SSRO \u00f6rnekleri
+lbl.D_lens_flares_screen_res_div_exponent|Mercek parlamas\u0131 \u00e7\u00f6z.
+lbl.D_map_msaa|Harita MSAA
+lbl.D_water_quality|Su kalitesi
+lbl.D_water_lighting_quality|Su ayd\u0131nlatmas\u0131
+lbl.D_water_reflection_res_x|Su yans\u0131ma geni\u015fli\u011fi
+lbl.D_water_reflection_res_y|Su yans\u0131ma y\u00fcksekli\u011fi
+lbl.D_water_reflection_ssr|Su SSR
+lbl.D_water_simulation_quality|Su sim\u00fclasyonu
+lbl.D_water_surface_wave_sim_quality|Dalga sim\u00fclasyonu
+lbl.D_water_tessellation_quality|Su mozaiklemesi
 lbl.D_texture_detail|Dokular
 lbl.D_texture_streaming_quality|Doku ak\u0131\u015f\u0131
 lbl.D_lod_scale|D\u00fcnya ayr\u0131nt\u0131s\u0131 (LOD)
@@ -4909,7 +6279,7 @@ help.UiScale|T\u00fcm ba\u015flat\u0131c\u0131 aray\u00fcz\u00fcn\u00fc (yaz\u01
 help.Console|Oyunun hangi cihazda \u00e7al\u0131\u015ft\u0131\u011f\u0131n\u0131 sand\u0131\u011f\u0131. Series X: tam ayr\u0131nt\u0131 (12 GB+ kartlar, 24 GB+ RAM). Series S: daha az bellek ve GPU s\u00fcresi (8 GB+ kartlar, 16 GB+ RAM). Ultra (Maxed PC): sonuna kadar zorlanm\u0131\u015f Series X (16 GB+ VRAM, 32 GB+ RAM). I\u015f\u0131n izleme hepsinde a\u00e7\u0131k kal\u0131r: oyun ayd\u0131nlatmas\u0131 i\u00e7in buna ihtiya\u00e7 duyar.\nProfile: High end veya Ultra ile X, Low end ile S. Bir sonraki ba\u015flatmada ge\u00e7erli olur.
 help.Resolution|Oyunun g\u00f6r\u00fcnt\u00fcy\u00fc ve HUD'u \u00e7izdi\u011fi boyut.\nGame: kendi boyutu (Series X'te 4K). D\u00fc\u015f\u00fck boyutlar daha h\u0131zl\u0131d\u0131r. Monitor: bu monit\u00f6r\u00fcn boyutu (1440p monit\u00f6rde 1440p, en fazla 4K). Profile: High end ile Monitor, Low end ile 1080p.
 help.Upscaler|\u00c7izilen g\u00f6r\u00fcnt\u00fcy\u00fc \u00e7\u0131k\u0131\u015f boyutuna \u00f6l\u00e7ekleyen bile\u015fen.\nDLSS: NVIDIA DLSS (yaln\u0131zca GeForce RTX; ilk seferde NVIDIA'dan indirilir). Game: oyunun yerle\u015fik FSR'si. FSR: RX 9000 serisinde AMD FSR 4 (ML), RX 6000/7000, NVIDIA ve Intel kartlarda FSR 3.1. XeSS: Intel XeSS (Intel Arc'ta en keskini, her kartta \u00e7al\u0131\u015f\u0131r). Off: \u00f6l\u00e7ekleme olmadan yerel \u00e7\u0131k\u0131\u015f.\nKare \u00fcretimi FSR veya XeSS gerektirir.
-help.UpscaleQuality|FSR veya XeSS \u00f6l\u00e7eklemesinden \u00f6nceki i\u00e7 \u00e7izim \u00e7\u00f6z\u00fcn\u00fcrl\u00fc\u011f\u00fc \u00f6l\u00e7e\u011fi:\n- Native (1.0x): Tam \u00e7\u0131k\u0131\u015f \u00e7\u00f6z\u00fcn\u00fcrl\u00fc\u011f\u00fc (yaln\u0131zca anti-aliasing \u2014 en keskin g\u00f6r\u00fcnt\u00fc, en y\u00fcksek GPU maliyeti)\n- Ultra Quality (0.77x / 1.3x \u00f6l\u00e7ek): Yerele yak\u0131n netlik, hafif FPS art\u0131\u015f\u0131\n- Quality (0.67x / 1.5x \u00f6l\u00e7ek): Eksen ba\u015f\u0131na 2/3 (1440p -> 960p, 4K -> 1440p) \u2014 en iyi denge\n- Balanced (0.58x / 1.72x \u00f6l\u00e7ek): Zorlu sahneler i\u00e7in iyi bir orta yol\n- Performance (0.50x / 2.0x \u00f6l\u00e7ek): Eksen ba\u015f\u0131na yar\u0131 \u00e7\u00f6z\u00fcn\u00fcrl\u00fck (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / 3.0x \u00f6l\u00e7ek): Eksen ba\u015f\u0131na \u00fc\u00e7te bir \u2014 maksimum FPS, en yumu\u015fak g\u00f6r\u00fcnt\u00fc\nYaln\u0131zca Upscaler FSR veya XeSS iken etkindir. Profil varsay\u0131lan\u0131: High end'de 1080p'de Native, 1080p \u00fczerinde Quality; Low end'de Performance.
+help.UpscaleQuality|Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality\n- Native (1.0x)\n- Ultra Quality (0.77x)\n- 75% (0.75x / 1920\u00d71088 \u2192 2560\u00d71440)\n- Quality (0.67x / 1.5x \u00f6l\u00e7ek): Eksen ba\u015f\u0131na 2/3 (1440p -> 960p, 4K -> 1440p) \u2014 en iyi denge\n- Balanced (0.58x / 1.72x \u00f6l\u00e7ek): Zorlu sahneler i\u00e7in iyi bir orta yol\n- Performance (0.50x / 2.0x \u00f6l\u00e7ek): Eksen ba\u015f\u0131na yar\u0131 \u00e7\u00f6z\u00fcn\u00fcrl\u00fck (1080p -> 540p, 4K -> 1080p)\n- Ultra Performance (0.33x / 3.0x \u00f6l\u00e7ek): Eksen ba\u015f\u0131na \u00fc\u00e7te bir \u2014 maksimum FPS, en yumu\u015fak g\u00f6r\u00fcnt\u00fc
 help.FsrVersion|FSR \u00f6l\u00e7eklemesi ve FSR 2x kare \u00fcretiminin kulland\u0131\u011f\u0131 AMD FidelityFX Super Resolution s\u00fcr\u00fcm\u00fcn\u00fc se\u00e7er.\nAuto: RX 9000 GPU'larda FSR 4, di\u011fer t\u00fcm GPU'larda FSR 3.1 kullan\u0131r. RX 9000'de 3.1 se\u00e7mek, ML yeniden yap\u0131land\u0131rma yerine daha y\u00fcksek FPS istiyorsan daha hafif analitik shader yolunu zorlar.
 help.FrameRate|Kare h\u0131z\u0131 s\u0131n\u0131r\u0131. Oyun her kare h\u0131z\u0131nda normal h\u0131zda \u00e7al\u0131\u015f\u0131r (zamanlay\u0131c\u0131lar\u0131 ger\u00e7ek zaman\u0131 izler).\n60: varsay\u0131lan. Uncapped: bilgisayar\u0131n yapabildi\u011fi kadar h\u0131zl\u0131. 30 game, 60 shown: oyun 30'da \u00e7al\u0131\u015f\u0131r, FSR kare \u00fcretimi 60'a \u00e7\u0131kar\u0131r (zay\u0131f bilgisayarlarda daha ak\u0131c\u0131).\nProfile: 60.
 help.FrameGen|Oyunun kendi kareleri aras\u0131na \u00fcretilen ek kareler: daha ak\u0131c\u0131 hareket sa\u011flar, oyun h\u0131z\u0131n\u0131 veya girdiyi h\u0131zland\u0131rmaz. Yaln\u0131zca yakla\u015f\u0131k 40 ger\u00e7ek fps'ten itibaren kullan; alt\u0131nda g\u00f6r\u00fcnt\u00fc bulan\u0131kla\u015f\u0131r.\nFSR 2x / XeSS 2x: her kart. XeSS 3x / 4x: yaln\u0131zca Intel Arc (di\u011fer kartlar 2x al\u0131r). XeSS 3x / 4x (OptiScaler): XeLL d\u00fc\u015f\u00fck gecikmesiyle OptiFG -> XeFG \u00fczerinden her kart (Insert men\u00fcy\u00fc a\u00e7ar). ANR 2x / 3x / 4x (OptiScaler): Apex Neural Rendering FG, istenince indirilir, her kart.\nUpscaler Game ise FSR'yi a\u00e7ar. Anti-Lag 2'yi kapat\u0131r.
@@ -4922,12 +6292,74 @@ help.Window|Borderless: g\u00f6r\u00fcnt\u00fc modunu de\u011fi\u015ftirmeden ek
 help.Controls|Auto: bir kumanda kullan\u0131lana kadar 1:1 ni\u015fanl\u0131 fare ve klavye. Mouse and keyboard: her zaman. Controller only: fare ve klavye kapal\u0131.\nF10 > Controls oyunda tu\u015flar\u0131 yeniden atar.
 help.Overlay|F3 performans katman\u0131n\u0131 ba\u015ftan g\u00f6sterir (kare h\u0131z\u0131, upscaler, kare \u00fcretimi, RT, Anti-Lag, bellek). F3 oyunda her durumda a\u00e7\u0131p kapat\u0131r.
 help.Compile|Oynarken ilk kez kar\u015f\u0131la\u015f\u0131lan bir shader.\nSmooth (varsay\u0131lan): bekleme yok; nesneler ge\u00e7 belirebilir, nadir tek seferlik bir etki (y\u00fcz, sa\u00e7) yeniden yap\u0131lana kadar yanl\u0131\u015f g\u00f6r\u00fcnebilir.\nComplete: oyun onu bekler: hi\u00e7bir \u015fey eksik kalmaz ama t\u00fcm shader'lar derlenene kadar tak\u0131l\u0131r (\u00f6nce Ara\u00e7lar > Shader'lar\u0131 Derle).
-help.Theme|Bu ba\u015flat\u0131c\u0131n\u0131n, oyunun F10 men\u00fcs\u00fcn\u00fcn ve F3 panelinin renkleri.\nPurple: palmiye sil\u00fcetli neon gece. Red: siyah ve k\u0131rm\u0131z\u0131, hafif karbon dokulu. Midnight: arduvaz lacivert ve elektrik camg\u00f6be\u011fi, mikro nokta \u0131zgaral\u0131. Santos: grafit ve z\u00fcmr\u00fct ye\u015fili, yanlarda Los Santos siluetli. Gold: obsidyen ve l\u00fcks alt\u0131n, hafif alt\u0131n desenli. Synth: gece eri\u011fi ve neon g\u00fcl, retro \u0131zgara \u00e7izgili. Slate: temiz, n\u00f6tr st\u00fcdyo grisi ve so\u011fuk g\u00fcm\u00fc\u015f vurgular, desensiz. Red, Santos ve Gold oyunun men\u00fclerine koyu g\u00f6r\u00fcn\u00fcm verir (VICITY_THEME red); di\u011ferleri oyunun kendi renklerini korur. Ba\u015flat\u0131c\u0131 yeniden ba\u015flatmadan an\u0131nda renk de\u011fi\u015ftirir.
+help.Theme|Kor, k\u00f6m\u00fcr grisi ve turuncuyu birle\u015ftirir. Bu tema F3 panelini ve F10 men\u00fcs\u00fcn\u00fc renklendirir. Ba\u015flat\u0131c\u0131n\u0131n ayr\u0131 bir g\u00f6r\u00fcn\u00fcm ayar\u0131 var.
 help.AutoHideHelp|Off (varsay\u0131lan): alttaki yard\u0131m \u00e7ubu\u011funu ayar sekmelerinde g\u00f6r\u00fcn\u00fcr tutar. On: fare do\u011frudan bir ayar se\u00e7ene\u011finin \u00fczerine gelene kadar alttaki yard\u0131m \u00e7ubu\u011funu gizler.
 help.Language|Ba\u015flat\u0131c\u0131n\u0131n kendi metinlerinin dili: sekmeler, ba\u015fl\u0131klar, etiketler, yard\u0131m ve d\u00fc\u011fmeler. Yeniden ba\u015flatmadan an\u0131nda de\u011fi\u015fir. Hen\u00fcz \u00e7evirisi olmayan metinler \u0130ngilizce kal\u0131r.
 help.ModMenu|VISE mod men\u00fcs\u00fc ve betik geni\u015fleticisi (\u00fc\u00e7\u00fcnc\u00fc taraf, MIT; bir kez indirilir). F4 veya Insert a\u00e7ar. bin\\scripts i\u00e7inde 3 haz\u0131r Luau modu i\u00e7erir (5 dakikada bir Autosave, EarnedIt F5 ba\u015far\u0131mlar\u0131, bank/sandalyelerde Nap Mod; Ara\u00e7lar > VISE Betik Klas\u00f6r\u00fc). Yaln\u0131zca \u00e7evrimd\u0131\u015f\u0131 tek oyunculu.\nOff: hi\u00e7 y\u00fcklenmez.
 help.Ultrawide|Do\u011fru g\u00f6r\u00fc\u015f alan\u0131 ve HUD ile ultra geni\u015f boyutta \u00e7izer (yazar\u0131ndan bir kez indirilen \u00fccretsiz topluluk modu).\nAuto: bu monit\u00f6r\u00fcn kendi boyutu (yaln\u0131zca 16:9'dan geni\u015fse). Off: yanlarda siyah bantl\u0131 16:9. 16:9'dan daha a\u011f\u0131rd\u0131r: FSR veya XeSS ile birlikte kullan.\nDuraklatma haritas\u0131n\u0131 bozabilir; bir \u015fey yanl\u0131\u015f g\u00f6r\u00fcn\u00fcrse Off yap.
 help.DetailPreset|Profilinki yerine oyunun kendi ayr\u0131nt\u0131s\u0131 be\u015f ad\u0131mda: Potato, Low (Low end gibi), Medium, High (oyunun kendi), Ultra (Ultra gibi). Profile: profilinki. A\u015fa\u011f\u0131daki sat\u0131rlar yine \u00f6nceliklidir.
+help.Anisotropy|Auto, Ultra ayr\u0131nt\u0131 ve tam dokularda 16\u00d7 kullan\u0131r. Original oyunun s\u0131n\u0131rlar\u0131n\u0131 korur. E\u011fik y\u00fczeyler i\u00e7in bir \u00fcst s\u0131n\u0131r se\u00e7in. Geli\u015fmi\u015f se\u00e7enekler \u00f6nceliklidir.
+help.D_manual_mip_bias|Elle eklenen doku seviye sapmas\u0131 (0 alt\u0131 daha keskin, \u00fcst\u00fc daha bulan\u0131k).
+help.D_max_tex_upgrades_per_frame|Ak\u0131\u015f y\u00f6neticisinin kare ba\u015f\u0131na yapabilece\u011fi en fazla doku y\u00fckseltmesi.
+help.D_ped_max_texture_quality|Karakterlerin en y\u00fcksek doku kalitesi.
+help.D_ped_prop_max_texture_quality|Karakter aksesuarlar\u0131n\u0131n en y\u00fcksek doku kalitesi.
+help.D_vehicle_max_texture_quality|Ara\u00e7lar\u0131n en y\u00fcksek doku kalitesi.
+help.D_weapon_max_texture_quality|Silahlar\u0131n en y\u00fcksek doku kalitesi.
+help.D_decoration_resolution_shift|Dekorasyon dokular\u0131n\u0131n ikinin kuvveti cinsinden \u00e7\u00f6z\u00fcn\u00fcrl\u00fck d\u00fc\u015f\u00fc\u015f\u00fc.
+help.D_pom_quality|Paralaks okl\u00fczyon haritalama (POM) kalitesi.
+help.D_tex_lod_scale_global|T\u00fcm dokular i\u00e7in ayr\u0131nt\u0131 mesafesi \u00f6l\u00e7e\u011fi.
+help.D_tex_lod_scale_buildings|Binalar i\u00e7in doku ayr\u0131nt\u0131 mesafesi \u00f6l\u00e7e\u011fi.
+help.D_tex_lod_scale_objects|Nesneler i\u00e7in doku ayr\u0131nt\u0131 mesafesi \u00f6l\u00e7e\u011fi.
+help.D_tex_lod_scale_hd|HD modeller i\u00e7in doku ayr\u0131nt\u0131 mesafesi \u00f6l\u00e7e\u011fi.
+help.D_tex_lod_scale_orphan_hd|\u00dcst nesnesi olmayan HD modeller i\u00e7in doku mesafesi \u00f6l\u00e7e\u011fi.
+help.D_tex_lod_scale_mat_high|Y\u00fcksek ayr\u0131nt\u0131l\u0131 malzemeler i\u00e7in doku mesafesi \u00f6l\u00e7e\u011fi.
+help.D_tex_lod_scale_mat_med|Orta ayr\u0131nt\u0131l\u0131 malzemeler i\u00e7in doku mesafesi \u00f6l\u00e7e\u011fi.
+help.D_tex_lod_scale_mat_low|D\u00fc\u015f\u00fck ayr\u0131nt\u0131l\u0131 malzemeler i\u00e7in doku mesafesi \u00f6l\u00e7e\u011fi.
+help.D_tex_lod_scale_lod|Uzak modeller i\u00e7in doku ayr\u0131nt\u0131 mesafesi \u00f6l\u00e7e\u011fi.
+help.D_tex_lod_scale_slod1|\u00c7ok uzak modeller i\u00e7in doku mesafesi \u00f6l\u00e7e\u011fi, seviye 1.
+help.D_tex_lod_scale_slod2|\u00c7ok uzak modeller i\u00e7in doku mesafesi \u00f6l\u00e7e\u011fi, seviye 2.
+help.D_tex_lod_scale_slod3|\u00c7ok uzak modeller i\u00e7in doku mesafesi \u00f6l\u00e7e\u011fi, seviye 3.
+help.D_tex_lod_scale_slod4|\u00c7ok uzak modeller i\u00e7in doku mesafesi \u00f6l\u00e7e\u011fi, seviye 4.
+help.D_tessellation|Mozaikleme (tessellation) seviyesi.
+help.D_tree_quality|A\u011fa\u00e7 kalitesi.
+help.D_tree_tessellation_enabled|A\u011fa\u00e7 mozaiklemesi.
+help.D_imposter_quality|Uzak nesneler i\u00e7in d\u00fcz yedek modellerin (imposter) kalitesi.
+help.D_vehicle_lod_bias|Ara\u00e7 ayr\u0131nt\u0131 sapmas\u0131.
+help.D_vehicle_hd_count|Ayn\u0131 anda y\u00fcksek ayr\u0131nt\u0131l\u0131 ara\u00e7 say\u0131s\u0131.
+help.D_decal_quality|\u00c7\u0131kartma (decal) kalitesi.
+help.D_deepsurface_quality|Derin y\u00fczeylerin kalitesi (\u015fekil de\u011fi\u015ftiren kar, \u00e7amur, kum).
+help.D_fur_display_quality|K\u00fcrk g\u00f6r\u00fcnt\u00fc kalitesi.
+help.D_hair_simulation_quality|Sa\u00e7 sim\u00fclasyonu kalitesi.
+help.D_lighting_quality|Ayd\u0131nlatma kalitesi.
+help.D_local_shadow_quality|Yerel \u0131\u015f\u0131k g\u00f6lgelerinin kalitesi.
+help.D_directional_screen_space_shadow_quality|G\u00fcne\u015fin ekran alan\u0131 g\u00f6lgelerinin kalitesi.
+help.D_shadow_soft_shadows|Yumu\u015fak g\u00f6lgeler.
+help.D_shadow_grass_shadows|\u00c7imen g\u00f6lgelerinin kalitesi.
+help.D_shadow_long_shadows|Uzun g\u00f6lgeler.
+help.D_shadow_particle_shadows|Par\u00e7ac\u0131k g\u00f6lgeleri.
+help.D_shadow_alpha_shadow_quality|Yar\u0131 saydam y\u00fczeylerin g\u00f6lge kalitesi.
+help.D_shadow_alpha_tinted_shadows|Yar\u0131 saydam y\u00fczeylerin renkli g\u00f6lgeleri.
+help.D_world_height_shadow_quality|D\u00fcnya y\u00fckseklik haritas\u0131 g\u00f6lge kalitesi.
+help.D_rt_local_shadows|Yerel \u0131\u015f\u0131klar\u0131n \u0131\u015f\u0131n izlemeli g\u00f6lgeleri.
+help.D_rt_lod_light_shadows|Uzak \u0131\u015f\u0131klar\u0131n \u0131\u015f\u0131n izlemeli g\u00f6lgeleri.
+help.D_bvh_quality|I\u015f\u0131n izleme yap\u0131lar\u0131n\u0131n kalitesi.
+help.D_timecycle_quality|G\u00fcn\u00fcn saati efektlerinin kalitesi.
+help.D_volumetrics_lighting_quality|Hacimsel efektlerin ayd\u0131nlatma kalitesi.
+help.D_volumetrics_raymarch_resolution_unclamped|S\u0131n\u0131rs\u0131z \u00e7\u00f6z\u00fcn\u00fcrl\u00fckte hacimsel \u0131\u015f\u0131n y\u00fcr\u00fctme.
+help.D_subsurface_scatter_quality|Y\u00fczey alt\u0131 sa\u00e7\u0131l\u0131m kalitesi (cilt vb.).
+help.D_alpha_transmission|\u0130nce y\u00fczeylerden (yaprak, kuma\u015f) ge\u00e7en \u0131\u015f\u0131k kalitesi.
+help.D_mirror_quality|Ayna yans\u0131ma kalitesi.
+help.D_ssro_sample_count|Ekran alan\u0131 yans\u0131ma ve okl\u00fczyon \u00f6rnek say\u0131s\u0131.
+help.D_lens_flares_screen_res_div_exponent|Mercek parlamas\u0131 \u00e7\u00f6z\u00fcn\u00fcrl\u00fc\u011f\u00fc, ekran\u0131n ikinin kuvvetine b\u00f6l\u00fcm\u00fc.
+help.D_map_msaa|Harita \u00e7oklu \u00f6rneklemesi.
+help.D_water_quality|Su kalitesi.
+help.D_water_lighting_quality|Su ayd\u0131nlatma kalitesi.
+help.D_water_reflection_res_x|Su yans\u0131mas\u0131 geni\u015fli\u011fi.
+help.D_water_reflection_res_y|Su yans\u0131mas\u0131 y\u00fcksekli\u011fi.
+help.D_water_reflection_ssr|Su \u00fczerinde ekran alan\u0131 yans\u0131malar\u0131.
+help.D_water_simulation_quality|Su sim\u00fclasyonu kalitesi.
+help.D_water_surface_wave_sim_quality|Su y\u00fczeyi dalga sim\u00fclasyonu kalitesi.
+help.D_water_tessellation_quality|Su mozaiklemesi.
 help.D_texture_detail|Doku keskinli\u011fi. D\u00fc\u015f\u00fcrmek video belle\u011finden tasarruf sa\u011flar (8 GB kartlar: 1 kademe a\u015fa\u011f\u0131).
 help.D_texture_streaming_quality|Oyunun dokular\u0131 ne kadar h\u0131zl\u0131 ve ne kadar ak\u0131tt\u0131\u011f\u0131. Y\u00fckse\u011fi daha fazla video belle\u011fi ve disk h\u0131z\u0131 ister.
 help.D_lod_scale|Binalar\u0131n ve nesnelerin ne kadar uza\u011fa kadar tam ayr\u0131nt\u0131y\u0131 korudu\u011fu. D\u00fc\u015f\u00fcrmek daha h\u0131zl\u0131d\u0131r (0.5 = +2 ila 3 fps).
@@ -5146,11 +6578,11 @@ function Reg-T($ctl, $key, $en = $null, $prefix = '', $prop = 'Text') {
 # Purple: deep purple night, neon magenta, sunset orange and peach. Red: near-black with red.
 # Midnight: slate navy with electric cyan. Santos: graphite with emerald green. Gold: obsidian with luxury gold.
 # Synth: outrun midnight plum with neon rose-magenta (Red, Santos and Gold give the game's menus the dark look).
-$ThemeAtStart = if ($s.Theme -in 'Purple', 'Red', 'Midnight', 'Santos', 'Gold', 'Synth', 'Slate') { $s.Theme } else { 'Purple' }
+$ThemeAtStart = if ($s.Theme -in 'Ember', 'Mint', 'Purple', 'Red', 'Midnight', 'Santos', 'Gold', 'Synth', 'Slate') { $s.Theme } else { 'Ember' }
 # Theme palettes: one reusable function so a theme pick repaints the open launcher (see Switch-Theme).
 $script:PalPrev = $null
 function Set-ThemePalette($name) {
-    if ($name -notin 'Purple', 'Red', 'Midnight', 'Santos', 'Gold', 'Synth', 'Slate') { $name = 'Purple' }
+    if ($name -notin 'Ember', 'Mint', 'Purple', 'Red', 'Midnight', 'Santos', 'Gold', 'Synth', 'Slate') { $name = 'Ember' }
     # Remember the outgoing palette so Switch-Theme can map every old colour to its new one.
     if ($null -ne $script:Bg) {
         $script:PalPrev = [ordered]@{ Bg = $script:Bg; Side = $script:Side; Card = $script:Card; Panel = $script:Panel; Line = $script:Line; Text = $script:Text
@@ -5243,7 +6675,7 @@ function Set-ThemePalette($name) {
         $script:PlayFg    = [Drawing.Color]::White
         $script:PlayHover = [Drawing.Color]::FromArgb(244, 114, 182)
         $script:Gradient = $false
-    } elseif ($name -eq 'Slate') {
+    } elseif ($name -in 'Slate', 'Mint', 'Ember') {
         $script:Red    = [Drawing.Color]::FromArgb(203, 213, 225)
         $script:Bg     = [Drawing.Color]::FromArgb(28, 29, 33)
         $script:Side   = [Drawing.Color]::FromArgb(20, 21, 24)
@@ -5258,6 +6690,21 @@ function Set-ThemePalette($name) {
         $script:NavOn  = [Drawing.Color]::FromArgb(39, 42, 48)
         $script:PlayFg    = $script:Side
         $script:PlayHover = [Drawing.Color]::FromArgb(226, 232, 240)
+        if ($name -eq 'Ember') {
+            $script:Red = $script:Sunset = [Drawing.Color]::FromArgb(255, 128, 43)
+            $script:Peach = [Drawing.Color]::FromArgb(255, 179, 110)
+            $script:Bg = [Drawing.Color]::FromArgb(16, 16, 19)
+            $script:Card = [Drawing.Color]::FromArgb(26, 25, 27)
+            $script:NavOn = [Drawing.Color]::FromArgb(54, 35, 25)
+            $script:PlayHover = [Drawing.Color]::FromArgb(255, 157, 88)
+        } elseif ($name -eq 'Mint') {
+            $script:Red = $script:Sunset = [Drawing.Color]::FromArgb(98, 231, 197)
+            $script:Peach = [Drawing.Color]::FromArgb(91, 217, 232)
+            $script:Bg = [Drawing.Color]::FromArgb(14, 17, 21)
+            $script:Card = [Drawing.Color]::FromArgb(24, 28, 33)
+            $script:NavOn = [Drawing.Color]::FromArgb(27, 48, 47)
+            $script:PlayHover = [Drawing.Color]::FromArgb(130, 244, 215)
+        }
         $script:Gradient = $false
     } else {
         $script:Red    = [Drawing.Color]::FromArgb(255, 168, 70)
@@ -5460,7 +6907,7 @@ $script:SkyL = @(
 )
 function Paint-Decor($g, $hostCtl, $pg) {
     $theme = $script:CurTheme
-    if ($theme -eq 'Slate' -or -not $hostCtl) { return }
+    if ($theme -in 'Slate', 'Mint', 'Ember' -or -not $hostCtl) { return }
     $w = $hostCtl.ClientSize.Width; $h = $hostCtl.ClientSize.Height
     if ($w -le 0 -or $h -le 0) { return }
     # Fixed bottom anchor: the form height above the launch bar, so palms / skylines / grids / watermarks never move when
@@ -5862,7 +7309,7 @@ $help = @{
     Console        = "What the game thinks it runs on. Series X: full detail (12 GB+ cards, 24 GB+ RAM). Series S: less memory and GPU time (8 GB+ cards, 16 GB+ RAM). Ultra (Maxed PC): Series X maxed out (16 GB+ VRAM, 32 GB+ RAM). Ray tracing stays on with all: the game needs it for its lighting.`nProfile: X with High end or Ultra, S with Low end. Takes effect at the next start."
     Resolution     = "The size the game renders its picture and HUD at.`nGame: its own (4K on Series X). Lower sizes are faster. Monitor: this monitor's size (1440p on a 1440p monitor, at most 4K). Profile: 1080p with High end and Low end; with Ultra 1440p, or 1080p on a monitor smaller than 1440p."
     Upscaler       = "What scales the rendered picture up to the output.`nProfile: DLSS on GeForce RTX cards, FSR on every other card. Game: the game's own built-in FSR. DLSS: NVIDIA DLSS (GeForce RTX only; downloaded from NVIDIA the first time, about 60 MB; other cards get FSR). FSR: AMD FSR 4 (ML) on RX 9000 series, or FSR 3.1 on RX 6000/7000, NVIDIA, and Intel cards. XeSS: Intel XeSS (sharpest on Intel Arc, runs on any card). Off: native output with no upscaling.`nFrame generation FSR 2x works with DLSS, FSR or XeSS; the other frame generation picks need FSR or XeSS (DLSS switches to FSR then)."
-    UpscaleQuality = "Internal render resolution scale before DLSS, FSR or XeSS upscaling:`n- Native (1.0x): Full output resolution (anti-aliasing only $([char]0x2014) sharpest image, highest GPU cost)`n- Ultra Quality (0.77x / 1.3x scale): Near-native clarity with a modest FPS boost`n- Quality (0.67x / 1.5x scale): 2/3 per axis (1440p -> 960p, 4K -> 1440p) $([char]0x2014) best balance`n- Balanced (0.58x / 1.72x scale): Good middle ground for demanding scenes`n- Performance (0.50x / 2.0x scale): Half resolution per axis (1080p -> 540p, 4K -> 1080p)`n- Ultra Performance (0.33x / 3.0x scale): One-third per axis $([char]0x2014) maximum FPS, softest image`nOnly active when Upscaler is DLSS, FSR or XeSS (Native with DLSS is DLAA). Profile default: Quality on High end, Ultra Quality on Ultra, Performance on Low end."
+    UpscaleQuality = "Ultra (Profile)  /  1080p = 1:1  /  1440p = 75%  /  4K = Quality`n- Native (1.0x)`n- Ultra Quality (0.77x)`n- 75% (0.75x / 1920x1088 -> 2560x1440)`n- Quality (0.67x / 1.5x scale): 2/3 per axis (1440p -> 960p, 4K -> 1440p) — best balance`n- Balanced (0.58x / 1.72x scale): Good middle ground for demanding scenes`n- Performance (0.50x / 2.0x scale): Half resolution per axis (1080p -> 540p, 4K -> 1080p)`n- Ultra Performance (0.33x / 3.0x scale): One-third per axis — maximum FPS, softest image`nFor native 1080p set Upscaler and Frame generation to Off."
     FsrVersion     = "Selects the AMD FidelityFX Super Resolution version used by FSR upscaling and FSR 2x frame generation.`nAuto: Uses FSR 4 on RX 9000 GPUs and FSR 3.1 on all other GPUs. Picking 3.1 on an RX 9000 forces the lighter analytical shader path if you want higher FPS over ML reconstruction."
     FrameRate      = "The frame-rate cap. The game runs at normal speed at any frame rate (its timers follow real time).`n60: default. Uncapped: as fast as the PC can. 30 game, 60 shown: the game at 30 and FSR frame generation to 60 (smoother on weak PCs).`nProfile: 60."
     FrameGen       = "Extra generated frames between the game's own: smoother motion, not faster game speed or input. Use only from about 40 real fps up; below that it smears.`nFSR 2x / XeSS 2x: any card. XeSS 3x / 4x: Intel Arc only (other cards get 2x). XeSS 3x / 4x (OptiScaler): any card via OptiFG -> XeFG with XeLL low latency (Insert opens menu). ANR 2x / 3x / 4x (OptiScaler): Apex Neural Rendering FG, downloaded on demand, any card. MV 2x (experimental): the engine's own, from the game's motion vectors, any card; new, not yet tuned on this game.`nTurns FSR on if the upscaler is Game. Turns Anti-Lag 2 off."
@@ -5875,7 +7322,7 @@ $help = @{
     Controls       = "Auto: mouse and keyboard with 1:1 aim until a controller is used. Mouse and keyboard: always. Controller only: mouse and keyboard off.`nF10 > Controls rebinds keys in the game."
     Overlay        = "Shows the F3 performance overlay from the start (frame rate, upscaler, frame generation, RT, Anti-Lag, memory). F3 toggles it in the game either way."
     Compile        = "A shader met for the first time while playing.`nSmooth (default): no waits; things can pop in late, a rare one-time effect (face, hair) may look wrong until redone.`nComplete: the game waits for it: nothing missing, but it stutters until every shader is compiled (Tools > Compile Shaders first)."
-    Theme          = "The colours of this launcher and of the game's F10 menu and F3 panel.`nPurple: neon night with palm silhouettes. Red: black and red with a faint carbon weave. Midnight: slate navy and electric cyan with a micro-dot grid. Santos: graphite and emerald green with Los Santos skyline silhouettes at the sides. Gold: obsidian and luxury gold with a faint gold pattern. Synth: midnight plum and neon rose with retro grid lines. Slate: clean neutral studio grey with cool silver accents, no pattern. Red, Santos and Gold give the game's menus the dark look (VICITY_THEME red); the others keep the game's own colours. The launcher changes colour at once, without restarting."
+    Theme          = 'Ember pairs orange with charcoal. This palette applies to the classic launcher, F3 panel and F10 menu.'
     AutoHideHelp   = "Off (default): keeps the bottom help bar visible on settings tabs. On: hides the bottom help bar until your mouse hovers directly over a setting option."
     ShowUltraPill  = "Off (default): keeps Graphics > Console profile to Profile, Series X, and Series S. On: adds a purely visual $([char]0x2605) Ultra PC pill to Console profile (runs the game's native Series X mode under the hood)."
     Language       = "The language of the launcher's own text: tabs, titles, labels, help and buttons. It changes at once, without restarting. Texts that have no translation yet stay in English."
@@ -5883,6 +7330,69 @@ $help = @{
     ModMenu        = "VISE mod menu and script extender (third-party, MIT; downloaded once). F4 or Insert opens it. Includes 3 bundled Luau mods in bin\scripts (Autosave every 5 min, EarnedIt F5 achievements, Nap Mod on benches/chairs; Tools > Open VISE Scripts Folder). Offline single player only.`nOff: not loaded at all."
     Ultrawide      = "Renders at an ultrawide size with the right field of view and HUD (a free community mod, downloaded once from its author).`nAuto: this monitor's own size (only if wider than 16:9). Off: 16:9 with black bars at the sides. Heavier than 16:9: pair with FSR or XeSS.`nCan break the pause map; turn Off if something looks wrong."
     DetailPreset = "The game's own detail settings in five steps, in place of the profile's: Potato (lowest, textures 2 levels down), Low (as Low end), Medium, High (the game's own, as High end), Ultra (as Ultra). Profile: the profile's. Each row below still wins over it."
+    RecordingWorkers = 'Auto lets the engine choose. With 5 CPU threads, the GPU can run compute work alongside graphics. With 6 to 8, more CPU threads record rendering commands and async compute turns off. Advanced switches take priority.'
+    Anisotropy = 'Auto uses 16× with Ultra detail and full textures. Original preserves the game limits. Pick an exact maximum for angled surfaces. Advanced switches override this choice.'
+    D_manual_mip_bias = 'Negative values sharpen textures and can cause shimmer in motion. Positive values soften them.'
+    D_max_tex_upgrades_per_frame = 'Limits texture upgrades in one frame. A lower limit spreads the work over more frames and can delay sharper textures.'
+    D_ped_max_texture_quality = 'Highest texture quality of people.'
+    D_ped_prop_max_texture_quality = 'Highest texture quality of people''s props.'
+    D_vehicle_max_texture_quality = 'Highest texture quality of vehicles.'
+    D_weapon_max_texture_quality = 'Highest texture quality of weapons.'
+    D_decoration_resolution_shift = 'Resolution of decoration textures, as a power-of-two shift down.'
+    D_pom_quality = 'Quality of parallax occlusion mapping.'
+    D_tex_lod_scale_global = 'Texture detail distance scale, all textures. Greater distances can require more video memory.'
+    D_tex_lod_scale_buildings = 'Texture detail distance scale, buildings. Greater distances can require more video memory.'
+    D_tex_lod_scale_objects = 'Texture detail distance scale, objects. Greater distances can require more video memory.'
+    D_tex_lod_scale_hd = 'Texture detail distance scale, high-detail models. Greater distances can require more video memory.'
+    D_tex_lod_scale_orphan_hd = 'Texture detail distance scale, high-detail models without a parent. Greater distances can require more video memory.'
+    D_tex_lod_scale_mat_high = 'Texture detail distance scale, high-detail materials. Greater distances can require more video memory.'
+    D_tex_lod_scale_mat_med = 'Texture detail distance scale, medium-detail materials. Greater distances can require more video memory.'
+    D_tex_lod_scale_mat_low = 'Texture detail distance scale, low-detail materials. Greater distances can require more video memory.'
+    D_tex_lod_scale_lod = 'Texture detail distance scale, distant models. Greater distances can require more video memory.'
+    D_tex_lod_scale_slod1 = 'Texture detail distance scale, far models, level 1. Greater distances can require more video memory.'
+    D_tex_lod_scale_slod2 = 'Texture detail distance scale, far models, level 2. Greater distances can require more video memory.'
+    D_tex_lod_scale_slod3 = 'Texture detail distance scale, far models, level 3. Greater distances can require more video memory.'
+    D_tex_lod_scale_slod4 = 'Texture detail distance scale, far models, level 4. Greater distances can require more video memory.'
+    D_tessellation = 'Tessellation level.'
+    D_tree_quality = 'Quality of trees.'
+    D_tree_tessellation_enabled = 'Tessellation of trees.'
+    D_imposter_quality = 'Quality of imposters (flat stand-ins for distant objects).'
+    D_vehicle_lod_bias = 'Detail bias of vehicles.'
+    D_vehicle_hd_count = 'Vehicles in high detail at once.'
+    D_decal_quality = 'Quality of decals.'
+    D_deepsurface_quality = 'Quality of deep surfaces (snow, mud, sand that deforms).'
+    D_fur_display_quality = 'Quality of fur.'
+    D_hair_simulation_quality = 'Quality of the hair simulation.'
+    D_lighting_quality = 'Quality of the lighting.'
+    D_local_shadow_quality = 'Quality of the shadows of local lights.'
+    D_directional_screen_space_shadow_quality = 'Quality of the sun''s screen-space shadows.'
+    D_shadow_soft_shadows = 'Soft shadows.'
+    D_shadow_grass_shadows = 'Quality of grass shadows.'
+    D_shadow_long_shadows = 'Long shadows.'
+    D_shadow_particle_shadows = 'Shadows of particles.'
+    D_shadow_alpha_shadow_quality = 'Quality of shadows of see-through surfaces.'
+    D_shadow_alpha_tinted_shadows = 'Tinted shadows of see-through surfaces.'
+    D_world_height_shadow_quality = 'Quality of the world height-map shadows.'
+    D_rt_local_shadows = 'Ray-traced shadows of local lights.'
+    D_rt_lod_light_shadows = 'Ray-traced shadows of distant lights.'
+    D_bvh_quality = 'Quality of the ray-tracing structures.'
+    D_timecycle_quality = 'Quality of the time-of-day effects.'
+    D_volumetrics_lighting_quality = 'Quality of the lighting of volumetric effects.'
+    D_volumetrics_raymarch_resolution_unclamped = 'Ray marching of volumetric effects at an unclamped resolution.'
+    D_subsurface_scatter_quality = 'Quality of subsurface scattering (skin and the like).'
+    D_alpha_transmission = 'Quality of light through thin surfaces (leaves, cloth).'
+    D_mirror_quality = 'Quality of mirror reflections.'
+    D_ssro_sample_count = 'Samples of the screen-space reflection and occlusion.'
+    D_lens_flares_screen_res_div_exponent = 'Resolution of lens flares, as a power-of-two division of the screen.'
+    D_map_msaa = 'Multisampling of the map.'
+    D_water_quality = 'Quality of water.'
+    D_water_lighting_quality = 'Quality of the lighting of water.'
+    D_water_reflection_res_x = 'Width of the water reflection.'
+    D_water_reflection_res_y = 'Height of the water reflection.'
+    D_water_reflection_ssr = 'Screen-space reflections on water.'
+    D_water_simulation_quality = 'Quality of the water simulation.'
+    D_water_surface_wave_sim_quality = 'Quality of the water surface wave simulation.'
+    D_water_tessellation_quality = 'Tessellation of water.'
     D_texture_detail = "Texture sharpness. Lower saves video memory (8 GB cards: 1 level down)."
     D_texture_streaming_quality = "How fast and how much the game streams textures in. Higher needs more video memory and disk speed."
     D_lod_scale = "How far away buildings and objects keep full detail. Lower is faster (0.5 = +2 to 3 fps)."
@@ -6222,7 +7732,9 @@ function New-Combo($items, $x, $y) {
         $e.Graphics.FillRectangle($(if ($sel) { $brRed } else { $brPanel }), $e.Bounds)
         $r = New-Object Drawing.Rectangle(($e.Bounds.X + 8), $e.Bounds.Y, ($e.Bounds.Width - 8), $e.Bounds.Height)
         $col = if ($sel) { $PlayFg } elseif ($sender.Enabled) { $Text } else { $Muted }
-        [Windows.Forms.TextRenderer]::DrawText($e.Graphics, [string]$sender.Items[$e.Index], $sender.Font, $r, $col, [Windows.Forms.TextFormatFlags]::VerticalCenter)
+        $itemText = [string]$sender.Items[$e.Index]
+        if ($sender.AccessibleDescription -eq 'RecordingWorkers' -and $itemText -eq '5') { $itemText = T 'ui.render.async' }
+        [Windows.Forms.TextRenderer]::DrawText($e.Graphics, $itemText, $sender.Font, $r, $col, [Windows.Forms.TextFormatFlags]::VerticalCenter)
     })
     $c.Add_SelectedIndexChanged({ Show-Tier })
     $c
@@ -6722,11 +8234,12 @@ Add-Choice $pGr 'Ray tracing' 'RayTracing' @('Profile', 'Off (experimental)')
 Add-Choice $pGr 'Resolution' 'Resolution' @('Profile', 'Monitor', 'Game', '4K', '1440p', '1080p', '936p', '720p')
 Add-Choice $pGr 'Upscaler' 'Upscaler' @('Profile', 'Game', 'DLSS', 'FSR', 'XeSS', 'Off')
 Add-Choice $pGr 'FSR version' 'FsrVersion' @('Auto', '4.1 (FSR 4)', '4.0 (FSR 4)', '3.1 (FSR 3)')
-Add-Choice $pGr 'Upscale quality' 'UpscaleQuality' @('Profile', 'Native', 'Ultra Quality', 'Quality', 'Balanced', 'Performance', 'Ultra Performance')
+Add-Choice $pGr 'Upscale quality' 'UpscaleQuality' @('Profile', 'Native', 'Ultra Quality', '75%', 'Quality', 'Balanced', 'Performance', 'Ultra Performance')
 Add-Choice $pGr 'Ultrawide' 'Ultrawide' @('Off', 'Auto (this monitor)', '2560x1080 (21:9)', '3440x1440 (21:9)', '3840x1600 (21:9)', '5120x2160 (21:9)', '3840x1080 (32:9)', '5120x1440 (32:9)')
 Add-Choice $pGr 'Frame rate cap' 'FrameRate' @('Profile', '30', '40', '45', '50', '60', '75', '90', '120', 'Uncapped', '30 game, 60 shown')
 Add-Choice $pGr 'Frame generation' 'FrameGen' @('Off', 'FSR 2x', 'MV 2x (experimental)', 'XeSS 2x', 'XeSS 3x', 'XeSS 4x', 'XeSS 3x (OptiScaler)', 'XeSS 4x (OptiScaler)', 'ANR 2x (OptiScaler)', 'ANR 3x (OptiScaler)', 'ANR 4x (OptiScaler)')
 Add-Choice $pGr 'Anti-Lag 2 (AMD)' 'AntiLag' @('Off', 'On')
+Add-Choice $pGr 'Render threads' 'RecordingWorkers' @('Auto', '5', '6', '7', '8')
 Add-Choice $pGr 'HDR' 'Hdr' @('Off', 'On')
 Add-Choice $pGr 'Streaming memory' 'StreamBudget' (@('Auto') + (16..60 | ForEach-Object { "$($_ * 100) MB" }) + @("Game's own (6236 MB)"))
 Add-Choice $pGr 'AMD crash fix' 'CrashFix' @('Auto', 'On (all AMD cards)', 'Off')
@@ -6735,10 +8248,11 @@ Add-Choice $pGr 'AMD crash fix' 'CrashFix' @('Auto', 'On (all AMD cards)', 'Off'
 $pDe = New-Page 'Detail' "The game's own graphics settings, over the profile ('Profile' keeps the profile's)." 92
 Add-Choice $pDe 'Detail preset' 'DetailPreset' @('Profile', 'Potato', 'Low', 'Medium', 'High', ($Star + 'Ultra'))
 Add-Choice $pDe 'Textures' 'D_texture_detail' @('Profile', ($Star + 'full'), '1 level down', '2 levels down')
+Add-Choice $pDe 'Anisotropic filtering' 'Anisotropy' @('Auto', 'Original', '1x', '2x', '4x', '8x', ($Star + '16x'))
 Add-Choice $pDe 'Texture streaming' 'D_texture_streaming_quality' @('Profile', 'low', 'medium', 'high', ($Star + 'ultra'))
-Add-Choice $pDe 'World detail (LOD)' 'D_lod_scale' @('Profile', '0.5', '0.75', '1', ($Star + '1.5'))
-Add-Choice $pDe 'Grass detail' 'D_grass_lod' @('Profile', '0.25', '0.5', '1', ($Star + '1.5'))
-Add-Choice $pDe 'Small objects' 'D_small_cull_threshold' @('Profile', ($Star + '0'), '1', '2', '4')
+Add-Choice $pDe 'World detail (LOD)' 'D_lod_scale' @('Profile', '0.25', '0.5', '0.75', '1', ($Star + '1.5'), '2', '4')
+Add-Choice $pDe 'Grass detail' 'D_grass_lod' @('Profile', '0.25', '0.5', '0.75', '1', ($Star + '1.5'), '2', '4')
+Add-Choice $pDe 'Small objects' 'D_small_cull_threshold' @('Profile', ($Star + '0'), '0.5', '1', '2', '4')
 Add-Choice $pDe 'Shadows' 'D_directional_shadow_quality' @('Profile', 'low', 'medium', 'high', ($Star + 'ultra'))
 Add-Choice $pDe 'Reflections' 'D_reflection_quality' @('Profile', 'low', 'medium', 'high', ($Star + 'ultra'))
 Add-Choice $pDe 'Global illumination' 'D_global_illumination_quality' @('Profile', 'low', 'medium', ($Star + 'high'))
@@ -6761,9 +8275,72 @@ Add-Choice $pDe 'FOV: first person, vehicle' 'D_fov_first_vehicle' @('Profile', 
 Add-Choice $pDe 'HDR paper white (nits)' 'D_hdr_paper_white' @('Profile', 'default', '80', '100', '120', '150', '200', '250', '300', '350', '400', '500')
 Add-Choice $pDe 'HDR peak brightness (nits)' 'D_hdr_peak_nits' @('Profile', 'default', '400', '600', '800', '1000', '1500', '2000', '4000')
 
+# Additional picture controls shared with F10.
+Add-Choice $pDe 'Texture mip bias' 'D_manual_mip_bias' @('Profile', '-2', '-1', '-0.5', '0', '0.5', '1')
+Add-Choice $pDe 'Texture upgrades a frame' 'D_max_tex_upgrades_per_frame' @('Profile', '1', '2', '5', '10', '20', '40')
+Add-Choice $pDe 'People texture limit' 'D_ped_max_texture_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'People props texture limit' 'D_ped_prop_max_texture_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Vehicle texture limit' 'D_vehicle_max_texture_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Weapon texture limit' 'D_weapon_max_texture_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Decoration texture shift' 'D_decoration_resolution_shift' @('Profile', '0', '1', '2', '3')
+Add-Choice $pDe 'Parallax occlusion quality' 'D_pom_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Texture distance, all' 'D_tex_lod_scale_global' @('Profile', '0.25', '0.5', '0.75', '1', '1.5', '2', '4')
+Add-Choice $pDe 'Texture distance, buildings' 'D_tex_lod_scale_buildings' @('Profile', '0.25', '0.5', '0.75', '1', '1.5', '2', '4')
+Add-Choice $pDe 'Texture distance, objects' 'D_tex_lod_scale_objects' @('Profile', '0.25', '0.5', '0.75', '1', '1.5', '2', '4')
+Add-Choice $pDe 'Texture distance, HD models' 'D_tex_lod_scale_hd' @('Profile', '0.25', '0.5', '0.75', '1', '1.5', '2', '4')
+Add-Choice $pDe 'Texture distance, lone HD' 'D_tex_lod_scale_orphan_hd' @('Profile', '0.25', '0.5', '0.75', '1', '1.5', '2', '4')
+Add-Choice $pDe 'Texture distance, high mat.' 'D_tex_lod_scale_mat_high' @('Profile', '0.0625', '0.125', '0.1875', '0.25', '0.375', '0.5', '1')
+Add-Choice $pDe 'Texture distance, medium mat.' 'D_tex_lod_scale_mat_med' @('Profile', '0.125', '0.25', '0.375', '0.5', '0.75', '1', '2')
+Add-Choice $pDe 'Texture distance, low mat.' 'D_tex_lod_scale_mat_low' @('Profile', '0.25', '0.5', '0.75', '1', '1.5', '2', '4')
+Add-Choice $pDe 'Texture distance, distant' 'D_tex_lod_scale_lod' @('Profile', '0.5', '1', '1.5', '2', '3', '4', '8')
+Add-Choice $pDe 'Texture distance, far 1' 'D_tex_lod_scale_slod1' @('Profile', '1', '2', '3', '4', '6', '8', '16')
+Add-Choice $pDe 'Texture distance, far 2' 'D_tex_lod_scale_slod2' @('Profile', '2', '4', '6', '8', '12', '16', '32')
+Add-Choice $pDe 'Texture distance, far 3' 'D_tex_lod_scale_slod3' @('Profile', '4', '8', '12', '16', '24', '32', '64')
+Add-Choice $pDe 'Texture distance, far 4' 'D_tex_lod_scale_slod4' @('Profile', '8', '16', '24', '32', '48', '64', '128')
+Add-Choice $pDe 'Tessellation' 'D_tessellation' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Tree quality' 'D_tree_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Tree tessellation' 'D_tree_tessellation_enabled' @('Profile', 'off', 'on')
+Add-Choice $pDe 'Imposter quality' 'D_imposter_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Vehicle detail bias' 'D_vehicle_lod_bias' @('Profile', '-1', '-0.5', '0', '0.5', '1')
+Add-Choice $pDe 'High-detail vehicles' 'D_vehicle_hd_count' @('Profile', '0', '1', '2', '3', '4', '6', '8')
+Add-Choice $pDe 'Decal quality' 'D_decal_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Deep surface quality' 'D_deepsurface_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Fur display quality' 'D_fur_display_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Hair simulation quality' 'D_hair_simulation_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Lighting quality' 'D_lighting_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Local shadow quality' 'D_local_shadow_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Sun screen-space shadows' 'D_directional_screen_space_shadow_quality' @('Profile', '0', '1', '2', '3')
+Add-Choice $pDe 'Soft shadows' 'D_shadow_soft_shadows' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Grass shadows' 'D_shadow_grass_shadows' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Long shadows' 'D_shadow_long_shadows' @('Profile', 'off', 'on')
+Add-Choice $pDe 'Particle shadows' 'D_shadow_particle_shadows' @('Profile', 'off', 'on')
+Add-Choice $pDe 'See-through shadow quality' 'D_shadow_alpha_shadow_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Tinted see-through shadows' 'D_shadow_alpha_tinted_shadows' @('Profile', 'off', 'on')
+Add-Choice $pDe 'Height-map shadow quality' 'D_world_height_shadow_quality' @('Profile', '0', '1', '2', '3')
+Add-Choice $pDe 'Ray-traced local shadows' 'D_rt_local_shadows' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Ray-traced distant lights' 'D_rt_lod_light_shadows' @('Profile', 'off', 'on')
+Add-Choice $pDe 'Ray-tracing structure quality' 'D_bvh_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Time-of-day quality' 'D_timecycle_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Volumetric lighting quality' 'D_volumetrics_lighting_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Volumetric full resolution' 'D_volumetrics_raymarch_resolution_unclamped' @('Profile', 'off', 'on')
+Add-Choice $pDe 'Subsurface scattering' 'D_subsurface_scatter_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Light through thin surfaces' 'D_alpha_transmission' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Mirror quality' 'D_mirror_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Screen-space samples' 'D_ssro_sample_count' @('Profile', '1', '2', '4', '8')
+Add-Choice $pDe 'Lens flare resolution shift' 'D_lens_flares_screen_res_div_exponent' @('Profile', '0', '1', '2', '3', '4')
+Add-Choice $pDe 'Map multisampling' 'D_map_msaa' @('Profile', 'off', 'on')
+Add-Choice $pDe 'Water quality' 'D_water_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Water lighting quality' 'D_water_lighting_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Water reflection width' 'D_water_reflection_res_x' @('Profile', '256', '512', '1024', '2048')
+Add-Choice $pDe 'Water reflection height' 'D_water_reflection_res_y' @('Profile', '128', '256', '512', '1024')
+Add-Choice $pDe 'Water screen-space reflection' 'D_water_reflection_ssr' @('Profile', 'off', 'on')
+Add-Choice $pDe 'Water simulation quality' 'D_water_simulation_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Water wave simulation' 'D_water_surface_wave_sim_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+Add-Choice $pDe 'Water tessellation' 'D_water_tessellation_quality' @('Profile', 'low', 'medium', 'high', 'ultra')
+
 # ---- System ----
 $pSy = New-Page 'System' 'Window, controls and advanced switches.' 92
-Add-Choice $pSy 'Theme' 'Theme' @('Purple', 'Red', 'Midnight', 'Santos', 'Gold', 'Synth', 'Slate')
+Add-Choice $pSy 'Theme' 'Theme' @('Ember', 'Mint', 'Purple', 'Red', 'Midnight', 'Santos', 'Gold', 'Synth', 'Slate')
 # A theme pick repaints the open launcher at once (Switch-Theme): no restart.
 # The drop-down's SelectionChangeCommitted fires only for the player's own pick, not for Import Settings / Reset.
 $boxes['Theme'].Add_SelectionChangeCommitted({
@@ -8558,7 +10135,7 @@ function Set-TitleBarTheme {
     try {
         $v = 1; foreach ($a in 20, 19) { [void][vicityLauncher.Dwm]::DwmSetWindowAttribute($f.Handle, $a, [ref]$v, 4) }
         $tb = @{ Purple = @(0x400A22, 0xECF4FF); Midnight = @(0x1A110C, 0xF8F0E8); Santos = @(0x10120E, 0xEEF2EA)
-                 Gold = @(0x0F0C0C, 0xECF2F4); Synth = @(0x19090F, 0xFCEEF8); Red = @(-1, -1); Slate = @(0x181514, 0xF4F0EE) }[$script:CurTheme]
+                 Gold = @(0x0F0C0C, 0xECF2F4); Synth = @(0x19090F, 0xFCEEF8); Red = @(-1, -1); Slate = @(0x181514, 0xF4F0EE); Mint = @(0x15110E, 0xF4F0EE); Ember = @(0x131010, 0xF4F0EE) }[$script:CurTheme]
         if ($tb) {
             $cap = [int]$tb[0]; [void][vicityLauncher.Dwm]::DwmSetWindowAttribute($f.Handle, 35, [ref]$cap, 4)
             $txt = [int]$tb[1]; [void][vicityLauncher.Dwm]::DwmSetWindowAttribute($f.Handle, 36, [ref]$txt, 4)

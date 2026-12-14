@@ -8,6 +8,97 @@ tools\gate\gate.ps1 -Install D:\games\vicity -Scenario spin
 tools\gate\gate.ps1 -Install D:\games\vicity -Scenario spin -DryRun   # what it would do; starts nothing
 ```
 
+The gate skips intro videos for a run by default. To test startup videos, use
+`-Set @{ Intro = 'Play' }`. This leaves the installed preference alone.
+
+Use `-Scenario sunny` for one 60-second coastal daylight comparison. It requires the
+`progress-70` save preset and the VISE mod menu, like the city scenario. The gate
+sets the time to 16:00 with EXTRASUNNY weather. Confirm the world step in the log
+and check the saved picture before comparing shadows. The first five seconds have
+no stick input. The teleport fixes the player heading, but the camera can start
+facing a different street. Compare the draw counts as well as FPS, repeat the
+pair in reverse order and check the framing before comparing individual pixels.
+Keep the save, settings, cache state and capture policy consistent between builds.
+Finish builds and background work before scoring.
+
+### Measuring native Ultra and shader preparation
+
+For a native check, set `Profile=Ultra`, `DetailPreset=Ultra`, `Resolution=1080p`,
+`Upscaler=Off`, `UpscaleQuality=Native`, `FrameGen=Off`, `FrameRate=Uncapped`
+and `Compile=Complete`. In `-More`, pass `VICITY_RENDER_AUDIT='1'`. Check the
+six-target scene line in `vicity.log` for a 1920×1080 viewport, depth and colour
+targets, 1920×1080 output and `host_upscaler=false`. A 1080p output alone
+cannot establish the internal resolution. The input-locked compilation menu
+limits itself to 60 FPS after the first 240 frames. Exclude it and loading
+from comparisons, and confirm the player's frame interval resumes.
+
+Use a separate diagnostic run with `VICITY_CARD_TIMES='1'` and, for individual
+passes, `VICITY_CARD_TIMES_ALL='1'`. The two queues can overlap. Compare their
+busy times, waits and pass timings separately. The record-read sleep counts
+cover actual sleeps, and `thread_us` sums wall time across threads. Late graphics
+first uses identify the key, base, programs and wait, so they can be matched to
+the route and to the next start. A preloaded disk blob may still need a driver
+call. Graphics readiness counts first requests from startup, while the pipeline
+wait summaries cover all threads over each reporting interval.
+
+When comparing `VICITY_MESH_COUNTS=exact` with the default, log the first load
+separately. Mesh shaders and dependent pipelines can still require compilation.
+Check the translation hit and miss counts in `perf.csv`, then compare warm runs
+with GPU timestamp collection off. Keep the same cache and application settings
+for both sides of each pair.
+
+### Optional checks for matched runs
+
+```powershell
+$test = @{
+    Install = 'D:\games\vicity'
+    Scenario = 'sunny'
+    VerifyRender = 'Native1080'
+    MaxBackgroundCpuPercent = 10
+    Set = @{
+        Profile = 'Ultra'
+        DetailPreset = 'Ultra'
+        Resolution = '1080p'
+        Upscaler = 'Off'
+        UpscaleQuality = 'Native'
+        FrameGen = 'Off'
+        FrameRate = 'Uncapped'
+        Compile = 'Complete'
+    }
+}
+& .\tools\gate\gate.ps1 @test -DryRun
+```
+
+Remove `-DryRun` to run the test. Both checks default to off and can be used
+independently. Keep them the same on both builds in a comparison.
+
+- `-VerifyRender` enables the scene audit for this run. It checks the recorded
+  launcher settings for uncapped rendering with frame generation off and
+  verifies the viewport, colour target, depth target, output and upscaler on
+  six-target draws. Missing or conflicting evidence invalidates the run.
+  `Native1080` requires native 1920x1080. `Fsr1440` expects 75% scaling to
+  2560x1440 and allows the title's aligned 1920x1088 input as well as
+  1920x1080. `Fsr4K` expects 2560x1440 to 3840x2160. The comparison checks the
+  actual input dimensions too. Choose the matching launcher settings yourself.
+- `-MaxBackgroundCpuPercent 10` is an example threshold. The gate checks
+  for common build and copy processes before launch, then samples CPU usage
+  outside the engine about once a second during measured segments. Three
+  consecutive seconds above the limit in a segment invalidate the run.
+  The percentage is across the machine's logical processors. Missing counters
+  or multiple Windows processor groups also invalidate the measurement.
+  Inspect `background-cpu.json` in the run directory to tune the limit.
+  This check leaves other processes alone. Pause GPU work and disk transfers
+  separately, as they can distort timing even at low CPU usage.
+
+The updated reporter keeps statistics for a rejected capture and excludes it
+from comparisons by default. Rebuild any pinned `-Reporter` binary before
+using these checks. For logs with every present interval, `board.figures.within_60hz_pct`
+shows the percentage at or below 16.667 ms. Compare its change in percentage
+points alongside the 1% lows, p99 and average FPS. Estimated logs omit this
+figure from comparisons. Run the standalone checks with
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\gate\checks.test.ps1` and reporter tests
+with `cargo test --locked --manifest-path tools/vicity-gate/Cargo.toml`.
+
 There are two parts:
 
 - `tools\gate\gate.ps1` drives a run: it puts the scenario's save in, starts the game through the install's own

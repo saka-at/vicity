@@ -126,6 +126,11 @@ pub fn ring_filling(entering: bool) {
     RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
 }
 
+/// Whether this thread is registering a member of a title buffer ring.
+pub(crate) fn filling_ring() -> bool {
+    RING_DEPTH.with(Cell::get) != 0
+}
+
 /// Diagnostics: the creation under way on this thread, as [`creating`]
 /// read it: bind flags, mem_flags, a ring member.
 #[cfg(feature = "diagnostics")]

@@ -12,14 +12,23 @@ use crate::fetch::{self, Existing, R, TempDir};
 use crate::i18n::tr;
 use crate::launch::Opti;
 
-pub struct Dirs {
+pub struct Dirs<'a> {
+    pub report: Option<&'a dyn Fn(fetch::Progress)>,
     pub root: PathBuf,
     pub bin: PathBuf,
 }
 
-impl Dirs {
+impl Dirs<'_> {
+    fn transfer(&self, addon: &'static str) -> fetch::Transfer<'_> {
+        fetch::Transfer {
+            addon,
+            report: self.report,
+        }
+    }
+
     pub fn new(root: &Path) -> Self {
         Dirs {
+            report: None,
             root: root.to_path_buf(),
             bin: root.join("bin"),
         }
@@ -130,8 +139,8 @@ fn update_vise(d: &Dirs) {
         };
         let t = TempDir::new("vise")?;
         let (zip, sums) = (t.join("vise.zip"), t.join("sums.txt"));
-        fetch::download(&url(sum_a), &sums, 60)?;
-        fetch::download(&url(zip_a), &zip, 300)?;
+        d.transfer("vise").download(&url(sum_a), &sums, 60)?;
+        d.transfer("vise").download(&url(zip_a), &zip, 300)?;
         let zip_name = name(zip_a);
         let want = fs::read_to_string(&sums)
             .unwrap_or_default()
@@ -146,6 +155,7 @@ fn update_vise(d: &Dirs) {
         if !fetch::sha256(&zip).eq_ignore_ascii_case(&want) {
             return Err("checksum mismatch".into());
         }
+        d.transfer("vise").installing(&zip);
         fetch::unzip(&zip, &t.join("x"))?;
         put_vise(&t.join("x"), &vise)?;
         write_line(&vise.join("version.txt"), tag).map_err(|e| e.to_string())
@@ -162,7 +172,7 @@ fn get_vise(d: &Dirs) -> bool {
     (|| -> R<()> {
         let t = TempDir::new("vise")?;
         let zip = t.join("vise.zip");
-        fetch::download_checked(VISE_URL, &zip, VISE_SHA, 300)?;
+        d.transfer("vise").checked(VISE_URL, &zip, VISE_SHA, 300)?;
         fetch::unzip(&zip, &t.join("x"))?;
         put_vise(&t.join("x"), &vise)
     })()
@@ -275,7 +285,7 @@ const SIXM_REPO: &str = "traidy2222/sixm";
 const SIXM_NEED: [&str; 2] = ["sixm_host.dll", "sixm\\sixm.dll"];
 static SIXM_CHECKED: AtomicBool = AtomicBool::new(false);
 
-fn sixm_have(d: &Dirs) -> bool {
+pub fn sixm_have(d: &Dirs) -> bool {
     let dir = d.root.join("sixm");
     SIXM_NEED.iter().all(|f| dir.join("mods").join(f).is_file())
 }
@@ -341,17 +351,23 @@ fn check_sixm_file(file: &Path, name: &str, digest: Option<&str>, sums: Option<&
 }
 
 /// Downloads one file of a sixm release and checks it (`check_sixm_file`).
-fn sixm_download(rel: &serde_json::Value, a: &SixmAsset, to: &Path, t: &TempDir) -> R<()> {
+fn sixm_download(
+    d: &Dirs,
+    rel: &serde_json::Value,
+    a: &SixmAsset,
+    to: &Path,
+    t: &TempDir,
+) -> R<()> {
     let sums = match sixm_asset(rel, &|n| n.eq_ignore_ascii_case("SHA256SUMS.txt")) {
         Some(s) => {
             let p = t.join(format!("sums-{}.txt", a.name));
-            fetch::download(&s.url, &p, 60)?;
+            d.transfer("sixm").download(&s.url, &p, 60)?;
             check_sixm_file(&p, &s.name, s.sha.as_deref(), None)?;
             Some(fs::read_to_string(&p).map_err(|e| e.to_string())?)
         }
         None => None,
     };
-    fetch::download(&a.url, to, 300)?;
+    d.transfer("sixm").download(&a.url, to, 300)?;
     check_sixm_file(to, &a.name, a.sha.as_deref(), sums.as_deref()).inspect_err(|_| {
         let _ = fs::remove_file(to);
     })
@@ -470,7 +486,9 @@ fn fetch_sixm_with(d: &Dirs, have: bool, zip_url: &str) -> R<bool> {
             .map_err(|e| e.to_string())?;
     } else {
         let zip = t.join("standalone.zip");
-        let pinned = fetch::download_checked(zip_url, &zip, SIXM_HOST_SHA, 300)
+        let pinned = d
+            .transfer("sixm")
+            .checked(zip_url, &zip, SIXM_HOST_SHA, 300)
             .and_then(|()| fetch::unzip(&zip, &t.join("x")));
         if let Err(e) = pinned {
             if same {
@@ -481,11 +499,13 @@ fn fetch_sixm_with(d: &Dirs, have: bool, zip_url: &str) -> R<bool> {
             };
             let _ = fs::remove_dir_all(t.join("x"));
             fs::create_dir_all(&x).map_err(|e| e.to_string())?;
-            sixm_download(client, &a, &x.join("sixm_host.dll"), &t)?;
+            sixm_download(d, client, &a, &x.join("sixm_host.dll"), &t)?;
         }
     }
     fs::create_dir_all(x.join("sixm")).map_err(|e| e.to_string())?;
-    sixm_download(client, &dll, &x.join("sixm").join("sixm.dll"), &t)?;
+    sixm_download(d, client, &dll, &x.join("sixm").join("sixm.dll"), &t)?;
+    d.transfer("sixm")
+        .installing(&x.join("sixm").join("sixm.dll"));
     if let Some(f) = SIXM_NEED.iter().find(|f| !x.join(f).is_file()) {
         return Err(tr!("addons.sixm_missing_file", file = f));
     }
@@ -606,7 +626,10 @@ pub enum OptiState {
 /// `Set-OptiScaler`: OptiScaler (as winmm.dll) and its ini for an OptiScaler
 /// pick; without one, only what the launcher itself wrote is taken away.
 pub fn set_optiscaler(d: &Dirs, opti: Option<&Opti>) -> OptiState {
-    remove_old_mfg_unlocker(d);
+    configure_optiscaler(d, opti, MFG_UNLOCKER_SHA)
+}
+
+fn configure_optiscaler(d: &Dirs, opti: Option<&Opti>, mfg_sha: &str) -> OptiState {
     let src = d.root.join("optiscaler");
     let dll = d.bin.join("winmm.dll");
     let ini = d.bin.join("OptiScaler.ini");
@@ -614,6 +637,7 @@ pub fn set_optiscaler(d: &Dirs, opti: Option<&Opti>) -> OptiState {
     if opti.is_some() && exists(&ini) && !exists(&mark) {
         return OptiState::Theirs;
     }
+    remove_mfg_unlocker(d, mfg_sha);
     if let Some(o) = opti
         && src.join("OptiScaler.dll").is_file()
         && fs::copy(src.join("OptiScaler.dll"), &dll).is_ok()
@@ -725,7 +749,13 @@ pub fn set_optiscaler(d: &Dirs, opti: Option<&Opti>) -> OptiState {
                 ],
             );
             // OptiScaler loads its own XeSS FG files from bin\OptiScaler\ (copies of ours).
-            put("Plugins", &[("LoadAsiPlugins", "false")]);
+            let load_mfg = o.mode == "xefg"
+                && matches!(o.count, 3 | 4)
+                && enable_mfg_unlocker(&src, &own, mfg_sha).unwrap_or(false);
+            put(
+                "Plugins",
+                &[("LoadAsiPlugins", if load_mfg { "true" } else { "false" })],
+            );
             for f in ["libxess_fg.dll", "libxell.dll"] {
                 let from = d.bin.join("xess").join(f);
                 if from.is_file() && !own.join(f).exists() {
@@ -752,21 +782,67 @@ pub fn set_optiscaler(d: &Dirs, opti: Option<&Opti>) -> OptiState {
     OptiState::Off
 }
 
-/// SHA-256 of the MFG Unlocker (v1.7.3) that earlier packages shipped in optiscaler\plugins\ and the
-/// launcher copied to bin\OptiScaler\plugins\ for its XeSS 3x/4x (OptiScaler) picks.
-const OLD_MFG_UNLOCKER_SHA: &str =
-    "AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C";
+/// Optional MFG Unlocker v1.7.3 from the earlier ViCity package.
+const MFG_UNLOCKER_SHA: &str = "AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C";
 
-/// The MFG Unlocker is no longer shipped or put in place: the copy an earlier launcher made goes, only
-/// that file at that path and only while it is still the file the launcher copied (a player's own file
-/// there, or anything under mods\, stays).
-fn remove_old_mfg_unlocker(d: &Dirs) {
-    let asi = d
-        .bin
-        .join("OptiScaler")
-        .join("plugins")
-        .join("MFGUnlocker.asi");
-    remove_if_sha(&asi, OLD_MFG_UNLOCKER_SHA);
+fn plugin_directory(path: &Path) -> bool {
+    // Do not install or remove plugins through junctions or symlinks.
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if m.file_attributes() & 0x400 != 0 {
+                return false;
+            }
+        }
+        m.is_dir()
+    })
+}
+
+/// OptiScaler's ASI switch loads the whole plugin directory. Leave it off
+/// if any other ASI, subdirectory or unreadable entry is already present.
+fn enable_mfg_unlocker(src: &Path, own: &Path, sha: &str) -> std::io::Result<bool> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let from = src.join("plugins").join("MFGUnlocker.asi");
+    let dir = own.join("plugins");
+    if !plugin_directory(own) || !from.is_file() {
+        return Ok(false);
+    }
+    fs::create_dir_all(&dir)?;
+    if !plugin_directory(&dir) {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file()
+            || entry
+                .path()
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("asi"))
+        {
+            return Ok(false);
+        }
+    }
+    let to = dir.join("MFGUnlocker.asi");
+    let bytes = fs::read(&from)?;
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    if !digest.eq_ignore_ascii_case(sha) {
+        return Ok(false);
+    }
+    fs::File::create_new(&to)?.write_all(&bytes)?;
+    Ok(fetch::sha256(&to).eq_ignore_ascii_case(sha))
+}
+
+fn remove_mfg_unlocker(d: &Dirs, sha: &str) {
+    let own = d.bin.join("OptiScaler");
+    let dir = own.join("plugins");
+    if plugin_directory(&own) && plugin_directory(&dir) {
+        remove_if_sha(&dir.join("MFGUnlocker.asi"), sha);
+    }
 }
 
 /// Removes `path` only when it is a file with that SHA-256.
@@ -821,7 +897,8 @@ pub fn get_ultrawide(d: &Dirs, size: &str) -> bool {
     let dir = d.root.join("ultrawide");
     if !dll.is_file() {
         let _ = fs::create_dir_all(&dir);
-        if fetch::download_checked(UW_URL, &dll.with_extension("dll.download"), UW_SHA, 30)
+        if d.transfer("ultrawide")
+            .checked(UW_URL, &dll.with_extension("dll.download"), UW_SHA, 30)
             .and_then(|()| {
                 fs::rename(dll.with_extension("dll.download"), &dll).map_err(|e| e.to_string())
             })
@@ -881,7 +958,7 @@ pub fn get_xess(d: &Dirs) -> bool {
         let t = TempDir::new("xess")?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let zip = t.join("xess.zip");
-        fetch::download_checked(XESS_URL, &zip, XESS_SHA, 900)?;
+        d.transfer("xess").checked(XESS_URL, &zip, XESS_SHA, 900)?;
         fetch::unzip(&zip, &t.join("x"))?;
         for f in XESS_FILES {
             fs::copy(t.join("x").join("bin").join(f), dir.join(f)).map_err(|e| e.to_string())?;
@@ -911,19 +988,24 @@ const DLSS_FILES: [(&str, &str, &str); 2] = [
     ),
 ];
 
+pub fn has_dlss(d: &Dirs) -> bool {
+    fetch::sha256(&d.bin.join("dlss").join(DLSS_FILES[0].1)).eq_ignore_ascii_case(DLSS_FILES[0].2)
+}
+
 /// `Get-Dlss`: NVIDIA's DLSS model in bin\dlss, from NVIDIA's own SDK
 /// repository at a pinned commit. The pinned SHA-256 is that exact
 /// NVIDIA-signed file (the classic launcher also checks the signature).
 pub fn get_dlss(d: &Dirs) -> bool {
     let dir = d.bin.join("dlss");
-    if fetch::sha256(&dir.join(DLSS_FILES[0].1)).eq_ignore_ascii_case(DLSS_FILES[0].2) {
+    if has_dlss(d) {
         return true;
     }
     (|| -> R<()> {
         let t = TempDir::new("dlss")?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         for (src, name, sha) in DLSS_FILES {
-            fetch::download_checked(&format!("{DLSS_BASE}/{src}"), &t.join(name), sha, 900)?;
+            d.transfer("dlss")
+                .checked(&format!("{DLSS_BASE}/{src}"), &t.join(name), sha, 900)?;
         }
         for (_, name, _) in DLSS_FILES {
             fs::copy(t.join(name), dir.join(name)).map_err(|e| e.to_string())?;
@@ -960,11 +1042,15 @@ pub fn get_anr(d: &Dirs) -> bool {
         let t = TempDir::new("anr")?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let zip = t.join("anr.zip");
-        fetch::download_checked(ANR_URL, &zip, ANR_SHA, 900)?;
+        d.transfer("anr").checked(ANR_URL, &zip, ANR_SHA, 900)?;
         fetch::unzip(&zip, &t.join("x"))?;
         let src = t.join("x").join("Apex Neural Rendering FG"); // i18n-ignore: a folder's name
         if !have(&src) {
             return Err("unexpected archive layout".into());
+        }
+        // A prior uninstall leaves the player's ANR configuration in place.
+        if dir.join("dlssg/nr_fg.ini").is_file() && src.join("dlssg/nr_fg.ini").is_file() {
+            fs::remove_file(src.join("dlssg/nr_fg.ini")).map_err(|e| e.to_string())?;
         }
         fetch::copy_tree(&src, &dir, Existing::Replace, &[]).map_err(|e| e.to_string())
     })()
@@ -1153,6 +1239,77 @@ mod tests {
     }
 
     #[test]
+    fn only_a_verified_isolated_mfg_plugin_can_enable_asi_loading() {
+        let t = TempDir::new("optiscaler-mfg").unwrap();
+        let d = Dirs::new(&t.0);
+        let src = d.root.join("optiscaler");
+        let own = d.bin.join("OptiScaler");
+        let dir = own.join("plugins");
+        let from = src.join("plugins").join("MFGUnlocker.asi");
+        let to = dir.join("MFGUnlocker.asi");
+        fs::create_dir_all(from.parent().unwrap()).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!enable_mfg_unlocker(&src, &own, MFG_UNLOCKER_SHA).unwrap());
+        fs::write(&from, b"fixture").unwrap();
+        assert!(!enable_mfg_unlocker(&src, &own, MFG_UNLOCKER_SHA).unwrap());
+        let sha = fetch::sha256(&from);
+        fs::write(dir.join("user.ASI"), b"user").unwrap();
+        assert!(!enable_mfg_unlocker(&src, &own, &sha).unwrap());
+        assert!(!to.exists());
+        fs::remove_file(dir.join("user.ASI")).unwrap();
+        assert!(enable_mfg_unlocker(&src, &own, &sha).unwrap());
+        assert_eq!(fs::read(&to).unwrap(), b"fixture");
+        assert!(!enable_mfg_unlocker(&src, &own, &sha).unwrap());
+    }
+
+    #[test]
+    fn launcher_only_stages_mfg_for_optiscaler_xefg_three_and_four() {
+        let t = TempDir::new("optiscaler-modes").unwrap();
+        let d = Dirs::new(&t.0);
+        let src = d.root.join("optiscaler");
+        let from = src.join("plugins").join("MFGUnlocker.asi");
+        let to = d
+            .bin
+            .join("OptiScaler")
+            .join("plugins")
+            .join("MFGUnlocker.asi");
+        fs::create_dir_all(&d.bin).unwrap();
+        fs::create_dir_all(from.parent().unwrap()).unwrap();
+        fs::write(&from, b"fixture").unwrap();
+        fs::write(src.join("OptiScaler.dll"), b"fixture").unwrap();
+        fs::write(
+            src.join("OptiScaler.ini"),
+            "[Plugins]\nLoadAsiPlugins=auto\n[XeFG]\nInterpolationCount=auto\n",
+        )
+        .unwrap();
+        let sha = fetch::sha256(&from);
+        let ini = d.bin.join("OptiScaler.ini");
+        for (mode, count, enabled) in [
+            ("xefg", 3, true),
+            ("anr", 3, false),
+            ("xefg", 4, true),
+            ("xefg", 2, false),
+            ("xefg", 3, true),
+        ] {
+            let opti = Opti {
+                mode: mode.into(),
+                count,
+                upscaler: "ffx".into(),
+                fsr31: false,
+            };
+            assert_eq!(configure_optiscaler(&d, Some(&opti), &sha), OptiState::Ours);
+            let text = fs::read_to_string(&ini).unwrap();
+            assert!(text.contains(&format!("LoadAsiPlugins={enabled}")));
+            assert_eq!(to.is_file(), enabled);
+            if enabled {
+                assert!(text.contains(&format!("InterpolationCount={}", count - 1)));
+            }
+        }
+        assert_eq!(configure_optiscaler(&d, None, &sha), OptiState::Off);
+        assert!(!to.exists() && !ini.exists());
+    }
+
+    #[test]
     fn old_mfg_unlocker_copy_goes_only_when_it_is_the_launchers() {
         let t = TempDir::new("addons-mfg").unwrap();
         let d = Dirs::new(&t.0);
@@ -1212,6 +1369,43 @@ mod tests {
 #[cfg(test)]
 mod online {
     use super::*;
+
+    #[test]
+    #[ignore = "downloads the pinned XeSS SDK into a temporary directory"]
+    fn xess_lifecycle() {
+        let t = TempDir::new("xess-lifecycle").unwrap();
+        let log = std::cell::RefCell::new(Vec::new());
+        let report = |event| log.borrow_mut().push(event);
+        let mut d = Dirs::new(&t.0);
+        d.report = Some(&report);
+        assert!(get_xess(&d));
+        assert!(has_xess(&d));
+        let events = log.take();
+        assert_eq!(events[0].phase, "connecting");
+        assert!(events.iter().all(|e| e.addon == "xess"));
+        let check = events.iter().find(|e| e.phase == "verifying").unwrap();
+        assert!(check.done > 0);
+        if let Some(len) = check.total {
+            assert_eq!(len, check.done);
+        }
+        assert_eq!(events.last().unwrap().phase, "installing");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.phase == "downloading" && e.done == check.done)
+        );
+        eprintln!(
+            "XeSS: {} events, {} bytes, total {:?}",
+            events.len(),
+            check.done,
+            check.total
+        );
+        assert!(get_xess(&d));
+        assert!(log.borrow().is_empty());
+        crate::remove_addon::uninstall(&d, "xess").unwrap();
+        assert!(!has_xess(&d));
+        assert!(t.join(".vicity-removed").is_dir());
+    }
 
     #[test]
     #[ignore = "downloads ~200 MB"]

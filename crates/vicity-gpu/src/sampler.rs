@@ -92,3 +92,56 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     }
     .host()
 }
+
+/// Select the requested maximum only for ordinary, mipmapped anisotropic filtering.
+/// Screen-space filters, comparison samplers, reduction samplers and fixed
+/// mip levels must retain their exact semantics.
+fn maximum(filter: D3D12_FILTER, min: f32, max: f32, original: u32, requested: u32) -> u32 {
+    if filter == D3D12_FILTER_ANISOTROPIC && min < max && matches!(requested, 1 | 2 | 4 | 8 | 16) {
+        requested
+    } else {
+        original
+    }
+}
+
+pub(crate) fn anisotropy(filter: D3D12_FILTER, min: f32, max: f32, original: u32) -> u32 {
+    use std::sync::OnceLock;
+    static LEVEL: OnceLock<u32> = OnceLock::new();
+    let level = *LEVEL.get_or_init(|| {
+        std::env::var("VICITY_ANISOTROPY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    let result = maximum(filter, min, max, original, level);
+    if result != original {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(original, result, "texture filtering: selected anisotropy (VICITY_ANISOTROPY)"));
+    }
+    result
+}
+
+pub(crate) fn filtered(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    desc.MaxAnisotropy = anisotropy(desc.Filter, desc.MinLOD, desc.MaxLOD, desc.MaxAnisotropy);
+    desc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_exact_anisotropy_for_ordinary_mipmapped_samplers() {
+        let af = D3D12_FILTER_ANISOTROPIC;
+        for requested in [1, 2, 4, 8, 16] {
+            for original in [1, 4, 16] {
+                assert_eq!(maximum(af, 0., 8., original, requested), requested);
+            }
+        }
+        assert_eq!(maximum(af, 2., 2., 4, 16), 4);
+        for invalid in [0, 3, 32] {
+            assert_eq!(maximum(af, 0., 8., 4, invalid), 4);
+        }
+        for f in [D3D12_FILTER_COMPARISON_ANISOTROPIC, D3D12_FILTER_MINIMUM_ANISOTROPIC,
+                  D3D12_FILTER_MAXIMUM_ANISOTROPIC, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_FILTER_MIN_MAG_MIP_POINT] {
+            assert_eq!(maximum(f, 0., 8., 4, 16), 4);
+        }
+    }
+}

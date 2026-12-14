@@ -61,6 +61,7 @@ thread_local! {
 }
 
 pub(crate) struct Host {
+    pub(crate) pipeline_roots: crate::pipeline::host::RootCache,
     pub(crate) dynamic_depth_bias: bool,
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -2051,8 +2052,8 @@ static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
 
 /// Opt-in recording and submission hot-path fast paths (`VICITY_DRAW_FAST=1`,
 /// off by default): calls cached `HostList::list7` directly instead of
-/// per-draw COM `QueryInterface` casts, combines pipeline+root keeps under
-/// one lock, and reuses the per-submission `sent_objects` set.
+/// per-draw COM `QueryInterface` casts, and reuses the per-submission
+/// `sent_objects` set.
 #[inline]
 pub(crate) fn draw_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2062,7 +2063,7 @@ pub(crate) fn draw_fast() -> bool {
             Some("1" | "on" | "ON" | "true" | "TRUE")
         );
         if on {
-            tracing::info!("gpu: cached list7 calls, paired keeps, and reused submit set enabled (VICITY_DRAW_FAST)");
+            tracing::info!("gpu: cached list7 calls and reused submit set enabled (VICITY_DRAW_FAST)");
         }
         on
     })
@@ -2218,6 +2219,11 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// The host device ([`host`]), once made.
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
+/// Overlay sensors only observe an already initialized adapter.
+pub(crate) fn existing() -> Option<&'static Host> {
+    HOST.get().and_then(Option::as_ref)
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
@@ -2354,6 +2360,13 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
+        // Identify the queues in D3D12 barrier and device-removal messages
+        // (Jaxe #58). This happens once, before the first submission.
+        if debug || names_on() {
+            let _ = queue.SetName(windows::core::w!("ViCity graphics queue"));
+            let _ = compute.SetName(windows::core::w!("ViCity compute queue"));
+            let _ = copy_queue.SetName(windows::core::w!("ViCity copy queue (pieces uploads)"));
+        }
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -2418,6 +2431,7 @@ fn create() -> windows::core::Result<Host> {
             "host device: D3D12 device made (shadow pipelines' dynamic depth bias: VICITY_DYNAMIC_DEPTH_BIAS=0 turns it off)"
         );
         Ok(Host {
+            pipeline_roots: Default::default(),
             dynamic_depth_bias,
             device,
             queues: [queue, compute],
@@ -2599,6 +2613,9 @@ const HELD_LATELY: usize = 8;
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
+    /// Streamed BLAS triangles actually recorded on this list. Count every
+    /// execution, including a resubmission, rather than counting CPU jobs.
+    pub(crate) streamed_triangles: std::sync::atomic::AtomicU64,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Its allocator kind (`crate::allocators`): a compute list where host
     /// queue COMPUTE is a compute queue and the list is for it; its
@@ -2664,7 +2681,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<FastSet<String>>,
+    pipelines: Mutex<FastSet<std::sync::Arc<str>>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -4139,7 +4156,7 @@ struct Deferred {
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
-    kept: Vec<windows::core::IUnknown>,
+    kept: Vec<ID3D12Object>,
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
@@ -4202,6 +4219,15 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// All held interfaces inherit ID3D12Object. The typed upcast keeps the
+    /// original interface pointer and Clone takes one owning reference, so
+    /// recording a new object does not need a driver QueryInterface call.
+    fn keep(&mut self, object: &ID3D12Object) {
+        if self.kept_ids.insert(object.as_raw() as usize) {
+            self.kept.push(object.clone());
+        }
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -5897,7 +5923,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<_> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -6344,7 +6370,7 @@ fn late_helper() {
             line.poke = false;
         }
         let _zone = vicity_tracy::zone!("queues looked at after a landing");
-        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        crate::queue::release_held(crate::queue::Releaser::Helper);
     }
 }
 
@@ -7124,6 +7150,7 @@ impl Host {
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             let list9 = self.dynamic_depth_bias.then(|| list.cast::<ID3D12GraphicsCommandList9>().ok()).flatten();
             Ok(HostList {
+                streamed_triangles: Default::default(),
                 list,
                 kind,
                 list7,
@@ -10173,6 +10200,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        crate::rt::submitted(runs);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -10430,7 +10458,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                lists.push(Some(ID3D12CommandList::from(list.list.clone())));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -10761,7 +10789,7 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
-            let pipelines: std::collections::BTreeSet<String> = runs
+            let pipelines: std::collections::BTreeSet<_> = runs
                 .iter()
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
@@ -10770,7 +10798,7 @@ impl Host {
         });
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
-            let pipelines: std::collections::BTreeSet<String> = runs
+            let pipelines: std::collections::BTreeSet<_> = runs
                 .iter()
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
@@ -11277,6 +11305,7 @@ impl HostList {
 
     fn clear_inner(&self, chunks_out: Option<&mut Vec<(Chunk, u64)>>) -> u64 {
         self._alive.used();
+        self.streamed_triangles.store(0, Ordering::Relaxed);
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -11671,7 +11700,7 @@ impl HostList {
         self.closed_side(LEASE_PRELUDE);
         // The copies are held by the list's steps until it is reset.
         drop(fills);
-        list.cast().ok()
+        Some(ID3D12CommandList::from(list.clone()))
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -11791,12 +11820,19 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
+    /// Keep a shared diagnostic label until this list lands, even if the
+    /// title releases the pipeline first. No per-list String allocation.
+    pub(crate) fn used_title_pipeline(&self, name: &std::sync::Arc<str>) {
+        self.dirty.fetch_or(1 << 4, Ordering::Relaxed);
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone());
+    }
+
+    /// Notes a pipeline of the layer's own.
     pub(crate) fn used_pipeline(&self, name: &str) {
         self.dirty.fetch_or(1 << 4, Ordering::Relaxed);
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
+            pipelines.insert(name.into());
         }
     }
 
@@ -12066,7 +12102,7 @@ impl HostList {
             fail(format_args!("a host list of texture copies back did not record ({e})"));
         }
         self.closed_side(LEASE_BEHIND);
-        list.cast().ok()
+        Some(ID3D12CommandList::from(list.clone()))
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
@@ -12520,31 +12556,16 @@ impl HostList {
     }
 
     /// Keeps `object` alive until the list is reset.
-    pub(crate) fn keep(&self, object: &impl Interface) {
-        let mut deferred = self.deferred();
-        // Once per list: a pipeline and its root signature are named at
-        // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(object);
-        }
+    pub(crate) fn keep(&self, object: &ID3D12Object) {
+        self.deferred().keep(object);
     }
 
     /// Keeps two objects alive until the list is reset under a single lock
     /// acquisition, avoiding back-to-back deferred mutex locks on pipeline binds.
-    pub(crate) fn keep_pair(&self, first: &impl Interface, second: &impl Interface) {
+    pub(crate) fn keep_pair(&self, first: &ID3D12Object, second: &ID3D12Object) {
         let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(first.as_raw() as usize)
-            && let Ok(object) = first.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(object);
-        }
-        if deferred.kept_ids.insert(second.as_raw() as usize)
-            && let Ok(object) = second.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(object);
-        }
+        deferred.keep(first);
+        deferred.keep(second);
     }
 
     #[cfg(test)]
@@ -13404,12 +13425,28 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 // SAFETY: plain queries.
                 let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let sent = [host.signalled[0].load(Ordering::Acquire), host.signalled[1].load(Ordering::Acquire)];
+                // Never wait on the submission lock while diagnosing a
+                // stalled card. These are the latest waits submitted, not
+                // necessarily the waits at the front of either queue.
+                let waits = host.waited.try_lock().ok().map(|w| *w);
+                let copies = host.copy_waited.try_lock().ok().map(|w| *w);
+                // SAFETY: queries on this live host's copy and tile fences.
+                let (copy_done, tiles_done) = unsafe {
+                    (host.copy_fence.GetCompletedValue(), host.tiles_fence.GetCompletedValue())
+                };
                 tracing::warn!(
                     what,
                     graphics_done = done[0],
                     compute_done = done[1],
                     graphics_signalled = sent[0],
                     compute_signalled = sent[1],
+                    last_cross_waits = ?waits,
+                    last_copy_waits = ?copies,
+                    copy_done,
+                    copy_signalled = host.copy_sent.load(Ordering::Acquire),
+                    tiles_done,
+                    tiles_signalled = host.tiles_sent.load(Ordering::Acquire),
+                    last_tiles_wait = host.tiles_waited.load(Ordering::Acquire),
                     "card wait: not ended after 10 s"
                 );
                 hang_said = say_hang(host, what);
@@ -13720,6 +13757,25 @@ const BUFFERS: u32 = 3;
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The Series X interface can remain 4K over a smaller world. Select
+/// the swap chain extent before any HDR or frame generation path and
+/// keep it stable even during single-plane startup and loading frames.
+fn presentation_extent(largest: (u32, u32), selected: Option<(u32, u32)>, legacy_xefg: bool) -> (u32, u32) {
+    if legacy_xefg { largest } else { selected.unwrap_or(largest) }
+}
+
+#[test]
+fn presentation_uses_explicit_output_across_plane_changes() {
+    let uhd = (3840, 2160);
+    for size in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), uhd, (3440, 1440)] {
+        for largest in [uhd, size, (1280, 720)] {
+            assert_eq!(presentation_extent(largest, Some(size), false), size);
+            assert_eq!(presentation_extent(largest, None, false), largest);
+            assert_eq!(presentation_extent(largest, Some(size), true), largest);
+        }
+    }
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
@@ -13938,8 +13994,9 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
-            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+        let interval = self.presented.replace(now)
+            .map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        if let Some(us) = interval {
             self.intervals.push(us);
             crate::perflog::presented(us);
         }
@@ -13954,7 +14011,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
-        crate::overlay::perf::frame();
+        crate::overlay::perf::frame(interval);
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -14460,8 +14517,8 @@ impl Meter {
 impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
-    /// order (`crate::planes`); the window's picture has the size of the
-    /// largest of them. `spaces` are the `DXGI_COLOR_SPACE_TYPE` words the
+    /// order. Explicit output dimensions take precedence over plane sizes.
+    /// `spaces` contains the `DXGI_COLOR_SPACE_TYPE` words the
     /// title stated for the first two planes (`crate::hdr::UNKNOWN_SPACE`
     /// when it gave none); HDR presentation reads them, swaps a scene that
     /// the title presents second under its SDR interface, and converts both
@@ -14567,7 +14624,21 @@ impl Host {
             }
         }
         let own = (base.3, base.4);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.3), h.max(plane.4)));
+        let largest = over.iter().fold(own, |(w, h), plane| (w.max(plane.3), h.max(plane.4)));
+        // Respect the original opt-out for XeSS FG only.
+        static LEGACY_XEFG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let legacy_xefg = *LEGACY_XEFG.get_or_init(|| {
+            std::env::var_os("VICITY_XESS_FG_MATCH_OUTPUT").is_some_and(|v| v == "0")
+        }) && crate::xefg::on();
+        let selected = crate::dxgi::requested_size();
+        let (width, height) = presentation_extent(largest, selected, legacy_xefg);
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        if largest != (width, height) {
+            REPORTED.call_once(|| tracing::info!(
+                ?own, ?largest, ?selected, width, height, hdr = told_hdr,
+                "present: compositing all planes at the selected output resolution"
+            ));
+        }
         let hdr_planes = crate::hdr::is_hdr_plane(base.5)
             || over.iter().any(|plane| crate::hdr::is_hdr_plane(plane.5));
         // HDR output is HDR10 on 10-bit buffers. Told HDR when the display
@@ -14883,7 +14954,14 @@ impl Host {
                     }
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            // Gate captures normally precede F3 for clean scene comparisons.
+            // Opt in to the composited buffer when verifying the panel itself.
+            let capture_now = crate::capture::wanted(frame);
+            static WITH_OVERLAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let capture_panel = capture_now && *WITH_OVERLAY.get_or_init(|| {
+                std::env::var_os("VICITY_CAPTURE_OVERLAY").is_some_and(|s| s == "1")
+            });
+            let mut capture = (capture_now && !capture_panel)
                 .then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -14900,6 +14978,12 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if show_overlay { crate::overlay::record(list, &back, format, width, height) } else { None };
+            if capture_panel {
+                if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                }
+                capture = crate::capture::read_back(&self.device, list, &back);
+            }
             // Clipboard screenshot (Shift+2): recorded after the overlay copy so
             // any visible panel (such as the F3 performance overlay) is included.
             let shot = crate::screenshot::take()
@@ -15239,8 +15323,10 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
+    // A non-negative status can still mean that no picture was shown
+    // (DXGI_STATUS_OCCLUDED). Count only S_OK, like the FG paths.
     if result.0 == 0 {
+        crate::overlay::perf::presented();
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());

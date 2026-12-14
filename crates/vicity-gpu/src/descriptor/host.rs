@@ -2236,6 +2236,10 @@ pub(crate) fn buffer_copy_watched(
     if len == 0 {
         return None;
     }
+    if let Some(id) = super::ring_of(view) {
+        let found = crate::shadow::ring_copy(id, address, len).map(|copy| ((copy, address, len), (address, len)));
+        return Some((found, (address, address.saturating_add(len))));
+    }
     let extent = buffer_extent(view);
     let end = address.saturating_add(len);
     let watch = extent.map_or((address, end), |(base, width)| {
@@ -3292,13 +3296,13 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     .read_unaligned()
             };
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            unsafe { device.CreateSampler(&crate::sampler::filtered(desc), at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            unsafe { device.CreateSampler(&crate::sampler::filtered(desc), at) };
             Some((None, 0))
         }
         View::Placed(unordered, resource, desc) => {
@@ -3331,10 +3335,17 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 once!(dimension = resource[0], "unordered texture view: of a texture the title placed, not mirrored, not made");
                 return None;
             }
+            let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            if let Some(id) = super::ring_of(view) {
+                // Stamped views span exactly one whole allocation.
+                let (address, len) = buffer_range(view)?;
+                let copy = crate::shadow::ring_copy(id, address, len)?;
+                let (on_grid, shift) = buffer_srv_on(&copy, address, len, srv_desc(words), at)?;
+                return Some((Some(on_grid.unwrap_or_else(|| copy.buffer.clone())), shift));
+            }
             // The resource description's width, after the alignment, cut
             // to the buffer it pads ([`buffer_extent`]).
             let (address, len) = buffer_extent(view)?;
-            let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
                 buffer_uav(address, len, uav_desc(words), at)
             } else {

@@ -63,6 +63,9 @@ pub struct Board {
     pub ms_p95: f64,
     pub ms_p99: f64,
     pub longest_ms: f64,
+    /// Share of observed present intervals within one 60 Hz refresh,
+    /// rounded to the microsecond resolution of presents_us.
+    pub within_60hz_pct: Option<f64>,
     pub over_50: usize,
     pub over_100: usize,
     /// The card's memory in use and the process's private memory: the
@@ -135,16 +138,21 @@ pub fn inside<'a>(rows: &'a [Row], stretches: &[(f64, f64)]) -> Vec<&'a Row> {
         .collect()
 }
 
+/// Apply the same menu and transition exclusion to timing and load data.
+pub fn in_world(row: &Row, min_draws: f64) -> bool {
+    let low = |d: Option<f64>| d.is_some_and(|d| d < min_draws);
+    !low(row.draws) && !low(row.draws_before)
+}
+
 /// The figures of `rows` (in the log's order), less those that drew under
 /// `min_draws` a frame. None when no frame is left.
 pub fn board(rows: &[&Row], min_draws: f64) -> Option<Board> {
     // A second under the least draws is a menu's or a loading screen's, and
     // so is part of the one after it in the log (the frame that crossed
     // into the world), measured or not: both are left out.
-    let low = |d: Option<f64>| d.is_some_and(|d| d < min_draws);
     let measured: Vec<&Row> = rows
         .iter()
-        .filter(|r| !low(r.draws) && !low(r.draws_before))
+        .filter(|r| in_world(r, min_draws))
         .copied()
         .collect();
     let rows_left_out = rows.len() - measured.len();
@@ -199,6 +207,9 @@ pub fn board(rows: &[&Row], min_draws: f64) -> Option<Board> {
         ms_p95: q(0.95),
         ms_p99: q(0.99),
         longest_ms: times[times.len() - 1],
+        within_60hz_pct: per_frame.then(|| {
+            100.0 * times.partition_point(|&ms| ms <= 16.667) as f64 / times.len() as f64
+        }),
         over_50: times.iter().filter(|&&ms| ms > 50.0).count(),
         over_100: times.iter().filter(|&&ms| ms > 100.0).count(),
         vram_growth_mb,
@@ -285,6 +296,9 @@ impl Board {
             mb(self.ram_growth_mb),
             self.growth_window_s,
         );
+        if let Some(pct) = self.within_60hz_pct {
+            line += &format!(", {pct:.2}% of frames within 16.667 ms");
+        }
         if let Some(ms) = self.ms_per_1000_draws {
             line += &format!("; {ms:.2} ms a frame per 1,000 draws");
         }
@@ -320,6 +334,7 @@ impl Board {
                     .with("p99", r2(self.ms_p99))
                     .with("longest", r2(self.longest_ms)),
             )
+            .with("within_60hz_pct", self.within_60hz_pct.map(r2))
             .with("frames_over_50_ms", self.over_50)
             .with("frames_over_100_ms", self.over_100)
             .with("over_50_ms_per_minute", r2(self.per_minute(self.over_50)))
@@ -505,7 +520,19 @@ mod tests {
             vram_budget_mb: 0.0,
             pipelines_making: 0.0,
             card_busy_pct: None,
+            gpu_3d_pct: None,
+            adapter_load_pct: None,
         }
+    }
+
+    #[test]
+    fn refresh_budget_uses_exact_intervals_only() {
+        let mut r = row(1.0, &[16.668, 16.666, 16.667], None, 0.0);
+        let b = board(&[&r], 0.0).unwrap();
+        assert!(near(b.within_60hz_pct.unwrap(), 200.0 / 3.0));
+        assert!(b.text(0.0).contains("66.67%"));
+        r.presents.clear();
+        assert_eq!(board(&[&r], 0.0).unwrap().within_60hz_pct, None);
     }
 
     #[test]

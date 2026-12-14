@@ -1,4 +1,4 @@
-//! The window at its start fits the screen it opens on: `tauri.conf.json` asks for 1080x700 (minimum 860x580)
+//! The window at its start fits the screen it opens on. `tauri.conf.json` asks for 1360x884 (minimum 860x580)
 //! logical pixels, which a small screen at a high display scale does not have (1366x768 at 150% leaves about
 //! 910x480 above the taskbar). A window taller than the screen's work area would put Play under the taskbar or
 //! below the screen's edge, so the size, the minimum and the position are brought inside the work area first. The
@@ -126,17 +126,17 @@ mod tests {
         // 1920x1080 at 100%, the taskbar 48 high; the window centred.
         let work = R(0, 0, 1920, 1032);
         assert_eq!(
-            fit(R(420, 190, 1080, 700), (860, 580), work),
+            fit(R(280, 74, 1360, 884), (860, 580), work),
             Fit::default()
         );
     }
 
     #[test]
     fn a_window_taller_than_the_screen_is_made_smaller_and_moved_in() {
-        // 1366x768 at 150%: the work area is 1366x720 physical (910x480 logical); the window asks for 1080x700
-        // logical = 1620x1050 physical, and 860x580 = 1290x870 at least.
+        // A 1366x768 screen at 150% leaves 1366x720 physical (910x480 logical).
+        // Request 1360x884 logical or 2040x1326 physical with a 1290x870 minimum.
         let work = R(0, 0, 1366, 720);
-        let f = fit(R(-127, -165, 1620, 1050), (1290, 870), work);
+        let f = fit(R(-337, -303, 2040, 1326), (1290, 870), work);
         assert_eq!(f.min, Some((1290, 720)));
         assert_eq!(f.size, Some((1366, 720)));
         assert_eq!(f.pos, Some((0, 0)));

@@ -4,7 +4,7 @@
 //! scale ([`Card::raster`]).
 //!
 //! The colours are the launcher's theme as it passes it (`VICITY_THEME_ACCENT`, `VICITY_THEME_BG`, `#RRGGBB`), or its
-//! default theme's (Purple) where they are not given ([`theme`]). A light background gets dark text.
+//! charcoal and orange if absent ([`theme`]). A light background gets dark text.
 //!
 //! The plate is opaque, so the text reads on any picture behind it. Its corners are left out of the copy into the
 //! back buffer ([`super::Picture::boxes`]): the picture shows around them.
@@ -18,7 +18,7 @@ use super::font::{self, Weight};
 /// The launcher's colours as the cards use them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Theme {
-    /// The theme's accent, and a second colour beside it for gradients (the accent turned 40 degrees of hue).
+    /// The theme's accent, and a second colour beside it for gradients.
     pub(crate) accent: [u8; 3],
     pub(crate) accent2: [u8; 3],
     /// The accent as text on the plate: the accent, or nearer the ink where the accent would not read on the plate.
@@ -34,17 +34,24 @@ pub(crate) struct Theme {
     pub(crate) bad: [u8; 3],
 }
 
-/// What the launcher passes for its default theme (Purple, `launch.rs` `theme_hex`).
-const DEFAULT_ACCENT: [u8; 3] = [0xFF, 0xA8, 0x46];
-const DEFAULT_BG: [u8; 3] = [0x3A, 0x1A, 0x5C];
+/// Fallback for an engine started without an explicit overlay skin.
+const DEFAULT_ACCENT: [u8; 3] = [0xFF, 0x80, 0x2B];
+const DEFAULT_BG: [u8; 3] = [0x10, 0x10, 0x13];
 
 /// The theme of this run, read once.
 pub(crate) fn theme() -> &'static Theme {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME.get_or_init(|| {
+        // Older command lines pass just VICITY_THEME. Newer launchers send the selected colours directly.
+        let legacy = match std::env::var("VICITY_THEME").ok().as_deref().map(str::trim) {
+            Some(t) if t.eq_ignore_ascii_case("red") => Some(([237, 28, 36], [22, 22, 25])),
+            Some(t) if t.eq_ignore_ascii_case("purple") => Some(([255, 168, 70], [58, 26, 92])),
+            Some(t) if t.eq_ignore_ascii_case("mint") => Some(([98, 231, 197], [14, 17, 21])),
+            _ => None,
+        };
         Theme::of(
-            std::env::var("VICITY_THEME_ACCENT").ok().as_deref().and_then(hex),
-            std::env::var("VICITY_THEME_BG").ok().as_deref().and_then(hex),
+            std::env::var("VICITY_THEME_ACCENT").ok().as_deref().and_then(hex).or(legacy.map(|c| c.0)),
+            std::env::var("VICITY_THEME_BG").ok().as_deref().and_then(hex).or(legacy.map(|c| c.1)),
         )
     })
 }
@@ -113,15 +120,15 @@ fn turn(c: [u8; 3], degrees: f32) -> [u8; 3] {
     [channel(h + 1.0 / 3.0), channel(h), channel(h - 1.0 / 3.0)].map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
-/// `c`, or `c` moved toward `ink` in tenths until it has a contrast of 3 on `plate` (text in a colour of its own).
+/// Keep small labels legible against either a dark or a light background.
 fn readable(c: [u8; 3], ink: [u8; 3], plate: [u8; 3]) -> [u8; 3] {
-    if contrast(c, plate) >= 3.0 {
+    if contrast(c, plate) >= 4.5 {
         return c;
     }
     let mut moved = c;
     for step in 1..=10 {
         moved = mix(c, ink, step as f32 / 10.0);
-        if contrast(moved, plate) >= 3.0 {
+        if contrast(moved, plate) >= 4.5 {
             break;
         }
     }
@@ -129,8 +136,7 @@ fn readable(c: [u8; 3], ink: [u8; 3], plate: [u8; 3]) -> [u8; 3] {
 }
 
 impl Theme {
-    /// Text in the colour `c` (a memory pool's), made readable on the plate: moved toward the text colour until it
-    /// has a contrast of 3 (on a light theme's plate the pools' brighter colours come out darker).
+    /// Text in the colour `c` (a memory pool's), made readable on the plate.
     pub(crate) fn text_in(&self, c: [u8; 3]) -> [u8; 3] {
         readable(c, self.ink, self.plate)
     }
@@ -140,32 +146,42 @@ impl Theme {
         let accent = accent.unwrap_or(DEFAULT_ACCENT);
         let bg = bg.unwrap_or(DEFAULT_BG);
         let light = luminance(bg) > 0.4;
-        // The launcher's own text colours (style.css --ink, --sub, --dim), and darker ones on a light plate.
-        let (ink, sub, dim) = if light {
-            ([0x17, 0x14, 0x1D], [0x3E, 0x39, 0x4A], [0x5E, 0x58, 0x6E])
+        // Anchor even saturated night themes in graphite, keeping the selected hue on highlights.
+        let ember = accent == DEFAULT_ACCENT && !light;
+        let (ink, sub, dim) = if ember {
+            ([255, 249, 242], [225, 219, 214], [181, 176, 175])
+        } else if light {
+            ([0x13, 0x19, 0x20], [0x37, 0x40, 0x49], [0x56, 0x63, 0x6E])
         } else {
-            ([0xF5, 0xF3, 0xF8], [0xC4, 0xBE, 0xD0], [0x9C, 0x94, 0xAC])
+            ([0xF3, 0xF7, 0xFA], [0xC7, 0xD1, 0xDB], [0x9E, 0xAE, 0xBD])
         };
-        let plate = if light { mix(bg, [255; 3], 0.55) } else { mix(bg, [0; 3], 0.30) };
+        let plate = if light { mix(bg, [255; 3], 0.55) } else { mix(DEFAULT_BG, bg, 0.30) };
         let accent_text = readable(accent, ink, plate);
-        let (good, warn, bad) = if light {
+        let (good, warn, bad) = if ember {
+            ([255, 174, 114], [255, 214, 106], [255, 103, 103])
+        } else if light {
             ([0x12, 0x7A, 0x55], [0x9A, 0x5B, 0x00], [0xC2, 0x26, 0x38])
         } else {
-            ([0x5E, 0xDB, 0xAB], [0xFF, 0xBD, 0x5C], [0xFF, 0x5D, 0x6C])
+            (accent_text, [0xFF, 0xAF, 0x79], [0xFF, 0x76, 0x7E])
         };
         Theme {
             accent,
-            accent2: turn(accent, -40.0),
+            // Neutral skins retain their silver text with a cool tint on the leading edge of progress.
+            accent2: match accent {
+                DEFAULT_ACCENT => [255, 170, 72],
+                [0xCB, 0xD5, 0xE1] => [147, 177, 216],
+                _ => turn(accent, 24.0),
+            },
             accent_text,
             plate,
             edge: mix(plate, ink, 0.12),
             track: mix(plate, ink, 0.14),
             ink,
-            sub,
-            dim,
-            good,
-            warn,
-            bad,
+            sub: readable(sub, ink, plate),
+            dim: readable(dim, ink, plate),
+            good: readable(good, ink, plate),
+            warn: readable(warn, ink, plate),
+            bad: readable(bad, ink, plate),
         }
     }
 }
@@ -206,8 +222,10 @@ pub(crate) enum Item {
     Text { x: f32, y: f32, align: Align, max: f32, pieces: Vec<Piece> },
     /// The ViCity mark, `size` square, its corner at (`x`, `y`).
     Mark { x: f32, y: f32, size: f32 },
-    /// Bars standing on the bottom of the box, the newest at the right: each's height (0..1 of the box's) and colour.
-    Bars { x: f32, y: f32, w: f32, h: f32, bars: Vec<(f32, [u8; 3])> },
+    /// Frame times from left to right, each a fraction of the chart height and a colour.
+    Trace { x: f32, y: f32, w: f32, h: f32, samples: Vec<(f32, [u8; 3])> },
+    /// Clockwise progress around the mark in the in-game notification.
+    Ring { x: f32, y: f32, radius: f32, share: f32 },
 }
 
 /// A card: its size and what is drawn on its plate, in pixels of a 1080-line picture.
@@ -218,9 +236,136 @@ pub(crate) struct Card {
     pub(crate) items: Vec<Item>,
 }
 
-/// The plate's corner radius and the accent line along its top.
-const RADIUS: f32 = 10.0;
-const ACCENT_LINE: f32 = 2.0;
+/// Keep the menu's column and paging contract, with proportional text fitted between adjacent columns.
+/// Other grid panels (including charts) continue through the grid painter.
+pub(super) fn settings(panel: &super::Panel) -> Option<Card> {
+    use super::{Band, Tone};
+    if panel.columns < 40 || !panel.rows.first().is_some_and(|r| r.band == Band::Title) {
+        return None;
+    }
+    let t = theme();
+    let mut items = Vec::with_capacity(panel.rows.len() * 3);
+    const PAD: f32 = 18.0;
+    let at = |column| PAD + f32::from(column) * 10.5;
+    let width = at(panel.columns) + PAD;
+    let mut y = 0.0;
+    let mut rules = 0;
+    for row in &panel.rows {
+        let selected = row.band == Band::Selected;
+        let title = row.band == Band::Title;
+        match row.band {
+            Band::Title => {
+                items.push(Item::Mark { x: 26.0, y: y + 16.0, size: 24.0 });
+                items.push(Item::Rect { x: PAD, y: y + 55.0, w: width - 2.0 * PAD, h: 1.0, r: 0.0, fill: Fill::Solid(t.edge) });
+            }
+            Band::Selected => {
+                items.push(Item::Rect {
+                    x: PAD, y, w: width - 2.0 * PAD, h: 28.0, r: 5.0, fill: Fill::Solid(mix(t.plate, t.accent_text, 0.10)),
+                });
+                items.push(Item::Rect { x: PAD, y: y + 4.0, w: 3.0, h: 20.0, r: 1.5, fill: Fill::Solid(t.accent_text) });
+            }
+            Band::Rule => {
+                items.push(Item::Rect { x: PAD, y: y + 7.0, w: width - 2.0 * PAD, h: 1.0, r: 0.0, fill: Fill::Solid(t.edge) });
+                rules += 1;
+                y += 16.0;
+                continue;
+            }
+            Band::Plain => {}
+            _ => return None,
+        }
+        // The two description lines, two effect lines and status under the table keep reserved space
+        // so browsing settings never moves the panel. Give them closer leading than the controls.
+        let height = if title { 64.0 } else if rules == 2 && row.band == Band::Plain { 21.0 } else { 28.0 };
+        for (i, span) in row.spans.iter().enumerate() {
+            let mut x = at(span.column);
+            let mut text = span.text.as_str();
+            let (size, weight, colour) = if title && i == 0 {
+                x += 34.0;
+                text = text.strip_prefix("vicity  ").unwrap_or(text);
+                (19.0, Weight::Bold, t.ink)
+            } else if title {
+                let active = span.tone == Tone::Value;
+                text = text.trim().trim_start_matches('[').trim_end_matches(']');
+                (15.0, Weight::Semibold, if active { t.accent_text } else { t.dim })
+            } else if selected || span.tone == Tone::Value {
+                (16.0, Weight::Semibold, if selected && i == 0 { t.ink } else { super::tone(span.tone) })
+            } else if span.tone == Tone::Text {
+                (16.0, Weight::Regular, t.ink)
+            } else {
+                (14.0, Weight::Regular, super::tone(span.tone))
+            };
+            let right = row.spans.get(i + 1).map_or(width - PAD, |next| at(next.column) - 8.0);
+            if text.is_empty() || right <= x {
+                continue;
+            }
+            let baseline = y + if title { 28.0 } else { height * 0.5 } + size * 0.35;
+            let words = vec![piece(text, size, weight, colour)];
+            if title && span.tone == Tone::Value {
+                let len = text_width(&words).min(right - x);
+                items.push(Item::Rect { x, y: y + 53.0, w: len, h: 3.0, r: 1.5, fill: Fill::Solid(t.accent_text) });
+            }
+            items.push(Item::Text { x, y: baseline, align: Align::Left, max: right - x, pieces: words });
+        }
+        y += height;
+    }
+    Some(Card { width, height: y + 14.0, items })
+}
+
+/// The share made is the figure beside the title on both cards. Keep the in-play message small: the ring around
+/// the mark is its bar, the numbers come second and the reason last, so a glance takes the first two lines. The
+/// hold screen has more room, useful when building thousands of pipelines on the first launch: the reason stands
+/// under the title and the numbers under a track across the card, as under a film's scrubber.
+pub(crate) fn shader_progress(made: u64, total: u64, held: bool, eta: String) -> Card {
+    use vicity_core::i18n::{format, text};
+    let t = theme();
+    let mut items = Vec::with_capacity(9);
+    let (width, height) = if held { (504.0, 110.0) } else { (432.0, 88.0) };
+    // Where the lines beside the mark start, and the right edge they share with the track.
+    let (start, end) = if held { (68.0, width - 20.0) } else { (82.0, width - 18.0) };
+    let share = made.min(total) as f32 / total.max(1) as f32;
+    if held {
+        items.push(Item::Mark { x: 20.0, y: 18.0, size: 36.0 });
+        // One plain hairline, square as the launcher's: its length is the share made, with nothing laid over it.
+        let (x, y, w) = (20.0, 70.0, end - 20.0);
+        items.push(Item::Rect { x, y, w, h: 3.0, r: 0.0, fill: Fill::Solid(t.track) });
+        // At startup the listing thread can still be discovering the first batch: nothing to mark yet.
+        if total > 0 {
+            // Whole pixels of the layout keep both ends sharp.
+            let made_w = (w * share).round();
+            if made_w > 0.0 {
+                items.push(Item::Rect { x, y, w: made_w, h: 3.0, r: 0.0, fill: Fill::Across(t.accent2, t.accent) });
+            }
+            // The playhead ends what is made and stands at the start before the first pipeline, so the first few
+            // of a long batch show.
+            items.push(Item::Rect { x: x + (made_w - 2.0).max(0.0), y: y - 3.0, w: 2.0, h: 9.0, r: 0.0, fill: Fill::Solid(t.ink) });
+        }
+    } else {
+        items.push(Item::Ring { x: 42.0, y: 44.0, radius: 25.0, share });
+        items.push(Item::Mark { x: 29.0, y: 31.0, size: 26.0 });
+    }
+
+    let mut line = |x, y, align, max, part| items.push(Item::Text { x, y, align, max, pieces: vec![part] });
+    let (y, title, figure) = if held { (34.0, 19.0, 26.0) } else { (28.0, 16.0, 21.0) };
+    line(start, y, Align::Left, end - start - 78.0, piece(text("overlay.compiling_pipelines"), title, Weight::Semibold, t.ink));
+    // Where the numbers start, their baseline and the reason's.
+    let (x, numbers, reason) = if held { (20.0, height - 15.0, y + 20.0) } else { (start, y + 21.0, height - 16.0) };
+    let hint = if held { "overlay.compile_hint_hold" } else { "overlay.compile_hint_play" };
+    line(start, reason, Align::Left, end - start, piece(text(hint), 13.0, Weight::Regular, t.dim));
+    let room = end - x;
+    // At startup the listing thread can still be discovering the first batch. Zero known is not 100%.
+    if total > 0 {
+        let pct = (u128::from(made.min(total)) * 100) / u128::from(total);
+        line(end, y, Align::Right, 74.0, piece(format!("{pct}%"), figure, Weight::Bold, t.accent_text));
+        line(x, numbers, Align::Left, room * 0.4, piece(format("overlay.count", &[&made, &total]), 13.0, Weight::Regular, t.sub));
+    }
+    // Made of all on the left, the time left on the right: the one that is waited for is the brighter.
+    let eta = if total > 0 { eta } else { text("overlay.left_unknown").to_owned() };
+    line(end, numbers, Align::Right, room * 0.6 - 8.0, piece(eta, 13.0, Weight::Regular, t.ink));
+    Card { width, height, items }
+}
+
+/// Modest radii keep the number of copies per frame low on high-DPI screens.
+const RADIUS: f32 = 8.0;
 
 /// Pixels of text a piece takes at scale `s`: the sum of its characters' advances.
 fn piece_width(p: &Piece, s: f32) -> f32 {
@@ -252,20 +397,18 @@ impl Card {
         let theme = theme();
         let width = (self.width * s).round().max(1.0) as u32;
         let height = (self.height * s).round().max(1.0) as u32;
-        let mut c = Canvas { width, height, pixels: vec![theme.plate; (width * height) as usize] };
+        // The outer corners are never uploaded to the screen. Start with the edge and fill only the interior.
+        let mut c = Canvas { width, height, pixels: vec![theme.edge; (width * height) as usize] };
         let r = (RADIUS * s).round().max(2.0);
-        // The plate's edge: a line of a pixel (more at a large scale) inside its border, and the accent along its top.
         let line = s.round().max(1.0);
-        c.round_rect(0.0, 0.0, width as f32, height as f32, r, Fill::Solid(theme.edge), 1.0);
         c.round_rect(line, line, width as f32 - 2.0 * line, height as f32 - 2.0 * line, (r - line).max(0.0), Fill::Solid(theme.plate), 1.0);
-        let accent_h = (ACCENT_LINE * s).round().max(1.0);
-        c.clip_top(r, accent_h, Fill::Across(theme.accent2, theme.accent));
         for item in &self.items {
             match item {
                 Item::Rect { x, y, w, h, r, fill } => c.round_rect(x * s, y * s, w * s, h * s, (r * s).min(h * s / 2.0), *fill, 1.0),
                 Item::Text { x, y, align, max, pieces } => c.text(x * s, y * s, *align, max * s, pieces, s),
                 Item::Mark { x, y, size } => c.mark((x * s).round() as i32, (y * s).round() as i32, (size * s).round().max(4.0) as u32),
-                Item::Bars { x, y, w, h, bars } => c.bars(x * s, y * s, w * s, h * s, bars, s),
+                Item::Trace { x, y, w, h, samples } => c.trace(x * s, y * s, w * s, h * s, samples, s),
+                Item::Ring { x, y, radius, share } => c.ring(x * s, y * s, radius * s, *share, s),
             }
         }
         let boxes = plate_boxes(width, height, r);
@@ -336,6 +479,15 @@ impl Canvas {
         let (x0, y0) = (x.floor().max(0.0) as i32, y.floor().max(0.0) as i32);
         let (x1, y1) = ((x + w).ceil().min(self.width as f32) as i32, (y + h).ceil().min(self.height as f32) as i32);
         for py in y0..y1 {
+            // Inside the rounded corners, whole opaque scanlines need no per-pixel distance or blending.
+            if let Fill::Solid(colour) = fill
+                && alpha == 1.0 && x.fract() == 0.0 && w.fract() == 0.0
+                && py as f32 >= y + r && py as f32 + 1.0 <= y + h - r && x0 < x1
+            {
+                let base = py as usize * self.width as usize;
+                self.pixels[base + x0 as usize..base + x1 as usize].fill(colour);
+                continue;
+            }
             for px in x0..x1 {
                 // The signed distance from the pixel's middle to the rounded rectangle's edge.
                 let (qx, qy) = ((px as f32 + 0.5 - cx).abs() - hx, (py as f32 + 0.5 - cy).abs() - hy);
@@ -352,49 +504,57 @@ impl Canvas {
         }
     }
 
-    /// The accent line along the plate's top, inside its rounded corners: the rows under `h` whose span the corner
-    /// circle (radius `r`) leaves.
-    fn clip_top(&mut self, r: f32, h: f32, fill: Fill) {
-        let w = self.width as f32;
-        for py in 0..(h as i32).min(self.height as i32) {
-            let dy = r - (py as f32 + 0.5);
-            let inset = if dy > 0.0 { r - (r * r - dy * dy).max(0.0).sqrt() } else { 0.0 };
-            for px in inset.ceil() as i32..(w - inset).floor() as i32 {
-                let colour = match fill {
-                    Fill::Solid(c) => c,
-                    Fill::Across(a, b) => mix(a, b, (px as f32 + 0.5) / w),
-                };
-                self.blend(px, py, colour, 1.0);
+    /// Draw a three-pixel loop from twelve o'clock. Only pixels touching the stroke need an angle.
+    fn ring(&mut self, x: f32, y: f32, radius: f32, share: f32, s: f32) {
+        use std::f32::consts::TAU;
+        let t = theme();
+        let half = (1.75 * s).max(0.5);
+        let reach = radius + half + 0.5;
+        for py in (y - reach).floor() as i32..(y + reach).ceil() as i32 {
+            for px in (x - reach).floor() as i32..(x + reach).ceil() as i32 {
+                let (dx, dy) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
+                let cover = half + 0.5 - ((dx * dx + dy * dy).sqrt() - radius).abs();
+                if cover > 0.0 {
+                    let at = dx.atan2(-dy).rem_euclid(TAU) / TAU;
+                    let colour = if at < share { mix(t.accent2, t.accent, at) } else { t.track };
+                    self.blend(px, py, colour, cover);
+                }
             }
         }
     }
 
     fn text(&mut self, x: f32, baseline: f32, align: Align, max: f32, pieces: &[Piece], s: f32) {
-        let mut pieces: Vec<Piece> = pieces.to_vec();
         let total = |ps: &[Piece]| ps.iter().map(|p| piece_width(p, s)).sum::<f32>();
-        if max > 0.0 && total(&pieces) > max {
+        let mut width = total(pieces);
+        // Most labels fit. Borrow those pieces and reuse their measured width.
+        let mut clipped;
+        let pieces = if max > 0.0 && width > max {
+            clipped = pieces.to_vec();
             // Characters off the end, and an ellipsis, until the line fits.
-            while let Some(last) = pieces.last_mut() {
+            while let Some(last) = clipped.last_mut() {
                 if last.text.ends_with('\u{2026}') {
                     last.text.pop();
                 }
                 if last.text.pop().is_none() {
-                    pieces.pop();
+                    clipped.pop();
                     continue;
                 }
                 last.text = format!("{}\u{2026}", last.text.trim_end());
-                if total(&pieces) <= max {
+                width = total(&clipped);
+                if width <= max {
                     break;
                 }
             }
-        }
-        let width = total(&pieces);
+            clipped.as_slice()
+        } else {
+            pieces
+        };
         let mut pen = match align {
             Align::Left => x,
             Align::Right => x - width,
         };
         let base = baseline.round() as i32;
-        for p in &pieces {
+        for p in pieces {
             let px = (p.size * s).round().max(1.0) as u32;
             for c in p.text.chars() {
                 if c == ' ' {
@@ -433,21 +593,41 @@ impl Canvas {
         }
     }
 
-    fn bars(&mut self, x: f32, y: f32, w: f32, h: f32, bars: &[(f32, [u8; 3])], s: f32) {
-        // Two pixels of bar and one of gap before scaling, whole pixels after.
-        let bar = (2.0 * s).round().max(1.0) as i32;
-        let gap = s.round().max(1.0) as i32;
-        let (x0, x1, bottom) = (x.round() as i32, (x + w).round() as i32, (y + h).round() as i32);
-        let shown = (((x1 - x0) / (bar + gap)).max(0) as usize).min(bars.len());
-        let mut px = x1 - shown as i32 * (bar + gap);
-        for &(tall, colour) in &bars[bars.len() - shown..] {
-            let top = bottom - (tall.clamp(0.0, 1.0) * h).round().max(1.0) as i32;
-            for yy in top..bottom {
-                for xx in px..px + bar {
-                    self.blend(xx, yy, colour, 1.0);
+    /// One filled trace, with all samples represented regardless of DPI. Draw the span from each column to
+    /// the next so even a single slow frame stands out on a mostly flat chart.
+    fn trace(&mut self, x: f32, y: f32, w: f32, h: f32, samples: &[(f32, [u8; 3])], s: f32) {
+        if samples.is_empty() || w < 1.0 {
+            return;
+        }
+        let (left, bottom, cols) = (x.round() as i32, (y + h).round() as i32, w.round() as i32);
+        let stroke = (0.8 * s).max(0.7);
+        // Inspect every sample crossed by a column, including those between two pixel centres. Straight
+        // interpolation alone would underestimate narrow spikes or lose them entirely on a small output.
+        let step = (samples.len() - 1) as f32 / cols as f32;
+        let mut previous = samples[0];
+        for col in 0..cols {
+            let at = (col + 1) as f32 * step;
+            let i = (at as usize).min(samples.len() - 1);
+            let j = (i + 1).min(samples.len() - 1);
+            let value = samples[i].0 + (samples[j].0 - samples[i].0) * at.fract();
+            let colour = if at.fract() < 0.5 { samples[i].1 } else { samples[j].1 };
+            let first = ((col as f32 * step).ceil() as usize).min(i + 1);
+            let mut peak = if previous.0 > value { previous } else { (value, colour) };
+            let mut trough = value.min(previous.0);
+            for &sample in &samples[first..i + 1] {
+                if sample.0 > peak.0 {
+                    peak = sample;
                 }
+                trough = trough.min(sample.0);
             }
-            px += bar + gap;
+            let lo = bottom as f32 - peak.0.clamp(0.0, 1.0) * h - stroke;
+            let hi = bottom as f32 - trough.clamp(0.0, 1.0) * h + stroke;
+            for py in lo.floor() as i32..bottom {
+                let cover = ((py as f32 + 1.0).min(hi) - (py as f32).max(lo)).max(0.0);
+                let tint = 0.28 * (bottom - py) as f32 / h.max(1.0);
+                self.blend(left + col, py, peak.1, cover.max(tint));
+            }
+            previous = (value, colour);
         }
     }
 
@@ -616,18 +796,119 @@ pub(crate) fn write_bmp(picture: &Picture, bg: [u8; 3], path: &std::path::Path) 
 mod tests {
     use super::*;
 
+    /// Representative settings rows from the HLE menu, including a fixed value and the active control.
     #[test]
-    fn theme_defaults_are_the_launchers_default() {
+    #[ignore]
+    fn preview_settings() {
+        use super::super::{Band, Panel, Row, Span, Tone};
+        use vicity_core::i18n::text;
+        let Some(dir) = std::env::var_os("VICITY_CARD_PREVIEW") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for held in [false, true] {
+            let pop = shader_progress(61_834, 112_787, held, "0:42".into());
+            write_bmp(&pop.raster(1.0), [200, 205, 215], &dir.join(format!("shaders-{held}.bmp")));
+        }
+        let span = |column, s: &str, tone| Span { column, text: s.to_owned(), tone };
+        let mut rows = vec![
+            Row { band: Band::Title, spans: vec![
+                span(1, text("menu.title"), Tone::Heading), span(40, "[Picture]", Tone::Value),
+                span(51, " Controls ", Tone::Dim), span(63, " Untested ", Tone::Dim),
+            ] },
+            Row { band: Band::Plain, spans: vec![span(1, text("menu.page_about.picture"), Tone::Dim), span(66, "4/23", Tone::Dim)] },
+            Row { band: Band::Rule, spans: vec![] },
+        ];
+        for (i, (name, value)) in [
+            ("Resolution", "1920 x 1080"), ("Upscaler", "FSR"), ("Texture detail", "Full"),
+            ("Object detail distance", "< 1.50 >"), ("Grass detail distance", "1.25"), ("Motion blur", "Off"),
+            ("Frame generation", "Off"), ("Directional shadows", "High"), ("Reflections", "High"),
+            ("Volumetrics", "High"), ("Particles", "High"), ("Depth of field", "On"), ("Film grain", "Off"), ("Vignette", "On"),
+        ].into_iter().enumerate() {
+            let selected = i == 3;
+            let (when, colour) = match i {
+                0 | 1 | 6 => ("menu.when.env", Tone::Fixed),
+                2 | 9 => ("menu.when.start", Tone::Later),
+                _ => ("menu.when.now", Tone::Now),
+            };
+            rows.push(Row {
+                band: if selected { Band::Selected } else { Band::Plain },
+                spans: vec![
+                    span(2, name, if selected { Tone::Heading } else { Tone::Text }),
+                    span(34, value, if colour == Tone::Fixed { Tone::Fixed } else { Tone::Value }),
+                    span(60, text(when), colour),
+                ],
+            });
+        }
+        rows.extend([
+            Row { band: Band::Rule, spans: vec![] },
+            Row { band: Band::Plain, spans: vec![span(1, text("setting.lod_scale.about"), Tone::Text)] },
+            Row { band: Band::Plain, spans: vec![] },
+            Row { band: Band::Plain, spans: vec![span(1, text("menu.effect.now"), Tone::Now)] },
+            Row { band: Band::Plain, spans: vec![] },
+            Row { band: Band::Plain, spans: vec![] },
+            Row { band: Band::Rule, spans: vec![] },
+            Row { band: Band::Plain, spans: vec![span(1, text("menu.hints.browse"), Tone::Dim)] },
+        ]);
+        let card = settings(&Panel { columns: 76, rows }).unwrap();
+        for s in [1.0, 1.375, 2.0] {
+            let path = std::path::Path::new(&dir).join(format!("settings-{s}.bmp"));
+            write_bmp(&card.raster(s), [200, 205, 215], &path);
+        }
+    }
+
+    #[test]
+    fn dark_defaults_and_light_skins_keep_text_contrast() {
         let t = Theme::of(None, None);
         assert_eq!(t.accent, DEFAULT_ACCENT);
-        assert_eq!(t, Theme::of(hex("#FFA846"), hex("#3A1A5C")));
+        assert_eq!(t, Theme::of(hex("#FF802B"), hex("#101013")));
+        for [r, g, b] in [t.accent, t.accent2, t.accent_text, t.good, t.warn] {
+            assert!(r > g && g > b);
+        }
+        assert_eq!(Theme::of(hex("#62E7C5"), hex("#0E1115")).accent, [98, 231, 197]);
         // A dark theme has light text; a light one dark text, and an accent that still reads.
         assert!(luminance(t.ink) > 0.8);
         let light = Theme::of(hex("#CBD5E1"), hex("#F4F4F6"));
         assert!(luminance(light.ink) < 0.05);
-        assert!(contrast(light.accent_text, light.plate) >= 3.0);
+        for skin in [t, light, Theme::of(hex("#ED1C24"), hex("#161619")), Theme::of(hex("#CBD5E1"), hex("#1C1D21"))] {
+            for colour in [skin.ink, skin.sub, skin.dim, skin.good, skin.warn, skin.bad, skin.accent_text] {
+                assert!(contrast(colour, skin.plate) >= 4.5);
+            }
+        }
         assert_eq!(hex("12ab"), None);
         assert_eq!(hex(" #0a0B0c "), Some([10, 11, 12]));
+    }
+
+    #[test]
+    fn progress_distinguishes_discovery_from_a_completed_batch() {
+        let labels = |card: &Card| card.items.iter().filter_map(|item| match item {
+            Item::Text { pieces, .. } => Some(pieces[0].text.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let initial = shader_progress(0, 0, true, String::new());
+        assert!(!labels(&initial).iter().any(|s| s.contains('%')));
+        let held = shader_progress(1, 3, true, "ETA".into());
+        let play = shader_progress(1, 3, false, "ETA".into());
+        assert!(play.width < held.width && play.height < held.height);
+        for card in [&held, &play] {
+            let words = labels(card);
+            assert!(words.iter().any(|s| s == "33%"));
+            assert!(words.iter().any(|s| s == "ETA"));
+        }
+        assert!(play.items.iter().any(|item| matches!(item, Item::Ring { share, .. } if (*share - 1.0 / 3.0).abs() < 0.001)));
+        let done = shader_progress(9, 9, true, String::new());
+        assert!(labels(&done).iter().any(|s| s == "100%"));
+    }
+
+    #[test]
+    fn a_single_hitch_survives_a_chart_narrower_than_its_samples() {
+        let red = [255, 0, 0];
+        let mut samples = vec![(0.10, [0, 255, 0]); 160];
+        samples[31] = (1.0, red);
+        for w in [48, 239, 470] {
+            let mut canvas = Canvas { width: w, height: 40, pixels: vec![[0; 3]; w as usize * 40] };
+            canvas.trace(0.0, 0.0, w as f32, 40.0, &samples, 1.0);
+            assert!(canvas.pixels[..w as usize].contains(&red));
+        }
     }
 
     #[test]

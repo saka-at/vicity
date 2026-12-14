@@ -680,6 +680,13 @@ struct Span {
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
+// A tiny interpreter fixture can still exercise both sides of the safety
+// guard without executing millions of iterations. Never in a play build.
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
 /// mask is written: structurisation's `active` masks hold only lanes that
@@ -15272,23 +15279,11 @@ impl<'a> Lower<'a> {
 
     /// The iteration limit of this program's loops, as a constant.
     fn iteration_limit(&mut self) -> V {
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        // Use the advertised translator safety limit for every stage.
+        // Never substitute a short pixel, vertex, mesh or compute budget.
+        let limit = super::loop_limit();
+        #[cfg(test)]
+        let limit = TEST_LIMIT.get().unwrap_or(limit);
         self.s.m.i32(limit)
     }
 
@@ -16285,6 +16280,13 @@ mod loop_exit_tests {
 
     /// The lowered program's DXIL container and its module.
     fn lower(words: &[u32], switches: (bool, bool)) -> (Vec<u8>, super::super::bitcode::Module) {
+        let before = super::TEST_LIMIT.replace(Some(4096));
+        let result = lower_default(words, switches);
+        super::TEST_LIMIT.set(before);
+        result
+    }
+
+    fn lower_default(words: &[u32], switches: (bool, bool)) -> (Vec<u8>, super::super::bitcode::Module) {
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
@@ -16424,9 +16426,20 @@ mod loop_exit_tests {
         }
     }
 
+    #[test]
+    fn production_loop_runs_past_old_stage_caps() {
+        for exit in [false, true] {
+            let (dxil, module) = lower_default(&LATCH_LOOP, (exit, false));
+            check(&dxil, &module, "normal loop");
+            for bound in [129, 257, 4097, 5000] {
+                assert_eq!(run(&module, bound), Lane { stores: vec![bound], reports: 0, ended: true });
+            }
+        }
+    }
+
     /// Off, a lane the limit stops leaves the program from the abort block and stores nothing;
     /// on, the header's branch counts the iteration and the lane leaves through the loop's own
-    /// exit, so it stores what it counted (the compute limit, 4,096 iterations, less the one
+    /// exit, so it stores what it counted (the fixture limit, 4,096 iterations, less the one
     /// the header's test stops). Below the limit both store the bound.
     #[test]
     fn a_loop_at_its_limit_leaves_through_its_exit_with_loop_exit() {
@@ -16476,7 +16489,7 @@ mod loop_exit_tests {
         assert_eq!(returns(&on), 1, "on: the end alone");
     }
 
-    /// Both off, the translation is the one the tree made before the switches were ported.
+    /// With the original fixture limit and both switches off, the pre-port translation is identical.
     #[test]
     fn both_off_changes_no_translation() {
         if super::super::loop_report()

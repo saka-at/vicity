@@ -93,6 +93,12 @@ struct Allocator {
     kind: u32,
 }
 
+// A recording moves through detach, queue, landing, recycle workers and
+// the idle pools. Keep the large list and state allocations across resets.
+// Each hand-off then moves only the owning pointers and the upload vector.
+type PooledList = Box<crate::host::HostList>;
+type PooledState = Box<crate::draw::State>;
+
 /// The layout the title's inlined code reads.
 #[repr(C)]
 struct List {
@@ -115,8 +121,8 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
-    host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    host: Option<PooledList>,
+    state: std::sync::Mutex<PooledState>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -137,7 +143,7 @@ struct List {
 /// at, then the host list that runs once they are met.
 struct Part {
     waits: Vec<ValueWait>,
-    host: crate::host::HostList,
+    host: PooledList,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -221,7 +227,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    unsafe { (*this.cast::<List>()).host.as_deref() }
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -235,7 +241,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+    list.earlier.iter().map(|p| p.host.as_ref()).chain(list.host.as_deref()).collect()
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -266,11 +272,11 @@ pub(crate) fn with_recording<R>(
 /// With it go the upload memory and the dynamic descriptor slots its
 /// commands name, kept until it has run.
 pub(crate) struct Detached {
-    host: crate::host::HostList,
+    host: PooledList,
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<PooledState>,
 }
 
 impl Detached {
@@ -279,9 +285,71 @@ impl Detached {
     }
 }
 
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    #[test]
+    fn detached_recording_moves_only_owners() {
+        eprintln!(
+            "detached {} bytes, host {} bytes, state {} bytes",
+            size_of::<Detached>(), size_of::<crate::host::HostList>(), size_of::<crate::draw::State>()
+        );
+        assert_eq!(size_of::<Detached>(), 2 * size_of::<usize>() + size_of::<Vec<Vec<u8>>>());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12, no title"]
+    fn detached_recordings_preserve_repeats_and_release_shared_labels() {
+        use std::{ptr, sync::Arc};
+        let null = ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        for with_wait in [false, true] {
+            let mut a = null;
+            let mut b = null;
+            assert_eq!(new_list(0, allocator, null, &LIST_IIDS[0], &mut a), S_OK);
+            assert_eq!(new_list(0, allocator, null, &LIST_IIDS[0], &mut b), S_OK);
+            let label: Arc<str> = "shared label".into();
+            let original = host_list(a).unwrap();
+            let ptr = ptr::from_ref(original);
+            original.used_title_pipeline(&label);
+            original.used_title_pipeline(&label);
+            assert_eq!(Arc::strong_count(&label), 2);
+            if with_wait {
+                cut(b, ValueWait { address: 0, comparison: 8, reference: 0, wide: false });
+            }
+            assert_eq!(close(a), S_OK);
+            assert_eq!(close(b), S_OK);
+            let submitted = [a, null, a, b];
+            let (taken, order) = if with_wait {
+                let mut parts = detach_parts(&submitted);
+                assert_eq!(parts.len(), 2);
+                let (waits, lists, order) = parts.pop().unwrap();
+                assert_eq!(waits.len(), 1);
+                assert_eq!(order, [0]);
+                recycle(lists, &order);
+                let (_, lists, order) = parts.pop().unwrap();
+                assert_eq!(order, [0, 0]);
+                (lists, order)
+            } else {
+                let (lists, order) = detach(&submitted);
+                assert_eq!(order, [0, 0, 1]);
+                (lists, order)
+            };
+            assert_eq!(ptr, ptr::from_ref(taken[0].host()));
+            recycle(taken, &order);
+            assert_eq!(Arc::strong_count(&label), 1);
+            list_release(a);
+            list_release(b);
+        }
+        allocator_release(allocator);
+    }
+}
+
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
-struct Idle(crate::host::HostList, u64);
+struct Idle(PooledList, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -313,15 +381,15 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: std::sync::Mutex<Vec<PooledState>> = std::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
+fn spare_state() -> PooledState {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list(kind: usize) -> Option<crate::host::HostList> {
+fn idle_list(kind: usize) -> Option<PooledList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     let at = idle.0.iter().rposition(|Idle(list, _)| list.kind == kind)?;
     let Idle(list, bytes) = idle.0.swap_remove(at);
@@ -331,13 +399,13 @@ fn idle_list(kind: usize) -> Option<crate::host::HostList> {
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
+fn fresh_list(kind: usize) -> Option<PooledList> {
     match idle_list(kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list_for(kind).ok()),
+        None => crate::host::host().and_then(|h| h.new_list_for(kind).ok()).map(Box::new),
     }
 }
 
@@ -353,8 +421,8 @@ fn host_kind(this: This) -> usize {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list(kind: usize) -> Option<crate::host::HostList> {
-    idle_list(kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(kind).ok()))
+fn spare_list(kind: usize) -> Option<PooledList> {
+    idle_list(kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(kind).ok()).map(Box::new))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -373,8 +441,8 @@ struct RecycleWorkerSlot {
     epoch: u64,
     idle_full: bool,
     input: Vec<(Detached, bool)>,
-    states: Vec<crate::draw::State>,
-    hosts: Vec<(crate::host::HostList, u64)>,
+    states: Vec<PooledState>,
+    hosts: Vec<(PooledList, u64)>,
     dyn_ranges: Vec<(usize, u32, u32)>,
     live_serials: Vec<u64>,
     chunks: crate::host::ScratchChunks,
@@ -418,8 +486,8 @@ fn recycle_item(
     Detached { host, _uploads, _state }: Detached,
     did_run: bool,
     idle_full: bool,
-    cleared_states: &mut Vec<crate::draw::State>,
-    idle_hosts: &mut Vec<(crate::host::HostList, u64)>,
+    cleared_states: &mut Vec<PooledState>,
+    idle_hosts: &mut Vec<(PooledList, u64)>,
     dyn_ranges: &mut Vec<(usize, u32, u32)>,
     live_serials: &mut Vec<u64>,
     chunks: &mut crate::host::ScratchChunks,
@@ -583,8 +651,8 @@ where
     if n == 0 {
         return;
     }
-    let mut cleared_states: Vec<crate::draw::State> = Vec::with_capacity(n);
-    let mut idle_hosts: Vec<(crate::host::HostList, u64)> = Vec::new();
+    let mut cleared_states: Vec<PooledState> = Vec::with_capacity(n);
+    let mut idle_hosts: Vec<(PooledList, u64)> = Vec::with_capacity(n);
     let mut dyn_ranges: Vec<(usize, u32, u32)> = Vec::new();
     let mut live_serials: Vec<u64> = Vec::new();
     let mut chunks = crate::host::ScratchChunks::new();
@@ -917,14 +985,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
-    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    let mut seen: Vec<(This, Option<(usize, std::ops::Range<usize>)>)> = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
+                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend(places.clone()),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -953,7 +1021,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+        // A list without a wait appends a contiguous range in this entry.
+        // Remember the range for repeats instead of allocating an index vector.
+        let entry = parts.len() - 1;
+        let start = parts[entry].1.len();
+        let pieces = earlier
             .into_iter()
             .map(|part| {
                 (
@@ -965,16 +1037,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     },
                 )
             })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
-        let mut places = Vec::new();
+            .chain(std::iter::once((gate, Detached { host, _uploads: uploads, _state: Some(state) })));
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
@@ -984,9 +1047,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
-            places.push(place);
         }
-        seen.push((this, single.then(|| (parts.len() - 1, places))));
+        seen.push((this, single.then(|| (entry, start..parts[entry].1.len()))));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -1020,16 +1082,16 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
     // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
-    let mut order = Vec::new();
+    let mut seen: Vec<(This, std::ops::Range<usize>)> = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
+            order.extend(places.clone());
             continue;
         }
         let Some(fresh) = spare_list(host_kind(this)) else {
@@ -1046,22 +1108,21 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let start = taken.len();
         for part in earlier {
-            places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
+        let places = start..taken.len();
+        order.extend(places.clone());
         seen.push((this, places));
     }
     (taken, order)
@@ -1148,14 +1209,14 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list_for(crate::queues::allocator_kind(crate::queues::for_kind(kind))) {
-            Ok(list) => Some(list),
+            Ok(list) => Some(Box::new(list)),
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
                 None
             }
         }),
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = PooledState::default();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -2608,20 +2669,15 @@ mod state {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// Forward all three List6 dimensions, including zero-work calls.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = vicity_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
-        }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, x, y, z));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// shortcut: dispatches whose group count is in GPU memory (indirect)
-    /// are dropped; make them ExecuteIndirect when the title uses them.
+    /// Read indirect group counts on the GPU with the same mesh command
+    /// signature used by ExecuteIndirect. CPU reads can see stale data.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -2631,12 +2687,27 @@ mod state {
     ) {
         let _zone = vicity_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if indirect != 0 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
+        if indirect == 0 {
+            with_state(this, |list, s| s.dispatch_mesh(list, x, 1, 1));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        // One D3D12_DISPATCH_MESH_ARGUMENTS record (three u32 dimensions).
+        let mut ran = false;
+        with_state(this, |list, s| {
+            ran = s.execute_indirect(list, (10, 12, 1), indirect, None);
+            s.queried(list, ran);
+            if !ran {
+                crate::draw::count_indirect_drop(s);
+            }
+        });
+        if ran {
+            static OBSERVED: std::sync::Once = std::sync::Once::new();
+            OBSERVED.call_once(|| tracing::info!("DispatchMeshX: recorded GPU indirect command"));
+        } else {
+            super::INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::error!("DispatchMeshX: indirect arguments could not be executed"));
+        }
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2760,9 +2831,8 @@ pub(crate) struct ValueWait {
 
 impl ValueWait {
     /// Whether the memory holds what is waited for now.
-    /// shortcut: the comparison codes are taken to be the comparison
-    /// functions' (1 never .. 8 always, value against reference); one not
-    /// known counts as met, and so does memory that is not mapped.
+    /// Unknown comparisons and unreadable addresses cannot prove a wait
+    /// was satisfied. Only the explicit ALWAYS comparison needs no read.
     ///
     /// The value is read through the kernel, which reports memory that is
     /// not there instead of faulting (as the copies of title memory are
@@ -2789,16 +2859,7 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
-        let bytes = if self.wide { 8 } else { 4 };
-        if self.address == 0 {
-            return true;
-        }
-        // The low `bytes` bytes; the rest stays zero.
-        let mut raw = [0u8; 8];
-        if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
-            return true;
-        }
-        self.holds_for(u64::from_le_bytes(raw))
+        self.comparison == 8 || self.now().is_some_and(|v| self.holds_for(v))
     }
 
     /// The value at the address now (its low half for a 32-bit wait), if
@@ -2831,9 +2892,22 @@ impl ValueWait {
             5 => value > reference,
             6 => value != reference,
             7 => value >= reference,
-            _ => true,
+            8 => true,
+            _ => false,
         }
     }
+}
+
+#[test]
+fn unknown_or_missing_wait_cannot_pass() {
+    let mut w = ValueWait { address: 0, comparison: 3, reference: 0, wide: false };
+    assert!(!w.met());
+    assert!(w.holds_for(0));
+    assert!(!w.holds_for(1));
+    w.comparison = 99;
+    assert!(!w.holds_for(0));
+    w.comparison = 8;
+    assert!(w.met());
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
