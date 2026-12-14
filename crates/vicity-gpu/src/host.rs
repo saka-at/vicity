@@ -6996,26 +6996,35 @@ fn back_in_group() -> bool {
 /// (`VICITY_BACK_IN_GROUP`).
 static GROUPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// With each report (5 s), where `VICITY_BACK_IN_GROUP` or the card's
-/// times are on: the counts of [`GROUPS`] a frame, over the frames of the
-/// report's five seconds ([`PRESENTED`], read before the drop line takes
-/// it).
+/// With each report (5 s), where `VICITY_BACK_IN_GROUP`,
+/// `VICITY_SENDS_IN_LISTS` or the card's times are on: the counts of
+/// [`GROUPS`] and [`FOLDS`] a frame, over the frames of the report's five
+/// seconds ([`PRESENTED`], read before the drop line takes it).
 fn boundaries_line() {
     let frames = PRESENTED.load(Ordering::Relaxed).max(1) as f64;
     let groups: [f64; 4] = std::array::from_fn(|i| GROUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    if !(back_in_group() || crate::cardzones::times()) {
+    let folds: [f64; 4] = std::array::from_fn(|i| FOLDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if !(back_in_group() || sends_in_lists() || crate::cardzones::times()) {
         return;
     }
     tracing::info!(
         "submission boundaries, per frame over {frames:.0} frames: {:.2} groups closed inside submissions sent ahead at a \
          bottom-of-pipe write; {:.2} submissions whose last group closed at the title's last list with the layer's \
          lists behind it in a group of their own, {:.2} of them with a compare of card copies behind; {:.2} copies \
-         back joined the title's last group (VICITY_BACK_IN_GROUP {})",
+         back joined the title's last group (VICITY_BACK_IN_GROUP {}); uploads into texture objects: {:.2} sent at \
+         the head of their submission's lists (VICITY_SENDS_IN_LISTS {}), on their own as before {:.2} as a compute \
+         queue submission brought them, {:.2} as something else of the layer's went to the graphics queue first or the \
+         landing thread was waited for, {:.2} as their submission was waited for at once or was the layer's own",
         groups[0],
         groups[1],
         groups[2],
         groups[3],
         if back_in_group() { "on" } else { "off" },
+        folds[FOLD_HELD],
+        if sends_in_lists() { "on" } else { "off" },
+        folds[FOLD_COMPUTE],
+        folds[FOLD_GUARD],
+        folds[FOLD_OTHER],
     );
 }
 
@@ -7042,6 +7051,89 @@ fn cut_groups(ends: &mut Vec<usize>, title_end: usize, len: usize, join_back: bo
     let joined = ends.iter().any(|&end| end >= cut && end < len);
     ends.retain(|&end| end < cut);
     GroupCut { joined, back_alone: title_end < len && ends.last() == Some(&title_end) }
+}
+
+/// `VICITY_SENDS_IN_LISTS=objects` (off by default): the upload into title
+/// texture objects of a graphics queue submission sent ahead
+/// ([`Host::object_send`]) does not go to the queue on its own with a
+/// signal behind it; it is held ([`HELD_UPLOAD`]) and goes as the first
+/// list of the submission's first group, unless anything else of the
+/// layer's goes to the graphics queue before the submission's lists
+/// ([`Host::unfold_send`]). `1` is taken as `objects`: in this build the mip
+/// handles' lists ([`Host::texture_send`]) go on their own as before.
+fn sends_in_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICITY_SENDS_IN_LISTS").unwrap_or_default();
+        let on = match asked.trim() {
+            "" | "0" | "off" => false,
+            "objects" => true,
+            "1" => {
+                tracing::info!(
+                    "submissions: VICITY_SENDS_IN_LISTS=1 is taken as objects; the mip handles' lists go on their own as before"
+                );
+                true
+            }
+            _ => {
+                tracing::warn!(value = %asked, "submissions: VICITY_SENDS_IN_LISTS is objects or 1; off");
+                false
+            }
+        };
+        if on {
+            tracing::info!(
+                "submissions: uploads into texture objects go at the head of their graphics queue submission's lists \
+                 (VICITY_SENDS_IN_LISTS)"
+            );
+        }
+        on
+    })
+}
+
+/// Since the last [`boundaries_line`], with `VICITY_SENDS_IN_LISTS`: the
+/// uploads into texture objects held and sent at the head of their
+/// submission's lists, and those sent on their own as before because a
+/// compute queue submission brought them, because something else of the
+/// layer's went to the graphics queue first or this thread waited for the
+/// thread that lands flights ([`Host::unfold_send`]), or because their
+/// submission was waited for at once or was the layer's own.
+static FOLDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const FOLD_HELD: usize = 0;
+const FOLD_COMPUTE: usize = 1;
+const FOLD_GUARD: usize = 2;
+const FOLD_OTHER: usize = 3;
+
+/// Whether [`Host::object_send`]'s upload in a submission to host queue
+/// `queue` (sent ahead: `late`; the layer's own: `own`) is held for the
+/// head of its lists (`Ok`), or why it goes on its own (a `FOLD_` count;
+/// `None`: `VICITY_SENDS_IN_LISTS` is off).
+fn upload_held(on: bool, queue: usize, late: bool, own: bool) -> Result<(), Option<usize>> {
+    if !on {
+        Err(None)
+    } else if !late || own {
+        Err(Some(FOLD_OTHER))
+    } else if queue != crate::queues::GRAPHICS {
+        Err(Some(FOLD_COMPUTE))
+    } else {
+        Ok(())
+    }
+}
+
+/// `head` goes in front of a submission's `lists`, and each of its group
+/// ends `ends` ([`Host::send_groups`]) stays behind the list it followed.
+fn put_head<T>(lists: &mut Vec<T>, ends: &mut [usize], head: T) {
+    lists.insert(0, head);
+    for end in ends {
+        *end += 1;
+    }
+}
+
+thread_local! {
+    /// The upload into texture objects of the graphics queue submission
+    /// this thread prepares, recorded, closed and held for the head of its
+    /// lists (`VICITY_SENDS_IN_LISTS`, [`Host::object_send`]): taken where
+    /// they go to the queue, or sent on its own before anything else of the
+    /// layer's goes there ([`Host::unfold_send`]).
+    static HELD_UPLOAD: std::cell::Cell<Option<ID3D12GraphicsCommandList>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -7097,6 +7189,76 @@ mod boundary_tests {
         let cut = cut_groups(&mut ends, 3, 5, false);
         assert_eq!(ends, vec![1, 3, 3]);
         assert!(cut.back_alone);
+    }
+
+    /// The groups `Host::send_groups` sends: `lists` up to each end, then the rest.
+    fn groups<T: Clone>(lists: &[T], ends: &[usize]) -> Vec<Vec<T>> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for &end in ends {
+            out.push(lists[start..end].to_vec());
+            start = end;
+        }
+        out.push(lists[start..].to_vec());
+        out
+    }
+
+    #[test]
+    fn upload_held_only_in_a_graphics_submission_sent_ahead() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        assert_eq!(upload_held(true, GRAPHICS, true, false), Ok(()));
+        assert_eq!(upload_held(true, COMPUTE, true, false), Err(Some(FOLD_COMPUTE)));
+        // Waited for at once (its queue is the graphics queue then), or the layer's own.
+        assert_eq!(upload_held(true, GRAPHICS, false, false), Err(Some(FOLD_OTHER)));
+        assert_eq!(upload_held(true, GRAPHICS, true, true), Err(Some(FOLD_OTHER)));
+        assert_eq!(upload_held(true, COMPUTE, true, true), Err(Some(FOLD_OTHER)));
+        for queue in [GRAPHICS, COMPUTE] {
+            for late in [false, true] {
+                for own in [false, true] {
+                    assert_eq!(upload_held(false, queue, late, own), Err(None));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn put_head_puts_the_upload_in_the_first_group_and_moves_no_other() {
+        // Title lists a b c, the copy back k; a and c end at a write.
+        let mut lists = vec!['a', 'b', 'c', 'k'];
+        let mut ends = vec![1, 3];
+        let before = groups(&lists, &ends);
+        put_head(&mut lists, &mut ends, 'u');
+        assert_eq!(lists, vec!['u', 'a', 'b', 'c', 'k']);
+        assert_eq!(ends, vec![2, 4]);
+        let after = groups(&lists, &ends);
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after[0], vec!['u', 'a']);
+        assert_eq!(after[1..], before[1..]);
+        // No group end: the upload goes in the one group, the submission.
+        let mut lists = vec!['a', 'b'];
+        let mut ends: Vec<usize> = Vec::new();
+        put_head(&mut lists, &mut ends, 'u');
+        assert_eq!(groups(&lists, &ends), vec![vec!['u', 'a', 'b']]);
+    }
+
+    #[test]
+    fn group_cut_then_put_head_as_submit_does() {
+        // The cut is made on the places without the upload, then the upload
+        // goes in front: with both switches the copy back joins the title's
+        // last group and the upload the first.
+        let mut lists = vec!['a', 'b', 'c', 'k'];
+        let mut ends = vec![1, 3];
+        let cut = cut_groups(&mut ends, 3, lists.len(), true);
+        assert!(cut.joined);
+        put_head(&mut lists, &mut ends, 'u');
+        assert_eq!(groups(&lists, &ends), vec![vec!['u', 'a'], vec!['b', 'c', 'k']]);
+        // A lone end at the title's last list with the copy back joined:
+        // one group holds everything, the upload first.
+        let mut lists = vec!['a', 'k'];
+        let mut ends = vec![1];
+        cut_groups(&mut ends, 1, lists.len(), true);
+        put_head(&mut lists, &mut ends, 'u');
+        assert_eq!(groups(&lists, &ends), vec![vec!['u', 'a', 'k']]);
     }
 }
 
@@ -8399,14 +8561,24 @@ impl Host {
     /// video planes). One list takes each texture from the layouts the
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
-    /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64) {
+    /// copies every upload in event order, and takes it back. With `hold`
+    /// (`VICITY_SENDS_IN_LISTS`, [`upload_held`]) the list is recorded and
+    /// closed as without it but not sent here: it is held for the head of
+    /// the submission's lists ([`HELD_UPLOAD`]), runs among them, and only
+    /// [`Host::graphics_send`]'s wait is made here, not its mark (the
+    /// submission's own signals mark it). Whether there were uploads.
+    fn object_send(&self, number: u64, hold: bool) -> bool {
         let _zone = vicity_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
-            return;
+            return false;
         }
-        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
+        let touches = |t: &Touch| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)));
+        if hold {
+            self.graphics_send_wait(crate::queues::SEND_OBJECT_TEXTURES, touches);
+        } else {
+            self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, touches);
+        }
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
         let mut to_copy = Vec::new();
@@ -8422,7 +8594,9 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
-        crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
+        // (Held: among the submission's lists for the card's times, as the
+        // copy back is.)
+        crate::cardzones::layer(&list, !hold, "layer: uploads into texture objects");
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
@@ -8448,7 +8622,9 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if !hold {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })?;
                 Ok(())
@@ -8457,13 +8633,24 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
+        if hold {
+            // Taken in this submission, at its lists' send or by the guard,
+            // before the next one is prepared on this thread.
+            let before = HELD_UPLOAD.replace(Some(list.clone()));
+            debug_assert!(before.is_none(), "an upload into texture objects held from a submission before");
+        }
+        // Kept until this submission has finished: held, it runs in this
+        // submission's lists or ahead of them.
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if !hold {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
             retire(u.host);
         }
+        true
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal
@@ -8760,8 +8947,11 @@ impl Host {
             }
         }
         // The sends below behind the compute flights in the air, and
-        // marked for the compute queue's lists ([`Host::sends_signal`]).
+        // marked for the compute queue's lists ([`Host::sends_signal`]); an
+        // upload held for the head of the submission's lists goes first
+        // ([`Host::unfold_send`]).
         if !dirty.is_empty() || !copies.is_empty() {
+            self.unfold_send();
             self.sends_made.store(true, Ordering::Relaxed);
         }
         if let Some((latest, named)) = &air
@@ -9949,9 +10139,19 @@ impl Host {
     /// picked from a heap is not tracked. Counted as a send if `touches`
     /// says a flight names what it writes, else as could not tell, by the
     /// send's `kind` (a `SEND_` place of `crate::queues`). The send is
-    /// marked for the compute queue's lists ([`Host::sends_signal`]).
+    /// marked for the compute queue's lists ([`Host::sends_signal`]). An
+    /// upload into texture objects held for the head of the submission's
+    /// lists goes first, on its own ([`Host::unfold_send`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
+        self.unfold_send();
         self.sends_made.store(true, Ordering::Relaxed);
+        self.graphics_send_wait(kind, touches);
+    }
+
+    /// [`Host::graphics_send`]'s wait alone, with no mark: for an upload
+    /// held for the head of its submission's lists ([`HELD_UPLOAD`]), which
+    /// the submission's own signals mark ([`Host::submit`]).
+    fn graphics_send_wait(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
             let mut latest = None;
             let mut named = false;
@@ -9986,6 +10186,34 @@ impl Host {
         }
     }
 
+    /// The guard of an upload into texture objects held for the head of the
+    /// submission's lists ([`HELD_UPLOAD`], `VICITY_SENDS_IN_LISTS`): where
+    /// anything else of the layer's is about to go to the graphics queue
+    /// ahead of those lists, or this thread is about to wait for the thread
+    /// that lands flights (which sends the relay's fetch there), the upload
+    /// goes to the queue first, on its own and marked as a send, as it went
+    /// without the switch. The queue then runs what it ran without the switch
+    /// in the same order; only the waits put on it since the upload was held
+    /// stand ahead of it.
+    fn unfold_send(&self) {
+        let Some(list) = HELD_UPLOAD.take() else {
+            return;
+        };
+        FOLDS[FOLD_GUARD].fetch_add(1, Ordering::Relaxed);
+        self.sends_made.store(true, Ordering::Relaxed);
+        crate::cardzones::layer_ahead(&list);
+        // SAFETY: a closed list of ours, kept until its submission has
+        // finished ([`keep_small`]), and our queue.
+        let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
+            unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]) };
+            Ok(())
+        });
+        if let Err(e) = sent {
+            fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+    }
+
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
     /// graphics queue ahead of the submission's lists: `send` puts them on
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
@@ -9995,6 +10223,9 @@ impl Host {
     /// them reaches their tiles. Either way the send is marked, so that every
     /// compute submission from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+        // An upload held for the head of the submission's lists goes first
+        // ([`Host::unfold_send`]).
+        self.unfold_send();
         if unmaps {
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
         } else {
@@ -10480,8 +10711,15 @@ impl Host {
         }
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
-        // every list of this submission.
-        self.object_send(this_submission);
+        // every list of this submission. With `VICITY_SENDS_IN_LISTS`, in a
+        // graphics queue submission sent ahead, held to run as the first of
+        // its lists ([`upload_held`]).
+        let held = upload_held(sends_in_lists(), queue, late, own);
+        if self.object_send(this_submission, held.is_ok())
+            && let Err(Some(why)) = held
+        {
+            FOLDS[why].fetch_add(1, Ordering::Relaxed);
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10563,6 +10801,8 @@ impl Host {
             // (only for the flights that write what it reads), and the
             // asking again (the landing wrote title memory).
             if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
+                // (The landing thread may send to the graphics queue meanwhile.)
+                self.unfold_send();
                 let settling = std::time::Instant::now();
                 {
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
@@ -10578,6 +10818,7 @@ impl Host {
             // are settled, and the asking made again: the copy-back wrote
             // title memory, which other copies of it must see.
             if behind && stale_under_flights(runs) {
+                self.unfold_send();
                 let settling = std::time::Instant::now();
                 self.settle(&mut submitted, WHY_STALE);
                 settled += settling.elapsed();
@@ -10610,6 +10851,7 @@ impl Host {
             if !waits.is_empty() {
                 let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                 if met(&line()) {
+                    self.unfold_send();
                     let waiting = std::time::Instant::now();
                     {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
@@ -10694,6 +10936,7 @@ impl Host {
         // write follows them in the same submission.
         let flown = late;
         if flown && self.card_results_low() {
+            self.unfold_send();
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
@@ -10815,6 +11058,7 @@ impl Host {
         }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            let mut folded = false;
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -10838,6 +11082,15 @@ impl Host {
                 if cut.joined {
                     GROUPS[3].fetch_add(1, Ordering::Relaxed);
                 }
+                // The upload into texture objects held for the head of the
+                // lists ([`Host::object_send`]), where nothing else of the
+                // layer's went to the graphics queue since: the first list
+                // of the first group, behind the waits put on the queue so
+                // far and those below.
+                if let Some(head) = HELD_UPLOAD.take() {
+                    put_head(&mut lists, &mut ends, Some(ID3D12CommandList::from(head)));
+                    folded = true;
+                }
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
@@ -10850,6 +11103,14 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            // The held upload ran in the first group, with no signal of its
+            // own ([`Host::sends_signal`] had no mark): every compute queue
+            // submission from here on goes behind that group's signal, which
+            // is on the queue now ([`Host::compute_lists`]).
+            if folded {
+                self.sends_at.store(marks.first().copied().unwrap_or(fence), Ordering::Release);
+                FOLDS[FOLD_HELD].fetch_add(1, Ordering::Relaxed);
+            }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             let mut backs: Vec<(usize, usize)> = Vec::new();

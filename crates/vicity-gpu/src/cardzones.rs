@@ -492,6 +492,28 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     });
 }
 
+/// `list`, a list of the layer's own that [`layer`] began to run among its
+/// submission's lists and [`layer_close`] closed, goes to the graphics
+/// queue at once after all, ahead of them (`crate::host`'s held upload
+/// into texture objects, sent on its own by its guard): from here on as if
+/// `layer` had been told so, sent now.
+pub(crate) fn layer_ahead(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && !x.ahead) {
+            (layer.ahead, layer.at, layer.queue) = (true, None, crate::queues::GRAPHICS);
+            if times()
+                && let Some(host) = crate::host::host()
+            {
+                layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+            }
+        }
+    });
+}
+
 /// A wait a host queue was told to make before it runs what is sent to it
 /// from then on ([`behind`]): for the copy queue's fence.
 pub(crate) const WAIT_COPY: u8 = 1;
