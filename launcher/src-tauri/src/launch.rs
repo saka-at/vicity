@@ -943,16 +943,19 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
         e.set("VICITY_PIPELINE_SMOOTH", "1");
     }
     // Faster shader translation options (native 16-bit, exact min/max and half rounding; not the plain multiply,
-    // bit 256) and the graphics heap fed straight from title memory; Extra can override either. On an AMD card
-    // three more exact bits (crates/vicity-shader/src/emit/mod.rs): 487679 = 200959 + OPT_WRAP_MAX (8192) +
-    // OPT_LEGACY_ZERO_MIN (16384) + OPT_CLAMP_BOUNDS (262144). Interleaved native 2560x1440 Ultra runs on an
-    // RX 9070 XT, fitted with draw count as a covariate: -1.62 ms a frame (se 0.30, 8 runs) and -1.43 ms (se 0.36,
-    // 13 runs in two batches), about 35.4 -> 37.2 fps. WRAP_MAX and CLAMP_BOUNDS are integer rewrites proven equal
-    // (0 differences in 33.5M pairs on the card); the legacy zero minimum gave 0 differences in 50.3M float pairs on
-    // the RX 9070 XT in default, ftz and preserve modes, driver 32.0.32029.2010. Measured and checked on that card
-    // alone: other AMD cards rely on the three being exact; NVIDIA and Intel cards, not verified, keep 200959. A new
-    // value builds the shader cache once more (about 9 minutes here).
-    let shader_opt = if is_amd(&hw.gpu) { "487679" } else { "200959" };
+    // bit 256) and the graphics heap fed straight from title memory; Extra can override either. On an AMD RDNA4
+    // card (RX 9000, the family hardware::generation reads from the name) three more exact bits
+    // (crates/vicity-shader/src/emit/mod.rs): 487679 = 200959 + OPT_WRAP_MAX (8192) + OPT_LEGACY_ZERO_MIN (16384) +
+    // OPT_CLAMP_BOUNDS (262144). Interleaved native 2560x1440 Ultra runs on an RX 9070 XT, fitted with draw count as
+    // a covariate: -1.62 ms a frame (se 0.30, 8 runs) and -1.43 ms (se 0.36, 13 runs in two batches), about
+    // 35.4 -> 37.2 fps. WRAP_MAX and CLAMP_BOUNDS are integer rewrites proven equal (0 differences in 33.5M pairs on
+    // the card); the legacy zero minimum gave 0 differences in 50.3M float pairs on the RX 9070 XT in default, ftz
+    // and preserve modes, driver 32.0.32029.2010. Measured on the RX 9070 XT only: other AMD generations (RDNA1-3,
+    // Vega, integrated) are not measured and the static ISA results differed by program, so they keep 200959, as do
+    // NVIDIA and Intel cards (not verified) and a generation not known. A new value builds the shader cache once
+    // more (about 9 minutes here).
+    let rdna4 = is_amd(&hw.gpu) && hw.family == "RDNA4";
+    let shader_opt = if rdna4 { "487679" } else { "200959" };
     e.set("VICITY_SHADER_OPT", shader_opt);
     e.set("VICITY_FEED_DIRECT", "1");
     if hw.vram_gb < 12 {
@@ -1276,24 +1279,34 @@ mod tests {
             .get("VICITY_SHADER_OPT")
             .map(str::to_owned)
         };
-        // AMD cards: 200959 + OPT_WRAP_MAX + OPT_LEGACY_ZERO_MIN + OPT_CLAMP_BOUNDS.
-        for (gpu, family) in [
-            ("AMD Radeon RX 9070 XT", "RDNA4"),
-            ("AMD Radeon RX 7800 XT", "RDNA3"),
-            ("AMD Radeon RX 6700 XT", "RDNA2"),
-            ("AMD Radeon 890M Graphics", "RDNA3.5"),
-            ("Radeon RX 9060 XT", "RDNA4"),
-        ] {
-            assert_eq!(opt(gpu, family, "").as_deref(), Some("487679"), "{gpu}");
-        }
-        // Every other card as before.
+        // The family as the launcher reads it from the card's name.
+        let named = |gpu: &str| opt(gpu, crate::hardware::generation(gpu), "");
+        // RDNA4: 200959 + OPT_WRAP_MAX + OPT_LEGACY_ZERO_MIN + OPT_CLAMP_BOUNDS.
         for gpu in [
+            "AMD Radeon RX 9070 XT",
+            "AMD Radeon RX 9070",
+            "AMD Radeon RX 9060 XT",
+        ] {
+            assert_eq!(named(gpu).as_deref(), Some("487679"), "{gpu}");
+        }
+        // Every other generation and vendor as before.
+        for gpu in [
+            "AMD Radeon RX 7900 XTX",
+            "AMD Radeon RX 6800 XT",
+            "AMD Radeon 890M Graphics",
+            "AMD Radeon RX 5700 XT",
+            "AMD Radeon RX Vega 64",
             "NVIDIA GeForce RTX 5050",
             "NVIDIA GeForce GTX 1660",
             "Intel(R) Arc(TM) B580 Graphics",
         ] {
-            assert_eq!(opt(gpu, "Other", "").as_deref(), Some("200959"), "{gpu}");
+            assert_eq!(named(gpu).as_deref(), Some("200959"), "{gpu}");
         }
+        // A generation not known, and an RDNA4 family on a card that is not AMD's: as before.
+        let unknown = opt("AMD Radeon RX 9070 XT", "", "");
+        assert_eq!(unknown.as_deref(), Some("200959"));
+        let not_amd = opt("NVIDIA GeForce RTX 5050", "RDNA4", "");
+        assert_eq!(not_amd.as_deref(), Some("200959"));
         // Extra still wins over either.
         let amd = opt("AMD Radeon RX 9070 XT", "RDNA4", "SHADER_OPT=200959");
         assert_eq!(amd.as_deref(), Some("200959"));
