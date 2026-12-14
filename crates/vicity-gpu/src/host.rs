@@ -6964,6 +6964,142 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// `VICITY_BACK_IN_GROUP=1` (off by default): in a submission sent ahead
+/// whose title lists end at a bottom-of-pipe write a queue may wait for,
+/// the copy back behind them joins their group instead of going to the
+/// queue in an `ExecuteCommandLists` call and signal of its own, where no
+/// compare of card copies follows ([`Host::submit`], [`cut_groups`]). A
+/// waiter on such a write then goes behind the submission's own fence,
+/// after the copy back: later than before, never earlier.
+fn back_in_group() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("VICITY_BACK_IN_GROUP").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE")
+        );
+        if on {
+            tracing::info!(
+                "submissions: the copy back joins the group of the title's last list where no compare of card copies \
+                 follows (VICITY_BACK_IN_GROUP)"
+            );
+        }
+        on
+    })
+}
+
+/// Since the last [`boundaries_line`], of the host submissions sent ahead:
+/// the groups their group ends closed ([`Host::send_groups`]'s marks),
+/// those whose last group closed at the title's last list with the layer's
+/// lists behind it in a group of their own, of them those with a compare of
+/// card copies behind it, and those whose copy back joined that group
+/// (`VICITY_BACK_IN_GROUP`).
+static GROUPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// With each report (5 s), where `VICITY_BACK_IN_GROUP` or the card's
+/// times are on: the counts of [`GROUPS`] a frame, over the frames of the
+/// report's five seconds ([`PRESENTED`], read before the drop line takes
+/// it).
+fn boundaries_line() {
+    let frames = PRESENTED.load(Ordering::Relaxed).max(1) as f64;
+    let groups: [f64; 4] = std::array::from_fn(|i| GROUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if !(back_in_group() || crate::cardzones::times()) {
+        return;
+    }
+    tracing::info!(
+        "submission boundaries, per frame over {frames:.0} frames: {:.2} groups closed inside submissions sent ahead at a \
+         bottom-of-pipe write; {:.2} submissions whose last group closed at the title's last list with the layer's \
+         lists behind it in a group of their own, {:.2} of them with a compare of card copies behind; {:.2} copies \
+         back joined the title's last group (VICITY_BACK_IN_GROUP {})",
+        groups[0],
+        groups[1],
+        groups[2],
+        groups[3],
+        if back_in_group() { "on" } else { "off" },
+    );
+}
+
+/// What [`cut_groups`] did to a submission's group ends.
+#[derive(Debug, PartialEq, Eq)]
+struct GroupCut {
+    /// An end at the title's last list was dropped: the lists behind it
+    /// joined its group.
+    joined: bool,
+    /// The last end left is at the title's last list, with lists behind it.
+    back_alone: bool,
+}
+
+/// The group ends `ends` (rising places in a submission's `len` lists,
+/// [`Host::send_groups`]) of a submission whose title lists (the layer's
+/// among them) are its first `title_end`, as they go to the queue: one at
+/// the last list or beyond goes, as a group that would end there is the
+/// submission itself; with `join_back` so does one at the title's last
+/// list, so that the lists behind it (the copy back) join its group. A
+/// title list whose group goes counts its writes from the submission's
+/// own fence, which the card reaches after them ([`late_met`]).
+fn cut_groups(ends: &mut Vec<usize>, title_end: usize, len: usize, join_back: bool) -> GroupCut {
+    let cut = if join_back { title_end.min(len) } else { len };
+    let joined = ends.iter().any(|&end| end >= cut && end < len);
+    ends.retain(|&end| end < cut);
+    GroupCut { joined, back_alone: title_end < len && ends.last() == Some(&title_end) }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    #[test]
+    fn group_cut_today_keeps_an_end_at_the_title_last_list() {
+        // Lists 0..3 the title's, 3 the copy back; lists 0 and 2 end at a write.
+        let mut ends = vec![1, 3];
+        let cut = cut_groups(&mut ends, 3, 4, false);
+        assert_eq!(ends, vec![1, 3]);
+        assert_eq!(cut, GroupCut { joined: false, back_alone: true });
+    }
+
+    #[test]
+    fn group_cut_joins_the_copy_back_to_the_title_last_group() {
+        let mut ends = vec![1, 3];
+        let cut = cut_groups(&mut ends, 3, 4, true);
+        assert_eq!(ends, vec![1]);
+        assert_eq!(cut, GroupCut { joined: true, back_alone: false });
+        // The runs of the dropped group find no mark of theirs: they take
+        // the submission's fence, as `submit` reads `marks.get(group)`.
+        let marks: Vec<u64> = ends.iter().map(|&e| e as u64 * 10).collect();
+        assert_eq!(marks.get(1).copied().unwrap_or(99), 99);
+        assert_eq!(marks.get(0).copied().unwrap_or(99), 10);
+    }
+
+    #[test]
+    fn group_cut_leaves_earlier_ends_and_a_submission_with_no_tail() {
+        // No list behind the title's: today's cut, whatever the switch.
+        for join in [false, true] {
+            let mut ends = vec![1, 2, 4];
+            let cut = cut_groups(&mut ends, 4, 4, join);
+            assert_eq!(ends, vec![1, 2]);
+            assert_eq!(cut, GroupCut { joined: false, back_alone: false });
+        }
+        // The last end before the title's last list: nothing to join.
+        let mut ends = vec![2];
+        let cut = cut_groups(&mut ends, 3, 4, true);
+        assert_eq!(ends, vec![2]);
+        assert_eq!(cut, GroupCut { joined: false, back_alone: false });
+    }
+
+    #[test]
+    fn group_cut_drops_repeated_ends_at_the_title_last_list() {
+        // A released list that ends at a write repeats the end before it.
+        let mut ends = vec![1, 3, 3];
+        let cut = cut_groups(&mut ends, 3, 5, true);
+        assert_eq!(ends, vec![1]);
+        assert!(cut.joined);
+        let mut ends = vec![1, 3, 3];
+        let cut = cut_groups(&mut ends, 3, 5, false);
+        assert_eq!(ends, vec![1, 3, 3]);
+        assert!(cut.back_alone);
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -10525,6 +10661,9 @@ impl Host {
                 ends.push(lists.len());
             }
         }
+        // Where the title's lists (and the layer's among them) end: the
+        // copy back and a compare of card copies follow ([`cut_groups`]).
+        let title_end = lists.len();
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
@@ -10656,6 +10795,10 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // No compare of card copies follows the lists: the copy back alone
+        // may join the title's last group (`VICITY_BACK_IN_GROUP`). A compare,
+        // which can be heavy, keeps a group of its own as before.
+        let light_tail = card.as_ref().is_none_or(|c| c.check.is_none());
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
@@ -10681,8 +10824,20 @@ impl Host {
                     order
                 });
                 // A group that would end with the submission's last list
-                // is the submission itself.
-                ends.retain(|&end| end < lists.len());
+                // is the submission itself; with `VICITY_BACK_IN_GROUP` so is
+                // one that would end with the title's last list where only
+                // the copy back follows ([`cut_groups`]).
+                let cut = cut_groups(&mut ends, title_end, lists.len(), back_in_group() && light_tail);
+                GROUPS[0].fetch_add(ends.len() as u64, Ordering::Relaxed);
+                if cut.back_alone {
+                    GROUPS[1].fetch_add(1, Ordering::Relaxed);
+                    if !light_tail {
+                        GROUPS[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if cut.joined {
+                    GROUPS[3].fetch_add(1, Ordering::Relaxed);
+                }
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
@@ -14559,6 +14714,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            boundaries_line();
             // Over all five seconds, not the last one only as above (#11).
             crate::dropwhy::report(window, PRESENTED.swap(0, Ordering::Relaxed));
             {
