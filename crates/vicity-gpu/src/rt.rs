@@ -25,7 +25,9 @@
 //!   ([`hazard`]);
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
-//!   scratch of the layer's own (the title gives a rehydrate none);
+//!   scratch of the layer's own (the title gives a rehydrate none); with
+//!   `VICITY_RT_REHYDRATE_SKIP=1`, none where a rehydrate made the structure standing there
+//!   from the same inputs ([`stream`]);
 //! - **copy**: a clone of the source's host structure, or a compaction of it (below).
 //!
 //! **The title's structure memory is the layer's buffers.** Every block of it the title asks
@@ -115,6 +117,7 @@ use crate::sparse::{Class, Span, Sparse};
 mod race;
 #[cfg(feature = "diagnostics")]
 pub(crate) use race::{at_fault as race_at_fault, at_hang as race_at_hang, mark as race_mark};
+mod stream;
 
 /// The pool's size, `VICITY_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
@@ -369,6 +372,9 @@ fn over_budget(triangles: u64) -> bool {
 /// capture instead. Called after the prior flights have finished.
 pub(crate) fn audit_present() {
     let triangles = STREAMED.swap(0, Ordering::Relaxed);
+    // The streamed structures' probe and repeat rehydrates left standing ([`stream`]), each
+    // behind its own switch: their lines of this interval, before the audit's.
+    stream::present(triangles);
     static AUDIT: OnceLock<bool> = OnceLock::new();
     if !*AUDIT.get_or_init(|| std::env::var("VICITY_RENDER_AUDIT").is_ok_and(|v| v == "1")) {
         return;
@@ -802,7 +808,11 @@ const C_REFUSED: usize = 53;
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
-static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
+/// Rehydrates not built because a structure a rehydrate made from the same inputs stands at
+/// their destination (`VICITY_RT_REHYDRATE_SKIP`, [`stream`]), and their triangles.
+const C_REHYDRATE_SAME: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
+const C_REHYDRATE_SAME_TRIANGLES: usize = C_REHYDRATE_SAME + 1;
+static C: [AtomicU64; C_REHYDRATE_SAME_TRIANGLES + 1] = [const { AtomicU64::new(0) }; C_REHYDRATE_SAME_TRIANGLES + 1];
 
 /// Per program of the site table (`vicity_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
@@ -945,6 +955,13 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// A prebuilt structure's: the inputs the rehydrate that made it named ([`stream::Print`]),
+    /// where the streamed switches are on. `None` for one a build or a copy made.
+    print: Option<Arc<stream::Print>>,
+    /// Diagnostics, with `VICITY_RT_REHYDRATE_SKIP`: a hash of the bytes its rehydrate's inputs
+    /// held at the call ([`stream`]).
+    #[cfg(feature = "diagnostics")]
+    bytes: Option<u64>,
 }
 
 impl Structure {
@@ -1289,6 +1306,10 @@ pub(crate) fn released(at: usize, len: usize) {
         #[cfg(feature = "diagnostics")]
         with(&ENDED, |e| e.insert(name, ()));
         ended(name, Some(s));
+    }
+    // The probe's structures not named yet that end with it (its lock alone, plain data).
+    if stream::probe() {
+        stream::released(from, to);
     }
 }
 
@@ -2164,9 +2185,47 @@ struct Job {
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
-    /// Bottom level: where each geometry's triangles are in title memory, for the report.
-    #[cfg(feature = "diagnostics")]
+    /// Bottom level: where each geometry's triangles are in title memory, for the report and
+    /// the streamed switches ([`stream`]); empty in other builds while those are off.
     sources: Vec<Source>,
+    /// Top level: the title address of its instance descriptions (0 for none).
+    instances_at: u64,
+    /// A rehydrate's: the inputs it names ([`stream::Print`]), where the streamed switches are
+    /// on; the structure it makes keeps it.
+    print: Option<Arc<stream::Print>>,
+    /// Diagnostics, with `VICITY_RT_REHYDRATE_SKIP`: a hash of its inputs' bytes at the call.
+    #[cfg(feature = "diagnostics")]
+    bytes: Option<u64>,
+}
+
+impl Job {
+    /// A job for the structure at `dest` with nothing described yet.
+    fn new(dest: u64, top: bool, flags: u32, count: u32) -> Job {
+        Job {
+            dest,
+            top,
+            flags,
+            count,
+            geometries: Vec::new(),
+            decodes: Vec::new(),
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            instances: None,
+            array: None,
+            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+            block: None,
+            span: None,
+            scratch: None,
+            posts: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            sources: Vec::new(),
+            instances_at: 0,
+            print: None,
+            #[cfg(feature = "diagnostics")]
+            bytes: None,
+        }
+    }
 }
 
 /// Do not silently truncate a large batch. Validate its readable extent
@@ -2250,6 +2309,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             job.scratch = Some(scratch);
             jobs.push(job);
         }
+    }
+    // The probe: the top levels' instances against the rehydrated structures not named yet.
+    if stream::probe() {
+        stream::build_call(list, &jobs);
     }
     record(list, jobs, false);
     #[cfg(not(feature = "diagnostics"))]
@@ -2355,16 +2418,30 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    // With the streamed switches on ([`stream`]): each job's print and what stands at its
+    // destination, the probe's counts of the call, and a repeat with the same inputs left as
+    // it stands.
+    let mut call = stream::prints().then(|| stream::Call::new(dests.len(), over));
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
+        // (the host copies the job reads are the ones `job` adds after these)
+        let mark = if call.is_some() { COPIES.with(|c| c.borrow().len()) } else { 0 };
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            if let Some(call) = call.as_mut()
+                && !stream::kept(&mut job, mark, call)
+            {
+                continue;
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
             jobs.push(job);
         }
+    }
+    if let Some(call) = call {
+        stream::rehydrate_call(list, call);
     }
     record(list, jobs, true);
 }
@@ -2508,6 +2585,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                // (a copy is never a rehydrate's: [`stream`] does not leave one standing)
+                print: None,
+                #[cfg(feature = "diagnostics")]
+                bytes: None,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2542,31 +2623,12 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
-    let mut job = Job {
-        dest,
-        top,
-        flags,
-        count,
-        geometries: Vec::new(),
-        decodes: Vec::new(),
-        positions: Vec::new(),
-        transforms: Vec::new(),
-        instances: None,
-        array: None,
-        info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
-        block: None,
-        span: None,
-        scratch: None,
-        posts: Vec::new(),
-        #[cfg(feature = "diagnostics")]
-        described: Vec::new(),
-        #[cfg(feature = "diagnostics")]
-        sources: Vec::new(),
-    };
+    let mut job = Job::new(dest, top, flags, count);
     if count == 0 {
         return Some(job);
     }
     if top {
+        job.instances_at = at;
         // 64-byte instance descriptions in title memory.
         let len = u64::from(count) * 64;
         let Some(copy) = crate::shadow::find(at, len).filter(|c| c.left(at) >= len) else {
@@ -2593,6 +2655,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         return Some(job);
     }
     let mut copies = Vec::new();
+    // (each geometry's title side: always in diagnostics builds, in others for the streamed
+    // switches only)
+    let sources = cfg!(feature = "diagnostics") || stream::prints();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
@@ -2608,10 +2673,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                     job.transforms.push((job.geometries.len(), at, bytes));
                 }
                 job.geometries.push(g);
-                #[cfg(feature = "diagnostics")]
-                job.sources.push(seen);
-                #[cfg(not(feature = "diagnostics"))]
-                let () = seen;
+                if sources {
+                    job.sources.push(seen);
+                }
             }
             Err(r) => return refuse(r),
         }
@@ -2696,13 +2760,6 @@ fn vertex_bytes(format: u32) -> u64 {
         _ => 2,
     }
 }
-
-/// What [`geometry`] says of the title's side of a geometry: its [`Source`] in diagnostics
-/// builds, nothing in others.
-#[cfg(feature = "diagnostics")]
-type Seen = Source;
-#[cfg(not(feature = "diagnostics"))]
-type Seen = ();
 
 /// Geometries of one bottom level the host builds and sizes at most (the rest of a longer
 /// list are not built).
@@ -2963,7 +3020,7 @@ fn geometry(
         Option<((u64, u64), u32, bool)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
-        Seen,
+        Source,
     ),
     Refusal,
 > {
@@ -3049,7 +3106,6 @@ fn geometry(
         t.IndexBuffer = index_gpu;
         t.VertexBuffer.StartAddress = vertex_gpu;
     }
-    #[cfg(feature = "diagnostics")]
     let seen = Source {
         vertices_at: vb,
         indices_at: ib,
@@ -3061,8 +3117,6 @@ fn geometry(
         vertices,
         indices,
     };
-    #[cfg(not(feature = "diagnostics"))]
-    let seen = ();
     Ok((desc, decode, positions, transform_bytes, seen))
 }
 
@@ -3695,6 +3749,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    // (a rehydrate's inputs, which a repeat is compared with: [`stream`])
+                    print: if rehydrate { job.print.take() } else { None },
+                    #[cfg(feature = "diagnostics")]
+                    bytes: if rehydrate { job.bytes } else { None },
                 },
             );
             descs.push((
@@ -4015,6 +4073,8 @@ pub(crate) fn summary_at_removal() {
     if C[C_CALL_BUILDS].load(Ordering::Relaxed) != 0 {
         say_summary("since the start, at the device's removal");
     }
+    // The probe's last rehydrate calls (counters only, as above).
+    stream::at_removal();
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -4046,6 +4106,9 @@ fn say_summary(when: &str) {
         ),
         "host ray tracing, {when}"
     );
+    // Lines of their own (the gate reads the line above by its fields): the repeat rehydrates
+    // left standing and the probe's totals, each where its switch is on.
+    stream::summary(when, c(C_REHYDRATE_SAME), c(C_REHYDRATE_SAME_TRIANGLES), c(C_REHYDRATE_OVER));
 }
 
 /// Microseconds between two of [`summary`]'s lines.
@@ -4683,13 +4746,13 @@ struct Geometry {
 }
 
 /// Where a geometry's triangles are in title memory, as its build named them: what the report
-/// needs to read one triangle again.
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy)]
+/// needs to read one triangle again, and what a rehydrate's print is made of ([`stream`]).
+#[derive(Clone, Copy, Debug)]
 struct Source {
     vertices_at: u64,
     indices_at: u64,
     /// 0: none.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     transform_at: u64,
     /// The low 15 bits, as the build masks it (bit 15 is `swap`).
     stride: u64,
@@ -5467,6 +5530,8 @@ pub(crate) fn report(frames: f64) {
             per(C_NAMED_ENDED),
         );
     }
+    // The repeat rehydrates left standing and the probe's totals, each where its switch is on.
+    stream::report(frames, c[C_REHYDRATE_SAME], c[C_REHYDRATE_SAME_TRIANGLES]);
     {
         let t: [u64; 3] = std::array::from_fn(|i| TRANSFORM_CHECK[i].swap(0, Ordering::Relaxed));
         let check = format!(

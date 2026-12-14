@@ -30,7 +30,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, DerefMut};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use vicity_formats::bcpack::{self, Tables};
@@ -174,11 +174,36 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         "dstorage: file opened"
     );
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(
-        Object::new("dstorage file", &FILE_VTABLE),
-        File::new(file, side_by_side, id),
-    );
+    let mut state = File::new(file, side_by_side, id);
+    state.bvh4 = bvh_probe() && name.to_ascii_lowercase().contains("_bvh4");
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
+}
+
+/// `VICITY_RT_STREAM_PROBE=1` (`vicity_gpu`'s probe of streamed ray-tracing structures): the
+/// reads from the title's BVH packs (files whose name has `_bvh4`) that completed, counted
+/// since the start and said at most every 100 ms when they changed, so that their arrival can
+/// be laid beside the probe's rehydrates by time.
+fn bvh_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICITY_RT_STREAM_PROBE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// [`bvh_probe`]'s reads completed and their bytes (the destination's), since the start.
+static BVH_LANDED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// A read of `bytes` from a BVH pack completed: counted, and said when the last line is 100 ms
+/// old (a line is a total, so one that is not said is in the next).
+fn bvh_landed(bytes: u64) {
+    let requests = BVH_LANDED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let bytes = BVH_LANDED[1].fetch_add(bytes, Ordering::Relaxed) + bytes;
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 100;
+    let last = SAID.load(Ordering::Relaxed);
+    if now >= last + 100 && SAID.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(requests, bytes, "RT probe: bvh4 data landed");
+    }
 }
 
 /// `(capacity, name, iid, out)`.
@@ -335,6 +360,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// One of the title's BVH packs, with [`bvh_probe`] on.
+    bvh4: bool,
 }
 
 // Each worker reads through a handle of its own (ported from larp-amd,
@@ -349,6 +376,7 @@ impl File {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(!side_by_side),
             id,
+            bvh4: false,
         }
     }
 
@@ -877,6 +905,15 @@ fn work(scheduler: &'static Scheduler) {
             vicity_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // `VICITY_RT_STREAM_PROBE`: a read from a BVH pack completed ([`bvh_landed`]).
+        if bvh_probe()
+            && result.is_ok()
+            && let Some(file) = job.request.file_source()
+            // SAFETY: the request holds a reference on its file until `release_file` below.
+            && unsafe { &(*file).state }.bvh4
+        {
+            bvh_landed(u64::from(job.request.destination_size));
+        }
         // Its file goes before the lock is taken and before `Lanes::finish` writes the status entries after it:
         // the title may let the file go as soon as it sees them, and the last reference's release closes it.
         job.request.release_file();

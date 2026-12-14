@@ -938,6 +938,19 @@ pub fn system(address: u64) -> Option<u64> {
     Some(p.system as u64 + (address - a))
 }
 
+/// Which making the live piece holding piece address `address` is (its
+/// number, from 1 over the run): a piece made later at the same address has
+/// another (`crate::rt`'s print of a rehydrate's inputs). None for an
+/// address with no live piece.
+pub(crate) fn serial(address: u64) -> Option<u64> {
+    if !holds(address, 1) {
+        return None;
+    }
+    let g = state();
+    let (_, p) = g.as_ref()?.at(address)?;
+    Some(p.id)
+}
+
 /// Who reads at an address it was given ([`readable`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Reader {

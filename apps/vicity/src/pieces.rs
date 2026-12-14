@@ -290,6 +290,9 @@ extern "system" fn compute_root_view(context: usize, address: u64, size: u64) ->
 /// buffer and +0xA its dword index count in the low 23 bits, in
 /// triangles).
 extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_format: u64) -> u64 {
+    if geometry_probe() {
+        geometry_described();
+    }
     // SAFETY: the title's objects, alive for this call.
     unsafe {
         let packed = get::<usize>(geometry + 0x40);
@@ -324,6 +327,31 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
         put::<u64>(out + 0x28, 0);
     }
     0
+}
+
+/// `VICITY_RT_STREAM_PROBE=1` (`vicity_gpu`'s probe of streamed ray-tracing
+/// structures): the title's descriptions of a drawable's geometry for a
+/// ray-tracing record ([`bvh_geometry`]) are counted, so that they can be laid
+/// beside the probe's rehydrates by time.
+fn geometry_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICITY_RT_STREAM_PROBE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A description of [`geometry_probe`]: counted since the start, and said
+/// when the last line is 100 ms old (a line is a total, so a call that is not
+/// said is in the next).
+fn geometry_described() {
+    use std::sync::atomic::AtomicU64;
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 100;
+    let last = SAID.load(Ordering::Relaxed);
+    if now >= last + 100 && SAID.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(calls, "RT probe: geometry described for a ray-tracing record");
+    }
 }
 
 /// In place of `gbuf_uav_alias_slot_create_q(slot, key, source) -> byte`:
