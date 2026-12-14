@@ -8827,13 +8827,20 @@ impl Host {
             }
             used.push((false, sync));
         }
-        // Behind the send-up, in a list of their own (every buffer starts
-        // it in the common state and is in one state there: a copy's
-        // source, or its destination): the copies between host copies,
-        // behind the flights' shader writes (the graphics queue's by its
-        // order, the compute queue's by the wait above), ahead of the
-        // submission's lists.
+        // Behind the send-up, in a list of their own (each buffer is in it
+        // a copy's source or its destination): the copies between host
+        // copies, behind the flights' shader writes (the graphics queue's
+        // by its order, the compute queue's by the wait above), ahead of
+        // the submission's lists. With the send-up in the same call the
+        // list begins with one global barrier: D3D12 orders work across
+        // calls, not across the lists of one call (nor does a buffer's
+        // state decay between them), and the send-up's copies write ranges
+        // these copies read, its hash passes read pieces of what they
+        // write. The barrier orders all of that (every stage, every access)
+        // before the copies, the cost of one wait in the call, not of a
+        // call of their own (counted, `crate::perflog`).
         if !copies.is_empty() {
+            let behind_send_up = !sync_exec.is_empty();
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
@@ -8847,6 +8854,10 @@ impl Host {
                         list.Reset(allocator, None)
                     })?;
                     crate::cardzones::layer(list, true, "layer: copies between card copies");
+                    if behind_send_up {
+                        crate::barriers::record_own(list, Some(crate::barriers::Wait::CopyBefore), &[]);
+                        crate::perflog::barrier(crate::perflog::BARRIER_CARD_COPIES);
+                    }
                     for c in &copies {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }

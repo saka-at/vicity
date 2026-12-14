@@ -58,12 +58,15 @@ pub(crate) fn marks() -> u32 {
 /// before it in one `ExecuteCommandLists` call: the copy back's
 /// (`crate::copyback::behind`).
 pub(crate) const BARRIER_COPY_BACK: usize = 0;
+/// The same, of the copies between copies in the card's memory behind the
+/// send-up of their bytes (`crate::host` `card_before`).
+pub(crate) const BARRIER_CARD_COPIES: usize = 1;
 
 /// The barriers of each `BARRIER_` place since the last row.
-static BARRIERS: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+static BARRIERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A barrier of `site` (a `BARRIER_` place) was recorded; counted while the
-/// log is on (`copyback_barriers`, a frame).
+/// log is on (`copyback_barriers`, `card_copies_barriers`, a frame).
 pub(crate) fn barrier(site: usize) {
     if on() {
         BARRIERS[site].fetch_add(1, Ordering::Relaxed);
@@ -127,7 +130,7 @@ process_cpu_pct,thread1,thread1_pct,thread2,thread2_pct,thread3,thread3_pct,subm
 ram_private_mb,ram_commit_mb,pc_free_mb,vram_used_mb,vram_budget_mb,shared_used_mb,\
 pipelines_making,shader_cache_hits,shader_cache_misses,\
 card_busy_pct,card_idle_ms,card_idle_behind_vicity_ms,card_idle_title_ms,submit_stood_ms,card_both_queues_ms,\
-graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,presents_us";
+graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,card_copies_barriers,presents_us";
 
 struct Log {
     out: std::io::BufWriter<std::fs::File>,
@@ -156,7 +159,7 @@ pub(crate) fn second(s: &Second) {
     let each = presents_us(&times);
     let frames = times.len().max(1) as f64;
     let barriers = BARRIERS.each_ref().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames);
-    let barriers = format!(",{:.2}", barriers[BARRIER_COPY_BACK]);
+    let barriers = format!(",{:.2},{:.2}", barriers[BARRIER_COPY_BACK], barriers[BARRIER_CARD_COPIES]);
     times.sort_unstable();
     let at = |q: f64| times.get(((times.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&t| f64::from(t) / 1000.0);
     let threads = crate::overlay::threads::figures(|| true);
