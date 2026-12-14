@@ -13,7 +13,8 @@
 //!   (`RT probe: stream totals`), and the last [`RING`] rehydrate calls at the device's removal.
 //!   It changes nothing the layer builds.
 //! - `VICITY_RT_REHYDRATE_SKIP=1`. A rehydrate whose destination holds a structure that a
-//!   rehydrate made from the same inputs ([`Print`]) is not built again, as on the console, where
+//!   rehydrate made from the same inputs ([`Print`]), all of them in pieces of streamed memory
+//!   ([`Print::pieces_only`]), is not built again, as on the console, where
 //!   the call fills in a dehydrated blob in place and has nothing to do for one that is not
 //!   dehydrated any more. The structure, its copy of positions and every instance that names it
 //!   stay as they are, and the standing structure is no longer rewritten in place while traces
@@ -119,6 +120,18 @@ struct GeometryPrint {
     transform: Option<[u32; 12]>,
     /// The making of the piece the vertex address and the index address lie in.
     makings: [u64; 2],
+}
+
+impl Print {
+    /// Whether every input lies in a piece of streamed memory (a making that is not 0). An
+    /// input in title memory has no making, and its host copy keeps its number while the title
+    /// writes other bytes there, so its print cannot tell that it changed: a rehydrate with such
+    /// an input is built ([`kept`]).
+    fn pieces_only(&self) -> bool {
+        self.geometries
+            .iter()
+            .all(|g| (g.vertices == 0 || g.makings[0] != 0) && (g.index_format == 0 || g.makings[1] != 0))
+    }
 }
 
 /// D3D12's `PERFORM_UPDATE` build flag (a rehydrate is a full build).
@@ -339,8 +352,9 @@ pub(super) fn kept(job: &mut Job, mark: usize, call: &mut Call) -> bool {
     if probe() {
         call.count(job, r, triangles);
     }
+    // (only where every input is a piece's: [`Print::pieces_only`])
     #[allow(unused_mut)]
-    let mut leave = left_standing(r, skip());
+    let mut leave = left_standing(r, skip()) && print.as_ref().is_some_and(|p| p.pieces_only());
     // Diagnostics: the inputs' bytes now against those its structure was built from.
     #[cfg(feature = "diagnostics")]
     if skip() {
@@ -995,6 +1009,7 @@ mod tests {
         let a = print_with(&first, &copies, serials).expect("a print");
         let b = print_with(&usual(0x4).0, &copies, serials).expect("a print");
         assert_eq!(repeat(Some(standing(&a)), Some(&b)), Repeat::Same);
+        assert!(b.pieces_only());
         // The triangles it does not build: what its build would have counted.
         assert_eq!(triangles(&first), 600);
     }
@@ -1041,6 +1056,14 @@ mod tests {
         // The transform's address alone is not an input: the title writes it in each record.
         let moved = changed(&|j, _| j.transforms[0].1 = 0xA000);
         assert_eq!(repeat(Some(standing(&built)), Some(&moved)), Repeat::Same);
+        // An input in title memory (no making) cannot tell a change: built.
+        assert!(!built.pieces_only());
+        let one = print_with(&job0, &copies, |at| Some(if at == 0x20_8000 { 0 } else { 1 })).expect("a print");
+        assert!(!one.pieces_only());
+        // A geometry without indices needs no making for them.
+        let mut plain = source(0x10_0000, 0);
+        plain.index_format = 0;
+        assert!(print_with(&job(0x4, &[plain], &[]), &[3], |_| Some(1)).expect("a print").pieces_only());
     }
 
     #[test]
