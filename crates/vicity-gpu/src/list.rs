@@ -2252,6 +2252,55 @@ pub(crate) fn dispatch_x_line(frames: f64) {
     );
 }
 
+/// `VICITY_MESH_X_REPORT=1`: count `DispatchMeshX` calls by their shape
+/// (direct or indirect, the flags, whether a payload address is given),
+/// log each new shape once with its first call's values, and log the
+/// totals every 4,096 calls. The flags and the payload are ignored by the
+/// dispatch itself; this shows whether the title ever passes them. Off by
+/// default: one cached switch read per call.
+fn mesh_x_report(x: u32, flags: u64, indirect: u64, payload: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("VICITY_MESH_X_REPORT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("DispatchMeshX: call shapes are reported (VICITY_MESH_X_REPORT)");
+        }
+        on
+    });
+    if !on {
+        return;
+    }
+    type Shapes = std::collections::BTreeMap<(bool, u64, bool), u64>;
+    static SHAPES: std::sync::Mutex<Shapes> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let shape = (indirect != 0, flags, payload != 0);
+    let seen = {
+        let mut shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+        let n = shapes.entry(shape).or_default();
+        *n += 1;
+        *n
+    };
+    if seen == 1 {
+        tracing::info!(
+            "DispatchMeshX: a new call shape: x {x}, flags {flags:#x}, indirect arguments {indirect:#x}, payload \
+             {payload:#x}"
+        );
+    }
+    let calls = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if calls.is_multiple_of(4096) {
+        let shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let by: Vec<String> = shapes
+            .iter()
+            .map(|((indirect, flags, payload), n)| {
+                let form = if *indirect { "indirect" } else { "direct" };
+                let payload = if *payload { "a payload" } else { "no payload" };
+                format!("{form}, flags {flags:#x}, {payload}: {n}")
+            })
+            .collect();
+        tracing::info!("DispatchMeshX: {calls} calls by shape: [{}]", by.join("; "));
+    }
+}
+
 /// `COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS` in `DispatchX`'s
 /// flags: x, y and z count threads, not thread groups; such a dispatch
 /// runs the groups that hold the threads it counts.
@@ -2681,12 +2730,13 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
-        _flags: u64,
+        flags: u64,
         indirect: u64,
-        _payload: u64,
+        payload: u64,
     ) {
         let _zone = vicity_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        super::mesh_x_report(x, flags, indirect, payload);
         if indirect == 0 {
             with_state(this, |list, s| s.dispatch_mesh(list, x, 1, 1));
             return;
