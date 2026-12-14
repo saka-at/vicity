@@ -1207,13 +1207,15 @@ fn listed(with_variant: HashSet<String>) {
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             hints_read_ms = hints_read.as_millis() as u64,
-            files_read_ms = (files_read - hints_read).as_millis() as u64,
-            containers_hashed_ms = (containers_hashed - files_read).as_millis() as u64,
+            files_read_ms = files_read.saturating_sub(hints_read).as_millis() as u64,
+            containers_hashed_ms = containers_hashed.saturating_sub(files_read).as_millis() as u64,
             records_queued_ms = began.elapsed().saturating_sub(containers_hashed).as_millis() as u64,
             since_preload_began_ms = since_preload_began_ms(),
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_RECORDS.store(list.len() as u64, Ordering::Relaxed);
+        // What was handed to the queue, not what the list had: a list whose records were all left without a
+        // shader or deferred holds as a run without one.
+        LISTED_RECORDS.store(listed_for_rule(queued, variants), Ordering::Relaxed);
         LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
@@ -1271,8 +1273,28 @@ fn since_preload_began_ms() -> u64 {
     PRELOAD_BEGAN.get().map_or(0, |at| at.elapsed().as_millis() as u64)
 }
 
-/// The records the list of earlier runs had ([`listed`]): 0 on a first run.
+/// The listed pipelines [`listed`] handed to the queue (records and quad mask
+/// variants, not those deferred or without a stored shader): 0 on a first run.
 static LISTED_RECORDS: AtomicU64 = AtomicU64::new(0);
+
+/// [`LISTED_RECORDS`] from the listing's counts: records queued and quad mask
+/// variants queued.
+fn listed_for_rule(queued: u64, variants: u64) -> u64 {
+    queued.saturating_add(variants)
+}
+
+/// The queue as the progress thread sees it at a look: whether the list is
+/// queued, then how many are waiting, read in that order. The listing thread
+/// raises [`WAITING`] (in [`start`], under the queue's lock) for each record
+/// before its Release store of [`LISTED_QUEUED`], so a look that reads the
+/// list queued with Acquire sees every one of them in [`WAITING`]. Read the
+/// other way round, a look could take an empty queue from before the last
+/// records and a list queued from after them, and end the hold with records
+/// still queued.
+fn queue_look() -> (bool, u64) {
+    let listed_queued = LISTED_QUEUED.load(Ordering::Acquire);
+    (listed_queued, WAITING.load(Ordering::Relaxed))
+}
 
 /// Whether the title's wait in [`wait_until_all_made`] is in place (the hook
 /// of its routine that builds its render phases was placed): only then can
@@ -1490,6 +1512,9 @@ pub fn wait_until_all_made() {
         }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    // A warm start's early end of the hold (VICITY_WARM_NO_HOLD=1): the menu's limit ends with the title's wait,
+    // also when that wait gave up on a last few.
+    EARLY.store(false, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1587,6 +1612,8 @@ fn progress() {
         let created_now = || CREATED[0].load(Ordering::Relaxed) + CREATED[1].load(Ordering::Relaxed);
         let mut created = (created_now(), Instant::now());
         let mut counts_said = false;
+        // The hold was ended early on a warm start and the queue has not been empty since.
+        let mut warm_released = false;
         let mut last_look: Option<Instant> = None;
         loop {
             std::thread::sleep(rule.poll(HOLD.load(Ordering::Relaxed)));
@@ -1611,7 +1638,7 @@ fn progress() {
                 drop(shared);
                 super::opening::record(keys);
             }
-            let waiting = WAITING.load(Ordering::Relaxed);
+            let (listed_queued, waiting) = queue_look();
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let mut hold = HOLD.load(Ordering::Relaxed);
@@ -1619,11 +1646,14 @@ fn progress() {
             let finished_now = FINISHED.load(Ordering::Relaxed);
             if finished_now != stuck.0 {
                 stuck = (finished_now, Instant::now());
-            } else if hold && waiting > 0 && LISTED_QUEUED.load(Ordering::Relaxed) && stuck.1.elapsed() > Duration::from_secs(60) {
+            } else if hold && waiting > 0 && listed_queued && stuck.1.elapsed() > Duration::from_secs(60) {
                 HOLD.store(false, Ordering::Relaxed);
                 tracing::warn!(left = waiting, "pipelines: none finished for 60 s; the title gets its input, the last few are made later");
+            } else if waiting > 0 && stuck.1.elapsed() > Duration::from_secs(60) {
+                // After a warm start's early end of the hold: a last few the driver never finishes do not keep the
+                // menu's limit for the session.
+                EARLY.store(false, Ordering::Relaxed);
             }
-            let listed_queued = LISTED_QUEUED.load(Ordering::Acquire);
             // VICITY_WARM_NO_HOLD=1: a warm start ends the hold with pipelines still queued.
             if hold
                 && rule.warm_no_hold
@@ -1641,6 +1671,7 @@ fn progress() {
                 EARLY.store(true, Ordering::Relaxed);
                 HOLD.store(false, Ordering::Relaxed);
                 hold = false;
+                warm_released = true;
                 tracing::info!(
                     made,
                     left = waiting,
@@ -1666,7 +1697,17 @@ fn progress() {
                     empty_for: Some(since.elapsed()),
                     quiet_for: created.1.elapsed(),
                 };
-                if hold && let Some(why) = release_now(&rule, &seen) {
+                // After a warm start's early end of the hold, the first empty queue says the hold-end line
+                // (rule "warm") and reports the root signatures, as the queue's rule does.
+                let why = if warm_released {
+                    warm_released = false;
+                    Some(Release::Warm)
+                } else if hold {
+                    release_now(&rule, &seen)
+                } else {
+                    None
+                };
+                if let Some(why) = why {
                     HOLD.store(false, Ordering::Relaxed);
                     if let Some(host) = crate::host::host() { host.pipeline_roots.report(); }
                     let empty_ms = seen.empty_for.unwrap_or_default().as_millis() as u64;
@@ -1831,6 +1872,17 @@ mod hold_rule_tests {
     fn without_a_list_the_hold_is_the_fixed_three_seconds() {
         assert_eq!(release_now(&QUIET_RULE, &seen(0, true, 0, Some(2_999), 60_000)), None);
         assert_eq!(release_now(&QUIET_RULE, &seen(0, true, 0, Some(3_000), 60_000)), Some(Release::Cap));
+    }
+
+    #[test]
+    fn a_list_with_nothing_queued_holds_as_a_run_without_one() {
+        // 99,019 records, every one deferred or without a stored shader, no variant.
+        let listed = listed_for_rule(0, 0);
+        assert_eq!(listed, 0);
+        assert_eq!(release_now(&QUIET_RULE, &seen(0, true, listed, Some(0), 60_000)), None);
+        assert_eq!(release_now(&QUIET_RULE, &seen(0, true, listed, Some(3_000), 60_000)), Some(Release::Cap));
+        assert_eq!(listed_for_rule(99_019, 13_768), 112_787);
+        assert_eq!(release_now(&QUIET_RULE, &seen(0, true, listed_for_rule(1, 0), Some(0), 500)), Some(Release::Quiet));
     }
 
     #[test]
