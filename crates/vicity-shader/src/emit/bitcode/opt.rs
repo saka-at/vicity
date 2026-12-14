@@ -39,6 +39,11 @@
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //!
+//! - [`PLACE`] (a bit of `VICITY_SHADER_OPT` apart from [`ALL`], with
+//!   [`REUSE`] and [`DEAD`]): the copies of one pure computation that the
+//!   console's compiler left under each side of a branch, and that a join
+//!   takes, computed once above the branch ([`place`]).
+//!
 //! Which passes run is `emit::shader_opt()` (`VICITY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -49,6 +54,8 @@ use super::{
     V, for_each_operand, pred, successors,
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+
+mod place;
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -73,6 +80,11 @@ pub const FIRST: u32 = 32;
 /// (`crate::emit::OPT_CLAMP_BOUNDS`, a bit of `VICITY_SHADER_OPT` apart from
 /// [`ALL`]).
 pub const BOUNDS: u32 = crate::emit::OPT_CLAMP_BOUNDS;
+/// Not a pass of its own: with [`REUSE`] and [`DEAD`], the copies of one pure
+/// computation under the sides of a branch that a join takes are computed
+/// once above the branch ([`place`], `crate::emit::OPT_PLACE`, a bit of
+/// `VICITY_SHADER_OPT` apart from [`ALL`]).
+pub const PLACE: u32 = crate::emit::OPT_PLACE;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -463,6 +475,28 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.merge_rounds(passes);
+        // [`PLACE`]: the copies a join takes together above, made one, then
+        // down to where they are read. The functions and tables nothing
+        // calls or reads go at the end alone: their numbers change, and the
+        // instructions out of every block keep the old ones.
+        if passes & (PLACE | REUSE | DEAD) == PLACE | REUSE | DEAD {
+            self.drop_dead_insts();
+            if let Some(together) = self.place_merged() {
+                self.merge_rounds(passes);
+                self.drop_dead_insts();
+                if self.place_down(&together) {
+                    self.merge_rounds(passes);
+                }
+            }
+        }
+        if passes & DEAD != 0 {
+            self.drop_dead();
+        }
+    }
+
+    /// [`Self::merge`] (and [`Self::prune`]) until nothing changes, at most four rounds.
+    fn merge_rounds(&mut self, passes: u32) {
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -476,9 +510,6 @@ impl Module {
                     break;
                 }
             }
-        }
-        if passes & DEAD != 0 {
-            self.drop_dead();
         }
     }
 
@@ -1414,7 +1445,15 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
+    /// Then the functions nothing calls and the tables nothing reads go.
     fn drop_dead(&mut self) {
+        self.drop_dead_insts();
+        self.drop_unused_functions();
+        self.drop_unused_tables();
+    }
+
+    /// [`Self::drop_dead`]'s instructions alone: every number stays.
+    fn drop_dead_insts(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -1454,8 +1493,6 @@ impl Module {
                 blk.phis.clear();
             }
         }
-        self.drop_unused_functions();
-        self.drop_unused_tables();
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.

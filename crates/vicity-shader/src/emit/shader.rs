@@ -823,6 +823,12 @@ impl Shader {
         if passes & super::bitcode::opt::FOLD != 0 {
             passes |= opt & super::bitcode::opt::BOUNDS;
         }
+        // Placement rides on REUSE and DEAD (`bitcode::opt::PLACE`).
+        if passes & (super::bitcode::opt::REUSE | super::bitcode::opt::DEAD)
+            == super::bitcode::opt::REUSE | super::bitcode::opt::DEAD
+        {
+            passes |= opt & super::bitcode::opt::PLACE;
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

@@ -63,6 +63,7 @@ const OWN_SOURCES: &[(&str, &str)] = &[
     ("emit/alike.rs", include_str!("emit/alike.rs")),
     ("emit/bitcode.rs", include_str!("emit/bitcode.rs")),
     ("emit/bitcode/opt.rs", include_str!("emit/bitcode/opt.rs")),
+    ("emit/bitcode/opt/place.rs", include_str!("emit/bitcode/opt/place.rs")),
     ("emit/bitcode/pairs.rs", include_str!("emit/bitcode/pairs.rs")),
     ("emit/by_hash.rs", include_str!("emit/by_hash.rs")),
     ("emit/container.rs", include_str!("emit/container.rs")),
