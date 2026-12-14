@@ -236,7 +236,11 @@ pub(crate) fn mapped(
 /// submission and asked for since is such, in the layouts the graphics
 /// lists left it in; the title's reader takes what the buffer holds, so
 /// the copy lands a submission later, as if it had asked a submission
-/// later.
+/// later. One the compute run itself wrote (rare: what compute lists write
+/// they leave in layouts they may name, so another subresource is in one
+/// they may not) goes into `moved` where it is copied, barriers or none,
+/// until its copy is recorded: the order between the host queues reads
+/// `moved` and puts the copy behind that run's flight.
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
@@ -253,6 +257,11 @@ pub(crate) fn behind(
             .partition(|(_, copy)| copy.layouts().iter().all(|&(_, layout)| crate::barriers::compute_legal(layout)));
         kept = legal;
         if !held.is_empty() {
+            for (k, copy) in &held {
+                if runs.iter().any(|run| run.wrote().iter().any(|(_, wrote)| Arc::ptr_eq(wrote, copy))) {
+                    buffers::held_after_write(k);
+                }
+            }
             buffers::held_for_graphics(&held);
             crate::perflog::count_by(crate::perflog::COMPUTE_COPYBACKS_HELD, held.len() as u64);
             once!(
@@ -270,9 +279,12 @@ pub(crate) fn behind(
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
+    for (k, copy) in &kept {
         if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
             sources.push(copy);
+        }
+        if buffers::was_held_after_write(k) {
+            moved.push(Arc::as_ptr(copy) as usize);
         }
     }
     // Behind the runs' lists each is in the layouts they leave it in

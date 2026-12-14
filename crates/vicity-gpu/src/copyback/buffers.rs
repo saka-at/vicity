@@ -66,7 +66,7 @@
 //! reads, which names it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -192,6 +192,9 @@ pub(crate) struct Kept {
     /// The frame the last copy that has run was sent in, plus one (0:
     /// none has run).
     ran_sent: AtomicU64,
+    /// Its copy was held from a compute list whose run wrote its texture
+    /// ([`held_after_write`]) and has not been recorded since.
+    held_written: AtomicBool,
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
@@ -388,6 +391,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         footprint,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
+        held_written: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
     });
@@ -496,6 +500,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 /// The copies of `work` were recorded behind a submission sent in `frame`.
 pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
     for (k, _) in work {
+        k.held_written.store(false, Relaxed);
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
@@ -514,6 +519,19 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
 /// submission, while its texture lives, until a graphics-queue one.
 pub(super) fn held_for_graphics(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     owe(work);
+}
+
+/// The copy of `k`, held from a compute list ([`held_for_graphics`]), is
+/// of a texture that list's run wrote: where it is copied, it is ordered
+/// behind that run (`super::behind`'s `moved`), until recorded.
+pub(super) fn held_after_write(k: &Kept) {
+    k.held_written.store(true, Relaxed);
+}
+
+/// Whether the copy of `k` is one [`held_after_write`] marked and not
+/// recorded since.
+pub(super) fn was_held_after_write(k: &Kept) -> bool {
+    k.held_written.load(Relaxed)
 }
 
 /// Each copy of `work` is owed behind the next submission, while its
