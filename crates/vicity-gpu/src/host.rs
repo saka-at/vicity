@@ -11884,7 +11884,13 @@ impl HostList {
     /// texture, the depth texture in the common layout
     /// (`crate::barriers`); the twin from its resting state and back.
     /// False, counted and said once, for a range of a depth texture with a
-    /// stencil plane: its planes' twins are copied whole.
+    /// stencil plane: its planes' twins are copied whole. False, counted
+    /// (`compute_twins_refused`, `crate::perflog`) and said once, with
+    /// nothing recorded, on a compute list (a submission to the hardware
+    /// compute queue): a depth texture's copies and the depth plane's pass
+    /// ([`HostList::twin_out`]: a draw, depth layouts and syncs) are a
+    /// direct list's. The twin and the texture then part: what the
+    /// shaders write to the twin there does not reach the texture.
     fn twin_copy(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -11895,6 +11901,20 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        if self.kind == crate::allocators::COMPUTE {
+            crate::perflog::count(crate::perflog::COMPUTE_TWINS_REFUSED);
+            static SAID_COMPUTE: std::sync::Once = std::sync::Once::new();
+            SAID_COMPUTE.call_once(|| {
+                tracing::warn!(
+                    ?sub,
+                    into_twin = colour,
+                    "title barriers: one in a compute-queue list takes a depth texture with a twin into or out of \
+                     unordered access; a compute list may not copy a depth texture or draw the twin's pass, so \
+                     neither is copied into the other (said once; counted: compute_twins_refused)"
+                );
+            });
+            return false;
+        }
         if twin.through.is_some() && sub != crate::barriers::WHOLE {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
@@ -11944,6 +11964,7 @@ impl HostList {
     /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
     /// its own state, which the next draw or dispatch replaces with the
     /// title's before it sets anything ([`HostList::pass_state_left`]).
+    /// Nothing on a compute list ([`HostList::twin_copy`]).
     pub(crate) fn twin_out(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
