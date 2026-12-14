@@ -423,6 +423,17 @@ pub(crate) fn record_own(list: &ID3D12GraphicsCommandList, wait: Option<Wait>, t
     record_on(list, global.as_slice(), textures);
 }
 
+/// Into `list`, a list of the layer's own, ahead of a compute pass that
+/// reads what any earlier work on the queue wrote, in one
+/// `ExecuteCommandLists` call with it (`crate::host` `card_before`'s compare
+/// of card copies): one global barrier, every stage and access before, the
+/// compute shaders after. (A global barrier with any access before takes
+/// only any after, [`Wait::global`]; COMPUTE_SHADING is a stage of direct
+/// and compute lists alike.)
+pub(crate) fn compute_before(list: &ID3D12GraphicsCommandList) {
+    record_on(list, &[Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] }], &[]);
+}
+
 /// [`record`] into `list`, a list of the layer's own, the
 /// `ID3D12GraphicsCommandList7` every host list is (nothing for no
 /// barrier).

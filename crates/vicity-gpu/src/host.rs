@@ -8939,16 +8939,15 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's lists wrote, first. The compare
+                    // runs in one call behind them, where a UAV barrier
+                    // orders their shaders' writes but not their copies'
+                    // (into a buffer copied to the card's memory), query
+                    // resolves or immediate writes, nor, by the letter, the
+                    // compare's read through a root view: one global barrier,
+                    // every stage and access before, the compare's shaders
+                    // after.
+                    crate::barriers::compute_before(list);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
