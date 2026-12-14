@@ -434,6 +434,16 @@ pub(crate) fn compute_before(list: &ID3D12GraphicsCommandList) {
     record_on(list, &[Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] }], &[]);
 }
 
+/// Into `list`, a list of the layer's own, between copies into buffers and
+/// a compute pass of the same list that reads what they wrote through
+/// shader resource views (`crate::host` `card_before`'s send-up and its
+/// hash passes): one global barrier, the copies' writes before, the
+/// compute shaders' reads after. In place of legacy transitions, so the
+/// buffers take no legacy state.
+pub(crate) fn copies_before_compute(list: &ID3D12GraphicsCommandList) {
+    record_on(list, &[Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] }], &[]);
+}
+
 /// [`record`] into `list`, a list of the layer's own, the
 /// `ID3D12GraphicsCommandList7` every host list is (nothing for no
 /// barrier).

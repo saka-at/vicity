@@ -8887,23 +8887,21 @@ impl Host {
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     };
-                    // All copies first, then one barrier, then all passes.
-                    let mut barriers = Vec::new();
+                    // All copies first, then one barrier, then all passes:
+                    // a global one, where a pass hashes bytes a copy wrote,
+                    // so no copy is left a legacy state (the card copies
+                    // behind in the same call, the submission's lists,
+                    // the relay's fetch use them as they are).
+                    let mut hashed = false;
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
                         copies(shadow, staging, ranges);
-                        if before.is_some() && !ranges.is_empty() {
-                            barriers.push(transition(
-                                &shadow.buffer,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            ));
-                        }
+                        hashed |= before.is_some() && !ranges.is_empty();
                     }
-                    if !barriers.is_empty() {
-                        list.ResourceBarrier(&barriers);
+                    if hashed {
+                        crate::barriers::copies_before_compute(list);
                     }
                     let mut root_bound = false;
                     for (shadow, ranges) in &dirty {
