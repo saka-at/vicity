@@ -21,6 +21,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
+mod ab;
+pub use ab::{Programs, SwapReport, used_programs};
+
 use super::gpu::{self, Seen, Worker};
 use super::snap::read_sub;
 use super::states::{self, COMMON, COPY_DEST, COPY_SOURCE, States};
@@ -309,6 +312,16 @@ pub struct Player {
     /// Resources in the states of the start (not those of the end).
     fresh: bool,
     notes: Vec<String>,
+    /// Programs by the shader code (its number in the capture) that is
+    /// theirs (`--base`, `--names`).
+    names: HashMap<u32, String>,
+    /// Pipelines made again with other code for some of their programs
+    /// (`--swap`), by id: in place of `pipelines`' while the swapped
+    /// frame's lists are recorded.
+    swapped: HashMap<u32, ID3D12PipelineState>,
+    /// What the frame writes (of the resources whose contents are in the
+    /// capture), restored or not.
+    written: Vec<u32>,
 }
 
 /// What a command of a list is timed as.
@@ -374,6 +387,9 @@ impl Player {
             end: HashMap::new(),
             commands,
             fresh: true,
+            names: HashMap::new(),
+            swapped: HashMap::new(),
+            written: Vec::new(),
             notes: frame
                 .notes
                 .iter()
@@ -821,11 +837,27 @@ impl Player {
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get() / 2)
             .max(1);
+        // Only those a list of the frame binds: the capture holds every
+        // pipeline made since the device was, and the others are never run.
+        let bound = self.bound();
+        let wanted: Vec<&wire::Pipeline> = self
+            .frame
+            .pipelines
+            .iter()
+            .filter(|p| bound.contains(&p.id))
+            .collect();
+        let unused = self.frame.pipelines.len() - wanted.len();
+        if unused > 0 {
+            self.notes.push(format!(
+                "{} pipelines of the capture made again, those the frame binds; {unused} it does not bind are not",
+                wanted.len()
+            ));
+        }
         let (frame, roots) = (&self.frame, &self.roots);
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
-                    while let Some(p) = frame.pipelines.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    while let Some(p) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let recorded = |i: u32| {
                             let c = frame.codes.get(i as usize)?;
                             let mut bytes = vec![0; c.len as usize];
@@ -859,6 +891,19 @@ impl Player {
         Ok(())
     }
 
+    /// The pipelines the frame's lists bind.
+    fn bound(&self) -> HashSet<u32> {
+        let lists = self.frame.submits.iter().flat_map(|s| &s.lists);
+        lists
+            .filter_map(|&l| self.commands.get(l as usize))
+            .flatten()
+            .filter_map(|c| match c {
+                Cmd::Pipeline { pso } => Some(*pso),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A pipeline's name for reports: what the host layer called it and the
     /// hashes of its shaders.
     fn pipeline_name(&self, id: u32) -> String {
@@ -877,11 +922,16 @@ impl Player {
         )
     }
 
+    /// Its shaders: the program's name where it has one (`--base`), else
+    /// the first bytes of the code's BLAKE3.
     fn hashes(&self, p: &wire::Pipeline) -> Vec<String> {
         p.parts
             .iter()
             .filter_map(|part| match part {
                 wire::Part::Code { blob, .. } => {
+                    if let Some(name) = self.names.get(blob) {
+                        return Some(name.clone());
+                    }
                     let c = self.frame.codes.get(*blob as usize)?;
                     Some(c.hash[..8].iter().map(|b| format!("{b:02x}")).collect())
                 }
@@ -1706,6 +1756,17 @@ impl Player {
             self.end
                 .insert(*id, states.get(*id).unwrap_or(vec![COMMON]));
         }
+        let mut all: Vec<u32> = written
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.objects
+                    .get(id)
+                    .is_some_and(|o| !self.frame.resources[o.index].idle)
+            })
+            .collect();
+        all.sort_unstable();
+        self.written = all;
         let mut ids: Vec<u32> = written
             .into_iter()
             .filter(|id| {
@@ -1786,7 +1847,7 @@ impl Player {
         // Filled now: the resources are as at the frame's start. Masters
         // stay in the copy-source state (buffers decay).
         let (masters, objects, start) = (&self.masters, &self.objects, &self.start);
-        for some in masters.chunks(256) {
+        let fill = |worker: &mut Worker, some: &[(u32, ID3D12Resource)]| -> Result<()> {
             let (mut before, mut after) = (gpu::Moves::default(), gpu::Moves::default());
             for (id, m) in some {
                 let Some(state) = start.get(id) else { continue };
@@ -1810,7 +1871,7 @@ impl Player {
                     .legacy
                     .push(gpu::transition(m, ALL, COPY_DEST, COPY_SOURCE));
             }
-            self.worker.run(|list| {
+            worker.run(|list| {
                 // SAFETY: an open list; live resources of one size.
                 unsafe {
                     before.record(list);
@@ -1820,6 +1881,59 @@ impl Player {
                     after.record(list);
                 }
             })?;
+            Ok(())
+        };
+        // A list the runtime refuses (an argument it does not take) runs
+        // nothing: the copies are then made one by one, and those it refuses
+        // are left out.
+        let mut refused: Vec<(u32, String)> = Vec::new();
+        for some in masters.chunks(256) {
+            let Err(error) = fill(&mut self.worker, some) else {
+                continue;
+            };
+            // SAFETY: a plain query.
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                return Err(error);
+            }
+            for one in some.chunks(1) {
+                if let Err(e) = fill(&mut self.worker, one) {
+                    // SAFETY: a plain query.
+                    if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                        return Err(e);
+                    }
+                    refused.push((one[0].0, format!("{e}")));
+                }
+            }
+        }
+        if !refused.is_empty() {
+            for m in self.info.as_ref().map(debug_messages).unwrap_or_default() {
+                tracing::error!("{m}");
+            }
+            let gone: HashSet<u32> = refused.iter().map(|(id, _)| *id).collect();
+            self.masters.retain(|(id, _)| !gone.contains(id));
+            let count = refused.len();
+            for (id, e) in refused.into_iter().take(20) {
+                let r = &self.frame.resources[self.objects[&id].index];
+                let place = match &r.place {
+                    Place::Placed { heap, .. } => {
+                        let h = self.frame.heaps.iter().find(|h| h.id == *heap);
+                        format!("placed in a heap of type {:?}", h.map(|h| h.props.kind))
+                    }
+                    Place::Committed { props, .. } => format!("committed of heap type {}", props.kind),
+                    Place::BackBuffer {} => "a back buffer".to_owned(),
+                };
+                let said = format!(
+                    "no copy of resource {id} to restore it from: copying it is refused ({e}); {} {place}, \
+                     flags {:#x}, made in {:#x}, layouts {}, start {:?}",
+                    self.describe(id),
+                    r.desc.flags,
+                    r.made_in,
+                    r.layouts,
+                    self.start.get(&id)
+                );
+                self.note(said);
+            }
+            self.note(format!("{count} resources have no copy to restore them from: copying them is refused"));
         }
         Ok(())
     }

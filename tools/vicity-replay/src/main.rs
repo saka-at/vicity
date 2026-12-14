@@ -50,6 +50,41 @@ struct Args {
     /// The system's breadcrumbs, logged if the card is lost.
     #[arg(long)]
     breadcrumbs: bool,
+    /// The translations the captured run used, `<hash>.<stage>.dxil` (as
+    /// `VICITY_SHADER_SAVE` saves them, or the `translate_dir` example of
+    /// vicity-shader makes them; quad mask variants `<hash>.pixel.quad.dxil`):
+    /// they name the capture's shader code by its bytes, and say which code
+    /// `--swap` may replace.
+    #[arg(long, value_name = "FOLDER")]
+    base: Vec<PathBuf>,
+    /// More `.dxil` files to name the capture's code by, in reports only
+    /// (for example the replacement shaders' folder).
+    #[arg(long, value_name = "FOLDER")]
+    names: Vec<PathBuf>,
+    /// Shader substitution: every pipeline the frame binds that runs a
+    /// program `--base` names, made again with `<FOLDER>/<name>.dxil` for it
+    /// (refused where that code's interface is not the capture's code's).
+    /// The frame then runs unswapped (A) and swapped (B) in turn, A B B A,
+    /// `--loops` runs of each.
+    #[arg(long, value_name = "FOLDER")]
+    swap: Option<PathBuf>,
+    /// Exact compare: the frame from the same restored start, unswapped
+    /// twice, swapped twice (with `--swap`) and unswapped again; every
+    /// resource it writes compared byte for byte with the first run's.
+    #[arg(long)]
+    compare: bool,
+    /// The most of the first run's results kept in memory for `--compare`,
+    /// in GB (beyond it, a part that differs is counted by its hash).
+    #[arg(long, default_value_t = 12)]
+    compare_gb: u64,
+    /// With `--check` and `--base`: write the names of the programs the
+    /// frame's pipelines run there, one a line.
+    #[arg(long, value_name = "FILE")]
+    used: Option<PathBuf>,
+    /// With `--swap`: every timed run's time of each set of programs, as
+    /// tab-separated values.
+    #[arg(long, value_name = "FILE")]
+    tsv: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -93,6 +128,19 @@ fn main() -> Result<()> {
         for n in &frame.notes {
             println!("  recorder: {n}");
         }
+        if !args.base.is_empty() {
+            let programs = play::Programs::read(&args.base)?;
+            let (named, unnamed) = play::used_programs(&frame, &programs)?;
+            println!(
+                "  the frame's pipelines run {} programs named by {} files of --base, and {unnamed} codes they do not name",
+                named.len(),
+                programs.files
+            );
+            if let Some(path) = &args.used {
+                std::fs::write(path, named.join("\n") + "\n")?;
+                println!("  their names: {}", path.display());
+            }
+        }
         return Ok(());
     }
     if let Some(range) = &args.list {
@@ -104,13 +152,45 @@ fn main() -> Result<()> {
         restore: !args.no_restore,
         detailed: args.detailed,
         top: args.top,
-        image: args.image,
+        image: args.image.clone(),
         wait_all: args.wait_all,
         debug: args.debug_layer,
         breadcrumbs: args.breadcrumbs,
     };
+    if args.swap.is_some() || args.compare || !args.base.is_empty() || !args.names.is_empty() {
+        return ab(&folder, &args, &options);
+    }
     let report = play::replay(&folder, &options)?;
     print!("{}", report.text(&folder.display().to_string()));
+    Ok(())
+}
+
+/// The shader A/B modes: `--base`, `--names`, `--swap`, `--compare`.
+fn ab(folder: &Path, args: &Args, options: &play::Options) -> Result<()> {
+    if args.swap.is_some() && args.base.is_empty() {
+        bail!("--swap needs --base: the translations that name the capture's code");
+    }
+    let mut player = play::Player::load(folder, options)?;
+    let base = play::Programs::read(&args.base)?;
+    let all = [args.base.clone(), args.names.clone()].concat();
+    let named = player.name_programs(&play::Programs::read(&all)?);
+    println!("{}: {named} of the capture's shader codes named", folder.display());
+    for n in player.notes() {
+        println!("  note: {n}");
+    }
+    if let Some(swap) = &args.swap {
+        let report = player.swap(&base, swap)?;
+        print!("{}", report.text(swap));
+    }
+    if args.compare {
+        print!("{}", player.compare(options, args.compare_gb << 30)?);
+    }
+    if args.swap.is_some() {
+        print!("{}", player.abba(options, args.tsv.as_deref())?);
+    } else if !args.compare {
+        let report = player.run(options)?;
+        print!("{}", report.text(&folder.display().to_string()));
+    }
     Ok(())
 }
 
