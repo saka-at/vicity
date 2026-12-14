@@ -942,7 +942,18 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     if is(s.get("Compile"), "Smooth") {
         e.set("VICITY_PIPELINE_SMOOTH", "1");
     }
-    e.set("VICITY_SHADER_OPT", "200959");
+    // Faster shader translation options (native 16-bit, exact min/max and half rounding; not the plain multiply,
+    // bit 256) and the graphics heap fed straight from title memory; Extra can override either. On an AMD card
+    // three more exact bits (crates/vicity-shader/src/emit/mod.rs): 487679 = 200959 + OPT_WRAP_MAX (8192) +
+    // OPT_LEGACY_ZERO_MIN (16384) + OPT_CLAMP_BOUNDS (262144). Interleaved native 2560x1440 Ultra runs on an
+    // RX 9070 XT, fitted with draw count as a covariate: -1.62 ms a frame (se 0.30, 8 runs) and -1.43 ms (se 0.36,
+    // 13 runs in two batches), about 35.4 -> 37.2 fps. WRAP_MAX and CLAMP_BOUNDS are integer rewrites proven equal
+    // (0 differences in 33.5M pairs on the card); the legacy zero minimum gave 0 differences in 50.3M float pairs on
+    // the RX 9070 XT in default, ftz and preserve modes, driver 32.0.32029.2010. Measured and checked on that card
+    // alone: other AMD cards rely on the three being exact; NVIDIA and Intel cards, not verified, keep 200959. A new
+    // value builds the shader cache once more (about 9 minutes here).
+    let shader_opt = if is_amd(&hw.gpu) { "487679" } else { "200959" };
+    e.set("VICITY_SHADER_OPT", shader_opt);
     e.set("VICITY_FEED_DIRECT", "1");
     if hw.vram_gb < 12 {
         e.set("VICITY_LOAD_RESET", "0");
@@ -1251,6 +1262,43 @@ mod tests {
             };
             assert_eq!(fixes(gpu, family, "Off"), off, "{gpu}");
         }
+    }
+
+    #[test]
+    fn shader_opt_by_card() {
+        let opt = |gpu: &str, family: &str, extra: &str| {
+            plan(
+                &hw(gpu, family, false, 16, 32, 16),
+                &settings(&[("Extra", extra)]),
+                &Ctx::default(),
+            )
+            .env
+            .get("VICITY_SHADER_OPT")
+            .map(str::to_owned)
+        };
+        // AMD cards: 200959 + OPT_WRAP_MAX + OPT_LEGACY_ZERO_MIN + OPT_CLAMP_BOUNDS.
+        for (gpu, family) in [
+            ("AMD Radeon RX 9070 XT", "RDNA4"),
+            ("AMD Radeon RX 7800 XT", "RDNA3"),
+            ("AMD Radeon RX 6700 XT", "RDNA2"),
+            ("AMD Radeon 890M Graphics", "RDNA3.5"),
+            ("Radeon RX 9060 XT", "RDNA4"),
+        ] {
+            assert_eq!(opt(gpu, family, "").as_deref(), Some("487679"), "{gpu}");
+        }
+        // Every other card as before.
+        for gpu in [
+            "NVIDIA GeForce RTX 5050",
+            "NVIDIA GeForce GTX 1660",
+            "Intel(R) Arc(TM) B580 Graphics",
+        ] {
+            assert_eq!(opt(gpu, "Other", "").as_deref(), Some("200959"), "{gpu}");
+        }
+        // Extra still wins over either.
+        let amd = opt("AMD Radeon RX 9070 XT", "RDNA4", "SHADER_OPT=200959");
+        assert_eq!(amd.as_deref(), Some("200959"));
+        let other = opt("NVIDIA GeForce RTX 5050", "Other", "shader_opt=487679");
+        assert_eq!(other.as_deref(), Some("487679"));
     }
 
     #[test]

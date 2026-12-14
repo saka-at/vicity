@@ -867,7 +867,15 @@ function Get-Launch($hw, $s) {
     # Faster shader translation options (native 16-bit, exact min/max and half rounding; not the plain multiply, bit 256,
     # whose 0 x infinity NaNs drew blue sparks and black flickering patches) and the
     # graphics heap fed straight from title memory: about +17 % fps on an RX 9070 XT. Extra can override either.
-    $e.VICITY_SHADER_OPT = 200959; $e.VICITY_FEED_DIRECT = 1
+    # On an AMD card three more exact bits: 487679 = 200959 + 8192 (wrap maximum) + 16384 (legacy zero minimum) + 262144
+    # (bounded clamps). Interleaved native 2560x1440 Ultra runs on an RX 9070 XT, fitted with draw count as a covariate:
+    # -1.62 ms a frame (se 0.30, 8 runs) and -1.43 ms (se 0.36, 13 runs in two batches), about 35.4 -> 37.2 fps. The
+    # wrap maximum and the bounded clamps are integer rewrites proven equal (0 differences in 33.5M pairs on the card);
+    # the legacy zero minimum gave 0 differences in 50.3M float pairs on the RX 9070 XT in default, ftz and preserve
+    # modes, driver 32.0.32029.2010. Measured and checked on that card alone: other AMD cards rely on the three being
+    # exact; NVIDIA and Intel cards, not verified, keep 200959. A new value builds the shaders once more (about 9 minutes
+    # here).
+    $e.VICITY_SHADER_OPT = if ($hw.Gpu -match 'AMD|Radeon') { 487679 } else { 200959 }; $e.VICITY_FEED_DIRECT = 1
     # The automatic frame reset after loads (flicker cure) only with 12 GB+: it makes the renderer's resources again,
     # and on 8 GB cards testers saw the frame rate fall after such a change.
     if ($hw.VramGB -lt 12) { $e.VICITY_LOAD_RESET = '0' }
