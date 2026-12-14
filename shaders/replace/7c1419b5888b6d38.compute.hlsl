@@ -53,7 +53,7 @@
 // lines of shadow compares (0x20d8-0x2164, 0x21c8-0x245c) count a float from 1 by 1 until it reaches v89 = v77
 // - 1 (0x2098, 0x2158, 0x2454; v77 = max(1, round(..)) of a sum with the constant at table 0 +0xca0 dword
 // 0xb24, 0x16fc-0x1728, 0x1808-0x1810): past 2^24 or at infinity the console's count never reaches it, so
-// there the translator's guard stays (a 4097th pass ends the program with nothing stored).
+// there the translator's guard stays (a 1,048,577th pass ends the program with nothing stored).
 //
 // The march's table words and constants. The console reloads its descriptors (78 s_load) and constants (106
 // s_buffer_load) at each step, as scalars, once a wave; each address is a table register (s[4:5], s[84:85])
@@ -2659,7 +2659,7 @@ void comp_main()
                                         else
                                         {
                                             uint _5422 = _5421 + 1u;
-                                            if (_5422 < 4096u)
+                                            if (_5422 < 1048576u)
                                             {
                                                 _5421 = _5422;
                                                 _5423 = _5424;
@@ -2893,7 +2893,7 @@ void comp_main()
                                         else
                                         {
                                             uint _5495 = _5494 + 1u;
-                                            if (_5495 < 4096u)
+                                            if (_5495 < 1048576u)
                                             {
                                                 _5494 = _5495;
                                                 _5496 = _5497;

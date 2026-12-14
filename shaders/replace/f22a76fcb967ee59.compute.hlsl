@@ -493,7 +493,7 @@ void comp_main()
                     float _3479 = asfloat(heap_ByteAddressBuffer(view_T4_380).Load<uint>((min(((_3472 < shift_T4_380) ? _3471 : _3472), 2147483584u) >> 2u) * 4 + 0));
                     uint _3480 = _3429 + shift_T4_380;
                     uint _718 = _717 + 1u;
-                    if (_718 < 4096u)
+                    if (_718 < 1048576u)
                     {
                         _717 = _718;
                         _719 = _720;
@@ -2940,7 +2940,7 @@ void comp_main()
                                             float _3414 = asfloat(heap_ByteAddressBuffer(view_T4_380).Load<uint>((min(((_3407 < shift_T4_380) ? _3406 : _3407), 2147483584u) >> 2u) * 4 + 0));
                                             uint _3415 = _3364 + shift_T4_380;
                                             uint _2378 = _2377 + 1u;
-                                            if (_2378 < 4096u)
+                                            if (_2378 < 1048576u)
                                             {
                                                 _2377 = _2378;
                                                 _2379 = _2380;
@@ -3261,7 +3261,7 @@ void comp_main()
                                                 }
                                                 uint _2504 = (_2706 + 1u) + 1u;
                                                 uint _2502 = _2501 + 1u;
-                                                if ((_2504 == 8u) || (_2502 >= 4096u))
+                                                if ((_2504 == 8u) || (_2502 >= 1048576u))
                                                 {
                                                     break;
                                                 }
@@ -3382,7 +3382,7 @@ void comp_main()
                                                     float _3348 = asfloat(heap_ByteAddressBuffer(view_T4_380).Load<uint>((min(((_3341 < shift_T4_380) ? _3340 : _3341), 2147483584u) >> 2u) * 4 + 0));
                                                     uint _3349 = _3298 + shift_T4_380;
                                                     uint _2884 = _2883 + 1u;
-                                                    if (_2884 < 4096u)
+                                                    if (_2884 < 1048576u)
                                                     {
                                                         _2883 = _2884;
                                                         _2885 = _2886;
@@ -3618,7 +3618,7 @@ void comp_main()
                                                         }
                                                         uint _3028 = (_3228 + 1u) + 1u;
                                                         uint _3026 = _3025 + 1u;
-                                                        if ((_3028 == 8u) || (_3026 >= 4096u))
+                                                        if ((_3028 == 8u) || (_3026 >= 1048576u))
                                                         {
                                                             break;
                                                         }
@@ -4055,7 +4055,7 @@ void comp_main()
             _3680 = 0u;
         }
         uint _3678 = _3677 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _3680).x) != 0u) && (_3678 < 4096u))
+        if ((countbits(WaveActiveBallot(0u != _3680).x) != 0u) && (_3678 < 1048576u))
         {
             _3677 = _3678;
             _3679 = _3680;

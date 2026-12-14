@@ -970,3 +970,113 @@ mod vignette_tests {
         assert!(!vignette_wanted(1, true), "the row off over the launcher's switch");
     }
 }
+
+/// The replacements keep the translator's loop guard where their loops have no stop of their own; it must
+/// stop no sooner than the translator's: a guard below its limit cuts genuine work short.
+#[cfg(test)]
+mod loop_guard_tests {
+    use std::path::Path;
+
+    /// Whether `s` is a decompiled value's name, `_` and digits.
+    fn is_value(s: &str) -> bool {
+        s.len() > 1 && s.starts_with('_') && s[1..].bytes().all(|b| b.is_ascii_digit())
+    }
+
+    /// The ends of the whole-name occurrences of `name` in `line`.
+    fn ends(line: &str, name: &str) -> Vec<usize> {
+        line.match_indices(name)
+            .map(|(at, _)| (at, at + name.len()))
+            .filter(|&(at, end)| {
+                let before = line[..at].bytes().next_back().is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
+                before && line[end..].bytes().next().is_none_or(|b| !b.is_ascii_digit())
+            })
+            .map(|(_, end)| end)
+            .collect()
+    }
+
+    /// The literal of ` < Nu` or ` >= Nu` at the start of `rest`.
+    fn compared(rest: &str) -> Option<u64> {
+        let r = rest.strip_prefix(" < ").or_else(|| rest.strip_prefix(" >= "))?;
+        let n = r.bytes().take_while(u8::is_ascii_digit).count();
+        let after = r[n..].strip_prefix('u')?;
+        (n > 0 && after.bytes().next().is_none_or(|b| !b.is_ascii_digit())).then(|| r[..n].parse().ok())?
+    }
+
+    /// The limits of the translator's loop guards in a replacement's text. A guard, as the translation is
+    /// decompiled: a pass count `_y` set to `0u` before the loop, `uint _x = _y + 1u;` in it, `_x` compared
+    /// (`<` to go on, `>=` to stop) with a literal and handed back as `_y = _x;`, and neither used otherwise. A
+    /// counter of the console program's is used otherwise (an index, a value stored) or starts elsewhere.
+    fn guard_limits(text: &str) -> Vec<u64> {
+        let lines: Vec<&str> = text.lines().map(|l| l.split("//").next().unwrap_or("").trim()).collect();
+        let mut limits = Vec::new();
+        for &def in &lines {
+            let Some(names) = def.strip_prefix("uint ").and_then(|d| d.strip_suffix(" + 1u;")) else { continue };
+            let Some((x, y)) = names.split_once(" = ") else { continue };
+            if !is_value(x) || !is_value(y) {
+                continue;
+            }
+            let (back, inits) = (format!("{y} = {x};"), [format!("{y} = 0u;"), format!("uint {y} = 0u;")]);
+            let (mut found, mut only, mut init) = (Vec::new(), true, false);
+            for &line in lines.iter().filter(|&&l| l != def && l != back) {
+                for end in ends(line, x) {
+                    match compared(&line[end..]) {
+                        Some(limit) => found.push(limit),
+                        None => only = false,
+                    }
+                }
+                if !ends(line, y).is_empty() {
+                    if inits.iter().any(|i| i == line) {
+                        init = true;
+                    } else if line != format!("uint {y};") {
+                        only = false;
+                    }
+                }
+            }
+            if only && init {
+                limits.extend(found);
+            }
+        }
+        limits
+    }
+
+    fn hlsl_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                hlsl_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "hlsl") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn no_replacement_guards_a_loop_below_the_translators_limit() {
+        let limit = u64::from(vicity_shader::emit::DEFAULT_LOOP_LIMIT);
+        let mut files = Vec::new();
+        hlsl_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace"), &mut files);
+        let mut guards = 0;
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap();
+            for found in guard_limits(&text) {
+                guards += 1;
+                let at = path.display();
+                assert!(found >= limit, "{at}: a loop guard of {found} passes, below the translator's {limit}");
+            }
+        }
+        // 140 guards in 32 files when this was written: the scan must keep finding them.
+        assert!(guards > 0, "no loop guard found in {} replacements: the pattern no longer matches", files.len());
+    }
+
+    #[test]
+    fn the_guard_pattern_takes_the_guard_and_leaves_the_programs_own_counts() {
+        let guard = "uint _1 = 0u;\nuint _2 = _1 + 1u;\nif ((_9 == 8u) || (_2 >= 4096u))\n_1 = _2;\n";
+        assert_eq!(guard_limits(guard), [4096]);
+        assert_eq!(guard_limits(&guard.replace("4096u", "1048576u")), [1048576]);
+        // A count the program uses otherwise, a mask and a count not from 0 are not guards.
+        assert!(guard_limits(&format!("{guard}_5[_2] = 1u;\n")).is_empty());
+        let masked = "uint _1 = 0u;\nuint _2 = _1 + 1u;\nuint _3 = 4096u & _2;\nif (_2 < 4096u)\n_1 = _2;\n";
+        assert!(guard_limits(masked).is_empty());
+        assert!(guard_limits("uint _1 = 3u;\nuint _2 = _1 + 1u;\nif (_2 < 4096u)\n_1 = _2;\n").is_empty());
+    }
+}
