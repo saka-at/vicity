@@ -3694,8 +3694,11 @@ struct CardWork {
     /// that submissions sent ahead ([`late`]) each have their own.
     sync: Vec<Prelude>,
     /// After them, in the same submission: the compare of the declared
-    /// ranges with their bytes from before. As `sync`.
-    check: Vec<Prelude>,
+    /// ranges with their bytes from before. As `sync`, each with its
+    /// allocator kind (`crate::allocators`): the compare goes in the lists
+    /// of the submission's host queue, a compute queue's lists for one
+    /// (`crate::queues::allocator_kind`).
+    check: Vec<(usize, Prelude)>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -4100,9 +4103,10 @@ struct CardPlan {
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
-    /// The lists of ours the plan recorded (whether the compare, the
-    /// list), given back by `Host::card_done`.
-    lists: Vec<(bool, Prelude)>,
+    /// The lists of ours the plan recorded (the compare's allocator kind
+    /// for the compare, none for the others; the list), given back by
+    /// `Host::card_done`.
+    lists: Vec<(Option<usize>, Prelude)>,
     /// With [`late`], the number of this plan's send of changed ranges
     /// (`QUEUE_ORDER`); else 0.
     sent_as: u64,
@@ -7247,18 +7251,24 @@ impl Host {
 
     /// An allocator and a closed list of their own, for the card copies'
     /// lists ([`CardWork`], [`RelayFetch`]): sent and waited for on threads
-    /// of their own, they keep their allocators.
+    /// of their own, they keep their allocators. Direct, for the graphics
+    /// queue.
     #[track_caller]
     fn own_pair(&self) -> Option<Prelude> {
+        self.own_pair_of(crate::allocators::DIRECT)
+    }
+
+    /// [`Host::own_pair`] of allocator kind `kind` (`crate::allocators`):
+    /// direct, or compute for the lists of a compute queue.
+    #[track_caller]
+    fn own_pair_of(&self, kind: usize) -> Option<Prelude> {
         crate::made::at("allocator and list", 0);
+        let of = if kind == crate::allocators::COMPUTE { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(of)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, of, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -8569,7 +8579,7 @@ impl Host {
             })?;
             Ok(CardWork {
                 sync: vec![list()?],
-                check: vec![list()?],
+                check: vec![(crate::allocators::DIRECT, list()?)],
                 fetch: list()?,
                 root,
                 pso,
@@ -8664,8 +8674,11 @@ impl Host {
     ///
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
-    /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
+    /// `crate::shadow`'s notes on the relay). `queue`: the host queue the
+    /// submission's lists go to, and the compare with them, so a list of
+    /// that queue's type (a compute list on a compute queue: D3D12 runs no
+    /// direct list there). The compare is compute work alone.
+    fn card_before(&self, runs: &[&HostList], flown: bool, queue: usize) -> Option<CardPlan> {
         let _zone = vicity_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
@@ -8790,7 +8803,7 @@ impl Host {
         if !copies.is_empty() {
             self.behind_copies(crate::queues::GRAPHICS);
         }
-        let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let mut used: Vec<(Option<usize>, Prelude)> = Vec::new();
         let mut sync_exec: Vec<Option<ID3D12CommandList>> = Vec::new();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
@@ -8870,7 +8883,7 @@ impl Host {
                 Ok(cmd) => sync_exec.push(Some(cmd)),
                 Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
             }
-            used.push((false, sync));
+            used.push((None, sync));
         }
         // Behind the send-up, in a list of their own (each buffer is in it
         // a copy's source or its destination): the copies between host
@@ -8915,7 +8928,7 @@ impl Host {
                 Ok(cmd) => sync_exec.push(Some(cmd)),
                 Err(e) => fail(format_args!("copies between host copies on the card could not be sent ({e})")),
             }
-            used.push((false, sync));
+            used.push((None, sync));
         }
         if !sync_exec.is_empty() {
             crate::submitzones::host(|| {
@@ -8972,7 +8985,9 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
+            let kind = crate::queues::allocator_kind(queue);
+            let pooled = work.check.iter().rposition(|&(of, _)| of == kind).map(|at| work.check.swap_remove(at).1);
+            let Some(check) = pooled.or_else(|| self.own_pair_of(kind)) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -9051,7 +9066,7 @@ impl Host {
                 Ok(list) => plan.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
-            plan.lists.push((true, check));
+            plan.lists.push((Some(kind), check));
         }
         work.out += 1;
         Some(plan)
@@ -9078,7 +9093,10 @@ impl Host {
             return;
         };
         for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+            match check {
+                Some(kind) => work.check.push((kind, list)),
+                None => work.sync.push(list),
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -10842,7 +10860,7 @@ impl Host {
         crate::sparse::send(self);
         SMALL_PARTS[2].fetch_add(ts2.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown);
+        let card = self.card_before(runs, flown, queue);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
