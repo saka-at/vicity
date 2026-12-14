@@ -53,6 +53,8 @@ bench = []
 # The frame replayer (`replay::play`, the `vicity-replay` tool); capture is in
 # every build and off unless `VICITY_FRAME_CAPTURE` is set.
 replay = []
+# One listed pipeline made alone (`pipeline::probe`, the `psorepro` tool).
+probe = []
 
 [lints]
 workspace = true

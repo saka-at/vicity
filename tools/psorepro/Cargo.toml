@@ -1,0 +1,19 @@
+[package]
+name = "psorepro"
+description = "Makes one pipeline of the lists of earlier runs alone, outside the game, as the game makes it: a driver fault on it ends only this process."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vicity-gpu = { workspace = true, features = ["probe"] }
+vicity-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

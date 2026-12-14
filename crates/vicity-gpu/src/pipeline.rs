@@ -982,6 +982,9 @@ mod hang;
 pub(crate) mod host;
 mod make;
 mod opening;
+/// One listed pipeline made alone, outside the game (the `psorepro` tool).
+#[cfg(feature = "probe")]
+pub mod probe;
 mod quarantine;
 mod resident;
 mod used;

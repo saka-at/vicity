@@ -2546,10 +2546,20 @@ fn amd_rx9000(device_id: u32) -> bool {
     device_id & 0xff00 == 0x7500
 }
 
+/// Whether this run translates pixel programs in both forms that ended the device removals at [`AMD_MESH_RX9000`]
+/// and [`AMD_MESH_ASKED`] in larp's testers' runs (its issue #151: their pixel partners d36148c34da53e8c and
+/// 35dff73759428365 read their heap indices per lane there): heap indices read as one value for the wave
+/// (`vicity_shader::emit::heap_first_lane`) and killed pixels leaving at the kill (`no_live_quads`). Both are on by
+/// default on an AMD card outside Wine since 2026-12-10, two days after these programs were first left out here.
+fn amd_pixel_forms() -> bool {
+    vicity_shader::emit::heap_first_lane() && vicity_shader::emit::no_live_quads()
+}
+
 /// The programs `VICITY_AMD_LEAVE_OUT` leaves out on an AMD card: unset or `default`, [`AMD_MESH_ASKED`] on every AMD
-/// card and [`AMD_MESH_RX9000`] and [`AMD_DIVE`] too; `off` (or `0`, `none`), none; else a list of `default` and
-/// 16-digit hashes. A list without `default` replaces it.
-fn amd_leave_out_list(value: Option<&str>, _rx9000: bool) -> Vec<String> {
+/// card and [`AMD_MESH_RX9000`] and [`AMD_DIVE`] too; `off` (or `0`, `none`), none; else a list of `default`, `auto`
+/// and 16-digit hashes. A list without `default` replaces it. `auto` is the default's three only where `pixel_forms`
+/// is false ([`amd_pixel_forms`]): a candidate for a live test, not the default.
+fn amd_leave_out_list(value: Option<&str>, _rx9000: bool, pixel_forms: bool) -> Vec<String> {
     let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
     if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
         return Vec::new();
@@ -2560,6 +2570,10 @@ fn amd_leave_out_list(value: Option<&str>, _rx9000: bool) -> Vec<String> {
             // Players' crash logs: of the device removals that name the command the card stopped at, 7 of 10 stopped
             // at one of these two, on RX 7600 XT, RX 9070 and RX 9070 XT cards alike: both left out on every AMD card.
             "default" => vec![AMD_MESH_RX9000.to_owned(), AMD_MESH_ASKED.to_owned(), AMD_DIVE.to_owned()],
+            // These were left out here on 2026-12-08, when pixel programs on RDNA 3 and 4 cards were made in neither
+            // form; with both forms on the three are drawn.
+            "auto" if pixel_forms => Vec::new(),
+            "auto" => vec![AMD_MESH_RX9000.to_owned(), AMD_MESH_ASKED.to_owned(), AMD_DIVE.to_owned()],
             h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => vec![token.clone()],
             _ => continue,
         };
@@ -2577,9 +2591,12 @@ fn amd_leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| match crate::host::host().and_then(|h| h.adapter_ids()) {
         Some((0x1002, device)) => {
-            let list = amd_leave_out_list(std::env::var("VICITY_AMD_LEAVE_OUT").ok().as_deref(), amd_rx9000(device));
+            let value = std::env::var("VICITY_AMD_LEAVE_OUT").ok();
+            let list = amd_leave_out_list(value.as_deref(), amd_rx9000(device), amd_pixel_forms());
             if !list.is_empty() {
                 tracing::info!(programs = ?list, "pipelines: AMD driver crash workarounds: these mesh programs are left out (VICITY_AMD_LEAVE_OUT=off draws them)");
+            } else if value.as_deref().is_some_and(|v| v.to_ascii_lowercase().contains("auto")) {
+                tracing::info!("pipelines: VICITY_AMD_LEAVE_OUT=auto: heap indices are read as one value and killed pixels leave at the kill, so the AMD crash workarounds' mesh programs are drawn");
             }
             list
         }
@@ -2636,6 +2653,31 @@ pub(crate) fn drop_why(p: &Pending) -> Why {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICITY_AMD_LEAVE_OUT`: the default leaves the three programs out whatever the forms; `auto` only where the
+    /// pixel forms are not both on; `off` none; a list of hashes replaces the default unless `default` is in it.
+    #[test]
+    fn amd_leave_out_values() {
+        let three = vec![AMD_MESH_RX9000.to_owned(), AMD_MESH_ASKED.to_owned(), AMD_DIVE.to_owned()];
+        for forms in [false, true] {
+            for rx9000 in [false, true] {
+                assert_eq!(amd_leave_out_list(None, rx9000, forms), three);
+                assert_eq!(amd_leave_out_list(Some(""), rx9000, forms), three);
+                assert_eq!(amd_leave_out_list(Some(" Default "), rx9000, forms), three);
+                for off in ["off", "0", "none", "OFF"] {
+                    assert!(amd_leave_out_list(Some(off), rx9000, forms).is_empty(), "{off}");
+                }
+            }
+        }
+        assert_eq!(amd_leave_out_list(Some("auto"), true, false), three);
+        assert!(amd_leave_out_list(Some("AUTO"), true, true).is_empty());
+        assert_eq!(amd_leave_out_list(Some("auto,default"), true, true), three);
+        assert_eq!(amd_leave_out_list(Some("auto,0123456789abcdef"), true, true), vec!["0123456789abcdef".to_owned()]);
+        assert_eq!(amd_leave_out_list(Some("auto, 4cc64e0e379e2541"), true, false), three);
+        assert_eq!(amd_leave_out_list(Some("4CC64E0E379E2541"), true, false), vec![AMD_MESH_ASKED.to_owned()]);
+        // Nothing understood: an empty list (as before this switch had `auto`).
+        assert!(amd_leave_out_list(Some("yes"), true, false).is_empty());
+    }
 
     /// The default worker count is capped by the installed RAM (4 at 16 GiB
     /// or less), and so is a named level; a number wins over the cap.
