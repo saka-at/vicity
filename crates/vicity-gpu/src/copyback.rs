@@ -218,12 +218,21 @@ pub(crate) fn mapped(
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. With `shares` the list runs in one
+/// `ExecuteCommandLists` call behind lists before it (`crate::host`
+/// `back_shares`): D3D12 orders work across calls, not across the lists of
+/// one call, and `bracket` records nothing for a subresource whose layout
+/// holds the copy's read, nor do the readback objects' copies get more
+/// than a UAV barrier; so the list begins with one global barrier that
+/// orders everything before it on the queue before its copies, the layouts
+/// as they are, in the `Barrier` call of the bracket's texture barriers
+/// (counted, `crate::perflog`).
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
+    shares: bool,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
@@ -256,7 +265,10 @@ pub(crate) fn behind(
     }
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
+        crate::barriers::record_own(list, shares.then_some(crate::barriers::Wait::CopyBefore), &to);
+        if shares {
+            crate::perflog::barrier(crate::perflog::BARRIER_COPY_BACK);
+        }
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);

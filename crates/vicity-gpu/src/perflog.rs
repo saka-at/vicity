@@ -14,7 +14,9 @@
 //! memory used and budgeted, the PC memory the card uses), pipelines being
 //! made, shader cache hits and misses so far, `mark`: how many marks
 //! were dropped so far (Ctrl+F3, [`mark`]), so that a bench run can say
-//! where it began, and last every time between the second's presents, in
+//! where it began, the layer's barriers a frame that order its lists
+//! behind others in one `ExecuteCommandLists` call ([`barrier`]), and last
+//! every time between the second's presents, in
 //! microseconds apart by spaces (`presents_us`): the frames themselves, of
 //! which a bench takes its 1% and 0.1% lows (tools/vicity-gate, board.rs).
 //! That costs a number a frame, written with the second's row.
@@ -25,7 +27,7 @@
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Whether the log is on: with `VICITY_PERF_LOG=1`, in any build (the gate,
 /// tools\gate, measures the builds people play). Off, a call here is one
@@ -50,6 +52,22 @@ pub fn mark() {
 /// The marks dropped so far (the performance panel shows the count).
 pub(crate) fn marks() -> u32 {
     MARKS.load(Ordering::Relaxed)
+}
+
+/// A barrier of the layer's own at the head of its list behind lists
+/// before it in one `ExecuteCommandLists` call: the copy back's
+/// (`crate::copyback::behind`).
+pub(crate) const BARRIER_COPY_BACK: usize = 0;
+
+/// The barriers of each `BARRIER_` place since the last row.
+static BARRIERS: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+
+/// A barrier of `site` (a `BARRIER_` place) was recorded; counted while the
+/// log is on (`copyback_barriers`, a frame).
+pub(crate) fn barrier(site: usize) {
+    if on() {
+        BARRIERS[site].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The times between presents (µs) since the last row.
@@ -109,7 +127,7 @@ process_cpu_pct,thread1,thread1_pct,thread2,thread2_pct,thread3,thread3_pct,subm
 ram_private_mb,ram_commit_mb,pc_free_mb,vram_used_mb,vram_budget_mb,shared_used_mb,\
 pipelines_making,shader_cache_hits,shader_cache_misses,\
 card_busy_pct,card_idle_ms,card_idle_behind_vicity_ms,card_idle_title_ms,submit_stood_ms,card_both_queues_ms,\
-graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,presents_us";
+graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,presents_us";
 
 struct Log {
     out: std::io::BufWriter<std::fs::File>,
@@ -136,6 +154,9 @@ pub(crate) fn second(s: &Second) {
     }
     let mut times = std::mem::take(&mut *PRESENTS.lock().unwrap_or_else(|e| e.into_inner()));
     let each = presents_us(&times);
+    let frames = times.len().max(1) as f64;
+    let barriers = BARRIERS.each_ref().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames);
+    let barriers = format!(",{:.2}", barriers[BARRIER_COPY_BACK]);
     times.sort_unstable();
     let at = |q: f64| times.get(((times.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&t| f64::from(t) / 1000.0);
     let threads = crate::overlay::threads::figures(|| true);
@@ -173,7 +194,7 @@ pub(crate) fn second(s: &Second) {
     );
     let row = format!(
         "{unix_ms},{:.1},{},{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.0},{:.1},{:.1},\
-         {process:.1},{},{:.1},{},{:.1},{},{:.1},{submit:.1},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{},{hits},{misses}{clock},{gpu},{adapter},{each}\n",
+         {process:.1},{},{:.1},{},{:.1},{},{:.1},{submit:.1},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{},{hits},{misses}{clock},{gpu},{adapter}{barriers},{each}\n",
         log.started.elapsed().as_secs_f64(),
         MARKS.load(Ordering::Relaxed),
         s.fps,

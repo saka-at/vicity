@@ -6879,6 +6879,78 @@ fn late_line(frames: f64) {
     }
 }
 
+/// Whether the copy back, recorded as the list at `title_end` of a
+/// submission's lists, runs in one `ExecuteCommandLists` call behind lists
+/// before it (the title's, and the layer's ahead of them), as
+/// [`Host::submit`] sends them: sent ahead (`late`), in the groups that the
+/// rising ends `ends` (each at `title_end` or before) close
+/// ([`Host::send_groups`]); waited for, all in one call, or with each run's
+/// lists in a call of their own from `timed_from`, where the last run's
+/// begin (`VICITY_GPU_TIMING`).
+fn back_shares(late: bool, ends: &[usize], title_end: usize, timed_from: Option<usize>) -> bool {
+    let start = if late { ends.last().copied().unwrap_or(0) } else { timed_from.unwrap_or(0) };
+    start < title_end
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    /// Every run of up to four runs of 0 to 2 lists each (none for a list
+    /// given back unrecorded; a sync list or a prelude ahead of the title's
+    /// list counts), ending at a bottom-of-pipe write or not.
+    fn all_runs() -> Vec<Vec<(usize, bool)>> {
+        let one: Vec<(usize, bool)> = (0..3).flat_map(|n| [(n, false), (n, true)]).collect();
+        let mut all = vec![Vec::new()];
+        let mut last = vec![Vec::new()];
+        for _ in 0..4 {
+            last = last.iter().flat_map(|r: &Vec<(usize, bool)>| one.iter().map(move |&x| [r.clone(), vec![x]].concat())).collect();
+            all.extend(last.iter().cloned());
+        }
+        all
+    }
+
+    #[test]
+    fn the_copy_back_has_its_barrier_exactly_where_it_shares_a_call() {
+        let mut cases = 0;
+        for runs in all_runs().into_iter().filter(|r| !r.is_empty()) {
+            // The copy back, with a compare of card copies behind it or not.
+            for tail in [1, 2] {
+                for (late, timed) in [(false, false), (false, true), (true, false)] {
+                    // The places as `Host::submit` makes them: where each
+                    // run's lists begin, and the group ends (sent ahead).
+                    let (mut firsts, mut ends, mut title_end) = (Vec::new(), Vec::new(), 0);
+                    for &(pushed, at_write) in &runs {
+                        firsts.push(title_end);
+                        title_end += pushed;
+                        if late && at_write {
+                            ends.push(title_end);
+                        }
+                    }
+                    let len = title_end + tail;
+                    let recorded = back_shares(late, &ends, title_end, timed.then(|| firsts[firsts.len() - 1]));
+                    // Where the calls the lists go in begin, as `Host::submit`
+                    // sends them: the groups of `Host::send_groups` (an end
+                    // at the last list or beyond goes); one call; or each
+                    // run's lists in their own.
+                    let starts: Vec<usize> = if late {
+                        std::iter::once(0).chain(ends.iter().copied().filter(|&end| end < len)).collect()
+                    } else if timed {
+                        firsts.clone()
+                    } else {
+                        vec![0]
+                    };
+                    let start = starts.iter().copied().filter(|&s| s <= title_end).max().unwrap_or(0);
+                    let shares = start < title_end;
+                    assert_eq!(recorded, shares, "{runs:?} tail {tail} late {late} timed {timed}");
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases > 5000);
+    }
+}
+
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
@@ -10578,9 +10650,17 @@ impl Host {
         }
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
-        // host texture's layouts are as the lists leave them.
+        // host texture's layouts are as the lists leave them. Where it runs
+        // in one call behind lists before it ([`back_shares`]), it begins
+        // with a barrier of its own.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            let title_end = lists.len();
+            #[cfg(feature = "diagnostics")]
+            let timed_from = if !late && timing() { firsts.last().copied() } else { None };
+            #[cfg(not(feature = "diagnostics"))]
+            let timed_from = None;
+            let shares = back_shares(late, &ends, title_end, timed_from);
+            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves, shares) {
                 lists.push(Some(behind));
             }
         }

@@ -411,11 +411,27 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
-    if barriers.is_empty() {
+    record_own(list, None, barriers);
+}
+
+/// One `Barrier` call into `list`, a list of the layer's own (not a title
+/// list, so nothing is noted or counted): the global barrier of `wait`
+/// ([`Wait::global`]), if any, and the texture barriers `textures`, one
+/// wait for the driver to make of both (nothing for neither).
+pub(crate) fn record_own(list: &ID3D12GraphicsCommandList, wait: Option<Wait>, textures: &[Texture]) {
+    let global = wait.map(Wait::global);
+    record_on(list, global.as_slice(), textures);
+}
+
+/// [`record`] into `list`, a list of the layer's own, the
+/// `ID3D12GraphicsCommandList7` every host list is (nothing for no
+/// barrier).
+fn record_on(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+    if globals.is_empty() && textures.is_empty() {
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, globals, textures),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
