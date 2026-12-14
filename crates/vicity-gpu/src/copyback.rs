@@ -267,7 +267,7 @@ pub(crate) fn behind(
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_own(list, shares.then_some(crate::barriers::Wait::CopyBefore), &to);
         if shares {
-            crate::perflog::barrier(crate::perflog::BARRIER_COPY_BACK);
+            crate::perflog::count(crate::perflog::BARRIER_COPY_BACK);
         }
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);

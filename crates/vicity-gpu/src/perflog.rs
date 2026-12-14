@@ -15,8 +15,9 @@
 //! made, shader cache hits and misses so far, `mark`: how many marks
 //! were dropped so far (Ctrl+F3, [`mark`]), so that a bench run can say
 //! where it began, the layer's barriers a frame that order its lists
-//! behind others in one `ExecuteCommandLists` call ([`barrier`]), and last
-//! every time between the second's presents, in
+//! behind others in one `ExecuteCommandLists` call and its compares of card
+//! copies a frame in hardware compute queue submissions ([`count`]), and
+//! last every time between the second's presents, in
 //! microseconds apart by spaces (`presents_us`): the frames themselves, of
 //! which a bench takes its 1% and 0.1% lows (tools/vicity-gate, board.rs).
 //! That costs a number a frame, written with the second's row.
@@ -61,15 +62,21 @@ pub(crate) const BARRIER_COPY_BACK: usize = 0;
 /// The same, of the copies between copies in the card's memory behind the
 /// send-up of their bytes (`crate::host` `card_before`).
 pub(crate) const BARRIER_CARD_COPIES: usize = 1;
+/// A compare of card copies in a submission to the hardware compute queue
+/// (`crate::host` `card_before`): before the compare's list took its
+/// submission queue's type, each was a direct list sent to a compute
+/// queue.
+pub(crate) const COMPUTE_QUEUE_COMPARES: usize = 2;
 
-/// The barriers of each `BARRIER_` place since the last row.
-static BARRIERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The counts of each place since the last row.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// A barrier of `site` (a `BARRIER_` place) was recorded; counted while the
-/// log is on (`copyback_barriers`, `card_copies_barriers`, a frame).
-pub(crate) fn barrier(site: usize) {
+/// One of `site` (a `BARRIER_` place or [`COMPUTE_QUEUE_COMPARES`]);
+/// counted while the log is on (`copyback_barriers`,
+/// `card_copies_barriers`, `compute_queue_compares`, a frame).
+pub(crate) fn count(site: usize) {
     if on() {
-        BARRIERS[site].fetch_add(1, Ordering::Relaxed);
+        COUNTS[site].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -130,7 +137,7 @@ process_cpu_pct,thread1,thread1_pct,thread2,thread2_pct,thread3,thread3_pct,subm
 ram_private_mb,ram_commit_mb,pc_free_mb,vram_used_mb,vram_budget_mb,shared_used_mb,\
 pipelines_making,shader_cache_hits,shader_cache_misses,\
 card_busy_pct,card_idle_ms,card_idle_behind_vicity_ms,card_idle_title_ms,submit_stood_ms,card_both_queues_ms,\
-graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,card_copies_barriers,presents_us";
+graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,card_copies_barriers,compute_queue_compares,presents_us";
 
 struct Log {
     out: std::io::BufWriter<std::fs::File>,
@@ -158,8 +165,11 @@ pub(crate) fn second(s: &Second) {
     let mut times = std::mem::take(&mut *PRESENTS.lock().unwrap_or_else(|e| e.into_inner()));
     let each = presents_us(&times);
     let frames = times.len().max(1) as f64;
-    let barriers = BARRIERS.each_ref().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames);
-    let barriers = format!(",{:.2},{:.2}", barriers[BARRIER_COPY_BACK], barriers[BARRIER_CARD_COPIES]);
+    let counts = COUNTS.each_ref().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames);
+    let counts = format!(
+        ",{:.2},{:.2},{:.2}",
+        counts[BARRIER_COPY_BACK], counts[BARRIER_CARD_COPIES], counts[COMPUTE_QUEUE_COMPARES]
+    );
     times.sort_unstable();
     let at = |q: f64| times.get(((times.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&t| f64::from(t) / 1000.0);
     let threads = crate::overlay::threads::figures(|| true);
@@ -197,7 +207,7 @@ pub(crate) fn second(s: &Second) {
     );
     let row = format!(
         "{unix_ms},{:.1},{},{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.0},{:.1},{:.1},\
-         {process:.1},{},{:.1},{},{:.1},{},{:.1},{submit:.1},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{},{hits},{misses}{clock},{gpu},{adapter}{barriers},{each}\n",
+         {process:.1},{},{:.1},{},{:.1},{},{:.1},{submit:.1},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{},{hits},{misses}{clock},{gpu},{adapter}{counts},{each}\n",
         log.started.elapsed().as_secs_f64(),
         MARKS.load(Ordering::Relaxed),
         s.fps,

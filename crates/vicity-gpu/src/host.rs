@@ -8974,7 +8974,7 @@ impl Host {
                     crate::cardzones::layer(list, true, "layer: copies between card copies");
                     if behind_send_up {
                         crate::barriers::record_own(list, Some(crate::barriers::Wait::CopyBefore), &[]);
-                        crate::perflog::barrier(crate::perflog::BARRIER_CARD_COPIES);
+                        crate::perflog::count(crate::perflog::BARRIER_CARD_COPIES);
                     }
                     for c in &copies {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
@@ -10922,6 +10922,11 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown, queue);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            // (Counted for the perf log: each such compare was a direct list
+            // on a compute queue before it took its queue's type.)
+            if crate::queues::allocator_kind(queue) == crate::allocators::COMPUTE {
+                crate::perflog::count(crate::perflog::COMPUTE_QUEUE_COMPARES);
+            }
             lists.push(Some(check));
         }
         self.sends_signal(&mut submitted, late);
