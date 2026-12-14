@@ -229,6 +229,8 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// Bytes of it went up again after its making ([`filled`]).
+    filled: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -697,8 +699,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             return None;
         };
         let address = slot_address(slot) + offset;
-        s.next_id += 1;
-        let id = s.next_id;
+        let id = s.next_making();
         s.pieces.insert(
             address,
             Piece {
@@ -712,6 +713,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                filled: false,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -865,6 +867,10 @@ pub(crate) fn filled(system: usize, len: usize) {
                 }
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
+                // (its bytes on the card are no longer only its making's: [`serial`])
+                if to > from {
+                    p.filled = true;
+                }
                 (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
             })
             .collect()
@@ -939,16 +945,37 @@ pub fn system(address: u64) -> Option<u64> {
 }
 
 /// Which making the live piece holding piece address `address` is (its
-/// number, from 1 over the run): a piece made later at the same address has
-/// another (`crate::rt`'s print of a rehydrate's inputs). None for an
-/// address with no live piece.
+/// number, from 1 over the run), where its bytes on the card are the ones
+/// its making sent up and no others can come (`crate::rt`'s print of a
+/// rehydrate's inputs): a piece made later at the same address has another
+/// number. None for an address with no live piece, and for a piece whose
+/// card bytes change within its making ([`State::serial`]).
 pub(crate) fn serial(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
-    let g = state();
-    let (_, p) = g.as_ref()?.at(address)?;
-    Some(p.id)
+    state().as_ref()?.serial(address)
+}
+
+impl State {
+    /// [`serial`] in the table. None for a piece a program was declared to
+    /// write ([`gpu_written`]: the title's copies into it on the card and
+    /// its shaders' writes) or whose bytes went up again ([`filled`]), and
+    /// for a vertex copy, whose bytes go up at each of its fills: their
+    /// bytes are not their making's, and the flags are set as the work is
+    /// recorded or queued, before it runs, so a number with a version beside
+    /// it could not say when the card's bytes changed. Once set, the flags
+    /// stay for the piece's life.
+    fn serial(&self, address: u64) -> Option<u64> {
+        let (_, p) = self.at(address)?;
+        (!p.written && !p.filled && p.kind != Kind::VertexCopy).then_some(p.id)
+    }
+
+    /// The number of a new making ([`make`]): each is greater than any before.
+    fn next_making(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
 }
 
 /// Who reads at an address it was given ([`readable`]).
@@ -1526,5 +1553,58 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod serial_tests {
+    use super::*;
+
+    fn piece(id: u64, kind: Kind) -> Piece {
+        Piece {
+            id,
+            slot: 0,
+            offset: 0,
+            len: 4 * UNIT,
+            system: 0x1000,
+            used: 1000,
+            object: 1,
+            bind: 0,
+            kind,
+            written: false,
+            filled: false,
+            span: None,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        }
+    }
+
+    #[test]
+    fn a_serial_is_the_making_and_none_once_the_card_bytes_can_change() {
+        let mut s = State::default();
+        let at = 0x40_0000;
+        let first = s.next_making();
+        s.pieces.insert(at, piece(first, Kind::Placed));
+        assert_eq!(s.serial(at), Some(first));
+        assert_eq!(s.serial(at + 4 * UNIT - 1), Some(first));
+        assert_eq!(s.serial(at + 4 * UNIT), None);
+        // Made again at the same address: another number.
+        s.pieces.remove(&at);
+        assert_eq!(s.serial(at), None);
+        let second = s.next_making();
+        assert!(second > first);
+        s.pieces.insert(at, piece(second, Kind::Other));
+        assert_eq!(s.serial(at), Some(second));
+        // Bytes that went up again after the making, or a declared GPU write: none.
+        s.pieces.get_mut(&at).expect("the piece").filled = true;
+        assert_eq!(s.serial(at), None);
+        let third = s.next_making();
+        s.pieces.insert(at, piece(third, Kind::Placed));
+        s.pieces.get_mut(&at).expect("the piece").written = true;
+        assert_eq!(s.serial(at), None);
+        // A vertex copy, whose bytes go up at each fill: none.
+        let fourth = s.next_making();
+        s.pieces.insert(at, piece(fourth, Kind::VertexCopy));
+        assert_eq!(s.serial(at), None);
     }
 }

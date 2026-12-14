@@ -601,7 +601,12 @@ fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
 /// The bytes of a copy of `geometries`, with their triangles.
 fn copy_len(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u64, u64) {
     let triangles: u64 = geometries.iter().map(|g| u64::from(triangles_of(g))).sum();
-    (4 * (geometries.len() as u64 + 2) + 36 * triangles, triangles)
+    (copy_bytes(geometries.len() as u64, triangles), triangles)
+}
+
+/// The bytes of a copy of `geometries` geometries with `triangles` triangles ([`Range`]).
+fn copy_bytes(geometries: u64, triangles: u64) -> u64 {
+    4 * (geometries + 2) + 36 * triangles
 }
 
 /// Positions' counts ([`POS`]): copies written (and of them in their own range again), their
@@ -958,6 +963,10 @@ struct Structure {
     /// A prebuilt structure's: the inputs the rehydrate that made it named ([`stream::Print`]),
     /// where the streamed switches are on. `None` for one a build or a copy made.
     print: Option<Arc<stream::Print>>,
+    /// A prebuilt structure with a print: the host submission its build went in, noted as that
+    /// submission started (`crate::host::submissions`; 0 before), so that a repeat is left
+    /// standing only once it has finished ([`stream`]).
+    ran: Option<Arc<AtomicU64>>,
     /// Diagnostics, with `VICITY_RT_REHYDRATE_SKIP`: a hash of the bytes its rehydrate's inputs
     /// held at the call ([`stream`]).
     #[cfg(feature = "diagnostics")]
@@ -2441,7 +2450,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         }
     }
     if let Some(call) = call {
-        stream::rehydrate_call(list, call);
+        stream::rehydrate_call(list, call, jobs.is_empty());
     }
     record(list, jobs, true);
 }
@@ -2587,6 +2596,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 updated,
                 // (a copy is never a rehydrate's: [`stream`] does not leave one standing)
                 print: None,
+                ran: None,
                 #[cfg(feature = "diagnostics")]
                 bytes: None,
             },
@@ -3572,6 +3582,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
+    // A rehydrate's structures with a print ([`stream`]): the submission this list goes in,
+    // noted as it starts (each time it does), so that a repeat is left standing only once that
+    // submission has finished. A list reset without running notes none.
+    let ran = (rehydrate && jobs.iter().any(|j| j.print.is_some())).then(|| {
+        let ran = Arc::new(AtomicU64::new(0));
+        let noted = ran.clone();
+        l.defer_host(move || noted.store(crate::host::submissions().0, Ordering::Release));
+        ran
+    });
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
@@ -3732,6 +3751,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            // (before its print is taken below)
+            let noted = ran.as_ref().filter(|_| rehydrate && job.print.is_some()).cloned();
             put(
                 m,
                 job.dest,
@@ -3751,6 +3772,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     updated,
                     // (a rehydrate's inputs, which a repeat is compared with: [`stream`])
                     print: if rehydrate { job.print.take() } else { None },
+                    ran: noted,
                     #[cfg(feature = "diagnostics")]
                     bytes: if rehydrate { job.bytes } else { None },
                 },
@@ -4108,7 +4130,7 @@ fn say_summary(when: &str) {
     );
     // Lines of their own (the gate reads the line above by its fields): the repeat rehydrates
     // left standing and the probe's totals, each where its switch is on.
-    stream::summary(when, c(C_REHYDRATE_SAME), c(C_REHYDRATE_SAME_TRIANGLES), c(C_REHYDRATE_OVER));
+    stream::summary(when);
 }
 
 /// Microseconds between two of [`summary`]'s lines.
