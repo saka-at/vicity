@@ -563,29 +563,36 @@ mod driver_tests {
         }
     }
 
-    /// The driver's time of a making is its creation call alone: a wait for the creations' list ([`CALLS`],
-    /// held elsewhere here for 40 ms) and the time after the call are not counted.
+    /// The driver's time of a making is its creation call alone: at least the call's own time, at most the time
+    /// around it, so neither a wait for the creations' list before it ([`CALLS`], held here as the maker comes to
+    /// it) nor the time after it, however the threads are scheduled (no bound by the wall clock).
     #[test]
     fn driver_time_is_the_creation_call_alone() {
         let held = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-        let maker = std::thread::spawn(|| {
+        let (coming, came) = std::sync::mpsc::channel();
+        let maker = std::thread::spawn(move || {
             let (ns, compiles) = in_driver_here();
-            let made = {
-                let _call = call("make", "driver_time_test");
-                driver_call(true, || {
-                    std::thread::sleep(Duration::from_millis(2));
-                    7
-                })
-            };
-            std::thread::sleep(Duration::from_millis(40));
+            coming.send(()).unwrap();
+            let call = call("make", "driver_time_test");
+            let before = Instant::now();
+            let (made, inside) = driver_call(true, || {
+                let at = Instant::now();
+                std::thread::sleep(Duration::from_millis(2));
+                (7, at.elapsed())
+            });
+            let around = before.elapsed();
+            drop(call);
+            std::thread::sleep(Duration::from_millis(20));
             let (after_ns, after_compiles) = in_driver_here();
-            (made, after_ns - ns, after_compiles - compiles)
+            (made, after_ns - ns, after_compiles - compiles, inside, around)
         });
-        std::thread::sleep(Duration::from_millis(40));
+        came.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
         drop(held);
-        let (made, ns, compiles) = maker.join().unwrap();
+        let (made, ns, compiles, inside, around) = maker.join().unwrap();
         assert_eq!((made, compiles), (7, 1));
-        assert!((2_000_000..40_000_000).contains(&ns), "{ns}");
+        let (inside, around) = (inside.as_nanos() as u64, around.as_nanos() as u64);
+        assert!(inside <= ns && ns <= around, "{inside} {ns} {around}");
     }
 }
 
