@@ -842,7 +842,15 @@ function Get-Launch($hw, $s) {
     # Anti-Lag 2: with our FSR frame generation too (it tells the driver each picture's kind and each frame's end,
     # as AMD's SDK asks); not with XeSS's or OptiScaler's, whose own swap chains send none.
     if ($s.AntiLag -eq 'On' -and $fgPick -in 'Off', 'FSR 2x') { $e.VICITY_ANTILAG2 = 1 }
+    # Recording threads: five keep the game's async compute path. Auto leaves the count to the engine (8 on CPUs with
+    # more than 12 logical processors, else the title's 5; apps\vicity\src\subrender.rs), except on an AMD RDNA4 card
+    # (the same test as the shader options below): 5 there. RX 9070 XT, Ryzen 7 9800X3D (16 logical processors), native
+    # Ultra, gate runs with draw count as a covariate (engine c82eefd): 8 against 5 threads +0.86 ms a frame at
+    # 2560x1440 on the coast route (se 0.31, 4+4 runs; 36.04 against 37.56 fps), +0.60 ms at 1920x1080 (se 0.04, 2+2
+    # runs; 44.36 against 45.33 fps), no difference in the 2560x1440 city scenario; 5 was never worse. Other cards
+    # (NVIDIA, Intel, other AMD generations) are not measured and keep the engine's choice. Extra still wins.
     if ($s.RecordingWorkers -in '5', '6', '7', '8') { $e.VICITY_SUBRENDER_WORKERS = $s.RecordingWorkers }
+    elseif ($hw.Gpu -match 'AMD|Radeon' -and $hw.Gen -eq 'RDNA4') { $e.VICITY_SUBRENDER_WORKERS = '5' }
     # AMD crash fix (RX 6000 "device removed" seconds into the world; RX 7000/9000 gun shop, diving and shooting range
     # crashes): the game's three AMD workarounds (heap indices read as one value per wave, killed pixels leave at the
     # kill, coherent views in compute programs that share data across barriers), whose defaults the game picks by

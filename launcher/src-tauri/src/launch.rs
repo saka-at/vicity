@@ -898,10 +898,19 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     if is(s.get("AntiLag"), "On") && (is(&fg_pick, "Off") || is(&fg_pick, "FSR 2x")) {
         e.set("VICITY_ANTILAG2", "1");
     }
-    // Leave Auto to the engine. Five threads keep the game's async compute path.
+    // Five threads keep the game's async compute path. Auto leaves the count to the engine (8 on CPUs with more than
+    // 12 logical processors, else the title's 5; apps/vicity/src/subrender.rs), except on an AMD RDNA4 card (the
+    // same test as the shader options below): 5 there. RX 9070 XT, Ryzen 7 9800X3D (16 logical processors), native
+    // Ultra, gate runs with draw count as a covariate (engine c82eefd): 8 against 5 threads +0.86 ms a frame at
+    // 2560x1440 on the coast route (se 0.31, 4+4 runs; 36.04 against 37.56 fps), +0.60 ms at 1920x1080 (se 0.04,
+    // 2+2 runs; 44.36 against 45.33 fps), no difference in the 2560x1440 city scenario; 5 was never worse. Other
+    // cards (NVIDIA, Intel, other AMD generations) are not measured and keep the engine's choice. Extra still wins.
+    let rdna4 = is_amd(&hw.gpu) && hw.family == "RDNA4";
     let workers = s.get("RecordingWorkers");
     if matches!(workers, "5" | "6" | "7" | "8") {
         e.set("VICITY_SUBRENDER_WORKERS", workers);
+    } else if rdna4 {
+        e.set("VICITY_SUBRENDER_WORKERS", "5");
     }
     // AMD crash fix, on an AMD card only: the game's three AMD workarounds (AMD_FIXES), whose defaults it picks by
     // card (the first on every AMD card, the other two on every AMD card outside Wine), and exact mesh counts. Auto:
@@ -960,7 +969,6 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     // 37.20 (487679), 38.27 (1011967). Card timing: program 39f0e9aeb156a61c 0.842 -> 0.127 ms a frame, nothing else
     // moved by more than 0.06 ms. Exact for every lane that executes; with the bit off the translator output is
     // byte-identical.
-    let rdna4 = is_amd(&hw.gpu) && hw.family == "RDNA4";
     let shader_opt = if rdna4 { "1011967" } else { "200959" };
     e.set("VICITY_SHADER_OPT", shader_opt);
     e.set("VICITY_FEED_DIRECT", "1");
@@ -1158,7 +1166,8 @@ mod tests {
 
     #[test]
     fn recording_workers_leave_auto_and_advanced_switches_in_control() {
-        let amd = hw("AMD Radeon RX 9070 XT", "RDNA4", false, 16, 32, 16);
+        // A card that is not RDNA4: Auto is the engine's.
+        let amd = hw("AMD Radeon RX 7800 XT", "RDNA3", false, 16, 32, 16);
         let workers = |pairs: &[(&str, &str)]| {
             plan(&amd, &settings(pairs), &Ctx::default())
                 .env
@@ -1179,6 +1188,81 @@ mod tests {
             workers(&[("RecordingWorkers", "5"), ("Extra", "subrender_workers=7")]).as_deref(),
             Some("7")
         );
+    }
+
+    #[test]
+    fn recording_workers_five_on_rdna4_in_auto() {
+        let workers = |gpu: &str, family: &str, pairs: &[(&str, &str)]| {
+            plan(
+                &hw(gpu, family, false, 16, 32, 16),
+                &settings(pairs),
+                &Ctx::default(),
+            )
+            .env
+            .get("VICITY_SUBRENDER_WORKERS")
+            .map(str::to_owned)
+        };
+        // The family as the launcher reads it from the card's name.
+        let named = |gpu: &str, pairs: &[(&str, &str)]| {
+            workers(gpu, crate::hardware::generation(gpu), pairs)
+        };
+        for gpu in [
+            "AMD Radeon RX 9070 XT",
+            "AMD Radeon RX 9070",
+            "AMD Radeon RX 9060 XT",
+            "AMD Radeon AI PRO R9700",
+        ] {
+            // Auto, or anything that is not 5 to 8: 5.
+            assert_eq!(named(gpu, &[]).as_deref(), Some("5"), "{gpu}");
+            for value in ["Auto", "4", "9", "05", "invalid"] {
+                let got = named(gpu, &[("RecordingWorkers", value)]);
+                assert_eq!(got.as_deref(), Some("5"), "{gpu} {value}");
+            }
+            // A count picked by hand is kept.
+            for value in ["5", "6", "7", "8"] {
+                let got = named(gpu, &[("RecordingWorkers", value)]);
+                assert_eq!(got.as_deref(), Some(value), "{gpu} {value}");
+            }
+        }
+        // Every other generation and vendor in Auto: not set, the engine's choice.
+        for gpu in [
+            "AMD Radeon RX 7900 XTX",
+            "AMD Radeon RX 7800 XT",
+            "AMD Radeon RX 6800 XT",
+            "AMD Radeon 890M Graphics",
+            "AMD Radeon RX 5700 XT",
+            "AMD Radeon RX Vega 64",
+            "NVIDIA GeForce RTX 5050",
+            "NVIDIA GeForce GTX 1660",
+            "Intel(R) Arc(TM) B580 Graphics",
+        ] {
+            assert_eq!(named(gpu, &[]), None, "{gpu}");
+            assert_eq!(named(gpu, &[("RecordingWorkers", "Auto")]), None, "{gpu}");
+        }
+        // A generation not known, and an RDNA4 family on a card that is not AMD's: not set.
+        assert_eq!(workers("AMD Radeon RX 9070 XT", "", &[]), None);
+        assert_eq!(workers("NVIDIA GeForce RTX 5050", "RDNA4", &[]), None);
+        // Extra wins over the RDNA4 default in each spelling, over a count picked by hand, and on other cards.
+        for extra in [
+            "subrender_workers=8",
+            "VICITY_SUBRENDER_WORKERS=8",
+            "jaxe_subrender_workers=8",
+        ] {
+            let got = workers("AMD Radeon RX 9070 XT", "RDNA4", &[("Extra", extra)]);
+            assert_eq!(got.as_deref(), Some("8"), "{extra}");
+        }
+        let got = workers(
+            "AMD Radeon RX 9070 XT",
+            "RDNA4",
+            &[("RecordingWorkers", "7"), ("Extra", "SUBRENDER_WORKERS=5")],
+        );
+        assert_eq!(got.as_deref(), Some("5"));
+        let got = workers(
+            "NVIDIA GeForce RTX 5050",
+            "Other",
+            &[("Extra", "subrender_workers=5")],
+        );
+        assert_eq!(got.as_deref(), Some("5"));
     }
 
     #[test]

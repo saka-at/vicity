@@ -31,7 +31,10 @@ view shows graphics pipeline readiness when observations are available.
 Measure throughput with frame generation off and an uncapped frame rate.
 
 **Graphics → Frame rate → Render threads** controls CPU recording workers.
-Auto leaves the engine choice in place. Five allows the title to schedule GPU
+Auto leaves the engine choice in place, except on an AMD RDNA4 card (RX 9000,
+Radeon AI PRO R9700), where the launchers pick five: on an RX 9070 XT five was
+up to 0.86 ms a frame faster than eight and never slower. Other cards are not
+measured. Five allows the title to schedule GPU
 compute in parallel with graphics. Six to eight increase CPU recording
 capacity and disable that overlap because the title has twelve tracking
 slots. With async compute the title needs one plus twice the worker count.
