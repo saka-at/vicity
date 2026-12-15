@@ -13,5 +13,5 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .append_invoke_initialization_script(";window.__VICITY_PREVIEW__ = true;")
         .run(tauri::generate_context!())
-        .expect("could not start the ViCity preview");
+        .expect("could not start the ViCity preview"); // i18n-ignore: macOS design preview only, never shown to players
 }
