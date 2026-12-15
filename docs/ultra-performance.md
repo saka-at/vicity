@@ -43,16 +43,16 @@ with a 640x360 scene (1080p with FSR Ultra Performance), where the CPU
 limits, eight was 1.28 ms faster. Smaller scenes keep the engine choice, as
 do scenes the launcher does not know: the game's own size, ultrawide sizes,
 the game's own upscaler, Off in Series S mode and any advanced switch that
-changes the size or the upscaler (such as RESOLUTION, UPSCALER or
-UPSCALER_SCALE), as well as other cards (not measured). Five allows the
-title to schedule GPU
-compute in parallel with graphics. Six to eight increase CPU recording
-capacity and disable that overlap because the title has twelve tracking
-slots. With async compute the title needs one plus twice the worker count.
-Benchmark each choice on the same save and camera path. The result depends
-on the workload. **Complete** compilation waits for a new graphics pipeline
-while **Smooth** can omit a repeated draw after its time budget expires.
-Complete can cause a pause the first time a new effect appears.
+sets the size or the upscaler (such as RESOLUTION, UPSCALER or
+UPSCALER_SCALE), even to the launcher's own value, as well as other cards
+(not measured). Five allows the title to schedule GPU compute in parallel
+with graphics. Six to eight increase CPU recording capacity and disable that
+overlap because the title has twelve tracking slots. With async compute the
+title needs one plus twice the worker count. Benchmark each choice on the
+same save and camera path. The result depends on the workload. **Complete**
+compilation waits for a new graphics pipeline while **Smooth** can omit a
+repeated draw after its time budget expires. Complete can cause a pause the
+first time a new effect appears.
 
 The Home shortcuts select these paths. The two values on the Home strip are
 the requested scene and output sizes, in that order. A dash means the engine
