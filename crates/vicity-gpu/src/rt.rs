@@ -1947,7 +1947,9 @@ fn shown_built(
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
         H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
-        crate::host::retire(Remake { dest, shown: Some(shown.clone()) });
+        // Its drop shows the top level in the slots: at the landing, as
+        // before, not behind the release thread's slow drops.
+        crate::host::retire_here(Remake { dest, shown: Some(shown.clone()) });
     });
 }
 
