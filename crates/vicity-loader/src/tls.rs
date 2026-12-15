@@ -59,13 +59,14 @@ pub fn title_tls_index() -> Option<u32> {
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0, and says if VISE then misreads slot 0 ([`warn_of_vise_slot0`]).
-/// Returns the number of loads patched.
+/// Returns the number of loads patched, and what stopping the other threads
+/// for it took (nothing if no load was to be patched).
 ///
 /// # Safety
 /// `base` is the image `info` describes, mapped and not yet running (other
 /// threads, a mod's, may patch its code meanwhile).
-pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
-    let Some(tls) = &info.tls else { return Ok(0) };
+pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<(usize, Stopped)> {
+    let Some(tls) = &info.tls else { return Ok((0, Stopped::default())) };
     // SAFETY: the TLS directory and the index it points to are in the image;
     // the OS relocated the pointer and wrote the index.
     let index_at = unsafe {
@@ -76,7 +77,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     warn_of_vise_slot0(index);
     if index == 0 {
-        return Ok(0);
+        return Ok((0, Stopped::default()));
     }
     let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
     let code: Vec<(usize, usize)> = info
@@ -89,8 +90,9 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     let (patched, stopped) = unsafe { redirect_loads(&code, thunks) }?;
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
-    let Stopped { threads, unparked, late, regions, unrestored } = stopped;
-    tracing::debug!(index, patched, threads, regions, "static TLS: redirected");
+    let Stopped { threads, unparked, late, regions, unrestored, held } = stopped;
+    let held_ms = held.as_millis() as u64;
+    tracing::debug!(index, patched, threads, regions, held_ms, "static TLS: redirected");
     if unparked + late + unrestored != 0 {
         tracing::warn!(
             unparked,
@@ -100,7 +102,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
              rewritten, or some of its pages kept a writable protection"
         );
     }
-    Ok(patched)
+    Ok((patched, stopped))
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (address, length: mapped
@@ -111,8 +113,9 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 /// # Safety
 /// `code` is mapped code of this process that no thread executes yet.
 unsafe fn redirect_loads(code: &[(usize, usize)], thunks: usize) -> Result<(usize, Stopped)> {
-    // Found first, while other threads still run: reading never faults, and
-    // the scan is most of the time. Each load is checked again before it is
+    // Found first, while other threads still run: the scan is most of the
+    // time, and reading code does not fault (a mod does not take read access
+    // from code that is to run). Each load is checked again before it is
     // written, so one a mod overwrote meanwhile is left alone, as if the
     // scan had come after it.
     let mut sites = Vec::new();
@@ -518,6 +521,7 @@ mod vise_race {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, FreeLibrary};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -648,6 +652,7 @@ mod vise_race {
         assert!(!handler.is_null());
         let vise = std::thread::spawn(hook_like_vise);
         let (mut loads, mut overlapping, mut left, mut moved, mut writable) = (0, 0, 0, 0, 0);
+        let (mut unparked, mut late, mut unrestored, mut held) = (0, 0, 0, Duration::ZERO);
         for round in 0..ROUNDS {
             // SAFETY: the prepared copy has no entry point and no imports:
             // mapping it runs none of its code.
@@ -683,7 +688,11 @@ mod vise_race {
             }
             let before = HOOKS.load(SeqCst);
             // SAFETY: just mapped, none of its code runs.
-            let patched = unsafe { redirect(base, &prepared.info) }.unwrap();
+            let (patched, stopped) = unsafe { redirect(base, &prepared.info) }.unwrap();
+            unparked += stopped.unparked;
+            late += stopped.late;
+            unrestored += stopped.unrestored;
+            held = held.max(stopped.held);
             overlapping += HOOKS.load(SeqCst) - before;
             let armed = ARMED.fetch_add(1, SeqCst) + 1;
             while IDLE.load(SeqCst) != armed {
@@ -715,15 +724,20 @@ mod vise_race {
         vise.join().unwrap();
         // SAFETY: the handler added above.
         unsafe { RemoveVectoredExceptionHandler(handler) };
+        // Kept only if another run of this exe has it mapped.
+        let _ = std::fs::remove_file(&path);
 
         let (ours, mods) = (OUR_FAULTS.load(SeqCst), MOD_FAULTS.load(SeqCst));
         let summary = format!(
             "{ROUNDS} rounds, {loads} loads rewritten, {overlapping} hooks while redirecting: \
              {ours} faults of ours, {mods} of the mod's, {left} loads left, {moved} hooked \
-             bytes changed, {writable} code pages left with another protection"
+             bytes changed, {writable} code pages left with another protection; threads \
+             {unparked} not seen parked, {late} late, {unrestored} regions not put back, \
+             held at most {held:?}"
         );
         eprintln!("vise race: {summary}");
         assert!(overlapping > 0, "the mod never hooked while redirecting: {summary}");
         assert_eq!((ours, mods, left, moved, writable), (0, 0, 0, 0, 0), "{summary}");
+        assert_eq!((unparked, unrestored), (0, 0), "{summary}");
     }
 }

@@ -144,6 +144,9 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
+    // Not while the loader writes code with every other thread stopped: it
+    // and we would suspend each other.
+    let _alone = crate::freeze::alone();
     // SAFETY: suspends, reads and resumes a thread that is not this one;
     // nothing between suspend and resume allocates or takes a lock the
     // thread could hold besides the unwinder's own.

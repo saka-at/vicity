@@ -16,7 +16,8 @@
 //! finds its page as it left it; only then do the threads resume. A mod's
 //! protect, write and restore then never interleave with ours.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use windows_sys::Wdk::System::SystemInformation::{
@@ -32,8 +33,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, Sleep,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessIdOfThread, OpenThread,
+    ResumeThread, Sleep, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SUSPEND_RESUME,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
     SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
@@ -59,6 +61,12 @@ const SNAPSHOT_MAX: usize = 1 << 28;
 /// One writer at a time: two would suspend each other.
 static WRITERS: Mutex<()> = Mutex::new(());
 
+/// Held by whatever else of ours suspends other threads (`stacks`), so it
+/// and a writer never suspend each other.
+pub(crate) fn alone() -> MutexGuard<'static, ()> {
+    WRITERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// What [`write_code`] did besides the writes, for the log.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stopped {
@@ -66,12 +74,15 @@ pub(crate) struct Stopped {
     pub(crate) threads: usize,
     /// Of those, the ones not seen parked when waiting gave up (0 normally).
     pub(crate) unparked: usize,
-    /// Threads that started while the writes ran, so ran on (0 normally).
+    /// Threads not held when the writes ended, so they ran on: started
+    /// meanwhile, or never suspended (also in `unparked`). 0 normally.
     pub(crate) late: usize,
     /// Regions (runs of pages of one protection) put back.
     pub(crate) regions: usize,
     /// Of those, the ones whose protection could not be put back.
     pub(crate) unrestored: usize,
+    /// From the first suspend to the last resume, and a little more.
+    pub(crate) held: Duration,
 }
 
 /// Runs `write` with every other thread of the process stopped and the
@@ -88,25 +99,44 @@ pub(crate) unsafe fn write_code<R>(
     ranges: &[(usize, usize)],
     write: impl FnOnce() -> R,
 ) -> Result<(R, Stopped)> {
-    let _alone = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: forwarded from the caller.
+    unsafe { write_code_with_room(ranges, write, 512, 256) }
+}
+
+/// [`write_code`] with room for `threads` threads and `regions` regions to
+/// start with.
+///
+/// # Safety
+/// See [`write_code`].
+unsafe fn write_code_with_room<R>(
+    ranges: &[(usize, usize)],
+    write: impl FnOnce() -> R,
+    threads: usize,
+    regions: usize,
+) -> Result<(R, Stopped)> {
+    let _alone = alone();
     // Room reserved now: nothing grows while the threads are stopped. A
     // table that runs out lets them go, grows, and starts again.
-    let mut threads = Vec::with_capacity(512);
-    let mut regions = Vec::with_capacity(256);
+    let mut threads = Vec::with_capacity(threads.max(1));
+    let mut regions = Vec::with_capacity(regions.max(1));
     let mut snapshot = Snapshot::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
+        let started = Instant::now();
         let fail = match open(&mut threads, &mut regions, ranges, &mut snapshot) {
             Ok((window, unparked)) => {
                 let out = write();
                 let stopped = window.close(&mut snapshot, unparked);
-                return Ok((out, stopped));
+                return Ok((out, Stopped { held: started.elapsed(), ..stopped }));
             }
             Err(fail) => fail,
         };
         match fail {
             Fail::Full => {
-                threads.reserve(threads.capacity());
-                regions.reserve(regions.capacity());
+                // Both empty now (the threads resumed): twice the room.
+                regions.clear();
+                let (t, r) = (threads.capacity(), regions.capacity());
+                threads.reserve(2 * t);
+                regions.reserve(2 * r);
             }
             Fail::Win32(call, code) => {
                 bail!("{call} failed: {}", std::io::Error::from_raw_os_error(code as i32))
@@ -204,11 +234,21 @@ fn freeze(threads: &mut Vec<Thread>, snapshot: &mut Snapshot) -> Result<usize, F
             if threads.len() == threads.capacity() {
                 return Err(Fail::Full);
             }
-            // SAFETY: opens a thread of this process by id; a thread we hold
-            // a handle to keeps its id, so no id seen here names another.
-            let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, id) };
+            let access =
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+            // SAFETY: opens a thread by id. One we hold a handle to keeps its
+            // id, so no id we hold is seen again for another thread.
+            let handle = unsafe { OpenThread(access, 0, id) };
             if handle.is_null() {
                 unparked += 1; // ended meanwhile, or refused: looked at again
+                continue;
+            }
+            // The thread may have ended since the snapshot, and its id gone
+            // to a thread of another process.
+            // SAFETY: a valid handle with query access; ours to close.
+            if unsafe { GetProcessIdOfThread(handle) } != pid {
+                unsafe { CloseHandle(handle) };
+                unparked += 1; // looked at again
                 continue;
             }
             // SAFETY: a valid handle with suspend access.
@@ -324,6 +364,7 @@ impl Window<'_> {
             late,
             regions: self.regions.len(),
             unrestored: self.unrestored,
+            held: Duration::ZERO,
         }
     }
 }
@@ -609,6 +650,61 @@ mod tests {
             assert_eq!(((base + PAGE + 200) as *const u8).read(), 0x90);
             VirtualFree(base as _, 0, MEM_RELEASE);
         }
+    }
+
+    /// A table that runs out lets the threads go, grows, and starts again.
+    #[test]
+    fn full_tables_grow_and_start_again() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let sleepers: Vec<_> = (0..3)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                })
+            })
+            .collect();
+        // SAFETY: a fresh allocation of our own, released at the end.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        let plan = [PAGE_EXECUTE_READ, PAGE_READWRITE, PAGE_EXECUTE_READ];
+        for (i, &p) in plan.iter().enumerate() {
+            let mut old = 0;
+            // SAFETY: a page of our allocation.
+            assert_ne!(unsafe { VirtualProtect((base + i * PAGE) as _, PAGE, p, &mut old) }, 0);
+        }
+        // SAFETY: our committed pages; the closure only writes inside them.
+        let (_, stopped) = unsafe {
+            write_code_with_room(
+                &[(base, 3 * PAGE)],
+                || {
+                    for i in 0..3 {
+                        ((base + i * PAGE) as *mut u8).write_volatile(0x5A);
+                    }
+                },
+                1,
+                1,
+            )
+        }
+        .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        for sleeper in sleepers {
+            sleeper.join().unwrap();
+        }
+        assert!(stopped.threads >= 3, "{stopped:?}");
+        assert_eq!(stopped.regions, 3, "{stopped:?}");
+        assert_eq!(stopped.unparked, 0, "{stopped:?}");
+        for (i, &p) in plan.iter().enumerate() {
+            assert_eq!(protection(base + i * PAGE), p, "page {i}");
+            // SAFETY: readable pages of our allocation.
+            assert_eq!(unsafe { ((base + i * PAGE) as *const u8).read() }, 0x5A);
+        }
+        // SAFETY: our allocation, released whole.
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
     }
 
     /// No other thread runs while the closure does: not the ones running
