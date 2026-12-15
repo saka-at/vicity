@@ -14,10 +14,10 @@
 //! Nothing here waits: the present path (under the presenter's lock) and the draws' path take no lock (a key and
 //! the title's last moments are read only if their locks are free, [`TryLockError`]), the present path reads no
 //! pointer of the title's, and a present that says no line does nothing past its counters ([`Watch::presented`]).
-//! A line due is only taken under the presenter's lock; it is said after the lock is let go, on the same thread
-//! ([`say_due`]). Nothing changes what is drawn or waited for.
+//! A line due is only taken under the presenter's lock and left in a slot that is never waited for ([`DUE`]); it
+//! is said after the lock is let go, by the same present ([`say_due`]). Nothing changes what is drawn or waited
+//! for.
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, TryLockError};
 use std::time::Instant;
@@ -350,10 +350,10 @@ impl Watch {
     }
 
     /// The title presented at `at`, `interval_us` after its present before (`None` for the first). Under the
-    /// presenter's lock: takes no lock, reads no title pointer (only the pager's fixed pause byte, for a line due)
-    /// and says nothing. Beyond the counters and the words taken for the next time ([`WAITS`], [`TIMES`], [`SEEN`])
-    /// it does nothing unless a line is due and INFO is on; a line due is a few relaxed loads left on this thread,
-    /// said by [`say_due`] once the lock is let go.
+    /// presenter's lock: waits for no lock (it only tries [`DUE`]'s), reads no title pointer (only the pager's
+    /// fixed pause byte, for a line due) and says nothing. Beyond the counters and the words taken for the next time ([`WAITS`], [`TIMES`], [`SEEN`])
+    /// it does nothing unless a line is due and INFO is on; a line due is a few relaxed loads left in [`DUE`] (if
+    /// free), said by [`say_due`] once the lock is let go.
     pub(crate) fn presented(&mut self, interval_us: Option<u32>, at: Instant) {
         let said = self.step(interval_us, at, Counts::now());
         let ended = self.time;
@@ -366,7 +366,7 @@ impl Watch {
         if !tracing::enabled!(tracing::Level::INFO) {
             return;
         }
-        DUE.set(Some(Due {
+        leave_due(&DUE, Due {
             frame: crate::queue::presented(),
             said,
             time: ended,
@@ -377,7 +377,7 @@ impl Watch {
             queued: crate::pipeline::making(),
             held_at_load: crate::pipeline::held_at_phases(),
             compile_hold: crate::pipeline::menu_limited(),
-        }));
+        });
     }
 }
 
@@ -395,16 +395,39 @@ struct Due {
     compile_hold: bool,
 }
 
-thread_local! {
-    /// The line this thread's last present left due, to be said once the presenter's lock is let go.
-    static DUE: Cell<Option<Due>> = const { Cell::new(None) };
+/// The line the last present left due, to be said once the presenter's lock is let go. A plain static, not a
+/// thread-local: the engine's static TLS block is slot 0 of every thread's TLS array, which the mod menu VISE reads
+/// as the title's block (`vicity_loader`, `tls`); a thread-local of this size took the engine's template over the
+/// word VISE checks there (at 0x1454), whose 0xffffffff stopped its script ticks. Only ever tried, never waited
+/// for ([`leave_due`], [`take_due`]): a line that finds it taken is dropped. Presents are one at a time under the
+/// presenter's lock, so it is all but never taken.
+static DUE: Mutex<Option<Due>> = Mutex::new(None);
+
+/// Leaves `due` in `slot`, over a line left before and not said; dropped (a diagnostic line only) if the slot is
+/// taken: never waits.
+fn leave_due(slot: &Mutex<Option<Due>>, due: Due) {
+    match slot.try_lock() {
+        Ok(mut slot) => *slot = Some(due),
+        Err(TryLockError::Poisoned(e)) => *e.into_inner() = Some(due),
+        Err(TryLockError::WouldBlock) => {}
+    }
 }
 
-/// Says the line the last present on this thread left due, if it did: called by the present (`crate::host`,
-/// `Host::present`) after it has let the presenter's lock go, so that writing the line (to stderr, which another
-/// writer may hold) never holds a present back under that lock.
+/// Takes the line left in `slot`, if there is one and the slot is free: never waits (a line not taken stays for
+/// the next present's).
+fn take_due(slot: &Mutex<Option<Due>>) -> Option<Due> {
+    match slot.try_lock() {
+        Ok(mut slot) => slot.take(),
+        Err(TryLockError::Poisoned(e)) => e.into_inner().take(),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Says the line the last present left due, if it did: called by the present (`crate::host`, `Host::present`)
+/// after it has let the presenter's lock go, so that writing the line (to stderr, which another writer may hold)
+/// never holds a present back under that lock.
 pub(crate) fn say_due() {
-    let Some(due) = DUE.take() else {
+    let Some(due) = take_due(&DUE) else {
         return;
     };
     let ms = |us: u64| format!("{:.1}", us as f64 / 1e3);
@@ -719,13 +742,9 @@ mod tests {
         assert_eq!(Waits::of(waits.load(Relaxed)).longest_us, 200_000);
     }
 
-    /// A line due is left on the present's thread and said once, after the present (no subscriber here: nothing
-    /// is written).
-    #[test]
-    fn a_line_due_is_said_once() {
-        say_due();
-        DUE.set(Some(Due {
-            frame: 1,
+    fn a_due(frame: u64) -> Due {
+        Due {
+            frame,
             said: Said { interval_us: 400_000, over: Counts::default(), unsaid: 0 },
             time: 0,
             waits: Waits::default(),
@@ -734,8 +753,40 @@ mod tests {
             queued: 0,
             held_at_load: false,
             compile_hold: false,
-        }));
+        }
+    }
+
+    /// A line due is taken once, and the next taking finds none (no subscriber here: nothing is written).
+    #[test]
+    fn a_line_due_is_said_once() {
+        let slot = Mutex::new(None);
+        leave_due(&slot, a_due(1));
+        assert_eq!(take_due(&slot).map(|due| due.frame), Some(1));
+        assert!(take_due(&slot).is_none());
+        // The present's own slot: one line left, said once by the first `say_due`; the second finds none.
+        leave_due(&DUE, a_due(2));
         say_due();
-        assert!(DUE.take().is_none());
+        say_due();
+        assert!(take_due(&DUE).is_none());
+    }
+
+    /// With the slot taken elsewhere, neither leaving a line nor taking one waits: the line left is dropped, and
+    /// the one there stays.
+    #[test]
+    fn a_line_due_never_waits_for_its_slot() {
+        let slot = Mutex::new(None);
+        leave_due(&slot, a_due(1));
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let held = slot.lock().unwrap();
+            s.spawn(|| {
+                leave_due(&slot, a_due(2));
+                let _ = sent.send(take_due(&slot).is_none());
+            });
+            let answer = got.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            assert_eq!(answer, Ok(true), "a line due waited for its slot");
+        });
+        assert_eq!(take_due(&slot).map(|due| due.frame), Some(1));
     }
 }
