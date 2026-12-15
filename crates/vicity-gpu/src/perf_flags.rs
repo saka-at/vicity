@@ -65,6 +65,19 @@ pub(crate) fn title_sync_none() -> bool {
     )
 }
 
+/// `VICITY_PIECES_COPY_UNORDERED=1`: the copy queue's uploads are not put
+/// behind the work sent to the host queues before them (`crate::host`
+/// `Host::copies_behind_queues`; Jaxe 12.12.1 hotfix c99dfb3, PR #40).
+#[inline]
+pub(crate) fn pieces_copy_unordered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_switch(
+        &ON,
+        "VICITY_PIECES_COPY_UNORDERED",
+        "the copy queue's uploads are not put behind the host queues' work (D3D12 debug layer error 1047 may return)",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

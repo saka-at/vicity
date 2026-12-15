@@ -11,7 +11,10 @@
 //! go to the copy queue (`crate::host::Host::copy_send`, `pieces_send`);
 //! every submission's
 //! queue goes behind its fence, and neither host queue waits for the other
-//! on their account. Everything else of the layer's own that goes to the
+//! on their account. The copy queue in turn waits, ahead of each send but
+//! the fed heap's, for everything sent to both host queues before it
+//! (`crate::host::Host::copies_behind_queues`, at fence values signalled
+//! there just before; `VICITY_PIECES_COPY_UNORDERED=1` leaves it out). Everything else of the layer's own that goes to the
 //! card ahead of a submission's lists (the readback objects' bytes,
 //! textures, the sends to copies in the card's memory, the card copies
 //! between host copies) goes to [`GRAPHICS`],

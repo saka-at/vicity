@@ -112,6 +112,11 @@ pub(crate) const FENCE_COPY: u8 = 1;
 pub(crate) const FENCE_FETCH: u8 = 2;
 /// The tile mappings' (on the graphics queue).
 pub(crate) const FENCE_TILES: u8 = 3;
+/// The graphics queue's and the compute queue's own for the copy queue's
+/// uploads (`crate::host` `Host::copies_behind_queues`), which the copy
+/// queue waits for.
+pub(crate) const FENCE_ORDER_GRAPHICS: u8 = 4;
+pub(crate) const FENCE_ORDER_COMPUTE: u8 = 5;
 
 /// The queues whose waits are kept: the two host queues by
 /// `crate::queues::GRAPHICS` and `COMPUTE`, then the copy queue.
@@ -164,11 +169,13 @@ fn why_name(why: u8) -> &'static str {
 /// The text of one wait of queue `queue`: how long before `now_us`, what it
 /// waited for and why, and whether that fence has reached it by `done`
 /// (per [`Sample`] place, if known).
-fn wait_text(queue: usize, w: &Wait, now_us: u64, done: Option<&[u64; 5]>) -> String {
+fn wait_text(queue: usize, w: &Wait, now_us: u64, done: Option<&Sample>) -> String {
     let (fence, place) = match w.fence {
         FENCE_OTHER => (format!("{} fence", QUEUE_NAMES[1 - queue.min(1)]), 1 - queue.min(1)),
         FENCE_COPY => ("copy fence".to_owned(), 2),
         FENCE_FETCH => ("the relay's fetch fence".to_owned(), 4),
+        FENCE_ORDER_GRAPHICS => ("the graphics queue's fence for the uploads".to_owned(), 5),
+        FENCE_ORDER_COMPUTE => ("the compute queue's fence for the uploads".to_owned(), 6),
         _ => ("tile mappings' fence".to_owned(), 3),
     };
     let why = if w.fence == FENCE_OTHER { format!(" ({})", why_name(w.why)) } else { String::new() };
@@ -188,7 +195,7 @@ fn wait_text(queue: usize, w: &Wait, now_us: u64, done: Option<&[u64; 5]>) -> St
 
 /// Per queue, a line of its kept waits, oldest first; `done`, the fences'
 /// completed values now where they can be read (per [`Sample`] place).
-pub(crate) fn waits_text(done: Option<&[u64; 5]>) -> Vec<String> {
+pub(crate) fn waits_text(done: Option<&Sample>) -> Vec<String> {
     let Ok(rings) = WAITS.try_lock() else {
         return vec!["the waits put on the queues: held by another thread, not said".to_owned()];
     };
@@ -212,8 +219,10 @@ pub(crate) fn waits_text(done: Option<&[u64; 5]>) -> Vec<String> {
 // ---- the fence values a long wait read ----
 
 /// The places of a sample: the graphics, compute, copy, tile mappings' and
-/// relay fetch fences.
-pub(crate) type Sample = [u64; 5];
+/// relay fetch fences, then the graphics and compute queues' fences for the
+/// copy queue's uploads ([`FENCE_ORDER_GRAPHICS`], [`FENCE_ORDER_COMPUTE`]).
+pub(crate) const PLACES: usize = 7;
+pub(crate) type Sample = [u64; PLACES];
 
 /// The last sample a long wait for the card took ([`sampled`]).
 #[derive(Clone, Copy)]
@@ -221,7 +230,7 @@ struct Sampled {
     /// When (microseconds of `crate::host::now_us`; 0: none yet).
     at_us: u64,
     /// Each fence's completed value, then the value last signalled on it.
-    values: [u64; 10],
+    values: [u64; 2 * PLACES],
     /// The relay fetch value the compute queue was last told to wait for.
     fetch_told: u64,
 }
@@ -229,7 +238,7 @@ struct Sampled {
 /// [`Sampled`], under one lock so that two threads' long waits do not mix
 /// their values. Taken once a second by each long wait, and by the readers
 /// at a hang or removal; no one holds it over anything else.
-static SAMPLED: Mutex<Sampled> = Mutex::new(Sampled { at_us: 0, values: [0; 10], fetch_told: 0 });
+static SAMPLED: Mutex<Sampled> = Mutex::new(Sampled { at_us: 0, values: [0; 2 * PLACES], fetch_told: 0 });
 
 fn last_sample() -> Sampled {
     *SAMPLED.lock().unwrap_or_else(|e| e.into_inner())
@@ -245,9 +254,9 @@ pub(crate) fn sampled(done: Sample, sent: Sample, fetch_told: u64) {
     if done[..4].contains(&u64::MAX) {
         return;
     }
-    let mut values = [0; 10];
-    values[..5].copy_from_slice(&done);
-    values[5..].copy_from_slice(&sent);
+    let mut values = [0; 2 * PLACES];
+    values[..PLACES].copy_from_slice(&done);
+    values[PLACES..].copy_from_slice(&sent);
     *SAMPLED.lock().unwrap_or_else(|e| e.into_inner()) = Sampled { at_us: crate::host::now_us().max(1), values, fetch_told };
 }
 
@@ -256,7 +265,7 @@ pub(crate) fn sampled(done: Sample, sent: Sample, fetch_told: u64) {
 /// not take the relay's fetch mark. `None` if there is no sample.
 pub(crate) fn last_fetch() -> Option<(u64, u64, u64)> {
     let s = last_sample();
-    (s.at_us != 0).then_some((s.values[4], s.values[9], s.fetch_told))
+    (s.at_us != 0).then_some((s.values[4], s.values[PLACES + 4], s.fetch_told))
 }
 
 /// The last sample [`sampled`] kept, as a line; `None` if there is none.
@@ -267,22 +276,28 @@ pub(crate) fn sampled_text() -> Option<String> {
 
 /// [`sampled_text`]'s line: the sample's age, then each fence's completed
 /// value of the value signalled ("not read" where it could not be read).
-fn sample_text(age_us: u64, v: &[u64; 10]) -> String {
+fn sample_text(age_us: u64, v: &[u64; 2 * PLACES]) -> String {
     let at = |i: usize| if v[i] == u64::MAX { "not read".to_owned() } else { v[i].to_string() };
+    let p = PLACES;
     format!(
         "the fence values a wait for the card last read, {:.1} s ago (completed of signalled): graphics {} of {}, \
-         compute {} of {}, copy {} of {}, tile mappings {} of {}, the relay's fetch {} of {}",
+         compute {} of {}, copy {} of {}, tile mappings {} of {}, the relay's fetch {} of {}, the graphics \
+         queue's for the uploads {} of {}, the compute queue's for the uploads {} of {}",
         age_us as f64 / 1e6,
         at(0),
-        at(5),
+        at(p),
         at(1),
-        at(6),
+        at(p + 1),
         at(2),
-        at(7),
+        at(p + 2),
         at(3),
-        at(8),
+        at(p + 3),
         at(4),
-        at(9)
+        at(p + 4),
+        at(5),
+        at(p + 5),
+        at(6),
+        at(p + 6)
     )
 }
 
@@ -894,14 +909,27 @@ mod tests {
     #[test]
     fn blackbox_wait_lines_say_whether_reached() {
         let w = Wait { at_us: 1_000, own: 40, value: 77, fence: FENCE_OTHER, why: crate::queues::WHY_SHARED as u8 };
-        let text = wait_text(crate::queues::GRAPHICS, &w, 3_500, Some(&[41, 70, 0, 0, 0]));
+        let text = wait_text(crate::queues::GRAPHICS, &w, 3_500, Some(&[41, 70, 0, 0, 0, 0, 0]));
         assert_eq!(text, "2.5 ms before: behind own fence 40 for compute fence 77 (shared work), NOT reached (70)");
         let w = Wait { fence: FENCE_COPY, value: 5, ..w };
-        assert_eq!(wait_text(crate::queues::COMPUTE, &w, 1_000, Some(&[0, 0, 9, 0, 0])), "0.0 ms before: behind own fence 40 for copy fence 5, reached (9)");
+        assert_eq!(wait_text(crate::queues::COMPUTE, &w, 1_000, Some(&[0, 0, 9, 0, 0, 0, 0])), "0.0 ms before: behind own fence 40 for copy fence 5, reached (9)");
         assert_eq!(wait_text(crate::queues::COMPUTE, &w, 1_000, None), "0.0 ms before: behind own fence 40 for copy fence 5");
         // A value not read is not judged (never "NOT reached (0)").
         let w = Wait { fence: FENCE_FETCH, value: 5, ..w };
-        assert_eq!(wait_text(crate::queues::GRAPHICS, &w, 1_000, Some(&[0, 0, 0, 0, u64::MAX])), "0.0 ms before: behind own fence 40 for the relay's fetch fence 5");
+        assert_eq!(wait_text(crate::queues::GRAPHICS, &w, 1_000, Some(&[0, 0, 0, 0, u64::MAX, 0, 0])), "0.0 ms before: behind own fence 40 for the relay's fetch fence 5");
+        // The copy queue's waits for the host queues ahead of its uploads.
+        let w = Wait { fence: FENCE_ORDER_GRAPHICS, value: 12, ..w };
+        assert_eq!(
+            wait_text(COPY_QUEUE, &w, 1_000, Some(&[0, 0, 0, 0, 0, 11, 30])),
+            "0.0 ms before: behind own fence 40 for the graphics queue's fence for the uploads 12, NOT reached (11)"
+        );
+        let w = Wait { fence: FENCE_ORDER_COMPUTE, ..w };
+        assert_eq!(
+            wait_text(COPY_QUEUE, &w, 1_000, Some(&[0, 0, 0, 0, 0, 11, 30])),
+            "0.0 ms before: behind own fence 40 for the compute queue's fence for the uploads 12, reached (30)"
+        );
+        let w = Wait { fence: FENCE_TILES, ..w };
+        assert_eq!(wait_text(COPY_QUEUE, &w, 1_000, Some(&[0, 0, 0, 12, 0, 0, 0])), "0.0 ms before: behind own fence 40 for tile mappings' fence 12, reached (12)");
     }
 
     #[test]
@@ -935,11 +963,12 @@ mod tests {
 
     #[test]
     fn blackbox_sample_and_flight_lines() {
-        let text = sample_text(1_500_000, &[10, 4, 3, 2, 1, 12, 5, 3, 2, 1]);
+        let text = sample_text(1_500_000, &[10, 4, 3, 2, 1, 7, 6, 12, 5, 3, 2, 1, 8, 6]);
         assert!(text.contains("1.5 s ago"), "{text}");
         assert!(text.contains("graphics 10 of 12, compute 4 of 5, copy 3 of 3, tile mappings 2 of 2, the relay's fetch 1 of 1"), "{text}");
-        let text = sample_text(0, &[10, 4, 3, 2, u64::MAX, 12, 5, 3, 2, u64::MAX]);
-        assert!(text.ends_with("the relay's fetch not read of not read"), "{text}");
+        assert!(text.ends_with("the graphics queue's for the uploads 7 of 8, the compute queue's for the uploads 6 of 6"), "{text}");
+        let text = sample_text(0, &[10, 4, 3, 2, u64::MAX, 0, 0, 12, 5, 3, 2, u64::MAX, 0, 0]);
+        assert!(text.contains("the relay's fetch not read of not read,"), "{text}");
         assert_eq!(rt_text(&[0; RT_KINDS]), "no structure builds");
         assert_eq!(rt_text(&[3, 1, 0, 2, 1]), "builds 3, updates 1, rehydrates 0, top levels 2, in place 1");
     }
