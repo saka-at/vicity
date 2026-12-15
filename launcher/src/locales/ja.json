@@ -556,6 +556,8 @@
   "ui.look.sunset": "Sunset",
   "ui.look.midnight": "Midnight",
   "ui.look.neon": "Neon",
+  "ui.look.cobalt": "コバルト",
+  "ui.look.ice": "氷",
   "ui.look.ember": "残り火",
   "ui.detail.experimental": "試験的な設定です。効果はシーンやゲームのバージョンにより異なります。Profile で手動設定を解除し、F10 の変更を反映します。",
   "ui.look.mint": "Mint",

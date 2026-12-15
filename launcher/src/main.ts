@@ -1,3 +1,4 @@
+import { bindDepth, landscapes, ribbon } from "./depth";
 import { searchIndex, type SearchEntry } from "./search";
 import { options } from "./options";
 import optionEN from "./options.en.json" with { type: "json" };
@@ -322,29 +323,45 @@ function toast(text: string, bad = false, icon?: string) {
 // ---- looks (this launcher's colours; the game's menus have their own Theme setting) ----
 
 const LOOKS = [
+  { id: "cobalt", name: () => t("ui.look.cobalt"), a1: "#3565ff", a2: "#163ec9" },
+  { id: "ice", name: () => t("ui.look.ice"), a1: "#b7f4ff", a2: "#71d9ff" },
   { id: "ember", name: () => t("ui.look.ember"), a1: "#ff802b", a2: "#ff9f4b" },
   { id: "mint", name: () => t("ui.look.mint"), a1: "#62e7c5", a2: "#5bd9e8" },
   { id: "sunset", name: () => t("ui.look.sunset"), a1: "#ff4d7e", a2: "#ff9a3c" },
   { id: "midnight", name: () => t("ui.look.midnight"), a1: "#38bdf8", a2: "#818cf8" },
   { id: "neon", name: () => t("ui.look.neon"), a1: "#f0479b", a2: "#8b5cf6" },
   { id: "gold", name: () => t("ui.look.gold"), a1: "#f59e0b", a2: "#fde047" },
-  { id: "mono", name: () => t("ui.look.mono"), a1: "#fafafa", a2: "#a1a1aa" },
+  { id: "mono", name: () => t("ui.look.mono"), a1: "#ffffff", a2: "#999999" },
 ];
 // Kept by the launcher's web view: vicity.ini is shared with the classic launcher, which drops keys it does not know.
-let look = (() => { try { return localStorage.getItem("vicity.look") ?? "ember"; } catch { return "ember"; } })();
+let look = (() => { try { return localStorage.getItem("vicity.look") ?? "cobalt"; } catch { return "cobalt"; } })();
 if (demo) look = new URLSearchParams(location.search).get("look") ?? look;
-if (!LOOKS.some((l) => l.id === look)) look = "ember";
+if (!LOOKS.some((l) => l.id === look)) look = "cobalt";
+
+function lookPicker() {
+  return `<div class="looks">${LOOKS.map((l) => `<button class="look ${l.id === look ? "on" : ""}" data-look="${l.id}" aria-pressed="${l.id === look}" style="--s1:${l.a1};--s2:${l.a2}"><i></i>${esc(l.name())}</button>`).join("")}</div>`;
+}
+
+function bindLooks(host: HTMLElement) {
+  host.querySelectorAll<HTMLButtonElement>("[data-look]").forEach(b => {
+    b.onclick = e => setLook(b.dataset.look!, e.clientX, e.clientY);
+  });
+}
 
 function paintLook() {
   document.documentElement.dataset.theme = look;
-  document.querySelectorAll<HTMLElement>(".look").forEach((s) => s.classList.toggle("on", s.dataset.look === look));
+  document.querySelectorAll<HTMLElement>(".look").forEach(s => {
+    s.classList.toggle("on", s.dataset.look === look);
+    s.setAttribute("aria-pressed", String(s.dataset.look === look));
+  });
+  $("#theme-name").textContent = LOOKS.find(l => l.id === look)!.name();
 }
 
 function setLook(id: string, x: number, y: number) {
   if (id === look) return;
   const swap = () => {
     look = id;
-    try { localStorage.setItem("vicity.look", id); } catch { /* not kept: the next start is Ember */ }
+    try { localStorage.setItem("vicity.look", id); } catch { /* not kept: the next start is Cobalt */ }
     paintLook();
   };
   if (reduced || !("startViewTransition" in document)) return swap();
@@ -483,7 +500,7 @@ function row(s: Setting): string {
 
 // ---- dropdown menu ----------------------------------------------------------------
 
-let menu: { key: string; btn: HTMLElement; el: HTMLElement; act: number } | null = null;
+let menu: { key: string; btn: HTMLElement; el: HTMLElement; act: number; typed: string; lastKey: number } | null = null;
 
 function openMenu(btn: HTMLElement) {
   const key = btn.dataset.dd!;
@@ -496,6 +513,7 @@ function openMenu(btn: HTMLElement) {
   const el = document.createElement("div");
   el.className = "menu";
   el.setAttribute("role", "listbox");
+  el.setAttribute("aria-label", controlLabel(key));
   el.innerHTML = choices
     .map((c, i) => `<button class="opt ${c === cur ? "on" : ""}" aria-selected="${c === cur}" data-v="${esc(c)}" role="option" style="--i:${i}" tabindex="-1"><span>${esc(optLabel(s, c))}</span>${ICON_OK}</button>`)
     .join("");
@@ -514,7 +532,7 @@ function openMenu(btn: HTMLElement) {
   else el.style.top = `${r.bottom + 6}px`;
   btn.classList.add("open");
   btn.setAttribute("aria-expanded", "true");
-  menu = { key, btn, el, act: -1 };
+  menu = { key, btn, el, act: -1, typed: "", lastKey: 0 };
   mark(Math.max(0, choices.indexOf(cur)), true);
   el.onclick = (e) => {
     const o = (e.target as Element).closest<HTMLElement>(".opt");
@@ -572,6 +590,21 @@ function menuKey(e: KeyboardEvent): boolean {
   else if (k === "PageDown") mark(menu.act + 8);
   else if (k === "PageUp") mark(menu.act - 8);
   else if (k === "Enter" || k === " ") pick((menu.el.children[menu.act] as HTMLElement).dataset.v!);
+  else if (k.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing) {
+    const now = performance.now();
+    const prefix = now - menu.lastKey < 750 ? menu.typed : "";
+    menu.lastKey = now;
+    const labels = [...menu.el.children].map(o => o.textContent!.replace(STAR, "").trim().toLowerCase());
+    const letter = k.toLowerCase();
+    menu.typed = prefix + letter;
+    let index = labels.findIndex(label => label.startsWith(menu!.typed));
+    if (index < 0) {
+      menu.typed = letter;
+      index = labels.findIndex((label, i) => i > menu!.act && label.startsWith(letter));
+      if (index < 0) index = labels.findIndex(label => label.startsWith(letter));
+    }
+    if (index >= 0) mark(index);
+  }
   else return false;
   e.preventDefault();
   return true;
@@ -923,11 +956,11 @@ function playPage(): string {
 }
 
 function profilePanel(): string {
-  const profiles = PROFILES.map((p) => {
+  const profiles = PROFILES.map((p, index) => {
     const lv = LEVEL[p.key === "Auto" ? boot.auto.profile : p.key] ?? 2;
     const line = p.key === "Auto" ? t("profile.auto.line", { profile: profileName(boot.auto.profile) }) : t(`profile.${p.id}.line`);
     return `<button class="pcard ${values.Profile === p.key ? "on" : ""}" aria-pressed="${values.Profile === p.key}" data-profile="${p.key}" ${p.key === "Auto" ? 'data-tip="@auto"' : ""}>
-      <span class="bars">${[1, 2, 3, 4].map((n) => `<i class="${n <= lv ? "f" : ""}"></i>`).join("")}</span>
+      ${landscapes[index]}<span class="bars">${[1, 2, 3, 4].map((n) => `<i class="${n <= lv ? "f" : ""}"></i>`).join("")}</span>
       <span class="pname"><b>${esc(profileName(p.key))}</b><small title="${esc(line)}">${esc(line)}</small></span>
       <span class="tick">${ICON_OK}</span></button>`;
   }).join("");
@@ -1045,27 +1078,31 @@ function followSection() {
   if (sectionFrame) return;
   sectionFrame = requestAnimationFrame(() => {
     sectionFrame = 0;
-    const m = $("#main");
-    const rail = m.querySelector<HTMLElement>(".group-tabs");
-    if (!rail) return;
-    const blocks = m.querySelectorAll<HTMLElement>("[data-anchor]");
-    const line = m.getBoundingClientRect().top + Math.min(m.clientHeight * 0.26, 160);
-    let at = 0;
-    if (sectionGoal && Math.abs(m.scrollTop - sectionGoal.top) < 1 && sectionGoal.block.isConnected) {
-      at = Array.from(blocks).indexOf(sectionGoal.block);
-    } else if (m.scrollHeight > m.clientHeight && m.scrollTop + m.clientHeight >= m.scrollHeight - 2) at = blocks.length - 1;
-    else for (let i = 1; i < blocks.length && blocks[i].getBoundingClientRect().top <= line; ++i) at = i;
-    const tab = rail.querySelectorAll<HTMLButtonElement>("[data-group]")[at];
-    if (!tab || tab.classList.contains("active")) return;
-    const prior = rail.querySelector(".active");
-    prior?.classList.remove("active");
-    prior?.removeAttribute("aria-current");
-    tab.classList.add("active");
-    tab.setAttribute("aria-current", "location");
-    const bounds = rail.getBoundingClientRect(), pos = tab.getBoundingClientRect();
-    if (pos.top < bounds.top) rail.scrollTop += pos.top - bounds.top - 4;
-    else if (pos.bottom > bounds.bottom) rail.scrollTop += pos.bottom - bounds.bottom + 4;
+    markSection();
   });
+}
+
+function markSection() {
+  const m = $("#main");
+  const rail = m.querySelector<HTMLElement>(".group-tabs");
+  if (!rail) return;
+  const blocks = m.querySelectorAll<HTMLElement>("[data-anchor]");
+  const line = m.getBoundingClientRect().top + Math.min(m.clientHeight * 0.26, 160);
+  let at = 0;
+  if (sectionGoal && Math.abs(m.scrollTop - sectionGoal.top) < 1 && sectionGoal.block.isConnected) {
+    at = Array.from(blocks).indexOf(sectionGoal.block);
+  } else if (m.scrollHeight > m.clientHeight && m.scrollTop + m.clientHeight >= m.scrollHeight - 2) at = blocks.length - 1;
+  else for (let i = 1; i < blocks.length && blocks[i].getBoundingClientRect().top <= line; ++i) at = i;
+  const tab = rail.querySelectorAll<HTMLButtonElement>("[data-group]")[at];
+  if (!tab || tab.classList.contains("active")) return;
+  const prior = rail.querySelector(".active");
+  prior?.classList.remove("active");
+  prior?.removeAttribute("aria-current");
+  tab.classList.add("active");
+  tab.setAttribute("aria-current", "location");
+  const bounds = rail.getBoundingClientRect(), pos = tab.getBoundingClientRect();
+  if (pos.top < bounds.top) rail.scrollTop += pos.top - bounds.top - 4;
+  else if (pos.bottom > bounds.bottom) rail.scrollTop += pos.bottom - bounds.bottom + 4;
 }
 
 function scrollSection(key: string) {
@@ -1153,7 +1190,7 @@ function toolsPage(): string {
   ${boot.rootOk ? downloadsCard(2) : ""}
   <section class="card reveal" data-section="look" style="--i:2">
     <div class="ch"><div><h2>${esc(t("ui.look.title"))}</h2><p class="desc">${esc(t("ui.look.desc"))}</p></div></div>
-    <div class="looks">${LOOKS.map((l) => `<button class="look ${l.id === look ? "on" : ""}" data-look="${l.id}" style="--s1:${l.a1};--s2:${l.a2}"><i></i>${esc(l.name())}</button>`).join("")}</div>
+    ${lookPicker()}
   </section>
   <section class="tools" data-section="tools">${tiles.map(
     (x, i) => `<button class="tool reveal" style="--i:${i + 3}" data-act="${x.act}"><span class="ico"><svg viewBox="0 0 24 24">${x.icon}</svg></span><b>${esc(x.title())}${ARROW}</b><small>${esc(x.text())}</small></button>`,
@@ -3444,7 +3481,7 @@ async function searchSettings() {
   if (modalOpen || tuneView || benchView) return;
   const items: SearchEntry[] = PAGES.flatMap((p) => p.groups.flatMap((g) =>
     g.rows.filter((s) => !s.when || s.when(ctx())).map((s) => ({
-      page: p.id, key: s.key, label: labelOf(s.key),
+      page: p.id, key: s.key, label: labelOf(s.key), keywords: s.choices?.join(" "),
       path: `${t(`page.${p.id}.title`)} › ${t(`group.${g.id}`)}`,
     }))));
   for (const [key, label] of [["profiles", t("ui.play.profile.title")], ["cache", t("ui.cache.title")],
@@ -3456,7 +3493,11 @@ async function searchSettings() {
   if (boot.rootOk) for (const d of DOWNLOADS) {
     items.push({ page: "tools", key: "addon-" + d.id, label: d.title(), path: `${t("ui.nav.tools")} › ${t("ui.downloads.title")}` });
   }
-  for (const key of toolSections()) items.push({ page: "tools", key, label: t(`ui.${key}.title`), path: t("ui.nav.tools") });
+  for (const key of toolSections()) items.push({
+    page: "tools", key, label: t(`ui.${key}.title`), path: t("ui.nav.tools"),
+    keywords: key === "look" ? LOOKS.map(l => l.name() + " " + l.id).join(" ") : undefined,
+  });
+  for (const tab of NAV) items.push({ page: tab.id, key: "nav-" + tab.id, label: tab.name(), path: "ViCity" });
   for (const o of options) items.push({ page: "system", key: o.key, label: optionText(o.label),
     path: `${t("group.arguments")} › ${optionText(o.group)}` });
   for (const key of engineKeys()) items.push({ page: "system", key, label: key, path: t("group.arguments") });
@@ -3480,11 +3521,16 @@ async function searchSettings() {
     return `<select data-result="${i}" data-edit="${k}" aria-label="${esc(item.label)}">${choices.map(c =>
       `<option value="${esc(c)}" ${c === cur ? "selected" : ""}>${esc(optLabel(setting,c))}</option>`).join("")}</select>`;
   };
+  const scopes = [{ id: "", name: () => t("ui.discover.all") },
+    ...NAV.filter(tab => ["graphics", "performance", "system", "tools"].includes(tab.id))];
   const result = await modal({
     title: t("ui.search.title"), buttons: [{ id: "cancel", label: t("ui.dlg.close") }],
     body: `<div class="finder-field">${ICON_SEARCH}<input class="text wide" type="search" aria-labelledby="m-title"
       placeholder="${esc(t("ui.search.title"))}" spellcheck="false" autocomplete="off" aria-controls="finder-list">
       <span class="find-count" role="status"></span></div>
+      <div class="find-scopes">${scopes.map(scope =>
+        `<button type="button" aria-pressed="${!scope.id}" data-scope="${scope.id}">${esc(scope.name())}</button>`
+      ).join("")}</div>
       <div class="results" id="finder-list"></div>
       <div class="find-help"><kbd>↑</kbd><kbd>↓</kbd><kbd>↵</kbd> ${esc(t("ui.common.open"))}<kbd>Esc</kbd> ${esc(t("ui.dlg.close"))}</div>`,
     onOpen: (box, close) => {
@@ -3492,6 +3538,7 @@ async function searchSettings() {
       const list = $(".results", box);
       const count = $(".find-count", box);
       let active = 0, matches: number[] = [];
+      let scope = "";
       const move = (n: number) => {
         if (!matches.length) return;
         active = (n + matches.length) % matches.length;
@@ -3502,7 +3549,8 @@ async function searchSettings() {
         hit.scrollIntoView({ block: "nearest" });
       };
       const paint = () => {
-        matches = field.value.trim() ? find(field.value) : suggestions;
+        matches = field.value.trim() || scope ? find(field.value) : suggestions;
+        if (scope) matches = matches.filter(i => items[i].page === scope && !items[i].key.startsWith("nav-"));
         count.textContent = num(matches.length);
         field.removeAttribute("aria-activedescendant");
         list.innerHTML = matches.map((i, order) => {
@@ -3535,9 +3583,21 @@ async function searchSettings() {
         }
         if (!reduced) sel.animate([{ borderColor: "var(--acc)" }, { borderColor: "var(--edge-hi)" }], { duration: 540 });
       };
+      const filters = box.querySelectorAll<HTMLButtonElement>("[data-scope]");
+      for (const button of filters) button.onclick = () => {
+        scope = button.dataset.scope!;
+        for (const filter of filters) filter.setAttribute("aria-pressed", String(filter === button));
+        paint();
+        field.focus();
+      };
       field.oninput = paint;
       field.onkeydown = e => {
         if (e.isComposing || !matches.length) return;
+        if (e.key === "PageDown" || e.key === "PageUp") {
+          e.preventDefault();
+          move(Math.max(0, Math.min(matches.length - 1, active + (e.key === "PageDown" ? 6 : -6))));
+          return;
+        }
         if (e.key === "Enter") { e.preventDefault(); close(String(matches[active])); }
         else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           e.preventDefault();
@@ -3550,6 +3610,7 @@ async function searchSettings() {
   if (result === null || result === "cancel") return;
   const target = items[Number(result)];
   go(target.page);
+  if (target.key.startsWith("nav-")) return;
   if (target.key === "hags" && !checks) { pendingCheck = true; return; }
   jumpTo(target.key);
 }
@@ -3580,33 +3641,6 @@ function jumpTo(key: string) {
   if (!reduced) section.animate([{ backgroundColor: "color-mix(in srgb, var(--acc) 18%, var(--field))" }, {}], { duration: 1100 });
 }
 
-// Label widths vary with both the locale and the loaded font. Leave room to drag the title bar.
-function fitNavigation() {
-  const bar = document.querySelector<HTMLElement>(".bar");
-  const rail = bar?.querySelector<HTMLElement>(".rail");
-  if (!bar || !rail) return;
-  // The underline's old transform can extend the measured width after a resize.
-  const ink = rail.querySelector<HTMLElement>(".nav-ink");
-  if (ink) ink.style.display = "none";
-  bar.classList.remove("condensed", "compact");
-  if (rail.scrollWidth > rail.clientWidth + 1) bar.classList.add("condensed");
-  if (rail.scrollWidth > rail.clientWidth + 1) bar.classList.add("compact");
-  if (ink) ink.style.removeProperty("display");
-  inkNav();
-}
-
-/** The line under the open page. It is placed without motion the first time and after a resize. */
-let inkPlaced = false;
-function inkNav(slide = false) {
-  const ink = document.querySelector<HTMLElement>(".nav-ink");
-  const on = document.querySelector<HTMLElement>(".nav.on");
-  if (!ink || !on) return;
-  ink.classList.toggle("slide", slide && inkPlaced && !reduced);
-  ink.style.width = `${on.offsetWidth}px`;
-  ink.style.transform = `translateX(${on.offsetLeft}px)`;
-  inkPlaced = true;
-}
-
 function shell() {
   const hw = boot.hardware;
   // Keep the full manufacturer strings in the tooltip.
@@ -3617,18 +3651,19 @@ function shell() {
   $("#app").innerHTML = `
   <header class="bar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>${logo("bar")}ViCity</div>
-    <nav class="rail">
-      ${NAV.map((n, i) => `${i === 3 || i === 5 ? "<hr>" : ""}<button class="nav" data-page="${n.id}" title="${esc(n.name())}  ·  ${i+1}" aria-label="${esc(n.name())}" aria-keyshortcuts="${i+1}"><svg viewBox="0 0 24 24">${n.icon}</svg><span>${esc(n.name())}</span></button>`).join("")}
-      <i class="nav-ink" aria-hidden="true"></i>
-    </nav>
     <span class="spacer" data-tauri-drag-region></span>
-    <button class="search" id="search" aria-keyshortcuts="Control+k" aria-label="${esc(t("ui.search.title"))}" title="${esc(t("ui.search.title"))}">${ICON_SEARCH}<span>${esc(t("ui.search.title"))}</span><kbd>Ctrl K</kbd></button>
+    <button class="theme-switch" id="theme-switch" title="${esc(t("ui.look.title"))}" aria-haspopup="dialog"><i aria-hidden="true"></i><span id="theme-name"></span>${CHEVRON}</button>
+    <button class="search" id="search" aria-keyshortcuts="Control+k Meta+k" aria-label="${esc(t("ui.search.title"))}" title="${esc(t("ui.search.title"))}">${ICON_SEARCH}<span>${esc(t("ui.search.title"))}</span><kbd>${navigator.platform.startsWith("Mac") ? "⌘ K" : "Ctrl K"}</kbd></button>
     <div class="win">
       <button id="w-min" title="${esc(t("ui.win.minimize"))}"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
       <button id="w-max" title="${esc(t("ui.win.maximize"))}"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx="1"/></svg></button>
       <button id="w-close" class="x" title="${esc(t("ui.win.close"))}"><svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></button>
     </div>
   </header>
+    <nav class="rail">
+      ${NAV.map((n, i) => `${i === 3 || i === 5 ? "<hr>" : ""}<button class="nav" data-page="${n.id}" title="${esc(n.name())}  ·  ${i+1}" aria-label="${esc(n.name())}" aria-keyshortcuts="${i+1}"><svg viewBox="0 0 24 24">${n.icon}</svg><span>${esc(n.name())}</span></button>`).join("")}
+    </nav>
+  ${ribbon()}
   <main id="main"></main>
   <footer>
     ${hw.gpu || cpu ? `<button class="hardware" id="hardware" title="${esc([hw.gpu, vram, hw.cpu, ram].filter(Boolean).join(" · "))}">
@@ -3642,6 +3677,10 @@ function shell() {
   <div id="tune"></div>
   <div id="bench"></div>
   <div id="layer"></div>`;
+  $("#theme-switch").onclick = () => void modal({
+    title: t("ui.look.title"), body: lookPicker(), onOpen: bindLooks,
+    buttons: [{ id: "close", label: t("ui.dlg.close") }],
+  });
   $("#search").onclick = searchSettings;
   if (hw.gpu || cpu) $("#hardware").onclick = () => go("setup");
   $("#w-min").onclick = () => nativeWindow && getCurrentWindow().minimize();
@@ -3674,14 +3713,12 @@ function shell() {
     if (b.dataset.link) setupLink(b.dataset.link);
     else railCheck();
   });
+  bindDepth($("#main"));
   $("#main").addEventListener("scrollend", () => {
     if (sectionGoal && Math.abs($("#main").scrollTop - sectionGoal.top) >= 1) sectionGoal = null;
   });
   $("#main").addEventListener("scroll", () => { closeMenu(); hideTip(true); updateDock(); followSection(); if (transfer) positionTransfer(); }, { passive: true });
-  inkPlaced = false;
   paintLook();
-  fitNavigation();
-  void document.fonts.ready.then(fitNavigation);
 }
 
 // ---- rendering: the page is rebuilt as text and the live DOM brought in line with it,
@@ -3723,7 +3760,8 @@ function patch(host: HTMLElement, html: string) {
 }
 
 let shownPage = "";
-let entered = 0;
+let entering = false;
+let entryTimer = 0;
 
 function render() {
   document.querySelectorAll<HTMLButtonElement>(".nav").forEach((b) => {
@@ -3736,16 +3774,26 @@ function render() {
   patch($("#launch"), launch());
   const m = $("#main");
   const fresh = shownPage !== page || !m.firstElementChild;
-  if (fresh) inkNav(true);
   if (fresh) {
+    const index = NAV.findIndex(n => n.id === page);
+    m.dataset.tab = page;
+    $(".ribbon").style.setProperty("--shift", `${index * 4 - 20}%`);
+    m.style.setProperty("--from", index < NAV.findIndex(n => n.id === shownPage) ? "-1" : "1");
     shownPage = page;
     closeMenu();
     hideTip(true);
-    entered = performance.now();
+    entering = !reduced;
+    // A background webview can suspend the animation clock mid-transition.
+    // Always settle the current page, even if animationend never fires.
+    window.clearTimeout(entryTimer);
+    entryTimer = window.setTimeout(() => {
+      entering = false;
+      m.firstElementChild?.classList.remove("enter");
+    }, 1100);
   }
   const body = page === "play" ? playPage() : page === "tools" ? toolsPage() : page === "saves" ? savesPage() : page === "setup" ? setupPage() : page === "mods" ? modsPage() : settingsPage(page);
   // The page-enter animation runs once; a render while it runs keeps the class so it is not cut short.
-  const html = `<div class="page ${performance.now() - entered < 1600 ? "enter" : ""}">${body}</div>`;
+  const html = `<div class="page ${entering ? "enter" : ""}">${body}</div>`;
   if (fresh) {
     sectionGoal = null;
     m.innerHTML = html;
@@ -3759,7 +3807,7 @@ function render() {
   });
   updateDock();
   paintTransfer();
-  followSection();
+  markSection();
   renderTune();
   renderBench();
 }
@@ -3868,7 +3916,7 @@ function wire(m: HTMLElement) {
   m.querySelectorAll<HTMLButtonElement>("[data-dl]").forEach(b => b.onclick = () => getDownload(b.dataset.dl as Addon));
   m.querySelectorAll<HTMLButtonElement>("[data-uninstall]").forEach(b => b.onclick = () => getDownload(b.dataset.uninstall as Addon, true));
   m.querySelectorAll<HTMLButtonElement>("[data-manual]").forEach(b => b.onclick = () => setupLink("download:" + b.dataset.manual));
-  m.querySelectorAll<HTMLButtonElement>("[data-look]").forEach((b) => (b.onclick = (e) => setLook(b.dataset.look!, e.clientX, e.clientY)));
+  bindLooks(m);
   m.querySelectorAll<HTMLButtonElement>("[data-tune]").forEach((b) => (b.onclick = () => tuneAct(b.dataset.tune!)));
   m.querySelectorAll<HTMLButtonElement>("[data-tune-fps]").forEach((b) => (b.onclick = () => { tuneTarget = b.dataset.tuneFps!; render(); }));
   m.querySelectorAll<HTMLButtonElement>("[data-bench]").forEach((b) => (b.onclick = () => benchAct(b.dataset.bench!)));
@@ -4583,9 +4631,9 @@ async function start() {
     else clearTimeout(tipTimer);
     if (menu && !menu.el.contains(e.target as Node) && !menu.btn.contains(e.target as Node)) closeMenu();
   });
-  window.addEventListener("resize", () => { closeMenu(); hideTip(true); fitNavigation(); updateDock(); followSection(); if (transfer) positionTransfer(); });
+  window.addEventListener("resize", () => { closeMenu(); hideTip(true); updateDock(); followSection(); if (transfer) positionTransfer(); });
   window.addEventListener("keydown", (e) => {
-    if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); void searchSettings(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); void searchSettings(); return; }
     if (menuKey(e)) return;
     if (e.key === "Escape") hideTip(true);
     if (!modalOpen && (e.key === "F5" || (e.ctrlKey && e.key === "Enter"))) {

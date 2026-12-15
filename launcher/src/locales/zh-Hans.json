@@ -556,6 +556,8 @@
   "ui.look.sunset": "Sunset",
   "ui.look.midnight": "Midnight",
   "ui.look.neon": "Neon",
+  "ui.look.cobalt": "钴蓝",
+  "ui.look.ice": "冰蓝",
   "ui.look.ember": "余烬",
   "ui.detail.experimental": "这些设置仍在测试中，实际效果因场景和游戏版本而异。选择 Profile 可移除手动设置并保留 F10 中的更改。",
   "ui.look.mint": "Mint",

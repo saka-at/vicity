@@ -36,3 +36,22 @@ test("common short names outrank switches and secondary settings", () => {
     assert.equal(search(q)[0], i, q);
   }
 });
+
+test("long search terms tolerate a typo, missing letter or transposition", () => {
+  for (const text of ["genertion", "generattion", "generatoin", "generatxon", "graphics genertion"])
+    assert.equal(find(text)[0], 1, text);
+  assert.deepEqual(find("fgg"), []);
+});
+
+test("option names and theme keywords are searchable without fuzzy numeric matches", () => {
+  const match = searchIndex([
+    {key:"look", label:"Look", path:"Tools", page:"tools", keywords:"Cobalt Mono"},
+    {key:"Mode", label:"Output", path:"Graphics", page:"graphics", keywords:"3840x2160 1440p"},
+    {key:"Scale", label:"Output scale", path:"Graphics", page:"graphics"},
+  ]);
+  assert.deepEqual(match("cobalt"), [0]);
+  assert.deepEqual(match("black white"), [0]);
+  assert.deepEqual(match("1440p"), [1]);
+  assert.deepEqual(match("1441p"), []);
+  assert.equal(match("output")[0], 1);
+});

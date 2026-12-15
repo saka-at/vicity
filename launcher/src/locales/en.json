@@ -556,6 +556,8 @@
   "ui.look.sunset": "Sunset",
   "ui.look.midnight": "Midnight",
   "ui.look.neon": "Neon",
+  "ui.look.cobalt": "Cobalt",
+  "ui.look.ice": "Ice",
   "ui.look.ember": "Ember",
   "ui.detail.experimental": "These settings are experimental. Visual impact varies by scene and game version. Profile clears your override and respects changes made in F10.",
   "ui.look.mint": "Mint",

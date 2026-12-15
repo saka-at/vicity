@@ -556,6 +556,8 @@
   "ui.look.sunset": "Sunset",
   "ui.look.midnight": "Midnight",
   "ui.look.neon": "Neon",
+  "ui.look.cobalt": "코발트",
+  "ui.look.ice": "얼음",
   "ui.look.ember": "잔불",
   "ui.detail.experimental": "이 설정은 실험 단계입니다. 장면과 게임 버전에 따라 효과가 다릅니다. Profile을 선택하면 수동 설정을 해제하고 F10에서 변경한 값을 유지합니다.",
   "ui.look.mint": "Mint",

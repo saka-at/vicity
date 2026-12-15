@@ -25,7 +25,11 @@ detail 1.5 and a small-object threshold of 0. Field of view, exposure, HDR, the 
 resolution and upscaler selections are kept. Any selection still set to **Profile** follows the new profile.
 The preview uses the same tables as Play. Store a setup under **Profile slots** to switch back later.
 
-- Press **Ctrl+K** for quick settings and shortcuts. Search by label, section, INI key, engine switch or
+- Use the theme switch beside Search to change the launcher palette. **Cobalt** is the default for new
+  installations. **Mono** renders the entire window in grayscale, including the artwork.
+- In an open settings dropdown, type the first letters of a choice to highlight it. Enter confirms it
+  and Escape cancels.
+- Press **Ctrl+K** or **⌘K** on macOS to search. Filter by page or search by label, choice, section, INI key, engine switch or
   abbreviation such as **FG**, **AF** or **LOD**. Use the dropdown beside a result to change it in place.
   Select its name to open the full section. The arrow keys move between results, Enter opens the selection
   and Escape closes search.
