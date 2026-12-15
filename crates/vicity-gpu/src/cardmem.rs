@@ -352,6 +352,9 @@ fn place(f: Figures, at_reset: Option<u64>, since_look: &AtomicU64, since_reset:
     // Else the rule out of the grace, so that the grace is never the stricter: what was placed since the reset is
     // counted there for the whole grace and in the use too once the copies are made, so with the use fallen under the
     // use at the reset those copies count twice. Either count takes what either rule allowed.
+    // Here and above, each count is taken in one step ([`reserve_placement`]) and the other one added after it: a copy
+    // placed on another thread in between is tested against that count without this copy, so a line can be passed by
+    // at most one copy in flight per placing thread. Known and not locked (re-review of 60792c5).
     if reserve_placement(since_look, f.used, place_limit(f), bytes) {
         since_reset.fetch_add(bytes, Relaxed);
         return true;
@@ -411,7 +414,11 @@ pub(crate) fn frame_reset(changed: bool) {
 /// upscaler and render scale, and it comes while the world still streams
 /// in, whose growth the use at the reset would hide past the budget. Not the
 /// run's first take (nothing was taken before it), nor a change in the menus
-/// before the world, which a load may follow within the grace.
+/// before the world, which a load may follow within the grace. Known and
+/// rare (re-review of 60792c5): the first world frame is not forgotten, so a
+/// change of the upscaler in a pause or the main menu after it, then a save
+/// loaded within [`RESET_GRACE`], still has a grace over the load; it takes
+/// the player's own change.
 fn grace_at(changed: bool, world: bool, off: bool) -> bool {
     changed && world && !off
 }

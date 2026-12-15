@@ -306,9 +306,18 @@ pub fn resetting() {
 /// upscaler the reset makes the set for is another ([`render_size`] goes by
 /// the scale alone). Not the run's first take ([`NOT_TAKEN`] before it), nor
 /// a reset that keeps both (the reset after a load, `apps/vicity` `hooks.rs`
-/// `after_load_reset`, toggles taa alone).
+/// `after_load_reset`, toggles taa alone), nor another scale with the
+/// title's own upscaler ([`OWN`]) at both: the title keeps its own path
+/// ([`answers`] is false), [`render_size`] is not asked, and its render
+/// size is its own render scale's (`vicity_game` settings `scaling_mode`).
+/// A change of that one under [`OWN`] makes the title's set again at its
+/// reset but changes nothing taken here, so it begins no grace of
+/// `crate::cardmem` (as before the grace: not a regression).
 fn changes_taken(was: u64, asked: u64) -> bool {
-    was != NOT_TAKEN && was != asked
+    if was == NOT_TAKEN || (upscaler_of(was) == OWN && upscaler_of(asked) == OWN) {
+        return false;
+    }
+    was != asked
 }
 
 /// DLSS or FSR answers in place of the title's own upscaler (for the
@@ -1626,6 +1635,13 @@ mod taken_tests {
         assert!(changes_taken(quality, take(DLSS, 2.0 / 3.0)));
         assert!(changes_taken(quality, take(OWN, 2.0 / 3.0)));
         assert!(changes_taken(take(XESS, 0.58), quality));
+        // Re-review of 60792c5: the title's own upscaler at both renders at its own render scale, not ours, so
+        // another scale of ours changes nothing; to or from it, another upscaler does.
+        assert!(!changes_taken(take(OWN, 2.0 / 3.0), take(OWN, 0.5)));
+        assert!(!changes_taken(take(OWN, 0.5), take(OWN, 0.5)));
+        assert!(!changes_taken(NOT_TAKEN, take(OWN, 0.5)));
+        assert!(changes_taken(take(OWN, 0.5), take(FSR, 0.5)));
+        assert!(changes_taken(take(DLSS, 0.5), take(OWN, 0.5)));
     }
 
     /// Each upscaler mode the settings offer (and the launcher's 0.77 and
