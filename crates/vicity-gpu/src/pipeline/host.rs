@@ -167,6 +167,43 @@ fn depth_and_shadow_passes_are_not_budget_droppable() {
     assert!(g.requires_geometry_wait());
 }
 
+#[test]
+fn geometry_wait_rules_name_what_requires_the_wait() {
+    let mut g = GraphicsState::default();
+    assert_eq!(g.geometry_wait_rules(), "depth_write+depth_test+no_colour_targets");
+    g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    g.targets.NumRenderTargets = 1;
+    assert_eq!(g.geometry_wait_rules(), "depth_test");
+    g.depth.DepthEnable = false.into();
+    assert_eq!(g.geometry_wait_rules(), "");
+    assert!(!g.requires_geometry_wait());
+    // A write mask without the test writes nothing.
+    g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    assert_eq!(g.geometry_wait_rules(), "");
+    g.depth.StencilEnable = true.into();
+    g.depth_bounds = true;
+    g.depth_format = DXGI_FORMAT_D32_FLOAT;
+    g.rasterizer.DepthBias = 4;
+    assert_eq!(g.geometry_wait_rules(), "stencil+depth_bounds+dsv+depth_bias");
+    // Each rule alone is one requires_geometry_wait takes.
+    let rules: [fn(&mut GraphicsState); 6] = [
+        |g| g.depth.DepthEnable = true.into(),
+        |g| g.depth.StencilEnable = true.into(),
+        |g| g.depth_bounds = true,
+        |g| g.depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT,
+        |g| g.targets.NumRenderTargets = 0,
+        |g| g.rasterizer.SlopeScaledDepthBias = -2.0,
+    ];
+    for set in rules {
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.targets.NumRenderTargets = 1;
+        assert!(g.geometry_wait_rules().is_empty() && !g.requires_geometry_wait());
+        set(&mut g);
+        assert!(!g.geometry_wait_rules().is_empty() && g.requires_geometry_wait());
+    }
+}
+
 impl GraphicsState {
     /// A missed prepass can affect all subsequent colour and lighting.
     /// Include depth-only, biased shadow and stencil-only passes too.
@@ -178,6 +215,24 @@ impl GraphicsState {
             || self.targets.NumRenderTargets == 0
             || self.rasterizer.DepthBias != 0
             || self.rasterizer.SlopeScaledDepthBias != 0.0
+    }
+
+    /// Which of [`Self::requires_geometry_wait`]'s rules hold, each by its
+    /// name, joined by `+` (empty when none does), with depth writes said
+    /// apart from the depth test: for the slow first-use line
+    /// (`super::make::ready`). Only read when that line is said.
+    pub(super) fn geometry_wait_rules(&self) -> String {
+        let depth = self.depth.DepthEnable.as_bool();
+        let rules = [
+            ("depth_write", depth && self.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO),
+            ("depth_test", depth),
+            ("stencil", self.depth.StencilEnable.as_bool()),
+            ("depth_bounds", self.depth_bounds),
+            ("dsv", self.depth_format != DXGI_FORMAT_UNKNOWN),
+            ("no_colour_targets", self.targets.NumRenderTargets == 0),
+            ("depth_bias", self.rasterizer.DepthBias != 0 || self.rasterizer.SlopeScaledDepthBias != 0.0),
+        ];
+        rules.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect::<Vec<_>>().join("+")
     }
 
 

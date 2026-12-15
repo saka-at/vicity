@@ -612,6 +612,27 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// This thread's time in the host's `Create*PipelineState` calls of [`pipeline`] (with a blob and without),
+    /// in nanoseconds, and the calls without a blob (compiles) among them. Read before and after a making
+    /// (`super::make::Pending::make`) for the slow first-use line.
+    static IN_DRIVER: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts a creation call of `took` in [`IN_DRIVER`]; `compile`: one without a blob.
+fn in_driver(took: Duration, compile: bool) {
+    let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    IN_DRIVER.with(|d| {
+        let (total, compiles) = d.get();
+        d.set((total.saturating_add(ns), compiles + u64::from(compile)));
+    });
+}
+
+/// [`IN_DRIVER`] on this thread since it started: nanoseconds in creation calls, and the compiles among them.
+pub(crate) fn in_driver_here() -> (u64, u64) {
+    IN_DRIVER.with(|d| d.get())
+}
+
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
@@ -639,6 +660,7 @@ pub(crate) fn pipeline(
                 let _call = call("load", name);
                 guarded("load", || create(Some(&blob)))
             };
+            in_driver(created.elapsed(), false);
             match made {
                 Ok(pso) => {
                     let elapsed = created.elapsed();
@@ -686,10 +708,12 @@ pub(crate) fn pipeline(
         }
     };
     let created = Instant::now();
-    let pso = {
+    let made = {
         let _call = call("make", name);
-        guarded("make", || create(None))?
+        guarded("make", || create(None))
     };
+    in_driver(created.elapsed(), true);
+    let pso = made?;
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {

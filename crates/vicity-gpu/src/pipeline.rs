@@ -329,6 +329,13 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     }
     let began = std::time::Instant::now();
     let mut made_here = false;
+    // (A quad mask variant's translation asks for its program's inside it: only the outermost is counted here.)
+    let outermost = TRANSLATING.with(|t| {
+        let (depth, ns) = t.get();
+        t.set((depth + 1, ns));
+        depth == 0
+    });
+    let _depth = TranslatingDepth;
     // The making under way on this thread is in our translator meanwhile, waiting for another thread's translation
     // of it too (`make`'s hang limit tells the phases apart).
     let t = hang::translating(|| {
@@ -339,7 +346,37 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    if outermost {
+        TRANSLATING.with(|t| {
+            let (depth, total) = t.get();
+            t.set((depth, total.saturating_add(ns)));
+        });
+    }
     t.as_ref()
+}
+
+thread_local! {
+    /// This thread's time in [`timed`]'s translations (or waits for another thread's translation of the same):
+    /// how deep in them it is now, and their nanoseconds in all, the outermost only. Read before and after a making
+    /// (`make::Pending::make`) for the slow first-use line.
+    static TRANSLATING: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// One level of [`TRANSLATING`]'s depth, until it goes.
+struct TranslatingDepth;
+
+impl Drop for TranslatingDepth {
+    fn drop(&mut self) {
+        TRANSLATING.with(|t| {
+            let (depth, ns) = t.get();
+            t.set((depth.saturating_sub(1), ns));
+        });
+    }
+}
+
+/// Nanoseconds this thread has spent in shader translations ([`TRANSLATING`]) since it started.
+pub(crate) fn translation_ns_here() -> u64 {
+    TRANSLATING.with(|t| t.get().1)
 }
 
 /// Whether the console depth-tests the pixel program of `container` before it

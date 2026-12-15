@@ -77,6 +77,122 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// When the title first created it ([`created`]; `crate::host::now_us`, 0: not yet), for the slow
+    /// first-use line.
+    title_created_us: AtomicU64,
+    /// How its last making went ([`Made`]; 0: none recorded), for the slow first-use line.
+    made_how: AtomicU64,
+}
+
+/// How a making went (`Pending::made_how`), packed in a u64: its time in shader translation, in the host's
+/// creation calls and in all, in tenths of a millisecond (20 bits each), whether a worker or a title thread
+/// that waited for it ([`make_here`]) made it, whether the host compiled it (a creation without a blob), and
+/// that it is recorded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Made {
+    translate_us: u64,
+    driver_us: u64,
+    total_us: u64,
+    by_worker: bool,
+    by_title: bool,
+    compiled: bool,
+}
+
+impl Made {
+    const TENTHS: u64 = (1 << 20) - 1;
+    // Bits 0-59 are the three times.
+    const WORKER: u64 = 1 << 60;
+    const COMPILED: u64 = 1 << 61;
+    const RECORDED: u64 = 1 << 62;
+    const TITLE: u64 = 1 << 63;
+
+    fn pack(self) -> u64 {
+        let tenths = |us: u64| (us / 100).min(Self::TENTHS);
+        tenths(self.translate_us)
+            | tenths(self.driver_us) << 20
+            | tenths(self.total_us) << 40
+            | if self.by_worker { Self::WORKER } else { 0 }
+            | if self.by_title { Self::TITLE } else { 0 }
+            | if self.compiled { Self::COMPILED } else { 0 }
+            | Self::RECORDED
+    }
+
+    fn unpack(packed: u64) -> Option<Made> {
+        let us = |at: u32| (packed >> at & Self::TENTHS) * 100;
+        (packed & Self::RECORDED != 0).then(|| Made {
+            translate_us: us(0),
+            driver_us: us(20),
+            total_us: us(40),
+            by_worker: packed & Self::WORKER != 0,
+            by_title: packed & Self::TITLE != 0,
+            compiled: packed & Self::COMPILED != 0,
+        })
+    }
+
+    /// Who made it, for the slow first-use line: a worker, a title thread that waited for it, or another
+    /// thread (the queuing thread's own making when no worker could be started, [`start`]).
+    fn maker(&self) -> &'static str {
+        match (self.by_worker, self.by_title) {
+            (true, _) => "worker",
+            (false, true) => "title_thread",
+            (false, false) => "other_thread",
+        }
+    }
+}
+
+thread_local! {
+    /// This thread is one of the workers ([`spawn_worker`]).
+    static IS_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread is a title thread making a pipeline it waited for ([`make_here`], [`TitleMaking`]).
+    static TITLE_MAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`TITLE_MAKING`] on this thread until it goes.
+struct TitleMaking;
+
+impl TitleMaking {
+    fn begin() -> TitleMaking {
+        TITLE_MAKING.set(true);
+        TitleMaking
+    }
+}
+
+impl Drop for TitleMaking {
+    fn drop(&mut self) {
+        TITLE_MAKING.set(false);
+    }
+}
+
+/// What this thread's clocks of translation and of the host's creation calls said as a making began
+/// ([`Pending::make`]).
+struct MakeClock {
+    began: Instant,
+    translation_ns: u64,
+    driver: (u64, u64),
+}
+
+impl MakeClock {
+    fn start() -> MakeClock {
+        MakeClock {
+            began: Instant::now(),
+            translation_ns: super::translation_ns_here(),
+            driver: super::blobs::in_driver_here(),
+        }
+    }
+
+    /// The making since [`MakeClock::start`], packed ([`Made`]).
+    fn finish(&self) -> u64 {
+        let (driver_ns, compiles) = super::blobs::in_driver_here();
+        Made {
+            translate_us: super::translation_ns_here().saturating_sub(self.translation_ns) / 1000,
+            driver_us: driver_ns.saturating_sub(self.driver.0) / 1000,
+            total_us: u64::try_from(self.began.elapsed().as_micros()).unwrap_or(u64::MAX),
+            by_worker: IS_WORKER.get(),
+            by_title: TITLE_MAKING.get(),
+            compiled: compiles > self.driver.1,
+        }
+        .pack()
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -104,6 +220,8 @@ impl Pending {
             left_out_said: AtomicBool::new(false),
             dropped_since: OnceLock::new(),
             base: None,
+            title_created_us: AtomicU64::new(0),
+            made_how: AtomicU64::new(0),
         }
     }
 
@@ -127,6 +245,8 @@ impl Pending {
             left_out_said: AtomicBool::new(false),
             dropped_since: OnceLock::new(),
             base: Some(base.clone()),
+            title_created_us: AtomicU64::new(0),
+            made_how: AtomicU64::new(0),
         }
     }
 
@@ -146,6 +266,7 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        let clock = MakeClock::start();
         if let Some(why) = left_out(&self.shaders)
             .or_else(|| super::quarantine::skipped(&self.key).then_some(QUARANTINED))
         {
@@ -247,6 +368,8 @@ impl Pending {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let usable = made.is_some();
+            // Before it is published: a draw that finds it made finds this too.
+            self.made_how.store(clock.finish(), Ordering::Relaxed);
             let published = self.made.set(made).is_ok();
             if let Some(kind) = admission {
                 resident::finish(kind, usable && published);
@@ -445,6 +568,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     let mut wait_time = None;
     let mut cause = resident::Miss::Unlisted;
+    // Which wait it had, for the slow first-use line.
+    let mut wait_kind = "";
     if p.made.get().is_none() {
         if first {
             if p.warmed.load(Ordering::Relaxed) {
@@ -464,6 +589,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && may_drop(p)
             && let Some(budget) = pipeline_wait_budget()
         {
+            wait_kind = "smooth_budget";
             wait_budgeted(p, frame, budget);
             if p.made.get().is_none() {
                 // This pipeline has now lost a draw to the budget; past the
@@ -473,10 +599,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 let _ = p.dropped_since.get_or_init(Instant::now);
             }
         } else if waits_for_all() || protected {
+            wait_kind = if protected { "protected" } else { "unbounded" };
             // Work the title does once (bakes, skin, ray-tracing structures) always waits, smooth compiles or not:
             // dropped, it stays wrong for the run (black skin, broken ray tracing).
             wait_for(p, frame);
         } else {
+            wait_kind = "frame_budget";
             wait(p, frame);
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                 wait_lasting(p, frame);
@@ -513,18 +641,54 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         } else if let Some(wait) = wait_time.filter(|w| *w >= Duration::from_millis(100)) {
             // Rare, long stalls need their actual key, even outside a
             // timestamp capture. The cache's rank alone is not attribution.
+            // With its shaders, the rule that made it wait in full, and its
+            // making (who, and its translation and driver parts): a
+            // translation, the driver and a wait behind other work told apart.
+            let source = p.base.as_deref().unwrap_or(p);
+            let made = Made::unpack(p.made_how.load(Ordering::Relaxed));
+            let wait_us = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX);
+            let created = source.title_created_us.load(Ordering::Relaxed);
+            let asked = crate::host::now_us().saturating_sub(wait_us);
             tracing::info!(
                 frame,
                 key = %p.key,
                 ?cause,
                 replayed = p.replayed.load(Ordering::Relaxed),
-                wait_us = wait.as_micros() as u64,
+                wait_us,
+                shaders = ?p.shaders,
+                protection = %protection_of(source),
+                wait_kind,
+                maker = made.map_or("-", |m| m.maker()),
+                created_to_ask_ms = %ms_text((created != 0).then(|| asked.saturating_sub(created))),
+                make_ms = %ms_text(made.map(|m| m.total_us)),
+                translate_ms = %ms_text(made.map(|m| m.translate_us)),
+                driver_ms = %ms_text(made.map(|m| m.driver_us)),
+                driver_compiled = made.map_or("-", |m| if m.compiled { "true" } else { "false" }),
                 "pipelines: slow graphics first use"
             );
         }
         resident::note(&p.key, wait_time, made.is_none(), cause);
     }
     made?.as_ref()
+}
+
+/// The rules that make a draw with `source` wait in full however smooth compiles are set
+/// ([`GraphicsState::geometry_wait_rules`], and `mesh` for a mesh stage), joined by `+`; `none` when
+/// none holds. For the slow first-use line.
+fn protection_of(source: &Pending) -> String {
+    let mut rules = source.graphics.as_deref().map(GraphicsState::geometry_wait_rules).unwrap_or_default();
+    if source.shaders.iter().any(|s| s.stage == "mesh") {
+        if !rules.is_empty() {
+            rules.push('+');
+        }
+        rules.push_str("mesh");
+    }
+    if rules.is_empty() { "none".to_owned() } else { rules }
+}
+
+/// Microseconds as milliseconds with a tenth, `-` when not known.
+fn ms_text(us: Option<u64>) -> String {
+    us.map_or_else(|| "-".to_owned(), |us| format!("{:.1}", us as f64 / 1e3))
 }
 
 /// Whether a draw with `p` may still be dropped by a budgeted wait: before its first drop, and after it until the
@@ -920,7 +1084,9 @@ fn make_here(p: &Arc<Pending>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     // Past the hang limit it is only put in quarantine (`super::hang`): the title's thread is not ours to replace.
     let making = super::hang::begin(p, None);
+    let title_making = TitleMaking::begin();
     p.make();
+    drop(title_making);
     making.end();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
@@ -1101,6 +1267,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     }
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    // (A listed one was queued before the title creates it: the title's own first creation is what is timed.)
+    if p.title_created_us.load(Ordering::Relaxed) == 0 {
+        let _ = p.title_created_us.compare_exchange(0, crate::host::now_us().max(1), Ordering::Relaxed, Ordering::Relaxed);
+    }
     queue(&p);
     p
 }
@@ -2364,6 +2534,7 @@ fn spawn_worker(i: usize) -> bool {
     let spawned = std::thread::Builder::new()
         .name(format!("vicity-pipelines-{i}"))
         .spawn(move || {
+            IS_WORKER.set(true);
             // Below the title's own threads (loading, recording).
             // SAFETY: a plain call on our own thread.
             unsafe {
@@ -2862,5 +3033,55 @@ mod tests {
         let [waits, us, longest_us, compute] = take_waits();
         assert_eq!((waits, compute), (1, 1));
         assert!(us == longest_us && (5_000..1_000_000).contains(&us), "{us}");
+    }
+
+    #[test]
+    fn a_making_is_packed_for_the_slow_first_use_line() {
+        assert_eq!(Made::unpack(0), None);
+        let made =
+            Made { translate_us: 2_150, driver_us: 1_170_400, total_us: 1_180_300, by_worker: true, by_title: false, compiled: true };
+        let back = Made::unpack(made.pack()).unwrap();
+        assert_eq!((back.translate_us, back.driver_us, back.total_us), (2_100, 1_170_400, 1_180_300));
+        assert!(back.by_worker && !back.by_title && back.compiled);
+        assert_eq!(back.maker(), "worker");
+        // A title thread's making keeps its times; no flag is in another's bits.
+        let here = Made { by_worker: false, by_title: true, compiled: false, ..made };
+        let back = Made::unpack(here.pack()).unwrap();
+        assert_eq!((back.translate_us, back.driver_us, back.total_us), (2_100, 1_170_400, 1_180_300));
+        assert_eq!((back.maker(), back.compiled), ("title_thread", false));
+        for flag in [Made::WORKER, Made::COMPILED, Made::RECORDED, Made::TITLE] {
+            assert_eq!(flag & (Made::TENTHS | Made::TENTHS << 20 | Made::TENTHS << 40), 0);
+        }
+        // Past 104.8 s a part saturates, and spills into no other part or flag.
+        let long = Made { translate_us: u64::MAX, driver_us: 0, total_us: 0, by_worker: false, by_title: false, compiled: false };
+        let back = Made::unpack(long.pack()).unwrap();
+        assert_eq!(back.translate_us, Made::TENTHS * 100);
+        assert_eq!((back.driver_us, back.total_us, back.by_worker, back.by_title, back.compiled), (0, 0, false, false, false));
+        let long = Made { translate_us: 0, total_us: u64::MAX, ..long };
+        let back = Made::unpack(long.pack()).unwrap();
+        assert_eq!((back.total_us, back.maker(), back.compiled), (Made::TENTHS * 100, "other_thread", false));
+        assert_eq!(ms_text(None), "-");
+        assert_eq!(ms_text(Some(1_184_234)), "1184.2");
+        // This thread is neither a worker nor a title thread making what it waited for.
+        let clock = MakeClock::start();
+        let here = Made::unpack(clock.finish()).unwrap();
+        assert!(here.maker() == "other_thread" && !here.compiled && here.translate_us == 0 && here.driver_us == 0);
+    }
+
+    #[test]
+    fn protection_names_the_rules_of_the_state_and_a_mesh_stage() {
+        let state = || Some(Box::new(GraphicsState::default()));
+        let mesh = Pending::new(vec![shader("mesh", "0000000000000001"), shader("pixel", "0000000000000002")], state());
+        assert_eq!(protection_of(&mesh), "depth_write+depth_test+no_colour_targets+mesh");
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        let drawn = Pending::new(vec![shader("vertex", "0000000000000003")], Some(Box::new(g)));
+        assert_eq!(protection_of(&drawn), "depth_write+depth_test");
+        let compute = Pending::new(vec![shader("compute", "0000000000000004")], None);
+        assert_eq!(protection_of(&compute), "none");
+        // A quad mask variant has the state of its base.
+        let base = Arc::new(Pending::new(vec![shader("mesh", "0000000000000005")], state()));
+        let variant = Pending::quad_of(&base);
+        assert_eq!(protection_of(variant.base.as_deref().unwrap_or(&variant)), "depth_write+depth_test+no_colour_targets+mesh");
     }
 }
