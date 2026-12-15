@@ -306,7 +306,8 @@ fn print_seen() {
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
-         material setter ran {}, waiting for a setter of the bound material {}",
+         material setter ran {}, waiting for a setter of the bound material {}; record48 rebuilds deferred, no \
+         free record {}",
         n(WALK_STOPPED),
         n(OUTSIDE),
         n(STALE_MARK),
@@ -315,6 +316,7 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
+        RECORD_DEFERRED.load(Ordering::Relaxed),
     );
 }
 
@@ -1168,21 +1170,145 @@ extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a
     result
 }
 
-/// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
-/// record is read at entry; then the function, and the record it wrote, by
-/// the index it returns (passed back).
+/// In the record pool's descriptor, its free-list head (u64, which the
+/// title's allocator `sub_144F3FAD0` swaps with `lock cmpxchg`): the first
+/// free record's index in its low 17 bits, all ones when none is free; a
+/// generation above them, which says nothing of it.
+const RECORD_FREE_HEAD_AT: usize = 0x18;
+const RECORD_FREE_NONE: u64 = 0x1_FFFF;
+
+/// The rebuilds [`record_rebuilt`] deferred since the start because the
+/// record pool had no free record. There the title's allocator takes its
+/// lock, finds the list still empty and fills the 48 bytes of a null record
+/// itself: an access violation at 0x10, title+0x4F3FC13. As upstream
+/// jaxe's PR #88 (8d70de4, in v2026.12.15.2) defers it.
+static RECORD_DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// The first deferrals are each logged with their set; later ones only
+/// counted, the count on the line of [`SEEN`] (debug, while the heap is
+/// fed).
+const RECORD_DEFERRED_LOGGED: u64 = 8;
+
+/// What `gpupool_record48_rebuild_q` is answered with in its place when
+/// the set's word at entry is `word` and the pool's free-list head `head`:
+/// the set's current index, its word left as it is (negative, so the next
+/// call rebuilds), when the function would write a record and the pool has
+/// none free; `None`, the function is called, otherwise.
+fn record_deferred(word: u64, head: u64, index_mask: u64) -> Option<u64> {
+    ((word as i64) < 0 && head & RECORD_FREE_NONE == RECORD_FREE_NONE).then_some(word & index_mask)
+}
+
+/// [`record_deferred`] for the set at `set` whose word is `word`, the
+/// pool's descriptor read from the title's global at `pool_at` and its head
+/// only when the word is negative and the descriptor not 0. Each deferral
+/// is counted ([`RECORD_DEFERRED`]), the first few logged.
+///
+/// # Safety
+/// `pool_at` is the title's global of the pool's descriptor: 0, or a
+/// descriptor that lives as long as the title, aligned.
+unsafe fn record_rebuild_deferred(set: usize, word: u64, pool_at: usize, index_mask: u64) -> Option<u64> {
+    if (word as i64) >= 0 {
+        return None;
+    }
+    // SAFETY: by the contract. The head, a field of the descriptor that
+    // other threads swap meanwhile, read as `global` reads a global: one
+    // aligned load, a snapshot, not a reservation.
+    let head = unsafe {
+        let pool: usize = global(pool_at);
+        if pool == 0 {
+            return None;
+        }
+        global::<u64>(pool + RECORD_FREE_HEAD_AT)
+    };
+    let index = record_deferred(word, head, index_mask)?;
+    let n = RECORD_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= RECORD_DEFERRED_LOGGED {
+        let later = if n == RECORD_DEFERRED_LOGGED { "; later ones are only counted" } else { "" };
+        tracing::warn!(
+            "record48: no free record in the pool; the set at {set:#x} keeps its record {index:#x} and its \
+             rebuild waits for its next call ({n} since the start){later}"
+        );
+    }
+    Some(index)
+}
+
+#[cfg(test)]
+mod record48 {
+    use super::*;
+
+    const MASK: u64 = 0x3F_FFFF;
+    const DIRTY: u64 = 1 << 63;
+
+    /// Only where the allocator has no record to give: the set's word
+    /// negative and the head's low 17 bits all ones, whatever is above.
+    #[test]
+    fn deferred_only_when_the_pool_is_empty() {
+        let word = DIRTY | 0x12_3456;
+        for head in [0x1_FFFF, 0x6_0000 | 0x1_FFFF, 0xABCD_FFFF, u64::MAX] {
+            assert_eq!(record_deferred(word, head, MASK), Some(0x12_3456), "{head:#x}");
+        }
+        for head in [0, 0x2_0000, 0x1_FFFE, 0x1_0000, 0xABCD_0001, u64::MAX << 17] {
+            assert_eq!(record_deferred(word, head, MASK), None, "{head:#x}");
+        }
+        // A set with no record to write: the function answers itself.
+        assert_eq!(record_deferred(0x12_3456, 0x1_FFFF, MASK), None);
+        assert_eq!(record_deferred(0, u64::MAX, MASK), None);
+    }
+
+    /// From memory as the hook reads it, the head at +0x18 of the descriptor
+    /// the global names: a deferral is counted and leaves the set's word, so
+    /// its next call, once a record is free, goes to the function.
+    #[test]
+    fn deferred_from_the_descriptor_then_retried() {
+        let word = DIRTY | 0x77;
+        // The records' base at +0x10, the head at +0x18, the stride at +0x20.
+        let mut descriptor = [0u64, 0, 0x1000, 3 << 17 | RECORD_FREE_NONE, 48];
+        let mut descriptor_ptr = descriptor.as_ptr() as usize;
+        let before = RECORD_DEFERRED.load(Ordering::Relaxed);
+        // SAFETY: the descriptor and the global holding its address are this
+        // test's, alive and aligned; the set's address is only logged.
+        unsafe {
+            assert_eq!(record_rebuild_deferred(0x5E7, word, (&raw const descriptor_ptr) as usize, MASK), Some(0x77));
+            assert_eq!(RECORD_DEFERRED.load(Ordering::Relaxed), before + 1);
+            // Its word is as it was: negative, so the title retries; now a
+            // record is free.
+            descriptor[3] = 4 << 17 | 0x42;
+            descriptor_ptr = descriptor.as_ptr() as usize;
+            assert_eq!(record_rebuild_deferred(0x5E7, word, (&raw const descriptor_ptr) as usize, MASK), None);
+            // No record to write: the function answers itself. No
+            // descriptor: its head is not read (it would fault here).
+            descriptor[3] = RECORD_FREE_NONE;
+            descriptor_ptr = descriptor.as_ptr() as usize;
+            assert_eq!(record_rebuild_deferred(0x5E7, 0x77, (&raw const descriptor_ptr) as usize, MASK), None);
+            descriptor_ptr = 0;
+            assert_eq!(record_rebuild_deferred(0x5E7, word, (&raw const descriptor_ptr) as usize, MASK), None);
+        }
+        assert_eq!(RECORD_DEFERRED.load(Ordering::Relaxed), before + 1);
+    }
+}
+
+/// In place of `gpupool_record48_rebuild_q(set)`: when it would write a
+/// record and the pool has none free, the set's current index in its place
+/// ([`record_rebuild_deferred`]). Else, while the heap is fed, whether it
+/// writes a record is read at entry; then the function, and the record it
+/// wrote, by the index it returns (passed back).
 extern "system" fn record_rebuilt(set: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize) -> u64 = unsafe { original(RECORD_REBUILD) };
-    if !heapfeed::on() {
-        return original(set);
-    }
     let Some((t, image)) = TABLE.get() else {
         return original(set);
     };
     let r = &t.record_pool;
     // SAFETY: the set the title passed, alive for this call.
-    let writes = set != 0 && unsafe { load::<i64>(set + r.rebuild_at) } < 0;
+    let word = if set == 0 { 0 } else { unsafe { load::<u64>(set + r.rebuild_at) } };
+    // SAFETY: the table's global of the pool's descriptor, as the title's
+    // allocator reads it.
+    if let Some(index) = unsafe { record_rebuild_deferred(set, word, image + r.pool, r.index_mask) } {
+        return index;
+    }
+    if !heapfeed::on() {
+        return original(set);
+    }
+    let writes = (word as i64) < 0;
     let result = original(set);
     if writes {
         // SAFETY: the title's global, the pool's descriptor (read only when
@@ -1500,7 +1626,8 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until
     // the feed is told the hooks are in, each placed hook only calls the
-    // function.
+    // function, but for the record pool's guard (`record_rebuilt`), which
+    // needs only the table.
     let detours: [(&str, &Function, usize, usize); 17] = [
         ("frame_gpuqueue_enqueue_lists", &e.enqueue_lists, enqueueing_lists as *const () as usize, ENQUEUE_LISTS),
         ("frame_gpuqueue_enqueue_batch", &e.enqueue_batch, enqueueing_batch as *const () as usize, ENQUEUE_BATCH),
