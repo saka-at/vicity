@@ -531,27 +531,27 @@ pub(crate) fn waiting() -> u64 {
 /// by the line: the four are of the same waits.
 static WAITS: Mutex<[u64; 4]> = Mutex::new([0; 4]);
 
-/// Counts a wait in [`ready`] when dropped: when it was asked, whether the pipeline is a compute one, and its key.
-struct WaitCounted<'a>(Instant, bool, &'a str);
+/// Counts a wait in [`ready`] when dropped: when it was asked, and whether the pipeline is a compute one; leaves
+/// its microseconds in the cell for the long-frame line, which [`ready`] notes only after it has taken the wait's
+/// outcome (`crate::longframe::pipeline_wait`).
+struct WaitCounted<'a>(Instant, bool, &'a std::cell::Cell<u64>);
 
 impl Drop for WaitCounted<'_> {
     fn drop(&mut self) {
-        note_wait(self.0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64, self.1, self.2);
+        let us = self.0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        note_wait(us, self.1);
+        self.2.set(us);
     }
 }
 
-/// Counts a wait of `us` for the pipeline `key` in [`WAITS`] if it is a millisecond or more, and for the
-/// long-frame line (`crate::longframe`).
-fn note_wait(us: u64, compute: bool, key: &str) {
+/// Counts a wait of `us` in [`WAITS`] if it is a millisecond or more.
+fn note_wait(us: u64, compute: bool) {
     if us >= 1000 {
-        {
-            let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
-            waits[0] += 1;
-            waits[1] = waits[1].saturating_add(us);
-            waits[2] = waits[2].max(us);
-            waits[3] += u64::from(compute);
-        }
-        crate::longframe::pipeline_wait(us, key);
+        let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        waits[0] += 1;
+        waits[1] = waits[1].saturating_add(us);
+        waits[2] = waits[2].max(us);
+        waits[3] += u64::from(compute);
     }
 }
 
@@ -571,6 +571,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::created::note_quad(&base.key);
     }
     let mut wait_time = None;
+    // How long the wait was (any ask's, [`WaitCounted`]).
+    let waited_us = std::cell::Cell::new(0);
     let mut cause = resident::Miss::Unlisted;
     // Which wait it had, for the slow first-use line.
     let mut wait_kind = "";
@@ -582,7 +584,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 cause = resident::Miss::Listed;
             }
         }
-        let _counted = WaitCounted(Instant::now(), p.computes(), &p.key);
+        let _counted = WaitCounted(Instant::now(), p.computes(), &waited_us);
         start(p, REQUESTED);
         // Quad variants inherit their base graphics state. Smooth mode
         // must never spend a wait budget on geometry, shadows or mesh work.
@@ -619,6 +621,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     let made = p.made.get();
+    // Only now, with the outcome taken: the note cannot change which draws run.
+    if waited_us.get() >= 1000 {
+        crate::longframe::pipeline_wait(waited_us.get(), &p.key);
+    }
     if first && p.computes() && !matches!(made, Some(None)) {
         used::note(&p.key);
     }
@@ -3046,15 +3052,17 @@ mod tests {
     #[test]
     fn waits_of_a_millisecond_or_more_are_counted_and_taken_once() {
         let _ = take_waits();
-        note_wait(999, true, "a");
-        note_wait(3_000, false, "b");
-        note_wait(7_000, true, "c");
+        note_wait(999, true);
+        note_wait(3_000, false);
+        note_wait(7_000, true);
         assert_eq!(take_waits(), [2, 10_000, 7_000, 1]);
         assert_eq!(take_waits(), [0; 4]);
-        drop(WaitCounted(Instant::now() - Duration::from_millis(5), true, "d"));
+        let waited = std::cell::Cell::new(0);
+        drop(WaitCounted(Instant::now() - Duration::from_millis(5), true, &waited));
         let [waits, us, longest_us, compute] = take_waits();
         assert_eq!((waits, compute), (1, 1));
         assert!(us == longest_us && (5_000..1_000_000).contains(&us), "{us}");
+        assert_eq!(waited.get(), us);
     }
 
     #[test]

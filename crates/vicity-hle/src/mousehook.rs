@@ -1907,48 +1907,7 @@ pub(crate) fn menu_or_paused_cause_with_map(map_active: bool) -> Option<&'static
         return None;
     }
     // SAFETY: `BASE` is non-zero only after matching the title's executable
-    // 1.0.2.1's prologue.
-    unsafe { title_cause(base) }
-}
-
-/// For the long-frame line (`vicity_gpu::longframe::set_menu_cause_probe`): the cause as
-/// [`menu_or_paused_cause`] names it, read at `READ_BASE`, so also where the native mouse hook is off
-/// (the map is known only with it).
-fn menu_cause_for_log() -> Option<&'static str> {
-    if crate::settings::menu_open() {
-        return Some("f1_menu");
-    }
-    if is_map_active() {
-        return Some("map");
-    }
-    let base = READ_BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return None;
-    }
-    // SAFETY: `READ_BASE` is non-zero only after matching the title's executable
-    // 1.0.2.1's prologue.
-    unsafe { title_cause(base) }
-}
-
-/// `g_sys_pause_q` now (`SYS_PAUSE`: one bit per kind of pause request the title holds, bit k - 1 for kind k),
-/// `None` before the title's build is known: for the capture line, whose cause `sys_pause` alone does not say
-/// which kind holds it (`vicity_gpu::pager::sys_pause_kinds`).
-pub(crate) fn sys_pause_byte() -> Option<u8> {
-    let base = READ_BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return None;
-    }
-    // SAFETY: `READ_BASE` is non-zero only after matching the title's executable
-    // 1.0.2.1's prologue; the RVA lies within its mapped `.data` section.
-    Some(unsafe { ((base + SYS_PAUSE) as *const u8).read_volatile() })
-}
-
-/// The title's own checks of [`menu_or_paused_cause_with_map`], in its order, at `base`.
-///
-/// # Safety
-/// `base` is the title image whose 1.0.2.1 prologue was matched.
-unsafe fn title_cause(base: usize) -> Option<&'static str> {
-    // SAFETY: the caller's promise; all RVAs lie within its mapped `.data` section.
+    // 1.0.2.1's prologue; all RVAs lie within its mapped `.data` section.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0 {
             return Some("frontend");
@@ -1990,6 +1949,19 @@ unsafe fn title_cause(base: usize) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// `g_sys_pause_q` now (`SYS_PAUSE`: one bit per kind of pause request the title holds, bit k - 1 for kind k),
+/// `None` before the title's build is known: for the capture line and the input poll's look for the long-frame
+/// line, whose cause `sys_pause` alone does not say which kind holds it (`vicity_gpu::pager::sys_pause_kinds`).
+pub(crate) fn sys_pause_byte() -> Option<u8> {
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `READ_BASE` is non-zero only after matching the title's executable
+    // 1.0.2.1's prologue; the RVA lies within its mapped `.data` section.
+    Some(unsafe { ((base + SYS_PAUSE) as *const u8).read_volatile() })
 }
 
 /// Resolves an entity's ECS component pointer from a `(stride, map, pools)` table.
@@ -2312,7 +2284,6 @@ pub unsafe fn install(base: usize) {
     if known {
         READ_BASE.store(base, Ordering::Release);
         crate::pager::set_menu_paused_probe(paused_for_streaming);
-        vicity_gpu::longframe::set_menu_cause_probe(menu_cause_for_log);
     }
     if !gameinput::native_mouse_hooks_wanted() {
         tracing::info!("native mouse aiming disabled (VICITY_MNK=0 or VICITY_NATIVE_MOUSE=0)");

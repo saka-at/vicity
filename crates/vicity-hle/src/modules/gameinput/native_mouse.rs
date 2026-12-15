@@ -1983,14 +1983,10 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
     let map_active = crate::mousehook::is_map_active();
     let menu_cause = crate::mousehook::menu_or_paused_cause_with_map(map_active);
     let in_menu = menu_cause.is_some();
-    // For the long-frame line: what held the title between two presents, also if it is over at the second.
-    vicity_gpu::longframe::input_look(menu_cause);
-    if menu_cause.is_some() {
-        // Its pause reasons are not 0 only while some cause holds.
-        if let Some(byte) = crate::mousehook::sys_pause_byte() {
-            vicity_gpu::longframe::saw_sys_pause(byte);
-        }
-    }
+    // For the long-frame line: what held the title between two presents, also if it is over at the second, as
+    // one look. Its pause reasons are not 0 only while some cause holds (`sys_pause` is one of them).
+    let sys_pause = menu_cause.and_then(|_| crate::mousehook::sys_pause_byte());
+    vicity_gpu::longframe::input_look(menu_cause, sys_pause);
     let want = should_capture_mouse(
         native_mouse_enabled(),
         USER_WANT_CAPTURE.load(Ordering::Relaxed),

@@ -1306,11 +1306,24 @@ fn title_events_say_the_newest_first() {
     assert_eq!(title_events_text(&std::collections::VecDeque::new(), 5, 5), "");
 }
 
-/// The title's newest moment ([`title_event`]) and how long ago it was, in microseconds: for the long-frame line
-/// (`crate::longframe`).
-pub(crate) fn newest_title_event() -> Option<(&'static str, u64)> {
-    let events = TITLE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
-    events.back().map(|&(at, _, what)| (what, now_us().saturating_sub(at)))
+/// The title's newest moment ([`title_event`]) and how long ago it was, for the long-frame line (`crate::longframe`),
+/// under the presenter's lock: `-` without one, `busy` where the moments' lock is taken (never waited for).
+pub(crate) fn newest_title_event_text() -> String {
+    let events = match TITLE_EVENTS.try_lock() {
+        Ok(events) => events,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return "busy".to_owned(),
+    };
+    events.back().map_or_else(
+        || "-".to_owned(),
+        |&(at, _, what)| format!("{what} {:.1} s before", now_us().saturating_sub(at) as f64 / 1e6),
+    )
+}
+
+/// [`TITLE_EVENTS`] held, for a test that nothing waits for it.
+#[cfg(test)]
+pub(crate) fn hold_title_events_for_test() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, u64, &'static str)>> {
+    TITLE_EVENTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Microseconds since the first call.
