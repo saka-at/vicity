@@ -1779,8 +1779,51 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// Frames after a drop when its bytes are taken to be free space of the
 /// heaps by the allocator's own count: the slots that showed the texture keep it for up to
 /// `crate::texevents`' two frames of linger, and its memory goes when the
-/// submissions running at the drop have finished (`crate::host::retire`).
+/// submissions running at the drop have finished (`crate::host::retire`)
+/// and the release thread has dropped it ([`Going::still`]).
 const GOING_FRAMES: u64 = 3;
+
+/// Bytes dropped from the store that the heaps' own count may not show
+/// free yet ([`Store::trim`]).
+struct Going {
+    /// The submission started and the frame at the drop, and the bytes.
+    started: u64,
+    at: u64,
+    bytes: u64,
+    /// The objects given to the release thread when the submissions and
+    /// frames above were past (`crate::release::progress`); none before.
+    given: Option<u64>,
+}
+
+impl Going {
+    /// Whether the bytes may not be free yet: the submissions running at
+    /// the drop have not finished (`finished` is the last that has), or
+    /// [`GOING_FRAMES`] have not passed (`frame` is now), or, those past,
+    /// the release thread has not dropped what it had been given then
+    /// (`progress`, its figures now). The texture's resource is among that
+    /// as a rule; one let go later than the frames (a slot that held it
+    /// longer), or given to the thread a second time from a drop there, is
+    /// not waited for, as it was not before the thread.
+    ///
+    /// The texture's piece goes back to its heap only at the release of its
+    /// resource, the release thread's (`crate::release`): `Hosted`'s drop
+    /// retires the resource and the burial gives it to the thread, which
+    /// may be behind slow destructions given before it (the phone opened:
+    /// a second of them). Its bytes counted free while it is not would drop
+    /// more kept textures a frame for the same free space, the store
+    /// emptied as the module comment ("The limit") tells. What the thread
+    /// had been given is taken as a mark, once, rather than "the thread has
+    /// work" alone: the thread is given objects at almost every view slot
+    /// rewritten, and entries kept while any wait would be kept through a
+    /// busy stretch, their bytes counted free while they are in use again.
+    fn still(&mut self, finished: u64, frame: u64, progress: [u64; 2]) -> bool {
+        if finished < self.started || frame < self.at + GOING_FRAMES {
+            return true;
+        }
+        let [given, dropped] = progress;
+        dropped < *self.given.get_or_insert(given)
+    }
+}
 
 /// A texture of the store.
 struct Stored {
@@ -1805,9 +1848,8 @@ struct Store {
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
-    /// Bytes dropped that the system may count still: submissions started
-    /// and the frame at the drop, the bytes.
-    going: VecDeque<(u64, u64, u64)>,
+    /// Bytes dropped that the system may count still.
+    going: VecDeque<Going>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
     /// The most the kept side holds ([`kept_limit`], at the last look; zero
@@ -1913,8 +1955,9 @@ impl Store {
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let progress = crate::release::progress();
+        self.going.retain_mut(|g| g.still(finished, frame, progress));
+        let going: u64 = self.going.iter().map(|g| g.bytes).sum();
         let asked = (f.used + f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
@@ -1941,7 +1984,7 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going.push_back(Going { started: crate::host::started(), at: frame, bytes: s.bytes, given: None });
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -3112,5 +3155,35 @@ mod buffer_tests {
         assert_eq!(registered(at), Some((len, true)), "half its bytes have landed");
         landed(Destination::Buffer(second), true);
         assert_eq!(registered(at), None, "every byte has landed: the buffer went");
+    }
+}
+
+#[cfg(test)]
+mod going_tests {
+    use super::{GOING_FRAMES, Going};
+
+    /// A dropped kept texture's bytes count as on their way back while the
+    /// submissions running at the drop run, for [`GOING_FRAMES`], and then
+    /// until the release thread has dropped what it had been given by then:
+    /// behind on its work, it keeps them; later gives do not move the mark.
+    #[test]
+    fn going_bytes_stay_while_the_release_thread_is_behind() {
+        let mut g = Going { started: 10, at: 100, bytes: 1 << 20, given: None };
+        // The submission or the frames not past: kept, the thread not asked.
+        assert!(g.still(9, 100 + GOING_FRAMES + 50, [0, 0]));
+        assert!(g.still(10, 100 + GOING_FRAMES - 1, [0, 0]));
+        assert_eq!(g.given, None);
+        // Past both, the thread given 50 objects and 40 dropped: kept.
+        assert!(g.still(10, 100 + GOING_FRAMES, [50, 40]));
+        assert_eq!(g.given, Some(50));
+        assert!(g.still(11, 100 + GOING_FRAMES + 5, [80, 49]));
+        assert_eq!(g.given, Some(50));
+        assert!(!g.still(11, 100 + GOING_FRAMES + 6, [90, 50]));
+        // The thread with nothing to drop (or off: nothing given): gone
+        // when the submissions and frames are past, as before the thread.
+        let mut idle = Going { started: 10, at: 100, bytes: 1, given: None };
+        assert!(!idle.still(10, 100 + GOING_FRAMES, [7, 7]));
+        let mut off = Going { started: 10, at: 100, bytes: 1, given: None };
+        assert!(!off.still(10, 100 + GOING_FRAMES, [0, 0]));
     }
 }

@@ -1628,12 +1628,31 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
-    let [in_place, released, to_release] = crate::release::in_place();
+    let [in_place, released, to_release, panics] = crate::release::in_place();
+    // Heaps made where a piece came back late (the release thread behind)
+    // are made on the thread that takes one, a driver call: counted with no
+    // lock (`crate::heaps::made`); the streamed textures' heaps are a pass
+    // over the allocator's pools under its own locks, once a minute.
+    let ([card, upload, read_back, shared], heaps_released, refused) = crate::heaps::made();
+    let refused = match ["card", "upload", "read-back", "shared"]
+        .iter()
+        .enumerate()
+        .filter(|&(kind, _)| refused & (1 << kind) != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(", ")
+    {
+        none if none.is_empty() => "none".to_owned(),
+        kinds => kinds,
+    };
+    let texture_heaps = crate::texheap::blocks().map_or_else(|| "none yet".to_owned(), |[count, ..]| count.to_string());
     tracing::info!(
         "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
          {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}; \
          objects dropped by the release thread so far {released}, waiting for it {to_release}, dropped where let go \
-         {in_place}{}",
+         {in_place}, drops that panicked {panics}; heaps of placed buffers made since the start card {card} upload \
+         {upload} read-back {read_back} shared {shared}, released {heaps_released}, refused for {refused}; streamed \
+         textures' D3D12MA heaps {texture_heaps}{}",
         crate::host::private_resident() >> 20,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,

@@ -1217,7 +1217,8 @@ fn retire_as<T: 'static>(object: T, here: bool) {
         if here {
             drop(object);
         } else {
-            crate::release::release(object);
+            // SAFETY: a retired object, sent by `Retired`'s rule.
+            unsafe { crate::release::release_retired(std::iter::once(Box::new(object) as Box<dyn std::any::Any>)) };
         }
         return;
     }
@@ -1241,19 +1242,32 @@ pub(crate) fn retire_vec<T: 'static>(objects: Vec<T>) {
 /// thread (`crate::release`), but for what was retired to be dropped here
 /// ([`retire_here`]). The landing that calls this is what a settle for a
 /// fence waits on, so a slow destruction here held up the title's waits.
+/// Where the release thread has ended (it does not, but by a fault of its
+/// own), what it left is dropped here first, where no lock is held.
 fn bury(finished: u64) {
-    bury_in(&RETIRED, finished);
+    crate::release::after_end();
+    bury_in(&RETIRED, finished, crate::release::running);
 }
 
-/// [`bury`] of what waits in `retired`.
-fn bury_in(retired: &Mutex<Vec<(u64, Retired)>>, finished: u64) {
+/// [`bury`] of what waits in `retired`, to the release thread where
+/// `thread` says it runs (asked where there is something to bury). Where
+/// not (`VICITY_RELEASE_THREAD=0`, the thread not made or ended, the run
+/// ending) every object is dropped here in the order retired, as before
+/// the thread: the off arm of an A/B run is the layer without it.
+fn bury_in(retired: &Mutex<Vec<(u64, Retired)>>, finished: u64, thread: impl FnOnce() -> bool) {
     let done = unearth(retired, finished);
     if done.is_empty() {
         return;
     }
+    if !thread() {
+        crate::release::here(done.iter().filter(|(_, r)| !r.here).count());
+        drop(done);
+        return;
+    }
     let (here, given): (Vec<Retired>, Vec<Retired>) = done.into_iter().map(|(_, r)| r).partition(|r| r.here);
     drop(here);
-    crate::release::release_boxed(given.into_iter().map(|r| r.object).collect());
+    // SAFETY: retired objects, sent by `Retired`'s rule.
+    unsafe { crate::release::release_retired(given.into_iter().map(|r| r.object)) };
 }
 
 /// What waits in `retired` for submissions up to `finished`, taken out, in
@@ -1284,8 +1298,8 @@ pub(crate) fn retired_waiting() -> usize {
 #[cfg(test)]
 mod retire_tests {
     use super::{Retired, bury_in, retire, retire_after, unearth};
-    use crate::release::tests::{dropped_on, told};
-    use std::sync::Mutex;
+    use crate::release::tests::{Noted, dropped_on, told};
+    use std::sync::{Arc, Mutex};
 
     /// With no submission running (none in a test), a retired object is
     /// dropped at once, by the release thread.
@@ -1304,10 +1318,10 @@ mod retire_tests {
         let (object, seen) = told();
         retire_after(&retired, 5, Retired { object: Box::new(object), here: false });
         assert!(unearth(&retired, 4).is_empty());
-        bury_in(&retired, 4);
+        bury_in(&retired, 4, || true);
         assert_eq!(retired.lock().unwrap().len(), 1);
         assert!(seen.0.lock().unwrap().is_none());
-        bury_in(&retired, 5);
+        bury_in(&retired, 5, || true);
         assert!(retired.lock().unwrap().is_empty());
         assert_eq!(dropped_on(&seen).as_deref(), Some("vicity-release"));
     }
@@ -1322,10 +1336,27 @@ mod retire_tests {
         let (given, seen_given) = told();
         retire_after(&retired, 3, Retired { object: Box::new(given), here: false });
         retire_after(&retired, 3, Retired { object: Box::new(here), here: true });
-        bury_in(&retired, 7);
+        bury_in(&retired, 7, || true);
         let me = std::thread::current().name().unwrap_or("").to_owned();
         assert_eq!(seen_here.0.lock().unwrap().clone(), Some(me));
         assert_eq!(dropped_on(&seen_given).as_deref(), Some("vicity-release"));
+    }
+
+    /// With the release thread off, a burial drops every object here in
+    /// the order retired, those retired to be dropped here among the rest,
+    /// as before the thread; what waits for a later submission stays.
+    #[test]
+    fn with_the_thread_off_a_burial_drops_in_the_order_retired() {
+        let retired = Mutex::new(Vec::new());
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        for (n, at, here) in [(1, 2, false), (2, 3, true), (3, 2, false), (4, 9, false), (5, 3, true), (6, 1, false)] {
+            retire_after(&retired, at, Retired { object: Box::new(Noted(n, notes.clone())), here });
+        }
+        bury_in(&retired, 3, || false);
+        assert_eq!(*notes.lock().unwrap(), [1, 2, 3, 5, 6]);
+        assert_eq!(retired.lock().unwrap().len(), 1);
+        bury_in(&retired, 9, || false);
+        assert_eq!(*notes.lock().unwrap(), [1, 2, 3, 5, 6, 4]);
     }
 }
 
@@ -15041,7 +15072,8 @@ impl Meter {
             crate::allocators::log(frames);
             // At INFO, only where a pass looked at every slot or took over 20 ms.
             crate::draw::heap_pass_line(window);
-            // At INFO, only where a drop on the release thread took over 20 ms.
+            // At INFO, only where a drop on the release thread took over 20 ms
+            // or an object waited over 50 ms for it.
             crate::release::line(window);
             // At INFO, only where a mip read's buffer took over 2 ms to have.
             crate::mips::buffers_line(window);

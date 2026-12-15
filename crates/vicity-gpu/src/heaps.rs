@@ -124,6 +124,12 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Heaps made since the start, by [`Kind`], and the kinds refused one (a
+/// bit each, as `Pool::refused`): read with no lock, for the memory line
+/// ([`made`]).
+static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -198,10 +204,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         let pool = &mut pools[kind as usize];
         if !pool.refused {
             pool.refused = true;
+            REFUSED.fetch_or(1 << kind as u32, Ordering::Relaxed);
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
         }
         return None;
     };
+    MADE[kind as usize].fetch_add(1, Ordering::Relaxed);
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(
@@ -566,6 +574,20 @@ pub(crate) fn free_detail() -> [[u64; 4]; 4] {
         }
         out
     })
+}
+
+/// For the memory line (`crate::shadow::memory_line`), with no lock: heaps
+/// made since the start by [`Kind`], heaps released since the start, and
+/// the kinds refused a heap (bit `1 << kind`). A piece given back late (the
+/// release thread behind, `crate::release`) leaves a take with no room, and
+/// a heap is made on the taking thread, a driver call: the count says
+/// whether it happened.
+pub(crate) fn made() -> ([u64; 4], u64, u32) {
+    (
+        std::array::from_fn(|kind| MADE[kind].load(Ordering::Relaxed)),
+        COUNT[3].load(Ordering::Relaxed),
+        REFUSED.load(Ordering::Relaxed),
+    )
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
