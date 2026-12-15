@@ -2,8 +2,9 @@
 .SYNOPSIS
     Checks the classic launcher's (release\vicity.ps1) per-card defaults in Get-Launch: the shader options
     (VICITY_SHADER_OPT: 1011967 on RDNA4, 196863 on every other AMD card, 200959 on NVIDIA and Intel), the global
-    barrier merging off on RX 6000 and RX 7000 (VICITY_BARRIER_DEDUP=0) and the alias pool kept apart on cards with
-    16 GB or more (VICITY_ALIAS_SHARE=0); and that a value in Extra wins over each.
+    barrier merging off on RX 6000 and RX 7000 (VICITY_BARRIER_DEDUP=0), the alias pool kept apart on cards with
+    16 GB or more (VICITY_ALIAS_SHARE=0) and card memory aimed at 88% of the budget on cards under 12 GB
+    (VICITY_VRAM_TARGET_PCT=88); and that a value in Extra wins over each.
 
 .DESCRIPTION
     Get-Launch, the functions and tables it uses, and Get-Hardware's reading of the card's generation from its name
@@ -94,6 +95,16 @@ try {
     Check 'alias pool: Extra shares on NVIDIA 32 GB' ((Get-CardEnv 'NVIDIA GeForce RTX 5090' 32 'Jaxe_Alias_Share=1' 'VICITY_ALIAS_SHARE') -eq '1')
     Check 'alias pool: Extra apart on 8 GB' ((Get-CardEnv 'AMD Radeon RX 7600' 8 'VICITY_ALIAS_SHARE=0' 'VICITY_ALIAS_SHARE') -eq '0')
     Check 'alias pool: Extra empty' ((Get-CardEnv 'Intel(R) Arc(TM) A770 Graphics' 16 'alias_share=' 'VICITY_ALIAS_SHARE') -eq '')
+
+    # Card memory aimed at 88% under 12 GB, on every card; memory not known and 12 GB and more: the engine's. Extra wins.
+    foreach ($g in $rdna4 + $rdna3 + $rdna2 + $otherAmd + $notAmd) {
+        foreach ($vram in 4, 6, 8, 10, 11) { Check "card memory target: $g $vram GB 88" ((Get-CardEnv $g $vram '' 'VICITY_VRAM_TARGET_PCT') -eq '88') }
+        foreach ($vram in 0, 12, 16, 24, 32) { Check "card memory target: $g $vram GB the engine's" ($null -eq (Get-CardEnv $g $vram '' 'VICITY_VRAM_TARGET_PCT')) }
+    }
+    Check 'card memory target: Extra over 8 GB' ((Get-CardEnv 'AMD Radeon RX 7600' 8 'VRAM_TARGET_PCT=80' 'VICITY_VRAM_TARGET_PCT') -eq '80')
+    Check 'card memory target: Extra over 8 GB NVIDIA' ((Get-CardEnv 'NVIDIA GeForce RTX 5050' 8 'jaxe_vram_target_pct=94' 'VICITY_VRAM_TARGET_PCT') -eq '94')
+    Check 'card memory target: Extra on 16 GB' ((Get-CardEnv 'AMD Radeon RX 9070 XT' 16 'VICITY_VRAM_TARGET_PCT=90' 'VICITY_VRAM_TARGET_PCT') -eq '90')
+    Check 'card memory target: Extra empty' ((Get-CardEnv 'AMD Radeon RX 6600' 8 'vram_target_pct=' 'VICITY_VRAM_TARGET_PCT') -eq '')
 } finally {
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
 }

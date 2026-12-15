@@ -928,6 +928,10 @@ function Get-Launch($hw, $s) {
     # The automatic frame reset after loads (flicker cure) only with 12 GB+: it makes the renderer's resources again,
     # and on 8 GB cards testers saw the frame rate fall after such a change.
     if ($hw.VramGB -lt 12) { $e.VICITY_LOAD_RESET = '0' }
+    # Cards under 12 GB: card memory aimed at 88% of the budget, not about 94% (crates\vicity-gpu\src\cardmem.rs
+    # target_pct; upstream Jaxe v2026.12.15.3, 78f5631, from victory-bogdy V1.8: on 8 GB cards 94% ran close enough to
+    # the edge to hang the device and drop textures in bulk). Memory not known: the engine's own. Extra wins.
+    if ($hw.VramGB -and $hw.VramGB -lt 12) { $e.VICITY_VRAM_TARGET_PCT = 88 }
     if ($s.FirstPerson -eq 'On') { $e.VICITY_FIRST_PERSON = 'on' }
     # The Ultimate edition's upgrade and its add-on pack: owned unless the toggle is Off (saves made with their items need them).
     if ($s.Ultimate -eq 'Off') { $e.VICITY_OWNED_ADDONS = '0' }

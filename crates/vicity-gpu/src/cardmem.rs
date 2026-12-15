@@ -21,7 +21,9 @@
 //! **The target** is the budget less a margin ([`Figures::target`]): the
 //! system's budget moves by hundreds of MB while a title runs, and what no
 //! pool names (the runtime's and the driver's own) grows with it. The layer
-//! aims to keep the use at or under the target.
+//! aims to keep the use at or under the target. The launch may name a lower
+//! one, as a share of the budget (`VICITY_VRAM_TARGET_PCT`; the launchers
+//! give 88 on cards under 12 GB).
 //!
 //! **The classes.** A pool is of one class ([`Class`]), which says what is
 //! done with it when the use nears the target, in this order:
@@ -115,9 +117,10 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`]; at most [`target_pct`] of the budget
+    /// where the launch names one.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        target_by(self.budget, target_pct())
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -127,6 +130,35 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+}
+
+/// [`Figures::target`] of `budget`, at most `pct` of it.
+fn target_by(budget: u64, pct: Option<u64>) -> u64 {
+    let target = budget.saturating_sub((budget / 16).max(MARGIN_LEAST));
+    // `VICITY_VRAM_TARGET_PCT=<50..95>`: a lower target, as a share of the budget. The launchers give 88 on cards
+    // under 12 GB (upstream Jaxe v2026.12.15.3, 78f5631, from victory-bogdy V1.8: on 8 GB cards 94% ran close enough
+    // to the edge to hang the device and drop textures in bulk).
+    match pct {
+        Some(pct) => target.min(budget / 100 * pct),
+        None => target,
+    }
+}
+
+/// `VICITY_VRAM_TARGET_PCT` (50 to 95), read once: [`Figures::target`] at
+/// most that share of the budget.
+fn target_pct() -> Option<u64> {
+    static PCT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        let pct = pct_of(&std::env::var("VICITY_VRAM_TARGET_PCT").ok()?)?;
+        tracing::info!(pct, "card memory: target {pct}% of the budget at most (VICITY_VRAM_TARGET_PCT)");
+        Some(pct)
+    })
+}
+
+/// The share `VICITY_VRAM_TARGET_PCT` names: a whole number, held to 50 to
+/// 95; `None` for anything else.
+fn pct_of(value: &str) -> Option<u64> {
+    Some(value.trim().parse::<u64>().ok()?.clamp(50, 95))
 }
 
 /// The least margin between the budget and the target.
@@ -589,6 +621,28 @@ mod tests {
             assert!(16 * GIB < SHARE_UNDER);
             assert!(17 * GIB >= SHARE_UNDER);
         };
+    }
+
+    #[test]
+    fn a_target_share_lowers_the_target_and_never_raises_it() {
+        const GIB: u64 = 1 << 30;
+        // Without one: the budget less a sixteenth, at least 256 MB.
+        assert_eq!(target_by(7 * GIB, None), 7 * GIB - 7 * GIB / 16);
+        assert_eq!(target_by(2 * GIB, None), 2 * GIB - MARGIN_LEAST);
+        // 88 (the launchers' on cards under 12 GB): 88% of an 8 GB card's budget, under its 93.75%.
+        assert_eq!(target_by(7 * GIB, Some(88)), 7 * GIB / 100 * 88);
+        // 95, past the sixteenth's margin: the margin holds.
+        assert_eq!(target_by(15 * GIB, Some(95)), 15 * GIB - 15 * GIB / 16);
+        assert_eq!(target_by(0, Some(88)), 0);
+        // The variable: a whole number, held to 50..95.
+        assert_eq!(pct_of("88"), Some(88));
+        assert_eq!(pct_of(" 90 "), Some(90));
+        assert_eq!(pct_of("10"), Some(50));
+        assert_eq!(pct_of("100"), Some(95));
+        assert_eq!(pct_of(""), None);
+        assert_eq!(pct_of("88%"), None);
+        assert_eq!(pct_of("-5"), None);
+        assert_eq!(pct_of("0.9"), None);
     }
 
     #[test]
