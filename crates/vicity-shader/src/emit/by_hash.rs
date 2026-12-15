@@ -21,10 +21,10 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
-//!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
-//!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
+//!   [`lowering`], [`bounded_scalar_reads_here`], [`stripped_gone`]: the lists' analyses are
+//!   general, the lists say for which programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
 //!   its container, which the saved shaders, the logs and the crash reports name it with.
 //!
 //! Containers that differ only around the code share either of the first two keys, so such a
@@ -324,6 +324,29 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries. (Upstream
+/// Jaxe 1c82615, v2026.12.11.1.)
+///
+/// Not a field of [`Lowering`] as upstream has it: the lowering asks by the current program's
+/// hash ([`bounded_scalar_reads_here`]), so that the thread-local cell of the current
+/// [`Lowering`] keeps its size and the executable's static TLS does not grow.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
+/// Whether the program being emitted on this thread ([`current_hash`]) is one of
+/// [`BOUNDED_SCALAR_READS`]; never outside [`enter_hash`].
+pub(super) fn bounded_scalar_reads_here() -> bool {
+    bounded_scalar_reads_of(current_hash())
+}
+
+fn bounded_scalar_reads_of(h: u64) -> bool {
+    h != 0 && BOUNDED_SCALAR_READS.contains(&h)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -535,6 +558,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // [`BOUNDED_SCALAR_READS`]: only when on, so that the digest of every program the list does
+    // not name stays as it was.
+    if bounded_scalar_reads_of(h) {
+        f.u64(9);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
