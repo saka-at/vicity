@@ -66,10 +66,11 @@ $opts = [ordered]@{
         # that only look alike and scene names in entries Extra drops (neither counts).
         'resolution=1280x720', 'VICITY_UPSCALER_SCALE=0.3333', 'Jaxe_Native_1080=0', 'ultrawide_dll= ;caption=detail', 'RESOLUTION_X=1;UPSCALER_SCALES=0.5;JAXE_VICITY_UPSCALER=off',
         'UPSCALER =off; upscaler_scale x=0.5;VICITY_=1280x720',
-        # The per-card switches (shader options, barrier merging, the alias pool) set by hand in each spelling, an
-        # empty value among them: Extra wins over the card's rule.
+        # The per-card switches (shader options, barrier merging, the alias pool, the card memory target) set by hand in
+        # each spelling, an empty value among them: Extra wins over the card's rule.
         'ALIAS_SHARE=1', 'VICITY_ALIAS_SHARE=0', 'jaxe_alias_share=', 'BARRIER_DEDUP=1', 'Vicity_Barrier_Dedup=off',
-        'SHADER_OPT=200959', 'shader_opt=1011967;ALIAS_SHARE=1;JAXE_BARRIER_DEDUP=1', 'VICITY_SHADER_OPT=196863; barrier_dedup= '
+        'SHADER_OPT=200959', 'shader_opt=1011967;ALIAS_SHARE=1;JAXE_BARRIER_DEDUP=1', 'VICITY_SHADER_OPT=196863; barrier_dedup= ',
+        'VRAM_TARGET_PCT=90', 'Jaxe_Vram_Target_Pct=', 'VICITY_VRAM_TARGET_PCT=75;alias_share=1'
     D_texture_detail = 'Profile', 'full', '1 level down', ([char]0x2605 + ' full')
     D_lod_scale = 'Profile', '0.25', '0.5', '1.5', '2', '4'
     D_grass_lod = 'Profile', '0.75', '2'
@@ -105,9 +106,10 @@ $gpus = @(
 )
 $cases = New-Object System.Collections.ArrayList
 $expected = New-Object System.Collections.ArrayList
-# After the random cases, every card above at 8, 12, 16 and 24 GB with the settings' defaults, alone and with the
-# per-card switches set by hand in Extra (the rules by card and memory, and Extra over them).
-$matrix = @(foreach ($g in $gpus) { foreach ($vram in 8, 12, 16, 24) { foreach ($x in '', 'ALIAS_SHARE=1', 'BARRIER_DEDUP=1', 'SHADER_OPT=200959', 'jaxe_shader_opt=1011967;VICITY_ALIAS_SHARE=0;barrier_dedup=0', 'alias_share=;BARRIER_DEDUP=') {
+# After the random cases, every card above at 8, 10, 12, 16 and 24 GB and with its memory not known (0) with the
+# settings' defaults, alone and with the per-card switches set by hand in Extra (the rules by card and memory, and
+# Extra over them).
+$matrix = @(foreach ($g in $gpus) { foreach ($vram in 0, 8, 10, 12, 16, 24) { foreach ($x in '', 'ALIAS_SHARE=1', 'BARRIER_DEDUP=1', 'SHADER_OPT=200959', 'jaxe_shader_opt=1011967;VICITY_ALIAS_SHARE=0;barrier_dedup=0', 'alias_share=;BARRIER_DEDUP=', 'VRAM_TARGET_PCT=80', 'jaxe_vram_target_pct=;Vicity_Alias_Share=1') {
             [pscustomobject]@{ G = $g; VramGB = $vram; Extra = $x } } } })
 $total = $Count + $matrix.Count
 for ($i = 0; $i -lt $total; $i++) {

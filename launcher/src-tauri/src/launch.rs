@@ -1054,6 +1054,12 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     if hw.vram_gb < 12 {
         e.set("VICITY_LOAD_RESET", "0");
     }
+    // Cards under 12 GB: card memory aimed at 88% of the budget, not about 94% (crates/vicity-gpu/src/cardmem.rs
+    // target_pct; upstream Jaxe v2026.12.15.3, 78f5631, from victory-bogdy V1.8: on 8 GB cards 94% ran close enough
+    // to the edge to hang the device and drop textures in bulk). Memory not known: the engine's own. Extra wins.
+    if hw.vram_gb > 0 && hw.vram_gb < 12 {
+        e.set("VICITY_VRAM_TARGET_PCT", "88");
+    }
     if is(s.get("FirstPerson"), "On") {
         e.set("VICITY_FIRST_PERSON", "on");
     }
@@ -1832,6 +1838,39 @@ mod tests {
         let small = card_env("AMD Radeon RX 7600", 8, "VICITY_ALIAS_SHARE=0", K);
         assert_eq!(small.as_deref(), Some("0"));
         let empty = card_env("Intel(R) Arc(TM) A770 Graphics", 16, "alias_share=", K);
+        assert_eq!(empty.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn card_memory_target_88_under_12_gb() {
+        const K: &str = "VICITY_VRAM_TARGET_PCT";
+        let every_card = RDNA4_CARDS
+            .iter()
+            .chain(&RDNA3_CARDS)
+            .chain(&RDNA2_CARDS)
+            .chain(&OTHER_AMD_CARDS)
+            .chain(&NOT_AMD_CARDS);
+        for &gpu in every_card {
+            for vram in [4, 6, 8, 10, 11] {
+                assert_eq!(
+                    card_env(gpu, vram, "", K).as_deref(),
+                    Some("88"),
+                    "{gpu} {vram} GB"
+                );
+            }
+            // 12 GB and more, and memory not known: the engine's own target.
+            for vram in [0, 12, 16, 24, 32] {
+                assert_eq!(card_env(gpu, vram, "", K), None, "{gpu} {vram} GB");
+            }
+        }
+        // Extra wins, in any spelling: another share on an 8 GB card, one on a 16 GB card, empty.
+        let rx7600 = card_env("AMD Radeon RX 7600", 8, "VRAM_TARGET_PCT=80", K);
+        assert_eq!(rx7600.as_deref(), Some("80"));
+        let rtx = card_env("NVIDIA GeForce RTX 5050", 8, "jaxe_vram_target_pct=94", K);
+        assert_eq!(rtx.as_deref(), Some("94"));
+        let rx9000 = card_env("AMD Radeon RX 9070 XT", 16, "VICITY_VRAM_TARGET_PCT=90", K);
+        assert_eq!(rx9000.as_deref(), Some("90"));
+        let empty = card_env("AMD Radeon RX 6600", 8, "vram_target_pct=", K);
         assert_eq!(empty.as_deref(), Some(""));
     }
 
