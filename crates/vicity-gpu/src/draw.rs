@@ -2127,6 +2127,145 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The heap buffer views passes ([`State::heap_buffers`]) since the report's last 5 s line, for its INFO line
+/// ([`heap_pass_line`]), which a release build says (the lines above are DEBUG): each pass adds itself once, after
+/// it ends, in relaxed steps (a pass that ends as the line takes them may be split between two lines).
+struct HeapPassWindow {
+    passes: AtomicU64,
+    micros: AtomicU64,
+    longest_us: AtomicU64,
+    /// Passes over [`SLOW_HEAP_PASS_US`].
+    slow: AtomicU64,
+    /// Passes that looked at every slot, and the slots they looked at.
+    full: AtomicU64,
+    full_slots: AtomicU64,
+    /// Of those, by why: a heap's first pass; the change log of host copies (`descriptor::stage::changes_in`) no
+    /// longer had all the changes since the pass before; the log of ended views (`descriptor::ended_in`) no
+    /// longer had all the releases. A pass that found both logs short is counted under each.
+    first: AtomicU64,
+    change_log: AtomicU64,
+    ended_log: AtomicU64,
+}
+
+static HEAP_PASS_WINDOW: HeapPassWindow = HeapPassWindow {
+    passes: AtomicU64::new(0),
+    micros: AtomicU64::new(0),
+    longest_us: AtomicU64::new(0),
+    slow: AtomicU64::new(0),
+    full: AtomicU64::new(0),
+    full_slots: AtomicU64::new(0),
+    first: AtomicU64::new(0),
+    change_log: AtomicU64::new(0),
+    ended_log: AtomicU64::new(0),
+};
+
+/// A heap pass longer than this (microseconds) is counted as slow, and has the 5 s INFO line said.
+const SLOW_HEAP_PASS_US: u64 = 20_000;
+
+/// Why a heap pass looked at every slot, as [`HeapPassWindow`] counts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FullWhy {
+    first: bool,
+    change_log: bool,
+    ended_log: bool,
+}
+
+impl FullWhy {
+    /// Of a pass of a heap with `passes` before it, whose change log and ended log were short (`None`) or not:
+    /// `None` where it looks only at the slots named since the pass before (the pass's own match).
+    fn of(passes: u64, changes_short: bool, ended_short: bool) -> Option<FullWhy> {
+        if passes == 0 {
+            return Some(FullWhy { first: true, ..FullWhy::default() });
+        }
+        (changes_short || ended_short)
+            .then_some(FullWhy { first: false, change_log: changes_short, ended_log: ended_short })
+    }
+}
+
+/// Adds a heap pass of `us` microseconds to [`HEAP_PASS_WINDOW`]; `full`: it looked at every slot, `slots` of
+/// them, for `why`.
+fn heap_pass_counted(us: u64, full: Option<(u64, FullWhy)>) {
+    let w = &HEAP_PASS_WINDOW;
+    w.passes.fetch_add(1, Ordering::Relaxed);
+    w.micros.fetch_add(us, Ordering::Relaxed);
+    w.longest_us.fetch_max(us, Ordering::Relaxed);
+    if us > SLOW_HEAP_PASS_US {
+        w.slow.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some((slots, why)) = full {
+        w.full.fetch_add(1, Ordering::Relaxed);
+        w.full_slots.fetch_add(slots, Ordering::Relaxed);
+        for (count, on) in [(&w.first, why.first), (&w.change_log, why.change_log), (&w.ended_log, why.ended_log)] {
+            if on {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Whether the 5 s INFO line of the heap passes is said: a pass looked at every slot, or one took over
+/// [`SLOW_HEAP_PASS_US`]. A session without either says nothing.
+fn heap_pass_line_said(full: u64, longest_us: u64) -> bool {
+    full > 0 || longest_us > SLOW_HEAP_PASS_US
+}
+
+/// The report's INFO line of the heap buffer views passes over its last `window` seconds ([`HeapPassWindow`]),
+/// said only where [`heap_pass_line_said`]; the counts begin again at every call.
+pub(crate) fn heap_pass_line(window: f64) {
+    let w = &HEAP_PASS_WINDOW;
+    let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+    let [passes, micros, longest_us, slow, full, full_slots, first, change_log, ended_log] =
+        [&w.passes, &w.micros, &w.longest_us, &w.slow, &w.full, &w.full_slots, &w.first, &w.change_log, &w.ended_log]
+            .map(take);
+    if !heap_pass_line_said(full, longest_us) {
+        return;
+    }
+    let logs = crate::descriptor::view_logs();
+    let ms = |us: u64| format!("{:.1}", us as f64 / 1e3);
+    tracing::info!(
+        window_s = %format!("{window:.1}"),
+        passes,
+        total_ms = %ms(micros),
+        longest_ms = %ms(longest_us),
+        over_20ms = slow,
+        full,
+        full_first = first,
+        full_change_log = change_log,
+        full_ended_log = ended_log,
+        full_slots,
+        change_log_entries = logs.changes,
+        ended_log_entries = logs.ended,
+        "heap buffer views pass: passes over every slot, or over 20 ms, since the last line"
+    );
+}
+
+#[cfg(test)]
+mod heap_pass_line_tests {
+    use super::{FullWhy, heap_pass_line_said};
+
+    /// A pass looks at every slot at a heap's first pass, whatever its logs, and later where either log is short;
+    /// each short log is said.
+    #[test]
+    fn a_pass_over_every_slot_is_told_by_why() {
+        assert_eq!(FullWhy::of(0, false, false), Some(FullWhy { first: true, ..FullWhy::default() }));
+        assert_eq!(FullWhy::of(0, true, true), Some(FullWhy { first: true, ..FullWhy::default() }));
+        assert_eq!(FullWhy::of(1, false, false), None);
+        assert_eq!(FullWhy::of(7, true, false), Some(FullWhy { change_log: true, ..FullWhy::default() }));
+        assert_eq!(FullWhy::of(7, false, true), Some(FullWhy { ended_log: true, ..FullWhy::default() }));
+        assert_eq!(FullWhy::of(7, true, true), Some(FullWhy { first: false, change_log: true, ended_log: true }));
+    }
+
+    /// The INFO line is said only for a pass over every slot or one over 20 ms.
+    #[test]
+    fn the_line_is_said_only_for_a_full_or_slow_pass() {
+        assert!(!heap_pass_line_said(0, 0));
+        assert!(!heap_pass_line_said(0, 20_000));
+        assert!(heap_pass_line_said(0, 20_001));
+        assert!(heap_pass_line_said(1, 0));
+    }
+}
+
 /// What the sweep's looks found that none of the events had named
 /// ([`Picks::unheard`]): a view that had ended; a view whose memory has no
 /// copy any more; a copy where there was none; another copy; another range
@@ -4477,6 +4616,8 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         drop(_z_logs);
         let _z_collect = vicity_tracy::zone_fine!("heap pass: slots collected");
+        // For the INFO line's counts only (`heap_pass_counted`): why a pass over every slot is one.
+        let full_why = FullWhy::of(picks.passes, changes.is_none(), entries.is_none());
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
@@ -4510,6 +4651,7 @@ impl State {
         if all {
             why[3] = slots.len() as u64;
         }
+        debug_assert_eq!(full_why.is_some(), all);
         picks.seq = seq;
         picks.ended = ended;
         picks.passes += 1;
@@ -4674,7 +4816,10 @@ impl State {
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(span_count as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let us = started.elapsed().as_micros() as u64;
+        HEAP_BUFFER_MICROS.fetch_add(us, Ordering::Relaxed);
+        heap_pass_counted(us, full_why.map(|w| (why[3], w)));
+        crate::longframe::heap_pass(us, full_why.is_some());
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);

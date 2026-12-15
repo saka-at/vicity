@@ -143,9 +143,12 @@ const SWEEP_FRAMES: u64 = 4;
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
-/// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// Of the changes of host copies kept ([`CHANGES`]), the newest that
+/// [`met_since`] looks through: the 4,096 the log kept before it was made
+/// longer for [`changes_in`] (`super::ViewLogs`), so that a making's look
+/// costs and answers what it did (more changes than these since its stamp
+/// count as one that met it).
+const MET_LOOK: usize = 4096;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -583,7 +586,8 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last `super::ViewLogs::changes` of them as (count after it, start,
+/// end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
@@ -597,15 +601,14 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
+    // (Before the log's lock: read once for the run, said at the first read.)
+    let most = super::view_logs().changes;
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        super::push_kept(&mut log, most, (seq, start, end));
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -733,10 +736,19 @@ pub(crate) type Resolved = (Arc<crate::shadow::Shadow>, u64, u64);
 pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (u64, u64));
 
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
-/// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
+/// newest [`MET_LOOK`] changes kept no longer have them all.
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    met_in(&log, MET_LOOK, stamp, range)
+}
+
+/// [`met_since`] over `log` ([`CHANGES`]), looking through its newest `look`
+/// entries only: what it answered while the log kept `look` entries in all,
+/// however long the log is.
+fn met_in(log: &VecDeque<(u64, u64, u64)>, look: usize, stamp: u64, (start, end): (u64, u64)) -> bool {
+    let first = log.len().saturating_sub(look);
+    log.get(first).is_some_and(|c| c.0 > stamp + 1)
+        || log.range(first..).rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -2567,4 +2579,45 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MET_LOOK, VecDeque, met_in};
+
+    /// What [`super::met_since`] answered while the log kept [`MET_LOOK`] changes in all.
+    fn met_before(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
+        log.front().is_some_and(|c| c.0 > stamp + 1)
+            || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    }
+
+    /// However long the log of changes is made, a making's look answers as it did while the log kept 4,096: for
+    /// a stamp within the newest 4,096 changes it looks at those after it, and further back it counts as met.
+    #[test]
+    fn a_making_looks_through_the_newest_changes_only_and_answers_as_before() {
+        let change = |seq: u64| (seq, seq * 0x100, seq * 0x100 + 0x80);
+        let total = 3 * MET_LOOK as u64;
+        let long: VecDeque<_> = (1..=total).map(change).collect();
+        let old: VecDeque<_> = (total - MET_LOOK as u64 + 1..=total).map(change).collect();
+        let back = total - MET_LOOK as u64;
+        let stamps = [0, 1, total / 2, back - 1, back, back + 1, total - 10, total - 1, total];
+        let at = |seq: u64| (0x100 * seq, 0x100 * seq + 1);
+        let ranges = [(0, 1), at(total - 5), at(total - 2000), at(back), at(back + 1), (u64::MAX - 1, u64::MAX)];
+        for stamp in stamps {
+            for range in ranges {
+                assert_eq!(met_in(&long, MET_LOOK, stamp, range), met_before(&old, stamp, range), "{stamp} {range:x?}");
+            }
+        }
+        // A stamp 4,097 changes back counts as met, whatever the range; one at the newest change meets nothing.
+        assert!(met_in(&long, MET_LOOK, back - 1, (0, 1)));
+        assert!(!met_in(&long, MET_LOOK, total, (0, u64::MAX)));
+        assert!(met_in(&long, MET_LOOK, total - 5, at(total - 2)));
+        assert!(!met_in(&long, MET_LOOK, total - 5, at(total - 9)));
+        // A log shorter than the look is looked through whole, as before; an empty one meets nothing.
+        let short: VecDeque<_> = (1..=100).map(change).collect();
+        for stamp in [0, 1, 50, 100] {
+            assert_eq!(met_in(&short, MET_LOOK, stamp, (0, u64::MAX)), met_before(&short, stamp, (0, u64::MAX)));
+        }
+        assert!(!met_in(&VecDeque::new(), MET_LOOK, 0, (0, u64::MAX)));
+    }
 }

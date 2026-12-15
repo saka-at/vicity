@@ -14940,6 +14940,8 @@ impl Meter {
             }
             crate::made::log(frames);
             crate::allocators::log(frames);
+            // At INFO, only where a pass looked at every slot or took over 20 ms.
+            crate::draw::heap_pass_line(window);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);

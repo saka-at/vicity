@@ -7,7 +7,8 @@
 //!
 //! Every figure is a counter the layer keeps anyway, read once a present (a few relaxed loads, [`Counts`]) and
 //! said as its difference over the long time; the waits for pipelines are noted only for waits of a millisecond
-//! or more, after their outcome is taken ([`pipeline_wait`]), in one word taken whole at each present. What held
+//! or more, after their outcome is taken ([`pipeline_wait`]), in one word taken whole at each present, and so are
+//! the heap buffer views passes as each ends ([`heap_pass`]: the longest, and those over every slot). What held
 //! the title over the time (its menu causes, its pause reasons) is what the input poll saw at its looks meanwhile
 //! ([`input_look`]), where it reads them anyway, with the pause reasons at the present that ends it.
 //!
@@ -153,6 +154,31 @@ fn longest_key(longest: &Mutex<(u64, u64, String)>, waits: &Waits, time: u64) ->
         Err(TryLockError::Poisoned(e)) => pick(&e.into_inner()),
         Err(TryLockError::WouldBlock) => "busy".to_owned(),
     }
+}
+
+/// The heap buffer views passes (`crate::draw`'s `heap_buffers`, once a frame on a recording thread, which a
+/// title's render thread may wait for) that ended since the last present, in one word taken whole at each present:
+/// the longest in microseconds (bits 0 to 31, stopping at its largest, said with a `+`) and how many of them looked
+/// at every slot (bits 32 to 63). Each pass adds itself in one atomic step ([`heap_pass`]).
+static HEAP_PASSES: AtomicU64 = AtomicU64::new(0);
+const HEAP_US_CAP: u64 = u32::MAX as u64;
+const HEAP_FULL_SHIFT: u32 = 32;
+
+/// `word` ([`HEAP_PASSES`]) with a pass of `us` more, which looked at every slot if `full`.
+fn with_heap_pass(word: u64, us: u64, full: bool) -> u64 {
+    let longest = (word & HEAP_US_CAP).max(us.min(HEAP_US_CAP));
+    let full = ((word >> HEAP_FULL_SHIFT) + u64::from(full)).min(HEAP_US_CAP);
+    full << HEAP_FULL_SHIFT | longest
+}
+
+/// What a [`HEAP_PASSES`] word says: the longest pass's microseconds, and the passes over every slot.
+fn heap_passes_of(word: u64) -> (u64, u64) {
+    (word & HEAP_US_CAP, word >> HEAP_FULL_SHIFT)
+}
+
+/// A heap buffer views pass took `us` microseconds, over every slot if `full`. Never waits: one atomic step.
+pub(crate) fn heap_pass(us: u64, full: bool) {
+    let _ = HEAP_PASSES.fetch_update(Relaxed, Relaxed, |word| Some(with_heap_pass(word, us, full)));
 }
 
 /// The title's upscaler dispatches that asked for a reset of its history (a cut of the scene or of the camera)
@@ -331,6 +357,7 @@ impl Watch {
         let time = TIMES.load(Relaxed).wrapping_add(1);
         let _ = take_waits(&WAITS, &TIMES, time);
         SEEN.store(0, Relaxed);
+        HEAP_PASSES.store(0, Relaxed);
         Watch { last: Counts::now(), said: None, unsaid: 0, time }
     }
 
@@ -360,6 +387,7 @@ impl Watch {
         self.time = self.time.wrapping_add(1);
         let waits = take_waits(&WAITS, &TIMES, self.time);
         let seen = Seen::of(SEEN.swap(0, Relaxed));
+        let heap_passes = heap_passes_of(HEAP_PASSES.swap(0, Relaxed));
         let Some(said) = said else {
             return;
         };
@@ -372,6 +400,7 @@ impl Watch {
             time: ended,
             waits,
             seen,
+            heap_passes,
             // The title's pause reasons: a byte at a fixed place in its image, as the pager reads it.
             sys_pause: crate::pager::sys_pause(),
             queued: crate::pipeline::making(),
@@ -389,6 +418,8 @@ struct Due {
     time: u64,
     waits: Waits,
     seen: Seen,
+    /// The longest heap pass's microseconds and the passes over every slot ([`HEAP_PASSES`]).
+    heap_passes: (u64, u64),
     sys_pause: Option<u8>,
     queued: u64,
     held_at_load: bool,
@@ -433,6 +464,7 @@ pub(crate) fn say_due() {
     let ms = |us: u64| format!("{:.1}", us as f64 / 1e3);
     // A wait figure at its largest is said with a `+`.
     let wait_ms = |us: u64| if us == US_CAP { format!("{}+", ms(us)) } else { ms(us) };
+    let heap_ms = |us: u64| if us == HEAP_US_CAP { format!("{}+", ms(us)) } else { ms(us) };
     let waits = due.waits;
     let count = if waits.count == COUNT_CAP { format!("{}+", waits.count) } else { waits.count.to_string() };
     let seen = due.seen;
@@ -459,6 +491,8 @@ pub(crate) fn say_due() {
         blocked_sweep_ms = %ms(over.blocked_sweep_us),
         land_ms = %ms(over.land_us),
         tex_ms = %ms(over.tex_us),
+        heap_pass_ms = %heap_ms(due.heap_passes.0),
+        heap_passes_full = due.heap_passes.1,
         draws = over.draws,
         sys_pause = %hex(due.sys_pause),
         sys_pause_seen = %hex(sys_pause_seen),
@@ -749,11 +783,24 @@ mod tests {
             time: 0,
             waits: Waits::default(),
             seen: Seen::of(0),
+            heap_passes: (0, 0),
             sys_pause: None,
             queued: 0,
             held_at_load: false,
             compile_hold: false,
         }
+    }
+
+    /// The heap passes' word keeps the longest pass and counts those over every slot; each figure stops at its
+    /// largest.
+    #[test]
+    fn a_heap_pass_word_keeps_the_longest_and_counts_the_full_ones() {
+        assert_eq!(heap_passes_of(0), (0, 0));
+        let word = with_heap_pass(with_heap_pass(with_heap_pass(0, 3_000, false), 140_000, true), 9_000, true);
+        assert_eq!(heap_passes_of(word), (140_000, 2));
+        assert_eq!(heap_passes_of(with_heap_pass(0, u64::MAX, false)), (HEAP_US_CAP, 0));
+        let full = with_heap_pass(HEAP_US_CAP << HEAP_FULL_SHIFT, 1, true);
+        assert_eq!(heap_passes_of(full), (1, HEAP_US_CAP));
     }
 
     /// A line due is taken once, and the next taking finds none (no subscriber here: nothing is written, the

@@ -1420,17 +1420,92 @@ pub(crate) fn records_line(frames: f64) {
 }
 
 /// Table entries whose view a release ended ([`forget`]): the last
-/// [`ENDED_LOG`] of them as (count after it, entry), and in [`ENDED_COUNT`]
-/// how many there were. For what keeps, from one frame to the next, what a
-/// slot's view reads without a draw naming the slot (`crate::draw`'s pass
-/// over the buffer views shaders pick by index): it hears of a release
-/// here. A table's entry hears of it at once (`stage::forgot`).
+/// [`ViewLogs::ended`] of them as (count after it, entry), and in
+/// [`ENDED_COUNT`] how many there were. For what keeps, from one frame to the
+/// next, what a slot's view reads without a draw naming the slot
+/// (`crate::draw`'s pass over the buffer views shaders pick by index): it
+/// hears of a release here. A table's entry hears of it at once
+/// (`stage::forgot`). After more releases than the log keeps between two
+/// asks, the asker is told that it does not have them all.
 static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+
+/// Entries the two logs the heap's buffer views pass reads keep
+/// (`crate::draw`'s `heap_buffers`): the changes of host copies
+/// (`stage::changes_in`) and the views releases ended ([`ended_in`]). A pass
+/// that finds a log short of the entries since the pass before looks at all
+/// the heap's slots (~83,000, 0.1 s at best); a longer log only makes that
+/// rarer, and what an incremental pass names is the same. Set once for the
+/// run by `VICITY_VIEW_LOGS` ([`view_logs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViewLogs {
+    pub(crate) changes: usize,
+    pub(crate) ended: usize,
+}
+
+impl ViewLogs {
+    /// 65,536 each (some 2.6 MB at most for both), from 4,096 and 16,384:
+    /// frames of 130-270 ms as the title's phone opens were spent in the pass,
+    /// and a burst of more changes of host copies between two passes than the
+    /// change log keeps makes a pass look at every slot (whether it did, the
+    /// pass's 5 s INFO line says: `crate::draw`'s `heap_pass_line`).
+    const DEFAULT: ViewLogs = ViewLogs { changes: 1 << 16, ended: 1 << 16 };
+    /// `VICITY_VIEW_LOGS=old`: the sizes before 15 December 2026, for A/B runs.
+    const OLD: ViewLogs = ViewLogs { changes: 4096, ended: 1 << 14 };
+    const LEAST: usize = 1024;
+    const MOST: usize = 1 << 20;
+}
+
+/// What `VICITY_VIEW_LOGS` set to `set` asks for: `old` for [`ViewLogs::OLD`],
+/// or a number of entries for both logs, held to 1,024..=1,048,576 (`4096`
+/// gives the old change log, and an ended log of 4,096 where it kept 16,384);
+/// `None` for anything else.
+fn view_logs_of(set: &str) -> Option<ViewLogs> {
+    let set = set.trim();
+    if set.eq_ignore_ascii_case("old") {
+        return Some(ViewLogs::OLD);
+    }
+    let n = set.parse::<usize>().ok()?.clamp(ViewLogs::LEAST, ViewLogs::MOST);
+    Some(ViewLogs { changes: n, ended: n })
+}
+
+/// The entries the logs keep for the run ([`ViewLogs`]): read from
+/// `VICITY_VIEW_LOGS` once (said at INFO when set), [`ViewLogs::DEFAULT`]
+/// where it is not set or not understood.
+pub(crate) fn view_logs() -> ViewLogs {
+    static LOGS: std::sync::OnceLock<ViewLogs> = std::sync::OnceLock::new();
+    *LOGS.get_or_init(|| {
+        let Some(set) = std::env::var("VICITY_VIEW_LOGS").ok().filter(|s| !s.trim().is_empty()) else {
+            return ViewLogs::DEFAULT;
+        };
+        match view_logs_of(&set) {
+            Some(logs) => {
+                tracing::info!(
+                    set = %set,
+                    changes = logs.changes,
+                    ended = logs.ended,
+                    "VICITY_VIEW_LOGS: entries kept by the logs of host copies' changes and of ended views (default \
+                     65536 each)"
+                );
+                logs
+            }
+            None => {
+                tracing::warn!(set = %set, "VICITY_VIEW_LOGS: not a number of entries or `old`; 65536 each");
+                ViewLogs::DEFAULT
+            }
+        }
+    })
+}
+
+/// Adds `entry` at the back of `log`, letting its oldest go first if it has
+/// `most` already (the logs of [`ViewLogs`]).
+pub(crate) fn push_kept<T>(log: &mut std::collections::VecDeque<T>, most: usize, entry: T) {
+    if log.len() >= most {
+        log.pop_front();
+    }
+    log.push_back(entry);
+}
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1468,6 +1543,8 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    // (Before the locks: read once for the run, said at the first read.)
+    let most = view_logs().ended;
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -1488,11 +1565,8 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
         // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        push_kept(&mut ended, most, (ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
@@ -2021,7 +2095,37 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{ViewLogs, normalize_placed_desc, push_kept, shape_of, view_logs_of};
+
+    /// `VICITY_VIEW_LOGS`: `old` gives the sizes before (4,096 and 16,384), a number gives both logs that many
+    /// entries held to 1,024..=1,048,576, and anything else is not understood.
+    #[test]
+    fn view_logs_are_read_held_and_old_gives_the_old_sizes() {
+        let both = |n| Some(ViewLogs { changes: n, ended: n });
+        assert_eq!(view_logs_of("old"), Some(ViewLogs { changes: 4096, ended: 16384 }));
+        assert_eq!(view_logs_of(" OLD "), view_logs_of("old"));
+        assert_eq!(view_logs_of("4096"), both(4096));
+        assert_eq!(view_logs_of(" 65536\n"), both(65536));
+        assert_eq!(view_logs_of("1"), both(1024));
+        assert_eq!(view_logs_of("0"), both(1024));
+        assert_eq!(view_logs_of("99999999999"), both(1 << 20));
+        for not in ["", "-5", "64k", "1e5", "new", "4096 entries"] {
+            assert_eq!(view_logs_of(not), None, "{not:?}");
+        }
+        assert_eq!(ViewLogs::DEFAULT, ViewLogs { changes: 65536, ended: 65536 });
+    }
+
+    /// A log keeps its newest `most` entries in order, the oldest let go first.
+    #[test]
+    fn a_kept_log_lets_its_oldest_go_at_its_size() {
+        let mut log = std::collections::VecDeque::new();
+        for n in 1..=10u64 {
+            push_kept(&mut log, 4, n);
+        }
+        assert_eq!(log.iter().copied().collect::<Vec<_>>(), [7, 8, 9, 10]);
+        push_kept(&mut log, 6, 11);
+        assert_eq!(log.iter().copied().collect::<Vec<_>>(), [7, 8, 9, 10, 11]);
+    }
 
     fn structured_ring() -> super::View {
         let mut r = [0; 14];
