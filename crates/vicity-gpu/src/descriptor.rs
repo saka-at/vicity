@@ -1445,7 +1445,7 @@ pub(crate) struct ViewLogs {
 }
 
 impl ViewLogs {
-    /// 65,536 each (some 2.6 MB at most for both), from 4,096 and 16,384:
+    /// 65,536 each (some 2.6 MB for both, [`push_kept`]), from 4,096 and 16,384:
     /// frames of 130-270 ms as the title's phone opens were spent in the pass,
     /// and a burst of more changes of host copies between two passes than the
     /// change log keeps makes a pass look at every slot (whether it did, the
@@ -1459,20 +1459,34 @@ impl ViewLogs {
 
 /// What `VICITY_VIEW_LOGS` set to `set` asks for: `old` for [`ViewLogs::OLD`],
 /// or a number of entries for both logs, held to 1,024..=1,048,576 (`4096`
-/// gives the old change log, and an ended log of 4,096 where it kept 16,384);
-/// `None` for anything else.
+/// gives the old change log, and an ended log of 4,096 where it kept 16,384;
+/// a number past the largest `usize` gives the most too); `None` for anything
+/// else.
 fn view_logs_of(set: &str) -> Option<ViewLogs> {
     let set = set.trim();
     if set.eq_ignore_ascii_case("old") {
         return Some(ViewLogs::OLD);
     }
-    let n = set.parse::<usize>().ok()?.clamp(ViewLogs::LEAST, ViewLogs::MOST);
+    let n = match set.parse::<usize>() {
+        Ok(n) => n.clamp(ViewLogs::LEAST, ViewLogs::MOST),
+        // Too large: digits only, after a sign or none (`parse` says so at the
+        // first digit that overflows, before it looks at what follows).
+        Err(e)
+            if *e.kind() == std::num::IntErrorKind::PosOverflow
+                && set.strip_prefix('+').unwrap_or(set).bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            ViewLogs::MOST
+        }
+        Err(_) => return None,
+    };
     Some(ViewLogs { changes: n, ended: n })
 }
 
 /// The entries the logs keep for the run ([`ViewLogs`]): read from
 /// `VICITY_VIEW_LOGS` once (said at INFO when set), [`ViewLogs::DEFAULT`]
-/// where it is not set or not understood.
+/// where it is not set or not understood. First read as the host device is
+/// made (`crate::host`'s `create`), with no lock held: not at a change of host
+/// copies (`stage::changed`), which is told with the copies' table locked.
 pub(crate) fn view_logs() -> ViewLogs {
     static LOGS: std::sync::OnceLock<ViewLogs> = std::sync::OnceLock::new();
     *LOGS.get_or_init(|| {
@@ -1499,12 +1513,46 @@ pub(crate) fn view_logs() -> ViewLogs {
 }
 
 /// Adds `entry` at the back of `log`, letting its oldest go first if it has
-/// `most` already (the logs of [`ViewLogs`]).
+/// `most` already (the logs of [`ViewLogs`]). Room for `most` is made at the
+/// first entry: grown as it fills, the log would be copied again and again
+/// under its lock.
 pub(crate) fn push_kept<T>(log: &mut std::collections::VecDeque<T>, most: usize, entry: T) {
+    if log.capacity() == 0 {
+        log.reserve_exact(most);
+    }
     if log.len() >= most {
         log.pop_front();
     }
     log.push_back(entry);
+}
+
+/// What `log` (one of [`ViewLogs`]) keeps of the entries with counts in
+/// `(after, upto]`, each as `map` gives it, in the log's order; `None` if it
+/// no longer has them all. Its counts (`count`) are unbroken, one more at each
+/// entry (given under its lock), so the entry of count `c` is at `c` less the
+/// oldest's count; `upto` past the newest is held to it.
+pub(crate) fn kept_in<T, R>(
+    log: &std::collections::VecDeque<T>,
+    count: impl Fn(&T) -> u64,
+    after: u64,
+    upto: u64,
+    map: impl Fn(&T) -> R,
+) -> Option<Vec<R>> {
+    if upto <= after {
+        return Some(Vec::new());
+    }
+    let front = count(log.front()?);
+    if front > after + 1 {
+        return None;
+    }
+    let newest = front + (log.len() as u64 - 1);
+    debug_assert_eq!(log.back().map(&count), Some(newest), "a log of unbroken counts");
+    // (`front <= after + 1` and `front <= newest`: neither takes away past 0.)
+    let from = (after + 1 - front).min(log.len() as u64) as usize;
+    let to = (upto.min(newest) + 1 - front).max(from as u64) as usize;
+    let mut out = Vec::with_capacity(to - from);
+    out.extend(log.range(from..to).map(map));
+    Some(out)
 }
 
 /// How many table entries releases have ended so far. A record read after
@@ -1514,16 +1562,13 @@ pub(crate) fn ended_count() -> u64 {
 }
 
 /// The table entries whose views releases ended with counts in
-/// `(after, upto]`; `None` if the log no longer has them all.
+/// `(after, upto]`, oldest first; `None` if the log no longer has them all.
 pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     if upto <= after {
         return Some(Vec::new());
     }
     let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|e| e.0 > after + 1) {
-        return None;
-    }
-    Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+    kept_in(&log, |e| e.0, after, upto, |e| e.1)
 }
 
 /// The table entry the record at `handle` names, if it names one: a view of
@@ -1543,7 +1588,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    // (Before the locks: read once for the run, said at the first read.)
+    // (Before the locks: read once for the run, as the host device is made.)
     let most = view_logs().ended;
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
@@ -2095,10 +2140,10 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{ViewLogs, normalize_placed_desc, push_kept, shape_of, view_logs_of};
+    use super::{ViewLogs, kept_in, normalize_placed_desc, push_kept, shape_of, view_logs_of};
 
     /// `VICITY_VIEW_LOGS`: `old` gives the sizes before (4,096 and 16,384), a number gives both logs that many
-    /// entries held to 1,024..=1,048,576, and anything else is not understood.
+    /// entries held to 1,024..=1,048,576 (a number past the largest `usize` too), and anything else is not understood.
     #[test]
     fn view_logs_are_read_held_and_old_gives_the_old_sizes() {
         let both = |n| Some(ViewLogs { changes: n, ended: n });
@@ -2109,22 +2154,102 @@ mod tests {
         assert_eq!(view_logs_of("1"), both(1024));
         assert_eq!(view_logs_of("0"), both(1024));
         assert_eq!(view_logs_of("99999999999"), both(1 << 20));
-        for not in ["", "-5", "64k", "1e5", "new", "4096 entries"] {
+        assert_eq!(view_logs_of("18446744073709551615"), both(1 << 20));
+        assert_eq!(view_logs_of("18446744073709551616"), both(1 << 20));
+        assert_eq!(view_logs_of(" 99999999999999999999999999999999999999999999 "), both(1 << 20));
+        // A sign before a number is taken (`+5` as 5), so before too many digits too.
+        assert_eq!(view_logs_of("+99999999999999999999999"), both(1 << 20));
+        let long_but_no_number = ["-99999999999999999999999", "9999999999999999999999x"];
+        for not in ["", "-5", "64k", "1e5", "new", "4096 entries"].into_iter().chain(long_but_no_number) {
             assert_eq!(view_logs_of(not), None, "{not:?}");
         }
         assert_eq!(ViewLogs::DEFAULT, ViewLogs { changes: 65536, ended: 65536 });
     }
 
-    /// A log keeps its newest `most` entries in order, the oldest let go first.
+    /// A log keeps its newest `most` entries in order, the oldest let go first; room for `most` is made at the
+    /// first, and a full log grows no more.
     #[test]
     fn a_kept_log_lets_its_oldest_go_at_its_size() {
         let mut log = std::collections::VecDeque::new();
+        push_kept(&mut log, 4, 0u64);
+        let room = log.capacity();
+        assert!(room >= 4);
         for n in 1..=10u64 {
             push_kept(&mut log, 4, n);
         }
         assert_eq!(log.iter().copied().collect::<Vec<_>>(), [7, 8, 9, 10]);
+        assert_eq!(log.capacity(), room);
         push_kept(&mut log, 6, 11);
         assert_eq!(log.iter().copied().collect::<Vec<_>>(), [7, 8, 9, 10, 11]);
+    }
+
+    /// What [`kept_in`] answered when it walked the log back from its newest entry.
+    fn kept_by_walking(log: &std::collections::VecDeque<(u64, u32)>, after: u64, upto: u64) -> Option<Vec<u32>> {
+        if upto <= after {
+            return Some(Vec::new());
+        }
+        if log.front().is_none_or(|e| e.0 > after + 1) {
+            return None;
+        }
+        Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+    }
+
+    /// Found by index, a log's entries in a range of counts are those a walk back from its newest found (in the
+    /// log's order, where the walk gave them newest first), for logs of unbroken counts of any start and length
+    /// and ranges at and around their ends; and a log short of them says so as the walk did.
+    #[test]
+    fn entries_found_by_index_are_those_a_walk_found() {
+        // A plain generator: no dependency for a test.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut checked = [0u32; 3];
+        for round in 0..1000u64 {
+            // Counts start at 1 in a run; an older start is one whose first entries were let go.
+            let front = if round % 4 == 0 { 1 } else { 1 + next(1 << 20) };
+            let len = match round % 5 {
+                0 => 0,
+                1 => 1,
+                _ => next(300),
+            };
+            let log: std::collections::VecDeque<(u64, u32)> =
+                (0..len).map(|i| (front + i, next(u64::from(u32::MAX)) as u32)).collect();
+            // One past the newest count (`front` itself for an empty log).
+            let past = front + len;
+            let mut at = vec![0, 1, front.saturating_sub(2), front - 1, front, front + 1];
+            at.extend([past.saturating_sub(2), past - 1, past, past + 1]);
+            at.extend((0..6).map(|_| front.saturating_sub(3) + next(len + 6)));
+            for &after in &at {
+                for &upto in &at {
+                    let walked = kept_by_walking(&log, after, upto);
+                    let found = kept_in(&log, |e| e.0, after, upto, |e| e.1);
+                    let mut back = walked.clone();
+                    if let Some(entries) = back.as_mut() {
+                        entries.reverse();
+                    }
+                    assert_eq!(found, back, "front {front} len {len} after {after} upto {upto}");
+                    checked[match &found {
+                        None => 0,
+                        Some(v) if v.is_empty() => 1,
+                        Some(_) => 2,
+                    }] += 1;
+                }
+            }
+        }
+        // Each answer was met many times: short, empty and with entries.
+        assert!(checked.iter().all(|&n| n > 300), "{checked:?}");
+        // By hand: counts 5..=9; (6, 8] is 7 and 8; `upto` past the newest is held to it; 4 is let go.
+        let log: std::collections::VecDeque<(u64, u32)> = (5..=9).map(|c| (c, c as u32 * 10)).collect();
+        assert_eq!(kept_in(&log, |e| e.0, 6, 8, |e| e.1), Some(vec![70, 80]));
+        assert_eq!(kept_in(&log, |e| e.0, 4, 100, |e| e.1), Some(vec![50, 60, 70, 80, 90]));
+        assert_eq!(kept_in(&log, |e| e.0, 9, 100, |e| e.1), Some(vec![]));
+        assert_eq!(kept_in(&log, |e| e.0, 3, 9, |e| e.1), None);
+        assert_eq!(kept_in(&log, |e| e.0, 3, 3, |e| e.1), Some(vec![]));
+        assert_eq!(kept_in(&std::collections::VecDeque::<(u64, u32)>::new(), |e| e.0, 0, 1, |e| e.1), None);
     }
 
     fn structured_ring() -> super::View {

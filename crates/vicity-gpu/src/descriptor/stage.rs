@@ -601,7 +601,8 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
-    // (Before the log's lock: read once for the run, said at the first read.)
+    // (Before the log's lock: read once for the run, as the host device is
+    // made, so its first read and line are not under the copies' table lock.)
     let most = super::view_logs().changes;
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -710,19 +711,16 @@ pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
 }
 
-/// The changes told with counts in `(after, upto]` as (start, end); `None`
-/// if the log no longer has them all. With `upto` a count read before a
-/// copy was found ([`seq`]), the changes that copy does not show are those
-/// of later counts.
+/// The changes told with counts in `(after, upto]` as (start, end), oldest
+/// first; `None` if the log no longer has them all. With `upto` a count read
+/// before a copy was found ([`seq`]), the changes that copy does not show are
+/// those of later counts.
 pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
-        return None;
-    }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    super::kept_in(&log, |c| c.0, after, upto, |c| (c.1, c.2))
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the

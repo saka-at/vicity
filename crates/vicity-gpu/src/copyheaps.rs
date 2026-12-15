@@ -209,14 +209,49 @@ fn new_heap(host: &crate::host::Host) -> Option<ID3D12Heap> {
     Some(heap)
 }
 
-/// The spare heaps kept made ahead: `VICITY_COPY_HEAP_SPARES`, else 16
-/// (4 MiB of the card's memory). 0 makes none ahead: each heap is made
-/// when due.
+/// Spares kept made ahead where `VICITY_COPY_HEAP_SPARES` is not set (or not
+/// a number): 4 MiB of the card's memory.
+const SPARES: usize = 16;
+/// The most spares kept, whatever `VICITY_COPY_HEAP_SPARES` asks for: 64 MiB
+/// of the card's memory.
+const SPARES_MOST: usize = 256;
+
+/// The spare heaps kept made ahead: `VICITY_COPY_HEAP_SPARES`, else
+/// [`SPARES`], held to [`SPARES_MOST`] (said once). 0 makes none ahead: each
+/// heap is made when due.
 fn spares_kept() -> usize {
     static KEPT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("VICITY_COPY_HEAP_SPARES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
+        let asked = spares_of(std::env::var("VICITY_COPY_HEAP_SPARES").ok().as_deref());
+        if asked > SPARES_MOST {
+            tracing::warn!(
+                asked,
+                kept = SPARES_MOST,
+                "host copies: VICITY_COPY_HEAP_SPARES asks for more heaps made ahead than {SPARES_MOST} (64 MiB of \
+                 the card's memory): {SPARES_MOST} are"
+            );
+        }
+        asked.min(SPARES_MOST)
     });
     *KEPT
+}
+
+/// The spares `VICITY_COPY_HEAP_SPARES` set to `set` asks for, not yet held
+/// to [`SPARES_MOST`]: a number (any past the largest `usize` as the largest),
+/// else [`SPARES`].
+fn spares_of(set: Option<&str>) -> usize {
+    let Some(set) = set.map(str::trim) else { return SPARES };
+    match set.parse::<usize>() {
+        Ok(n) => n,
+        // Too large: digits only, after a sign or none (`parse` says so at the
+        // first digit that overflows, before it looks at what follows).
+        Err(e)
+            if *e.kind() == std::num::IntErrorKind::PosOverflow
+                && set.strip_prefix('+').unwrap_or(set).bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            usize::MAX
+        }
+        Err(_) => SPARES,
+    }
 }
 
 /// Starts [`make_spares`] on a thread of its own.
@@ -232,11 +267,25 @@ fn start_maker(kept: usize) {
     }
 }
 
+/// Times [`make_spares`] tries again, one after another, a heap it could not
+/// make (the card's memory may be short for a moment), [`SPARE_PAUSE`] apart.
+const SPARE_RETRIES: u32 = 3;
+const SPARE_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether [`make_spares`] stops after `failed` heaps in a row not made: past
+/// [`SPARE_RETRIES`] tries again, or at once where the device is removed
+/// (`gone`), which no try gets back.
+fn stop_making(failed: u32, gone: bool) -> bool {
+    gone || failed > SPARE_RETRIES
+}
+
 /// Keeps `kept` spares made: makes one while there are fewer, with no lock
-/// held, and sleeps while there are as many. Ends where one is not made
-/// (said once): heaps are made when due from then on.
+/// held, and sleeps while there are as many. A heap not made is tried again
+/// ([`stop_making`]); where the tries end, so does this (said once): heaps are
+/// made when due from then on.
 fn make_spares(kept: usize) {
     let Some(host) = crate::host::host() else { return };
+    let mut failed = 0;
     loop {
         {
             let mut packing = packing();
@@ -245,9 +294,20 @@ fn make_spares(kept: usize) {
             }
         }
         let Some(heap) = new_heap(host) else {
-            tracing::warn!("host copies: a heap could not be made ahead: none are from now on, each is made when due");
-            return;
+            failed += 1;
+            let gone = crate::host::device_gone();
+            if stop_making(failed, gone) {
+                tracing::warn!(
+                    tries = failed,
+                    device_removed = gone,
+                    "host copies: a heap could not be made ahead: none are from now on, each is made when due"
+                );
+                return;
+            }
+            std::thread::sleep(SPARE_PAUSE);
+            continue;
         };
+        failed = 0;
         packing().spares.push(heap);
     }
 }
@@ -305,9 +365,35 @@ fn hold(buffer: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cutter, Filling, MOST, Packing, SLAB, Step, next, packed};
+    use super::{Cutter, Filling, MOST, Packing, SLAB, SPARES, SPARES_MOST, Step, next, packed, spares_of, stop_making};
 
     const K64: u64 = 64 << 10;
+
+    /// `VICITY_COPY_HEAP_SPARES`: a number as it is (held to the most by `spares_kept`), one too large for a
+    /// `usize` as the largest, and 16 where it is not set or not a number.
+    #[test]
+    fn spares_asked_for_are_read_and_too_many_are_the_most() {
+        assert_eq!(spares_of(None), SPARES);
+        assert_eq!(spares_of(Some("0")), 0);
+        assert_eq!(spares_of(Some(" 32\n")), 32);
+        assert_eq!(spares_of(Some("100000")), 100_000);
+        assert_eq!(spares_of(Some("99999999999999999999999")), usize::MAX);
+        assert_eq!(spares_of(Some("+99999999999999999999999")), usize::MAX);
+        for not in ["", "-1", "many", "8 heaps", "-99999999999999999999999", "99999999999999999999999x"] {
+            assert_eq!(spares_of(Some(not)), SPARES, "{not:?}");
+        }
+        assert_eq!((SPARES, SPARES_MOST), (16, 256));
+        assert_eq!(spares_of(Some("100000")).min(SPARES_MOST), 256);
+    }
+
+    /// A heap not made ahead is tried again three times, and not at all once the device is removed.
+    #[test]
+    fn a_heap_not_made_ahead_is_tried_three_times_more_unless_the_device_is_gone() {
+        assert!(!stop_making(1, false));
+        assert!(!stop_making(3, false));
+        assert!(stop_making(4, false));
+        assert!(stop_making(1, true));
+    }
 
     fn at(heap: u32, offset: u64, spare: bool, full: Option<u32>) -> Option<Step<u32>> {
         Some(Step::At { heap, offset, spare, full })

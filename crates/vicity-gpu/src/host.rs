@@ -2490,6 +2490,9 @@ fn create() -> windows::core::Result<Host> {
             dynamic_depth_bias,
             "host device: D3D12 device made (shadow pipelines' dynamic depth bias: VICITY_DYNAMIC_DEPTH_BIAS=0 turns it off)"
         );
+        // The sizes of the heap pass's logs (`VICITY_VIEW_LOGS`), read and said here with no lock held: not first
+        // at a change of host copies, which is told with the copies' table locked (`descriptor::stage::changed`).
+        crate::descriptor::view_logs();
         Ok(Host {
             pipeline_roots: Default::default(),
             dynamic_depth_bias,
