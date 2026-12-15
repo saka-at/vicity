@@ -287,9 +287,11 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
-    crate::cardmem::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    // Copies of title memory placed by the use at the reset for a while, where it changes what was taken: the old
+    // render-size set is released while the new one is made (`crate::cardmem::frame_reset`).
+    crate::cardmem::frame_reset(changes_taken(was, asked));
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -297,6 +299,16 @@ pub fn resetting() {
             "upscaler: the settings' choice taken at the title's frame reset"
         );
     }
+}
+
+/// Whether a frame reset that takes `asked` where `was` was taken changes
+/// it: another upscaler or render scale, so the render size or the
+/// upscaler the reset makes the set for is another ([`render_size`] goes by
+/// the scale alone). Not the run's first take ([`NOT_TAKEN`] before it), nor
+/// a reset that keeps both (the reset after a load, `apps/vicity` `hooks.rs`
+/// `after_load_reset`, toggles taa alone).
+fn changes_taken(was: u64, asked: u64) -> bool {
+    was != NOT_TAKEN && was != asked
 }
 
 /// DLSS or FSR answers in place of the title's own upscaler (for the
@@ -309,7 +321,11 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    render_size_at(f64::from(f32::from_bits(taken() as u32)), width, height)
+}
+
+/// [`render_size`] at `scale`.
+fn render_size_at(scale: f64, width: i32, height: i32) -> (i32, i32) {
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -1584,4 +1600,47 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod taken_tests {
+    use super::*;
+
+    /// What is asked or taken for `upscaler` at `scale`, as [`asked_for`] makes it.
+    fn take(upscaler: u32, scale: f64) -> u64 {
+        u64::from((scale as f32).to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
+    }
+
+    /// Review of 0858338: only a reset that takes another upscaler or
+    /// render scale changes what was taken; `crate::cardmem::frame_reset`
+    /// begins a grace only then.
+    #[test]
+    fn a_reset_changes_what_was_taken_only_with_another_upscaler_or_scale() {
+        let quality = take(FSR, 2.0 / 3.0);
+        // The run's first take: nothing was taken before it.
+        assert!(!changes_taken(NOT_TAKEN, quality));
+        // Both kept (the reset after a load toggles taa alone).
+        assert!(!changes_taken(quality, quality));
+        // Another scale (the upscaler's mode), another upscaler, or both.
+        assert!(changes_taken(quality, take(FSR, 0.5)));
+        assert!(changes_taken(quality, take(DLSS, 2.0 / 3.0)));
+        assert!(changes_taken(quality, take(OWN, 2.0 / 3.0)));
+        assert!(changes_taken(take(XESS, 0.58), quality));
+    }
+
+    /// Each upscaler mode the settings offer (and the launcher's 0.77 and
+    /// native) renders at a size of its own at the outputs players use:
+    /// another scale taken is a render-size set of another size.
+    #[test]
+    fn each_upscaler_mode_renders_at_a_size_of_its_own() {
+        let modes = [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0];
+        for (w, h) in [(1920, 1080), (2560, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            let sizes: Vec<_> = modes.iter().map(|&m: &f64| render_size_at(f64::from(m as f32), w, h)).collect();
+            for (i, a) in sizes.iter().enumerate() {
+                for b in &sizes[i + 1..] {
+                    assert_ne!(a, b, "{w}x{h}: {sizes:?}");
+                }
+            }
+        }
+    }
 }
