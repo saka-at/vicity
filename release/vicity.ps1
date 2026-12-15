@@ -899,14 +899,32 @@ function Get-Launch($hw, $s) {
     # differences in 33.5M pairs on the card); the legacy zero minimum gave 0 differences in 50.3M float pairs on the
     # RX 9070 XT in default, ftz and preserve modes, driver 32.0.32029.2010. Measured on the RX 9070 XT only: other AMD
     # generations (RDNA1-3, Vega, integrated) are not measured and the static ISA results differed by program, so they
-    # keep 200959, as do NVIDIA and Intel cards (not verified) and a generation not known. A new value builds the
-    # shaders once more (about 9 minutes here).
+    # do not get these three bits (nor NVIDIA and Intel cards, not verified, nor a generation not known). A new value
+    # builds the shaders once more (about 9 minutes here; Play asks first).
     # RDNA4 also gets 524288 (OPT_PLACE): 1011967 = 487679 + 524288. Same card and runs (batch w17, engine c82eefd):
     # -0.81 ms a frame against 487679 (se 0.22, 9 runs that passed the gate; -0.85 ms, se 0.17, all 12 runs) and
     # -1.81 ms against 200959 (se 0.27); mean fps 35.98 (200959), 37.20 (487679), 38.27 (1011967). Card timing: program
     # 39f0e9aeb156a61c 0.842 -> 0.127 ms a frame, nothing else moved by more than 0.06 ms. Exact for every lane that
     # executes; with the bit off the translator output is byte-identical.
-    $e.VICITY_SHADER_OPT = if ($hw.Gpu -match 'AMD|Radeon' -and $hw.Gen -eq 'RDNA4') { 1011967 } else { 200959 }; $e.VICITY_FEED_DIRECT = 1
+    # Every other AMD card (RDNA1-3, Vega, integrated, a generation not known): 196863, 200959 without 4096 (the exact
+    # float max/min by a compare). Upstream Jaxe 13.1 (9c94a11) drops that bit on every AMD card in its engine (the
+    # form the driver dies on); an RX 6750 XT was "device removed" (0x887A0006) a minute into the world with it and
+    # played 45 min clean without it (Jaxe PR #56), and Jaxe 14.1's launcher (a796120) gives RX 6000 196863. RDNA4
+    # keeps the bit: 0 device removals in 382 lab runs on the RX 9070 XT. NVIDIA and Intel cards keep 200959. Extra
+    # wins.
+    $e.VICITY_SHADER_OPT = if ($hw.Gpu -match 'AMD|Radeon') { if ($hw.Gen -eq 'RDNA4') { 1011967 } else { 196863 } } else { 200959 }; $e.VICITY_FEED_DIRECT = 1
+    # RX 6000 and RX 7000 (RDNA2, RDNA3): every global barrier sent as the game asks. The engine merges repeated ones in
+    # a Barrier() call on every card (VICITY_BARRIER_DEDUP, crates\vicity-gpu\src\perf_flags.rs); the fork it was
+    # ported from took that back to off for "device removed" (0x887A0005) crashes, and upstream Jaxe turns it off on
+    # these cards (release\jaxe.ps1 since v2026.12.11.1, 1c82615; 15.1, 6734fc4; it also names RDNA3.5, integrated
+    # graphics, kept on here). RX 9000 and every other card keep it. Extra wins.
+    if ($hw.Gpu -match 'AMD|Radeon' -and $hw.Gen -in 'RDNA2', 'RDNA3') { $e.VICITY_BARRIER_DEDUP = 0 }
+    # Cards with 16 GB or more: the alias pool's host copies kept apart (the engine shares them on a budget under
+    # 17 GiB, so on 16 GB cards: crates\vicity-gpu\src\cardmem.rs share_pool). Sharing them left a coloured tint on water
+    # edges and grass at night on 16 GB cards of every series, RX 9000 too, players found (upstream Jaxe's rule,
+    # release\jaxe.ps1 since v2026.12.11.1, 1c82615; 15.1, 6734fc4); it only saves memory. Under 16 GB the engine
+    # decides. Extra wins.
+    if ($hw.VramGB -ge 16) { $e.VICITY_ALIAS_SHARE = 0 }
     # The automatic frame reset after loads (flicker cure) only with 12 GB+: it makes the renderer's resources again,
     # and on 8 GB cards testers saw the frame rate fall after such a change.
     if ($hw.VramGB -lt 12) { $e.VICITY_LOAD_RESET = '0' }

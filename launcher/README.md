@@ -239,8 +239,12 @@ Put `vicity.exe` in the install folder, beside `vicity.ps1` and `bin\`. It finds
   install): the quick and the full check of this PC's game folder, timed (reads only; the hashes go to a temporary
   folder).
 - `powershell -File tools\parity.ps1`, then `$env:VICITY_PARITY="$env:TEMP\vicity-parity"; cargo test parity`: the
-  launch plan against `vicity.ps1`'s own Get-Launch for 3000 random settings and PCs (environment, command line, game
-  settings, summary, OptiScaler pick).
+  launch plan against `vicity.ps1`'s own Get-Launch for 3000 random settings and PCs, then every card in its list at
+  8, 12, 16 and 24 GB with the default settings, alone and with the per-card switches set by hand (environment,
+  command line, game settings, summary, OptiScaler pick).
+- `powershell -File tools\card-defaults.ps1`: `vicity.ps1`'s per-card defaults by card name and memory (shader
+  options, barrier merging on RX 6000 / 7000, the alias pool from 16 GB) and Extra winning over each; `cargo test
+  launch` checks the same cases in this launcher.
 - `powershell -File tools\e2e-play.ps1 -Stub <exe> -Vicity <vicity.exe> -GameDir <game> [-Install <install>]
   [-WithDownloads]`: Play end to end from both launchers into one test install whose `bin\vicity-engine.exe` is a stub that
   records its arguments and environment; the stub's record, the game settings file, OptiScaler's ini and the files
