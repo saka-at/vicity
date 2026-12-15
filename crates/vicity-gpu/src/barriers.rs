@@ -59,6 +59,12 @@
 //!   the twin to the depth texture ([`Read::twins`]). The entry's sync
 //!   and access are also passed as a global barrier, which orders the
 //!   twin's writes and reads: the texture barrier does not name the twin.
+//! - A SyncBefore or SyncAfter NONE becomes ALL ([`title_sync`]): the
+//!   host sends several lists in one `ExecuteCommandLists` call, where the
+//!   console's "not accessed before / after in the same call" is not true
+//!   (the debug layer's error 1417). Not the SyncBefore of a depth texture
+//!   with unordered access (error 1334). `VICITY_BARRIERS_TITLE_SYNC_NONE=1`:
+//!   the title's.
 //! - Everything else, the subresource range and the flags, is the title's.
 //!
 //! What the layer records of its own on a title texture outside these: at
@@ -244,6 +250,50 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         }
         _ => (layout, access, sync),
     }
+}
+
+/// The sync before and after of a title texture entry on the host, from
+/// the sync [`side`] gives each side (Jaxe 12.12.1 hotfix c99dfb3, PR #40,
+/// `Read::texture`). `depth_unordered` as for [`side`]; `keep`:
+/// `VICITY_BARRIERS_TITLE_SYNC_NONE=1` (`crate::perf_flags::title_sync_none`),
+/// both as the title gives them.
+///
+/// The title's SyncAfter NONE says the subresources are "not accessed
+/// after the barrier in the same `ExecuteCommandLists` scope", and its
+/// SyncBefore NONE "not accessed before the barrier" there
+/// (D3D12EnhancedBarriers.md, "Barrier Sync"). True of the console's list,
+/// not where the host sends several lists in one call and a later (or an
+/// earlier) one uses the texture: the debug layer's error 1417, and a
+/// layout change that may run while another list of the call still uses
+/// the texture. Each becomes ALL, which waits for (or holds back) all work
+/// around the barrier: more ordering, none taken away. ALL is valid on
+/// every queue type, compute lists too (the spec's "Command Queue Sync
+/// Compatibility"; [`SYNC_NOT_COMPUTE`] has no ALL bit, as 588dd56 counts).
+///
+/// Valid with any access the title gives, NO_ACCESS too: the rule runs one
+/// way only, "If a barrier `SyncBefore` is `D3D12_BARRIER_SYNC_NONE`, then
+/// `AccessBefore` MUST be `D3D12_BARRIER_ACCESS_NO_ACCESS`" (and so of the
+/// after side), while NO_ACCESS goes with "Any valid sync bits" ("Access
+/// Bits Barrier Sync Compatibility"). So nothing more is changed: not the
+/// access, not the layout (UNDEFINED takes NO_ACCESS alone, and keeps it).
+/// A later barrier of the same call on the subresource must have a
+/// SyncBefore that "fully-contains the preceding barrier `SyncAfter`"
+/// ("Sequential Barriers"): the title's next entry's NONE becomes ALL too;
+/// one with named stages after an ALL breaks it, but after a NONE it broke
+/// "there MUST be no subsequent barriers" already.
+///
+/// Not the SyncBefore of a depth texture with unordered access (its layout
+/// mapped by [`side`]): upstream found that there the debug layer then loses
+/// the entry's layout change and finds the title's later copies of the
+/// texture in DEPTH_STENCIL_WRITE (error 1334). A plain depth texture's is
+/// made ALL. Its SyncAfter is.
+fn title_sync(before: u32, after: u32, depth_unordered: bool, keep: bool) -> [u32; 2] {
+    if keep {
+        return [before, after];
+    }
+    let before = if before == SYNC_NONE && !depth_unordered { SYNC_ALL } else { before };
+    let after = if after == SYNC_NONE { SYNC_ALL } else { after };
+    [before, after]
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -744,6 +794,9 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// Sides of texture entries whose sync NONE was made ALL
+    /// ([`title_sync`]), for the perf log (`title_sync_all`).
+    synced: u32,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -769,6 +822,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    read.synced = 0;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -1006,8 +1060,10 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        let sync = title_sync(before.2, after.2, depth_unordered, crate::perf_flags::title_sync_none());
+        self.synced += u32::from(sync[0] != before.2) + u32::from(sync[1] != after.2);
         self.textures.push(Texture {
-            sync: [before.2, after.2],
+            sync,
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
@@ -1299,6 +1355,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if list.kind == crate::allocators::COMPUTE {
                 graphics_bits_on_compute(read);
             }
+            crate::perflog::count_by(crate::perflog::TITLE_SYNC_ALL, u64::from(read.synced));
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
@@ -1971,5 +2028,82 @@ mod tests {
         r.kept = vec![a, b];
         r.coalesce_globals();
         assert_eq!(r.kept, vec![a, b]);
+    }
+
+    /// The specification's pairing rule ("Barrier Sync"): a side with sync
+    /// NONE has access NO_ACCESS. The other way it does not run: NO_ACCESS
+    /// takes any valid sync ("Access Bits Barrier Sync Compatibility").
+    fn sync_pair_valid(sync: u32, access: u32) -> bool {
+        sync != SYNC_NONE || access == ACCESS_NO_ACCESS
+    }
+
+    #[test]
+    fn a_title_texture_barrier_sync_none_becomes_all() {
+        assert_eq!(title_sync(SYNC_NONE, SYNC_NONE, false, false), [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(title_sync(SYNC_NONE, 0x10, false, false), [SYNC_ALL, 0x10]);
+        assert_eq!(
+            title_sync(SYNC_COPY | SYNC_COMPUTE_SHADING, SYNC_NONE, false, false),
+            [SYNC_COPY | SYNC_COMPUTE_SHADING, SYNC_ALL]
+        );
+        // Any other sync is the title's.
+        for sync in [SYNC_ALL, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_ALL_SHADING, SYNC_EXECUTE_INDIRECT] {
+            assert_eq!(title_sync(sync, sync, false, false), [sync, sync]);
+            assert_eq!(title_sync(sync, sync, true, false), [sync, sync]);
+        }
+    }
+
+    #[test]
+    fn a_depth_texture_with_unordered_access_keeps_its_sync_before_none() {
+        assert_eq!(title_sync(SYNC_NONE, SYNC_NONE, true, false), [SYNC_NONE, SYNC_ALL]);
+        // As `side` gives an entry of such a texture out of UNORDERED_ACCESS
+        // with no access before: the common layout, NONE kept.
+        let before = side(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE, true);
+        assert_eq!(before, (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE));
+        let after = side(LAYOUT_COPY_SOURCE, ACCESS_COPY_SOURCE, SYNC_COPY, true);
+        assert_eq!(title_sync(before.2, after.2, true, false), [SYNC_NONE, SYNC_COPY]);
+        // A plain depth texture's is made ALL.
+        let before = side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS, SYNC_NONE, false);
+        assert_eq!(title_sync(before.2, SYNC_NONE, false, false), [SYNC_ALL, SYNC_ALL]);
+    }
+
+    #[test]
+    fn the_switch_keeps_the_titles_sync() {
+        for depth_unordered in [false, true] {
+            for pair in [[SYNC_NONE, SYNC_NONE], [SYNC_NONE, SYNC_COPY], [SYNC_COPY, SYNC_NONE], [SYNC_ALL, SYNC_ALL_SHADING]] {
+                assert_eq!(title_sync(pair[0], pair[1], depth_unordered, true), pair);
+            }
+        }
+    }
+
+    #[test]
+    fn sync_all_from_none_is_a_valid_pair_on_every_list() {
+        // Entries with no access on a side (entering a layout from UNDEFINED,
+        // leaving one for it, a depth texture's unordered access), each side
+        // as `side` maps it: the pairs stay valid, and a compute list takes
+        // what a compute list could before.
+        let entries = [
+            ((LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, SYNC_COPY), false),
+            ((LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING), (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), false),
+            ((LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), (LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE), true),
+            ((LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE), (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE), false),
+        ];
+        for (from, to, depth_unordered) in entries {
+            let [b, a] = [from, to].map(|(layout, access, sync)| side(layout, access, sync, depth_unordered));
+            let sync = title_sync(b.2, a.2, depth_unordered, false);
+            assert!(sync_pair_valid(b.2, b.1) && sync_pair_valid(a.2, a.1));
+            assert!(sync_pair_valid(sync[0], b.1) && sync_pair_valid(sync[1], a.1), "{sync:?}");
+            let texture = |sync: [u32; 2]| Texture {
+                sync,
+                access: [b.1, a.1],
+                layout: [b.0, a.0],
+                resource: std::ptr::null_mut(),
+                sub: WHOLE,
+                flags: 0,
+            };
+            assert_eq!(compute_takes_texture(&texture(sync)), compute_takes_texture(&texture([b.2, a.2])));
+        }
+        // ALL is no graphics-only sync (588dd56), with any access or none.
+        assert_eq!(SYNC_NOT_COMPUTE & SYNC_ALL, 0);
+        assert!(compute_takes_global(&Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS] }));
     }
 }

@@ -20,7 +20,8 @@
 //! many times in the second (whole counts) a compute list's work took a
 //! path that keeps graphics-only barriers and commands out of it (the
 //! `compute_` columns) and a graphics list's copy back met compute-only
-//! layouts, and
+//! layouts, the sides of title texture barriers whose sync NONE was made
+//! ALL (`title_sync_all`), and
 //! last every time between the second's presents, in
 //! microseconds apart by spaces (`presents_us`): the frames themselves, of
 //! which a bench takes its 1% and 0.1% lows (tools/vicity-gate, board.rs).
@@ -104,8 +105,12 @@ pub(crate) const COMPUTE_TITLE_GRAPHICS_BITS: usize = 8;
 /// queue layout (24-29) and back, which a direct list may not name
 /// (`crate::copyback::behind`): not changed, only counted.
 pub(crate) const GRAPHICS_COPYBACKS_COMPUTE_LAYOUTS: usize = 9;
+/// A side of a title texture barrier whose sync NONE was made ALL
+/// (`crate::barriers` `title_sync`; off with
+/// `VICITY_BARRIERS_TITLE_SYNC_NONE=1`).
+pub(crate) const TITLE_SYNC_ALL: usize = 10;
 /// How many places there are.
-const PLACES: usize = 10;
+const PLACES: usize = 11;
 
 /// The counts of each place since the last row.
 static COUNTS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
@@ -182,7 +187,7 @@ pipelines_making,shader_cache_hits,shader_cache_misses,\
 card_busy_pct,card_idle_ms,card_idle_behind_vicity_ms,card_idle_title_ms,submit_stood_ms,card_both_queues_ms,\
 graphics_waits_compute_ms,compute_waits_graphics_ms,gpu_3d_pct,adapter_load_pct,copyback_barriers,card_copies_barriers,compute_queue_compares,\
 compute_copybacks_held,compute_twins_refused,compute_own_moves,compute_card_constants,compute_prelude_reads,compute_title_graphics_bits,\
-graphics_copybacks_compute_layouts,presents_us";
+graphics_copybacks_compute_layouts,title_sync_all,presents_us";
 
 struct Log {
     out: std::io::BufWriter<std::fs::File>,
@@ -213,7 +218,7 @@ pub(crate) fn second(s: &Second) {
     let counted = COUNTS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
     let per_frame = |site: usize| counted[site] as f64 / frames;
     let counts = format!(
-        ",{:.2},{:.2},{:.2},{},{},{},{},{},{},{}",
+        ",{:.2},{:.2},{:.2},{},{},{},{},{},{},{},{}",
         per_frame(BARRIER_COPY_BACK),
         per_frame(BARRIER_CARD_COPIES),
         per_frame(COMPUTE_QUEUE_COMPARES),
@@ -223,7 +228,8 @@ pub(crate) fn second(s: &Second) {
         counted[COMPUTE_CARD_CONSTANTS],
         counted[COMPUTE_PRELUDE_READS],
         counted[COMPUTE_TITLE_GRAPHICS_BITS],
-        counted[GRAPHICS_COPYBACKS_COMPUTE_LAYOUTS]
+        counted[GRAPHICS_COPYBACKS_COMPUTE_LAYOUTS],
+        counted[TITLE_SYNC_ALL]
     );
     times.sort_unstable();
     let at = |q: f64| times.get(((times.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&t| f64::from(t) / 1000.0);
@@ -376,6 +382,7 @@ mod tests {
             (COMPUTE_PRELUDE_READS, "compute_prelude_reads"),
             (COMPUTE_TITLE_GRAPHICS_BITS, "compute_title_graphics_bits"),
             (GRAPHICS_COPYBACKS_COMPUTE_LAYOUTS, "graphics_copybacks_compute_layouts"),
+            (TITLE_SYNC_ALL, "title_sync_all"),
         ] {
             assert_eq!(places[site], column);
         }
