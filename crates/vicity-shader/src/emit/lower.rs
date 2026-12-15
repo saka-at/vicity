@@ -8868,6 +8868,24 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // The console's range check gives zero for the bytes past the
+            // title's view; the whole-heap form of a table entry
+            // (`BYTES_IN_HEAP`) keeps the view's start but not its end. For
+            // the programs `by_hash::BOUNDED_SCALAR_READS` names (the mirror
+            // makeup's blur reads seven weight pairs, by a count from its
+            // constants, from a view of two), a read at an offset the code
+            // computes takes its entry as a slot alone: the host binds a raw
+            // view with the title's bounds, and D3D12 gives zero past it, also
+            // for single dwords of a wider load across its end. A read at an
+            // offset fixed in the code keeps the heap form: such offsets lie
+            // in the layout the title declared for the view. Every other
+            // program keeps the heap form. The code emitted is the same
+            // either way (it reads the entry's word as it finds it); only the
+            // host's word for the entry differs, so a read inside the view
+            // gives what it gave. (Upstream Jaxe 1c82615, v2026.12.11.1.)
+            if super::by_hash::bounded_scalar_reads_here() && !matches!(addr, V::Const(_)) {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
@@ -16667,5 +16685,166 @@ mod loop_exit_tests {
                 "join edges leaves blocks out: {blocks:?}"
             );
         }
+    }
+}
+
+/// `by_hash::BOUNDED_SCALAR_READS` (upstream Jaxe 1c82615): a listed program's scalar buffer
+/// read of a table's SRV at an offset the code computes takes its entry as a slot alone, so the
+/// host gives it a view with the title's bounds; a read at a fixed offset, and every program the
+/// list does not name, keep the whole-heap form; and the code emitted is the same either way.
+#[cfg(test)]
+mod bounded_scalar_reads_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    /// The mirror makeup's blur, horizontal (the first entry of the list).
+    const LISTED: u64 = 0xfd67_a8f1_ed9d_bd52;
+    /// A hash the list does not name.
+    const UNLISTED: u64 = 0x0123_4567_89ab_cdef;
+    /// The SRV table's root parameter slot.
+    const SRV_SLOT: u8 = 2;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+
+    /// `s_buffer_load_dwordx2 s[dst:dst+1], s[base:base+3], soffset, offset` (soffset 125:
+    /// none).
+    const fn s_buffer_load_dwordx2(dst: u8, base: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x09 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soffset as u32) << 25 | (offset & 0x1F_FFFF),
+        ]
+    }
+
+    const fn v_mov_b32(vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | 0x01 << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// `buffer_store_dword vdata, off, s[srsrc:srsrc+3], 0 offset:byte_off`.
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// A pair read from the raw SRV of the table in s6 (entry 0), at byte 8 plus root constant
+    /// 0 (`computed`) or at byte 8 alone; its two dwords stored to the UAV of the table in s4, at
+    /// bytes 0 and 4.
+    fn program(computed: bool) -> Vec<u32> {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx4(12, 6));
+        words.extend_from_slice(&s_buffer_load_dwordx2(16, 12, if computed { 0 } else { 125 }, 8));
+        words.push(v_mov_b32(0, 16));
+        words.push(v_mov_b32(1, 17));
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.extend_from_slice(&buffer_store_dword(1, 8, 4));
+        words.push(0xBF81_0000); // s_endpgm
+        words
+    }
+
+    /// The lowering of `words` as the program of hash `hash`.
+    fn lower(words: &[u32], hash: u64) -> super::Lowered {
+        let table = |user_data: u8, slot: u8| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let used = |kind: ResourceType, user_data: u8, slot: u8| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data,
+            slot,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                table(4, 1),
+                table(6, SRV_SLOT),
+            ],
+            used: vec![used(ResourceType::Uav, 4, 1), used(ResourceType::Srv, 6, SRV_SLOT)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let _hash = super::super::by_hash::enter_hash(hash);
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    fn srv_entries(l: &super::Lowered) -> Vec<u32> {
+        l.slot_views.iter().filter(|v| v.0 == SRV_SLOT).map(|v| v.1).collect()
+    }
+
+    #[test]
+    fn a_listed_program_reads_at_a_computed_offset_through_the_titles_view() {
+        let listed = lower(&program(true), LISTED);
+        assert_eq!(srv_entries(&listed), vec![0], "the SRV's entry (0) taken as a slot alone");
+    }
+
+    #[test]
+    fn a_read_at_a_fixed_offset_and_unlisted_programs_keep_the_heap_form() {
+        assert_eq!(srv_entries(&lower(&program(false), LISTED)), Vec::<u32>::new(), "fixed offset");
+        assert_eq!(srv_entries(&lower(&program(true), UNLISTED)), Vec::<u32>::new(), "unlisted program");
+        assert_eq!(srv_entries(&lower(&program(true), 0)), Vec::<u32>::new(), "outside a program");
+    }
+
+    #[test]
+    fn the_code_emitted_is_the_same_either_way() {
+        // Only the host's word for the entry differs; a read inside the view reads what it read.
+        let listed = lower(&program(true), LISTED);
+        let unlisted = lower(&program(true), UNLISTED);
+        assert!(listed.dxil == unlisted.dxil, "the listed program's DXIL differs from the unlisted one's");
+        let mut views = listed.slot_views.clone();
+        views.retain(|v| v.0 != SRV_SLOT);
+        assert_eq!(views, unlisted.slot_views, "no other entry changes");
+    }
+
+    #[test]
+    fn the_list_names_the_mirror_makeup_blur_passes() {
+        use super::super::by_hash::{bounded_scalar_reads_here, enter_hash};
+        for (hash, want) in [(0xfd67_a8f1_ed9d_bd52, true), (0x99c7_7b68_6a2d_332c, true), (UNLISTED, false), (0, false)] {
+            let _hash = enter_hash(hash);
+            assert_eq!(bounded_scalar_reads_here(), want, "{hash:016x}");
+        }
+        assert!(!bounded_scalar_reads_here(), "nothing outside a program");
     }
 }
