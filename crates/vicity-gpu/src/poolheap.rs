@@ -528,9 +528,33 @@ pub(crate) fn report() {
 /// (`VICITY_ALIAS_OWN`: DXGI format numbers, comma or space separated; empty keeps none apart). By default
 /// R11G11B10_FLOAT: the scene colour the water reads from the previous frame, which an overlap could clobber
 /// (coloured dots along waterlines). From larp 1.3.2-rc.4 (clancy-larp adae0edb via VODKA 0.7.1).
+/// A word that is no number is left out, so a list of none keeps nothing apart and the dots come back:
+/// said once. `0` does not turn it off: it is UNKNOWN, the format of every buffer of the pool
+/// ([`buffer_desc`]), so no buffer would share and the heap grows on every card that shares the pool
+/// (`crate::cardmem::share_pool`); said once as well.
 fn own_format(format: i32) -> bool {
     static OWN: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
-    OWN.get_or_init(|| own_formats(std::env::var("VICITY_ALIAS_OWN").ok().as_deref())).contains(&format)
+    OWN.get_or_init(|| {
+        let asked = std::env::var("VICITY_ALIAS_OWN").ok();
+        let own = own_formats(asked.as_deref());
+        if let Some(text) = asked.as_deref() {
+            let unread = unread_formats(text);
+            if !unread.is_empty() {
+                tracing::warn!(
+                    "alias pool: VICITY_ALIAS_OWN={text:?}: {unread:?} no DXGI format number, left out; formats \
+                     kept apart: {own:?}"
+                );
+            }
+        }
+        if own.contains(&0) {
+            tracing::warn!(
+                "alias pool: VICITY_ALIAS_OWN names 0 (UNKNOWN), the format of every buffer of the pool: no buffer \
+                 shares memory and the heap grows (an empty value keeps none apart)"
+            );
+        }
+        own
+    })
+    .contains(&format)
 }
 
 fn own_formats(asked: Option<&str>) -> Vec<i32> {
@@ -542,10 +566,22 @@ fn own_formats(asked: Option<&str>) -> Vec<i32> {
     }
 }
 
+/// The words of `text` that [`own_formats`] leaves out (no number).
+fn unread_formats(text: &str) -> Vec<&str> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.parse::<i32>().is_err())
+        .collect()
+}
+
 #[cfg(test)]
 #[test]
 fn the_scene_colour_format_is_kept_apart_unless_asked_otherwise() {
     assert_eq!(own_formats(None), vec![26]);
     assert_eq!(own_formats(Some("")), Vec::<i32>::new());
     assert_eq!(own_formats(Some("26, 10 x")), vec![26, 10]);
+    assert_eq!(unread_formats("26, 10 x"), ["x"]);
+    assert_eq!(unread_formats(" 26,,10 "), Vec::<&str>::new());
+    assert_eq!(unread_formats("R11G11B10 0x1A"), ["R11G11B10", "0x1A"]);
+    assert_eq!(own_formats(Some("R11G11B10 0x1A")), Vec::<i32>::new());
 }

@@ -35,6 +35,7 @@
 #include <atomic>
 #include <cstring>
 #include <shared_mutex>
+#include <type_traits>
 #include <unordered_map>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
@@ -168,8 +169,16 @@ static InfoKey key_of(const D3D12_RESOURCE_DESC* d) {
 // The most descriptions kept; past it the cache starts again. One device a run (the allocator's).
 static const size_t INFO_KEPT = 16384;
 static std::atomic<bool> g_info_cache{false};
+// None of the cache is destroyed at the process's exit: the title's exit is the CRT's `exit`
+// (`vicity_hle` `modules/kernel.rs`), whose static destructors run while the title's render and
+// streaming threads may still place textures. So the lock has no destructor to run and the map is
+// never freed (a pointer: no destructor is registered for it). Not a function's static: its first
+// use would take MSVC's thread-safe start, a variable of the executable's static TLS
+// (`_Init_thread_epoch`).
 static std::shared_mutex g_info_lock;
-static std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> g_infos;
+static_assert(std::is_trivially_destructible_v<std::shared_mutex>, "the lock outlives the exit");
+static std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash>* const g_infos =
+    new std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash>;
 
 // Whether the device's answers are kept (`allocation_info`): said once, before the allocator is made.
 extern "C" void vicity_d3d12ma_info_cache(int on) {
@@ -182,15 +191,15 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, cons
     const InfoKey key = key_of(desc);
     {
         std::shared_lock<std::shared_mutex> read(g_info_lock);
-        auto found = g_infos.find(key);
-        if (found != g_infos.end()) return found->second;
+        auto found = g_infos->find(key);
+        if (found != g_infos->end()) return found->second;
     }
     const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, desc);
     if (info.SizeInBytes == UINT64_MAX) return info;
     try {
         std::unique_lock<std::shared_mutex> write(g_info_lock);
-        if (g_infos.size() >= INFO_KEPT) g_infos.clear();
-        g_infos.emplace(key, info);
+        if (g_infos->size() >= INFO_KEPT) g_infos->clear();
+        g_infos->emplace(key, info);
     } catch (...) {
         // Not kept: asked again next time.
     }
@@ -203,7 +212,7 @@ extern "C" UINT64 vicity_d3d12ma_allocation_info(ID3D12Device* device, const D3D
                                                D3D12_RESOURCE_ALLOCATION_INFO* info) {
     *info = allocation_info(device, desc);
     std::shared_lock<std::shared_mutex> read(g_info_lock);
-    return g_infos.size();
+    return g_infos->size();
 }
 
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
