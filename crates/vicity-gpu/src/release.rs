@@ -21,65 +21,143 @@
 //! it was, never earlier. D3D12 objects and the counted wrappers holding
 //! them are free-threaded, and `crate::host`'s landing dropped them on its
 //! own thread already: nothing given has a thread of its own to be dropped
-//! on. An object whose drop does work the layer counts on at that moment
-//! is not given (`crate::host::retire_here`).
+//! on. [`release`] and [`last_count`] take only what is `Send`;
+//! `crate::host`'s retired objects come by [`release_retired`], on the
+//! rule its retirement already sends them by. An object whose drop does
+//! work the layer counts on at that moment is not given
+//! (`crate::host::retire_here`).
 //!
 //! **What a later drop changes.** No caller waits on a drop. The accounts
 //! of memory by destruction (`crate::hostmem`'s tags, `crate::shadow`'s
 //! copies alive) see it when it is done, as they saw a landing's; pools
 //! that take space back at a drop (`crate::heaps`' pieces, `crate::rt`'s
 //! ranges and slabs, `crate::sparse`'s pieces) get it back a little later,
-//! behind any slow destruction given before it. The memory itself is freed
-//! when the destruction is done either way: what the thread spares the
-//! callers is the wait.
+//! behind any slow destruction given before it, and `crate::mips` counts
+//! a dropped kept texture's bytes as on their way back until the thread
+//! has dropped what it was given before them ([`progress`]). The memory
+//! itself is freed when the destruction is done either way: what the
+//! thread spares the callers is the wait.
+//!
+//! **A drop that panics** is caught on the thread, counted and said (the
+//! first few, at WARN): the object is gone as far as its drop got, and the
+//! thread goes on with the next. Were the thread to end all the same (a
+//! fault of its own, not a drop's), what it held and what waits are left
+//! for the next object let go anywhere to drop, in order, and from then on
+//! every object is dropped where it is let go.
+//!
+//! **Waking.** The thread takes all that waits at once and sleeps only on
+//! an empty queue, saying so under the queue's lock; a give wakes it only
+//! where it sleeps, and the first such give takes the word back, so the
+//! gives while it is getting up, or while it drops, wake nothing (the
+//! present thread gives at almost every view slot rewritten).
 //!
 //! **Off.** `VICITY_RELEASE_THREAD=0` drops where the object is given, as
-//! before (for A/B runs); so does a run whose thread could not be made, and
+//! before (for A/B runs, `crate::host`'s burial in the order retired as
+//! before); so does a run whose thread could not be made or has ended, and
 //! one that is ending on a host GPU failure (`crate::host::failing`).
 //! Those drops are counted ([`in_place`]). The thread is made at the first
 //! object given; it holds no lock of the layer's while it drops, and the
 //! process does not wait for it at its end.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::any::Any;
+use std::collections::VecDeque;
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
-/// An object given to be dropped.
-struct Parcel(#[allow(dead_code)] Box<dyn std::any::Any>);
-// SAFETY: what is given is D3D12 objects (free-threaded) and the
-// reference-counted wrappers holding them, as `crate::host`'s retired
-// objects are (module comment, "What may be given"), dropped once.
+/// An object given to be dropped, and when it was given
+/// (`crate::host::now_us`).
+struct Parcel {
+    object: Box<dyn Any>,
+    given_us: u64,
+}
+// SAFETY: what is given is `Send` ([`release`], [`last_count`]), or one of
+// `crate::host`'s retired objects ([`release_retired`]), which its
+// `Retired` sends to the thread that buries it by the same rule: D3D12
+// objects (free-threaded) and the reference-counted wrappers holding them
+// (module comment, "What may be given"), dropped once.
 unsafe impl Send for Parcel {}
 
-/// What waits to be dropped, in the order given, and the call that wakes
-/// the thread (rung where the queue was empty: the thread waits only on an
-/// empty one, and takes all of it at once).
-static WAITING: Mutex<Vec<Parcel>> = Mutex::new(Vec::new());
-static GIVEN: Condvar = Condvar::new();
+/// The thread's queue and how far it is. One for the run ([`QUEUE`]);
+/// tests make their own.
+struct Queue {
+    waiting: Mutex<Waiting>,
+    /// Rung by a give where the thread sleeps ([`Waiting::asleep`]).
+    rung: Condvar,
+    /// The thread has ended ([`Ends`]): set under the queue's lock, so a
+    /// give that sees it unset there leaves its objects to a thread that
+    /// will take them or to the drops of [`left_behind`].
+    ended: AtomicBool,
+    /// Objects given since the start, counted before each is put in the
+    /// queue, and objects of them dropped, counted after each drop (by the
+    /// thread, or after its end by [`left_behind`]), in the queue's order
+    /// ([`progress`]).
+    given: AtomicU64,
+    dropped: AtomicU64,
+}
 
-/// Objects given and not yet dropped: those in [`WAITING`] and those the
-/// thread took and has not dropped yet.
-static PENDING: AtomicU64 = AtomicU64::new(0);
+/// What waits to be dropped, in the order given, and whether the thread
+/// sleeps for it.
+struct Waiting {
+    parcels: VecDeque<Parcel>,
+    /// The thread waits on [`Queue::rung`] with nothing to drop. Set by the
+    /// thread as it goes to sleep, and taken back by the give that rings
+    /// (or by the thread waking), so that later gives ring nothing: the
+    /// thread looks at the queue before it sleeps again.
+    asleep: bool,
+}
 
-/// Whether the thread runs: decided at the first object given.
-static RUNNING: OnceLock<bool> = OnceLock::new();
+impl Queue {
+    const fn new() -> Queue {
+        Queue {
+            waiting: Mutex::new(Waiting { parcels: VecDeque::new(), asleep: false }),
+            rung: Condvar::new(),
+            ended: AtomicBool::new(false),
+            given: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+static QUEUE: Queue = Queue::new();
+
+/// Whether the thread was made: decided at the first object given.
+static MADE: OnceLock<bool> = OnceLock::new();
 
 /// The drops the thread did since the report's last 5 s line ([`line`]):
-/// how many, their microseconds, the longest, those over [`SLOW_US`], and
-/// the most objects given and not yet dropped at once ([`PENDING`]).
+/// how many, their microseconds, the longest, those over [`SLOW_US`], the
+/// longest an object waited from its give to its drop, the most objects
+/// given and not yet dropped at once, and the gives and the gives that
+/// rang the thread awake.
 static DROPS: AtomicU64 = AtomicU64::new(0);
 static MICROS: AtomicU64 = AtomicU64::new(0);
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
 static SLOW: AtomicU64 = AtomicU64::new(0);
+static LONGEST_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static MOST_WAITING: AtomicU64 = AtomicU64::new(0);
+static GIVES: AtomicU64 = AtomicU64::new(0);
+static WAKES: AtomicU64 = AtomicU64::new(0);
 
-/// Since the start: objects the thread dropped, and objects dropped where
-/// they were given (the thread off, not made, or the run ending).
-static DONE: AtomicU64 = AtomicU64::new(0);
+/// Since the start: objects dropped where they were let go (the thread
+/// off, not made, ended, or the run ending), and drops that panicked.
 static IN_PLACE: AtomicU64 = AtomicU64::new(0);
+static PANICS: AtomicU64 = AtomicU64::new(0);
 
 /// A drop longer than this (microseconds) is counted as slow, and has the
 /// 5 s INFO line said.
 const SLOW_US: u64 = 20_000;
+/// A wait from a give to the drop longer than this (microseconds) has the
+/// 5 s INFO line said: the pools that take space back at a drop
+/// (module comment) waited that long for it.
+const LATE_US: u64 = 50_000;
+/// The panicking drops said at WARN; the rest are counted.
+const PANICS_SAID: u64 = 4;
 
 /// Whether `VICITY_RELEASE_THREAD` set to `set` leaves the thread on: all
 /// but `0`, `off` and `false`.
@@ -87,17 +165,19 @@ fn switch(set: Option<&str>) -> bool {
     !matches!(set.map(str::trim), Some("0" | "off" | "OFF" | "false" | "FALSE"))
 }
 
-/// Whether objects given go to the thread: it is switched on and runs
-/// (made here at the first call), and the run is not ending.
-fn running() -> bool {
-    let running = *RUNNING.get_or_init(|| {
+/// Whether objects let go now go to the thread: it is switched on and was
+/// made (here at the first call), has not ended, and the run is not ending.
+/// For `crate::host`'s burial too, which keeps the order retired where they
+/// do not.
+pub(crate) fn running() -> bool {
+    let made = *MADE.get_or_init(|| {
         if !switch(std::env::var("VICITY_RELEASE_THREAD").ok().as_deref()) {
             tracing::info!(
                 "release thread: off (VICITY_RELEASE_THREAD=0): host objects are dropped where they are let go"
             );
             return false;
         }
-        match std::thread::Builder::new().name("vicity-release".into()).spawn(run) {
+        match std::thread::Builder::new().name("vicity-release".into()).spawn(|| run(&QUEUE)) {
             Ok(_) => true,
             Err(e) => {
                 tracing::warn!(error = %e, "release thread: not made: host objects are dropped where they are let go");
@@ -105,42 +185,45 @@ fn running() -> bool {
             }
         }
     });
-    running && !crate::host::failing()
+    made && !QUEUE.ended.load(Acquire) && !crate::host::failing()
 }
 
 /// Drops `object` on the release thread, after what was given before it;
 /// here where the thread does not run ([`in_place`]).
-pub(crate) fn release<T: 'static>(object: T) {
-    release_to(running(), object);
+pub(crate) fn release<T: Send + 'static>(object: T) {
+    release_to(&QUEUE, running(), object);
 }
 
-/// [`release`], to the thread where `thread`, else here.
-fn release_to<T: 'static>(thread: bool, object: T) {
+/// [`release`] to `q`'s thread where `thread`, else here. Unbounded: the
+/// callers' bounds are what is checked.
+fn release_to<T: 'static>(q: &Queue, thread: bool, object: T) {
     if thread {
-        give(1, std::iter::once(Parcel(Box::new(object))));
+        give(q, std::iter::once(Box::new(object) as Box<dyn Any>));
     } else {
-        IN_PLACE.fetch_add(1, Relaxed);
+        here_in(q, 1);
         drop(object);
     }
 }
 
-/// [`release`] of each of `objects` (boxed already, as `crate::host`'s
-/// retired objects are), in their order, under one lock.
-pub(crate) fn release_boxed(objects: Vec<Box<dyn std::any::Any>>) {
-    if objects.is_empty() {
+/// [`release`] of each of `objects`, `crate::host`'s retired objects
+/// (boxed already, `Send` or not: its retirement is what lets them be
+/// dropped on another thread, as its burial did), in their order, under
+/// one lock.
+pub(crate) fn release_retired(objects: impl ExactSizeIterator<Item = Box<dyn Any>>) {
+    if objects.len() == 0 {
         return;
     }
     if running() {
-        give(objects.len(), objects.into_iter().map(Parcel));
+        give(&QUEUE, objects);
     } else {
-        IN_PLACE.fetch_add(objects.len() as u64, Relaxed);
-        drop(objects);
+        here(objects.len());
+        objects.for_each(drop);
     }
 }
 
 /// Lets go of a count of `object`: where it is the last, the object's drop
 /// is [`release`]'s; else it is a count less, here, and nothing more.
-pub(crate) fn last_count<T: 'static>(object: std::sync::Arc<T>) {
+pub(crate) fn last_count<T: Send + Sync + 'static>(object: std::sync::Arc<T>) {
     // Another holder that lets go meanwhile leaves the last count here
     // (dropped here, as before); one that takes a count meanwhile from a
     // weak one leaves the thread a count less to drop.
@@ -151,48 +234,154 @@ pub(crate) fn last_count<T: 'static>(object: std::sync::Arc<T>) {
     }
 }
 
-/// Puts `parcels` (`n` of them) in the queue, and wakes the thread where
-/// the queue was empty.
-fn give(n: usize, parcels: impl Iterator<Item = Parcel>) {
-    // Counted first: the thread counts each down as it drops it.
-    let pending = PENDING.fetch_add(n as u64, Relaxed) + n as u64;
-    MOST_WAITING.fetch_max(pending, Relaxed);
-    let was_empty = {
-        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        let was_empty = waiting.is_empty();
-        waiting.extend(parcels);
-        was_empty
-    };
-    if was_empty {
-        GIVEN.notify_one();
+/// Counts `n` objects about to be dropped where they were let go (the
+/// thread off, not made, ended, or the run ending); where the thread has
+/// ended, what waited for it is dropped first ([`left_behind`]).
+pub(crate) fn here(n: usize) {
+    here_in(&QUEUE, n);
+}
+
+fn here_in(q: &Queue, n: usize) {
+    IN_PLACE.fetch_add(n as u64, Relaxed);
+    if q.ended.load(Acquire) {
+        left_behind(q);
     }
+}
+
+/// Puts `objects` in `q`, and wakes its thread where it sleeps; where the
+/// thread has ended, drops them here, after what waited ([`left_behind`]).
+fn give(q: &Queue, objects: impl ExactSizeIterator<Item = Box<dyn Any>>) {
+    let n = objects.len() as u64;
+    let given_us = crate::host::now_us();
+    // Counted before they are in the queue, and the drops after each drop,
+    // so `given` read after a give counts that give's objects and all ahead
+    // of them in the queue ([`progress`]).
+    let given = q.given.fetch_add(n, AcqRel) + n;
+    MOST_WAITING.fetch_max(given.saturating_sub(q.dropped.load(Acquire)), Relaxed);
+    GIVES.fetch_add(1, Relaxed);
+    let (ring, ended) = put(q, objects, given_us);
+    if ended {
+        left_behind(q);
+    } else if ring {
+        WAKES.fetch_add(1, Relaxed);
+        q.rung.notify_one();
+    }
+}
+
+/// `objects` into `q`'s queue, given at `given_us`: whether the thread is
+/// to be rung (it sleeps; the word is taken back, so the gives after this
+/// one ring nothing), and whether it has ended. The ring is after the lock
+/// is let go: the thread said it sleeps under the lock, so it waits on
+/// the call already and is woken by it.
+fn put(q: &Queue, objects: impl Iterator<Item = Box<dyn Any>>, given_us: u64) -> (bool, bool) {
+    let mut w = q.waiting();
+    w.parcels.extend(objects.map(|object| Parcel { object, given_us }));
+    (std::mem::take(&mut w.asleep), q.ended.load(Relaxed))
 }
 
 /// The thread: takes what waits, all of it, and drops it in order with the
 /// lock let go (a drop may give more: an object holding others retires
 /// them).
-fn run() {
-    let mut taken: Vec<Parcel> = Vec::new();
+fn run(q: &'static Queue) {
+    // What it took and has not dropped yet is the guard's, so that where
+    // the thread ends it is left to the others ([`Ends`]).
+    let mut ends = Ends { q, taken: VecDeque::new() };
     loop {
         {
-            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-            while waiting.is_empty() {
-                waiting = GIVEN.wait(waiting).unwrap_or_else(|e| e.into_inner());
+            let mut w = q.waiting();
+            while w.parcels.is_empty() {
+                w.asleep = true;
+                w = q.rung.wait(w).unwrap_or_else(|e| e.into_inner());
             }
-            std::mem::swap(&mut *waiting, &mut taken);
+            w.asleep = false;
+            std::mem::swap(&mut w.parcels, &mut ends.taken);
         }
-        for parcel in taken.drain(..) {
-            let began = std::time::Instant::now();
-            drop(parcel);
-            dropped(began.elapsed().as_micros() as u64);
-            PENDING.fetch_sub(1, Relaxed);
+        while let Some(parcel) = ends.taken.pop_front() {
+            drop_one(q, parcel);
         }
+    }
+}
+
+/// Drops `parcel` on the thread, timed and counted.
+fn drop_one(q: &Queue, Parcel { object, given_us }: Parcel) {
+    let began_us = crate::host::now_us();
+    LONGEST_WAIT_US.fetch_max(began_us.saturating_sub(given_us), Relaxed);
+    drop_caught(object);
+    dropped(crate::host::now_us().saturating_sub(began_us));
+    q.dropped.fetch_add(1, Release);
+}
+
+/// Drops `object`, a panic of its drop caught and counted (module comment,
+/// "A drop that panics").
+fn drop_caught(object: Box<dyn Any>) {
+    let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(object))) else {
+        return;
+    };
+    let n = PANICS.fetch_add(1, Relaxed) + 1;
+    if n <= PANICS_SAID {
+        let what = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        tracing::warn!(
+            panic = what,
+            count = n,
+            "release thread: a host object's drop panicked: caught, the object is gone as far as its drop got, and \
+             the thread goes on (the first {PANICS_SAID} said)"
+        );
+    }
+    // A payload whose own drop panics is let go of unheard.
+    if let Err(again) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(again);
+    }
+}
+
+/// What the thread holds, given back where it ends: never, but by a fault
+/// of the thread's own (a drop's panic is caught, [`drop_caught`]). Its
+/// drop, in the unwinding, drops nothing (a drop that panicked there would
+/// end the process): what the thread took and had not dropped goes back to
+/// the front of the queue, in order, the queue is marked ended under its
+/// lock, and the next object let go anywhere drops what waits
+/// ([`left_behind`]).
+struct Ends {
+    q: &'static Queue,
+    taken: VecDeque<Parcel>,
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let left = {
+            let mut w = self.q.waiting();
+            let mut left = std::mem::take(&mut self.taken);
+            left.append(&mut w.parcels);
+            w.parcels = left;
+            w.asleep = false;
+            self.q.ended.store(true, Release);
+            w.parcels.len()
+        };
+        tracing::warn!(
+            left,
+            "release thread: ended: host objects are dropped where they are let go from now on, those left waiting \
+             for it with the next"
+        );
+    }
+}
+
+/// What waited for `q`'s thread where it has ended, dropped here in the
+/// order given (a panic caught, as the thread did), with the lock let go.
+/// Drops here on several threads at once may count out of order: the
+/// counts are for `crate::mips`' estimate, of a thread that ended.
+fn left_behind(q: &Queue) {
+    let left = std::mem::take(&mut q.waiting().parcels);
+    for Parcel { object, .. } in left {
+        drop_caught(object);
+        q.dropped.fetch_add(1, Release);
     }
 }
 
 /// Counts a drop of `us` microseconds done by the thread.
 fn dropped(us: u64) {
-    DONE.fetch_add(1, Relaxed);
     DROPS.fetch_add(1, Relaxed);
     MICROS.fetch_add(us, Relaxed);
     LONGEST_US.fetch_max(us, Relaxed);
@@ -201,18 +390,35 @@ fn dropped(us: u64) {
     }
 }
 
-/// Objects dropped where they were given since the start (the thread off,
-/// not made, or the run ending), objects the thread dropped, and objects
-/// given and not yet dropped now: for the memory line
-/// (`crate::shadow::memory_line`).
-pub(crate) fn in_place() -> [u64; 3] {
-    [IN_PLACE.load(Relaxed), DONE.load(Relaxed), PENDING.load(Relaxed)]
+/// Objects given to the thread since the start, and of them dropped, read
+/// in this order. The thread drops in the order given and counts each drop
+/// after it, and a give counts its objects before they are in the queue:
+/// so where the second figure of a later call has reached the first of
+/// this one, every object given before this call is gone. For
+/// `crate::mips`, whose dropped textures' memory comes back only then.
+pub(crate) fn progress() -> [u64; 2] {
+    progress_of(&QUEUE)
+}
+
+fn progress_of(q: &Queue) -> [u64; 2] {
+    let given = q.given.load(Acquire);
+    [given, q.dropped.load(Acquire)]
+}
+
+/// Objects dropped where they were let go since the start (the thread off,
+/// not made, ended, or the run ending), objects given to the thread and
+/// dropped, objects given and not yet dropped now, and drops that panicked:
+/// for the memory line (`crate::shadow::memory_line`).
+pub(crate) fn in_place() -> [u64; 4] {
+    let [given, dropped] = progress();
+    [IN_PLACE.load(Relaxed), dropped, given.saturating_sub(dropped), PANICS.load(Relaxed)]
 }
 
 /// Whether the 5 s INFO line is said: a drop on the thread took over
-/// [`SLOW_US`]. A session without one says nothing.
-fn line_said(longest_us: u64) -> bool {
-    longest_us > SLOW_US
+/// [`SLOW_US`], or an object waited over [`LATE_US`] for its drop. A
+/// session without either says nothing.
+fn line_said(longest_us: u64, longest_wait_us: u64) -> bool {
+    longest_us > SLOW_US || longest_wait_us > LATE_US
 }
 
 /// The report's INFO line of the thread's drops over its last `window`
@@ -220,8 +426,9 @@ fn line_said(longest_us: u64) -> bool {
 /// call.
 pub(crate) fn line(window: f64) {
     let take = |c: &AtomicU64| c.swap(0, Relaxed);
-    let [drops, micros, longest_us, slow, most_waiting] = [&DROPS, &MICROS, &LONGEST_US, &SLOW, &MOST_WAITING].map(take);
-    if !line_said(longest_us) {
+    let [drops, micros, longest_us, slow, longest_wait_us, most_waiting, gives, wakes] =
+        [&DROPS, &MICROS, &LONGEST_US, &SLOW, &LONGEST_WAIT_US, &MOST_WAITING, &GIVES, &WAKES].map(take);
+    if !line_said(longest_us, longest_wait_us) {
         return;
     }
     let ms = |us: u64| format!("{:.1}", us as f64 / 1e3);
@@ -231,9 +438,14 @@ pub(crate) fn line(window: f64) {
         total_ms = %ms(micros),
         longest_ms = %ms(longest_us),
         over_20ms = slow,
+        longest_wait_ms = %ms(longest_wait_us),
         most_waiting,
+        gives,
+        wakes,
         dropped_in_place = IN_PLACE.load(Relaxed),
-        "release thread: host objects dropped off the threads that let them go, one over 20 ms, since the last line"
+        drop_panics = PANICS.load(Relaxed),
+        "release thread: host objects dropped off the threads that let them go since the last line, one over 20 ms \
+         or waiting over 50 ms"
     );
 }
 
@@ -267,13 +479,28 @@ pub(crate) mod tests {
         guard.clone()
     }
 
+    /// Writes its number into a shared list where it is dropped: the order
+    /// of drops.
+    pub(crate) struct Noted(pub(crate) u32, pub(crate) Arc<Mutex<Vec<u32>>>);
+
+    impl Drop for Noted {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+
+    /// A queue of a test's own, for the life of the test process.
+    fn queue() -> &'static Queue {
+        Box::leak(Box::new(Queue::new()))
+    }
+
     /// Switched off (or not made), an object is dropped where it is given,
     /// before the call returns, and counted.
     #[test]
     fn off_an_object_is_dropped_here() {
         let (object, seen) = told();
         let before = IN_PLACE.load(Relaxed);
-        release_to(false, object);
+        release_to(queue(), false, object);
         assert_eq!(seen.0.lock().unwrap().clone(), Some(std::thread::current().name().unwrap_or("").to_owned()));
         assert!(IN_PLACE.load(Relaxed) > before);
     }
@@ -297,7 +524,7 @@ pub(crate) mod tests {
         assert_eq!(dropped_on(&seen).as_deref(), Some("vicity-release"));
         let (a, seen_a) = told();
         let (b, seen_b) = told();
-        release_boxed(vec![Box::new(a), Box::new(b)]);
+        release_retired([Box::new(a) as Box<dyn Any>, Box::new(b)].into_iter());
         assert_eq!(dropped_on(&seen_a).as_deref(), Some("vicity-release"));
         assert_eq!(dropped_on(&seen_b).as_deref(), Some("vicity-release"));
     }
@@ -331,10 +558,108 @@ pub(crate) mod tests {
         assert_eq!(dropped_on(&seen).as_deref(), Some("vicity-release"));
     }
 
+    /// A drop that panics is caught and counted; the thread lives on and
+    /// drops what is given after it.
     #[test]
-    fn the_line_is_said_only_for_a_drop_over_20_ms() {
-        assert!(!line_said(0));
-        assert!(!line_said(SLOW_US));
-        assert!(line_said(SLOW_US + 1));
+    fn a_drop_that_panics_does_not_stop_the_drops_after_it() {
+        struct Panics;
+        impl Drop for Panics {
+            fn drop(&mut self) {
+                panic!("a test's object panics in its drop");
+            }
+        }
+        let before = PANICS.load(Relaxed);
+        release(Panics);
+        let (object, seen) = told();
+        release(object);
+        assert_eq!(dropped_on(&seen).as_deref(), Some("vicity-release"));
+        assert!(PANICS.load(Relaxed) > before);
+        assert!(!QUEUE.ended.load(Acquire));
+        assert!(running());
+    }
+
+    /// A give rings the thread only where it said it sleeps, and takes the
+    /// word back: the gives after it ring nothing.
+    #[test]
+    fn a_give_rings_only_a_sleeping_thread_and_once() {
+        let q = queue();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let one = |n: u32| std::iter::once(Box::new(Noted(n, notes.clone())) as Box<dyn Any>);
+        assert_eq!(put(q, one(1), 0), (false, false));
+        q.waiting().asleep = true;
+        assert_eq!(put(q, one(2), 0), (true, false));
+        assert_eq!(put(q, one(3), 0), (false, false));
+        assert!(!q.waiting().asleep);
+        assert_eq!(q.waiting().parcels.len(), 3);
+    }
+
+    /// A thread of the test's own over a queue of its own: what four
+    /// threads give at once is all dropped there, in each giver's order
+    /// (no wake-up is lost to the word of [`Waiting::asleep`]), and counted.
+    #[test]
+    fn what_many_give_at_once_is_all_dropped_in_order() {
+        let q = queue();
+        std::thread::Builder::new().name("vicity-release-test".into()).spawn(move || run(q)).unwrap();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        std::thread::scope(|s| {
+            for giver in 0..4u32 {
+                let notes = notes.clone();
+                s.spawn(move || {
+                    for i in 0..2_000u32 {
+                        give(q, std::iter::once(Box::new(Noted(giver << 16 | i, notes.clone())) as Box<dyn Any>));
+                        if i % 64 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        let began = std::time::Instant::now();
+        while progress_of(q)[1] < 8_000 && began.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(progress_of(q), [8_000, 8_000]);
+        let notes = notes.lock().unwrap();
+        assert_eq!(notes.len(), 8_000);
+        for giver in 0..4u32 {
+            let mine: Vec<u32> = notes.iter().filter(|&&n| n >> 16 == giver).map(|&n| n & 0xffff).collect();
+            assert_eq!(mine, (0..2_000).collect::<Vec<_>>());
+        }
+    }
+
+    /// Where the thread ends, what it took and what waits stay queued, in
+    /// order, the queue says it ended, and the next give drops all of it
+    /// here, then its own, in the order given, all counted.
+    #[test]
+    fn where_the_thread_ends_the_next_give_drops_what_waited() {
+        let q = queue();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let one = |n: u32| Box::new(Noted(n, notes.clone())) as Box<dyn Any>;
+        give(q, [one(1), one(2), one(3), one(4)].into_iter());
+        // The thread took the first two and ended before it dropped them.
+        let taken: VecDeque<Parcel> = q.waiting().parcels.drain(..2).collect();
+        drop(Ends { q, taken });
+        assert!(q.ended.load(Acquire));
+        assert!(notes.lock().unwrap().is_empty());
+        assert_eq!(q.waiting().parcels.len(), 4);
+        give(q, std::iter::once(one(5)));
+        assert_eq!(*notes.lock().unwrap(), [1, 2, 3, 4, 5]);
+        assert!(q.waiting().parcels.is_empty());
+        assert_eq!(progress_of(q), [5, 5]);
+        // One given as the thread ended, left in the queue: an object
+        // dropped here (the thread ended) drops it first.
+        q.given.fetch_add(1, AcqRel);
+        q.waiting().parcels.push_back(Parcel { object: one(6), given_us: 0 });
+        release_to(q, false, Noted(7, notes.clone()));
+        assert_eq!(*notes.lock().unwrap(), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(progress_of(q), [6, 6]);
+    }
+
+    #[test]
+    fn the_line_is_said_only_for_a_drop_over_20_ms_or_a_wait_over_50_ms() {
+        assert!(!line_said(0, 0));
+        assert!(!line_said(SLOW_US, LATE_US));
+        assert!(line_said(SLOW_US + 1, 0));
+        assert!(line_said(0, LATE_US + 1));
     }
 }

@@ -1048,6 +1048,12 @@ enum Made {
     Own(ID3D12Resource, *mut u8),
     Arena(Arena),
 }
+// SAFETY: D3D12 objects are free-threaded, and the mapping's pointer is
+// written through only by the thread that cut a piece of it (as
+// `Queue`'s arena): a `Made` neither reads nor writes through it, and has
+// no drop of its own but its buffer's release, which is what the release
+// thread does with one let go (`crate::release`).
+unsafe impl Send for Made {}
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
