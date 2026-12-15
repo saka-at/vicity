@@ -512,14 +512,14 @@ fn opened(device: &ID3D12Device) -> Option<Memory> {
     let made = unsafe {
         device3.OpenExistingHeapFromAddress::<ID3D12Heap>(at).and_then(|heap| {
             let mut buffer: Option<ID3D12Resource> = None;
-            device.CreatePlacedResource(
+            crate::longframe::create(0, || device.CreatePlacedResource(
                 &heap,
                 0,
                 &desc(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER),
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
                 &mut buffer,
-            )?;
+            ))?;
             let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
             Ok((heap, buffer))
         })
@@ -551,8 +551,7 @@ fn read_back(device: &ID3D12Device) -> Option<Memory> {
     let mut at = std::ptr::null_mut();
     // SAFETY: plain object creation; a read-back buffer may stay mapped.
     unsafe {
-        device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc(D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+        crate::longframe::create(BYTES as u64, || device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc(D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer))
             .ok()?;
         buffer.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }

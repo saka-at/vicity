@@ -22,6 +22,10 @@
 
 #include "D3D12MemAlloc.h"
 
+// The layer's count of the heaps made here, with their time (`shim.cpp`, for `vicity_gpu::longframe`).
+extern "C" void vicity_d3d12ma_heap_made(UINT64 bytes, LONGLONG started);
+extern "C" LONGLONG vicity_d3d12ma_now();
+
 #include <combaseapi.h>
 #include <mutex>
 #include <algorithm>
@@ -7858,6 +7862,7 @@ HRESULT AllocatorPimpl::AllocateHeap(
 
     HRESULT hr;
     ID3D12Heap* heap = nullptr;
+    const LONGLONG started = vicity_d3d12ma_now();
 #ifdef __ID3D12Device4_INTERFACE_DEFINED__
     if (m_Device4)
         hr = m_Device4->CreateHeap1(&heapDesc, committedAllocParams.m_ProtectedSession, D3D12MA_IID_PPV_ARGS(&heap));
@@ -7869,6 +7874,7 @@ HRESULT AllocatorPimpl::AllocateHeap(
         else
             hr = E_NOINTERFACE;
     }
+    vicity_d3d12ma_heap_made(SUCCEEDED(hr) ? heapDesc.SizeInBytes : 0, started);
 
     if (SUCCEEDED(hr))
     {
@@ -8431,6 +8437,7 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
     heapDesc.Flags = m_HeapFlags;
 
     HRESULT hr;
+    const LONGLONG started = vicity_d3d12ma_now();
 #ifdef __ID3D12Device4_INTERFACE_DEFINED__
     ID3D12Device4* const device4 = m_Allocator->GetDevice4();
     if (device4)
@@ -8443,6 +8450,7 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
         else
             hr = E_NOINTERFACE;
     }
+    vicity_d3d12ma_heap_made(SUCCEEDED(hr) ? heapDesc.SizeInBytes : 0, started);
 
     if (SUCCEEDED(hr))
     {

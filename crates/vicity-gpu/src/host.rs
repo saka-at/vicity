@@ -1453,6 +1453,19 @@ pub(crate) fn log_removal_context() {
 /// detiling), then waiting for the GPU.
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// [`SUBMISSION_US`] since the start, never taken: for the long-frame line (`crate::longframe`).
+static SUBMISSION_US_ALL: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Adds `us` to [`SUBMISSION_US`] `[i]` (0: preparing, 1: waiting for the card) and its count since the start.
+fn submission_add(i: usize, us: u64) {
+    SUBMISSION_US[i].fetch_add(us, Ordering::Relaxed);
+    SUBMISSION_US_ALL[i].fetch_add(us, Ordering::Relaxed);
+}
+
+/// Microseconds the submissions spent preparing, and waiting for the card, since the start.
+pub(crate) fn submission_us() -> [u64; 2] {
+    SUBMISSION_US_ALL.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
@@ -6493,7 +6506,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
-    SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    submission_add(1, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -11006,7 +11019,7 @@ impl Host {
                 let mark = marks.get(group).copied().unwrap_or(fence);
                 writes.extend(l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            submission_add(0, (prepared - started).saturating_sub(settled).as_micros() as u64);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -11137,8 +11150,8 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        submission_add(0, (prepared - started).as_micros() as u64);
+        submission_add(1, gpu.as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<_> = runs
@@ -11484,15 +11497,14 @@ impl HostList {
                             &mut heap,
                         )
                         .ok()?;
-                    device
-                        .CreateCommittedResource(
+                    crate::longframe::create(desc.Width, || device.CreateCommittedResource(
                             &readback,
                             D3D12_HEAP_FLAG_NONE,
                             &desc,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             None,
                             &mut back,
-                        )
+                        ))
                         .ok()?;
                 }
                 crate::hostmem::committed(Pool::Diagnostics, &readback, back.as_ref()?);
@@ -14285,14 +14297,14 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            crate::longframe::create(desc.Width, || self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
                 &mut buffer,
-            )
+            ))
         };
         match made {
             Ok(()) => buffer.inspect(|b| {
@@ -14352,15 +14364,14 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+            crate::longframe::create(desc.Width, || self.device.CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
                     &mut buffer,
-                )
+                ))
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
@@ -16246,15 +16257,14 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+            crate::longframe::create(desc.Width, || self.device.CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut buffer,
-                )
+                ))
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
@@ -16329,8 +16339,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+            crate::longframe::create(desc.Width, || self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer))
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     b.Map(0, None, Some(&mut data))
@@ -16381,14 +16390,14 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            crate::longframe::create(desc.Width, || self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
                 &mut buffer,
-            )
+            ))
         };
         match made {
             Ok(()) => buffer.inspect(|b| {
@@ -16423,7 +16432,7 @@ impl Host {
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let made = unsafe { crate::longframe::create(desc.SizeInBytes, || self.device.CreateHeap(&desc, &mut heap)) };
         match made.as_ref().ok().and(heap) {
             Some(heap) => {
                 crate::hostmem::heap(pool, &heap);
@@ -16459,13 +16468,13 @@ impl Host {
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
             if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                crate::longframe::create(0, || device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer))
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
+                crate::longframe::create(desc.Width, || device.CreateCommittedResource3(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -16474,7 +16483,7 @@ impl Host {
                     None,
                     None,
                     &mut buffer,
-                ).map(|()| {
+                )).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
                         note_buffer("unordered access", buffer, size);
@@ -16526,7 +16535,7 @@ impl Host {
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let made = unsafe { crate::longframe::create(desc.SizeInBytes, || self.device.CreateHeap(&desc, &mut heap)) };
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
@@ -16563,7 +16572,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation in a live heap.
         let made =
-            unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
+            unsafe { crate::longframe::create(0, || self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)) };
         match made {
             Ok(()) => buffer,
             Err(e) => {

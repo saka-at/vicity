@@ -347,14 +347,14 @@ impl Pass {
         // SAFETY: plain creation of a texture; the common state is the
         // common layout.
         let result = unsafe {
-            device.CreateCommittedResource(
+            crate::longframe::create(0, || device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &made_desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
                 &mut made,
-            )
+            ))
         };
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,

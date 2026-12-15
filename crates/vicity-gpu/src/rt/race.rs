@@ -209,7 +209,7 @@ pub(super) fn read_back(l: &HostList, out: &ID3D12Resource, count: u32, dest: u6
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a buffer.
-    if unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made) }
+    if unsafe { crate::longframe::create(desc.Width, || host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)) }
         .is_err()
     {
         return;

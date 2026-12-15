@@ -491,14 +491,14 @@ fn twin_texture(
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
     let made = unsafe {
-        host.device.CreateCommittedResource(
+        crate::longframe::create(0, || host.device.CreateCommittedResource(
             &heap,
             D3D12_HEAP_FLAG_NONE,
             (&raw const d).cast(),
             D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
             None,
             &mut texture,
-        )
+        ))
     };
     if let Err(e) = made {
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
@@ -555,14 +555,14 @@ fn twin_texture(
         let mut texture: Option<ID3D12Resource> = None;
         // SAFETY: as for the first twin.
         let made = unsafe {
-            host.device.CreateCommittedResource(
+            crate::longframe::create(0, || host.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
                 None,
                 &mut texture,
-            )
+            ))
         };
         if let Err(e) = made {
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
@@ -2303,7 +2303,7 @@ fn host_texture(
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
-                device.CreatePlacedResource2(
+                crate::longframe::create(0, || device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
                     &desc1,
@@ -2311,7 +2311,7 @@ fn host_texture(
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
                     &mut texture,
-                )
+                ))
             };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, *generation) => {
@@ -2338,7 +2338,7 @@ fn host_texture(
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
         let made = unsafe {
-            device.CreateCommittedResource3(
+            crate::longframe::create(0, || device.CreateCommittedResource3(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc1,
@@ -2347,7 +2347,7 @@ fn host_texture(
                 None::<&ID3D12ProtectedResourceSession>,
                 (!formats.is_empty()).then_some(formats.as_slice()),
                 &mut texture,
-            )
+            ))
         };
         made.map(|()| texture)
     };

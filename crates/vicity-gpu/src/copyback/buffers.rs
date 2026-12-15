@@ -139,14 +139,14 @@ impl Block {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
-            host.device.CreateCommittedResource(
+            crate::longframe::create(desc.Width, || host.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
                 &mut buffer,
-            )
+            ))
         };
         if let Err(e) = made {
             once!(error = %e, size, "readback buffers: none could be made for a texture the card writes and the CPU reads (said once)");

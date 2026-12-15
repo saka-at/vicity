@@ -252,8 +252,7 @@ fn stamps(count: u32) -> Option<Stamps> {
                 &mut heap,
             )
             .ok()?;
-        device
-            .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+        crate::longframe::create(desc.Width, || device.CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back))
             .ok()?;
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }

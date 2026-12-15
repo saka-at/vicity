@@ -74,6 +74,18 @@ unsafe extern "C" {
     fn vicity_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn vicity_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn vicity_d3d12ma_pool_detail(heaps: *mut c_void, pool: i32, out: *mut u64);
+    fn vicity_d3d12ma_heaps_made(out: *mut u64);
+}
+
+/// The heaps D3D12 Memory Allocator made since the start (`d3d12ma/shim.cpp`, `heaps_made`): how many, the
+/// microseconds their `CreateHeap` calls took, their bytes. Three relaxed loads, no lock: for the long-frame line
+/// (`crate::longframe`), at every present.
+pub(crate) fn heaps_made() -> [u64; 3] {
+    let mut made = [0u64; 3];
+    // SAFETY: three words of ours; the counters are statics of the shim's.
+    unsafe { vicity_d3d12ma_heaps_made(made.as_mut_ptr()) };
+    let [count, bytes, us] = made;
+    [count, us, bytes]
 }
 
 /// The size of the pools' largest heaps from a budget of
@@ -191,6 +203,7 @@ pub(crate) fn texture(
     // The largest heap a pool makes: which pool takes the texture is the
     // shim's word.
     let grow = crate::cardmem::may_grow(allocator.block);
+    let started = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -206,6 +219,7 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    crate::longframe::tex_placed(started, if made.is_ok() { bytes } else { 0 });
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {

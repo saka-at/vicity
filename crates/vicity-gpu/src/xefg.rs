@@ -699,7 +699,7 @@ pub(crate) fn hudless_like(device: &ID3D12Device, back: &ID3D12Resource) -> Opti
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
-    if let Err(e) = unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, HUDLESS_REST, None, &mut made) } {
+    if let Err(e) = unsafe { crate::longframe::create(0, || device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, HUDLESS_REST, None, &mut made)) } {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(error = %e, "XeSS frame generation: no HUD-less picture of the back buffer's size (said once)");

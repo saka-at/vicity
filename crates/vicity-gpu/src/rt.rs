@@ -712,8 +712,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a buffer.
     let r = unsafe {
-        host.device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+        crate::longframe::create(desc.Width, || host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made))
     };
     match r {
         Ok(()) => made.inspect(|b| {

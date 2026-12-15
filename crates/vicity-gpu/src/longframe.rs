@@ -1,4 +1,5 @@
-//! One line for a long time between the title's presents ([`LONG_US`] or more), at most one in [`SPACING_US`]:
+//! One line for a long time between the title's presents ([`LONG_US`] or more, or `VICITY_LONG_FRAME_MS`,
+//! [`long_us`]), at most one in [`SPACING_US`]:
 //! what the layer and the title were doing over that time, so that a hitch a player sees can be told from the log.
 //! The 5 s lines average such a hitch away: the player log of 15 December 2026 had times of 250 to 1184 ms between
 //! presents (first uses of pipelines, the title's pauses, the map) that could not be tied to loading, ray tracing or
@@ -20,18 +21,97 @@
 //! then, by a later one, [`say_due`]). Nothing changes what is drawn or waited for.
 
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
-/// The time between presents, in microseconds, from which a line is said.
+/// The time between presents, in microseconds, from which a line is said without `VICITY_LONG_FRAME_MS`
+/// ([`long_us`]).
 const LONG_US: u32 = 250_000;
 /// The least time between two lines, in microseconds; the long times between them are counted in the next line.
 const SPACING_US: u64 = 2_000_000;
 
-/// Whether a time between presents of `interval_us` is said, `since_said_us` after the last line said (`None`:
-/// none said yet).
-fn says(interval_us: u32, since_said_us: Option<u64>) -> bool {
-    interval_us >= LONG_US && since_said_us.is_none_or(|us| us >= SPACING_US)
+/// The time between presents from which a line is said, in microseconds: `VICITY_LONG_FRAME_MS`, read once.
+fn long_us() -> u32 {
+    static LONG: OnceLock<u32> = OnceLock::new();
+    *LONG.get_or_init(|| long_us_of(std::env::var("VICITY_LONG_FRAME_MS").ok().as_deref()))
+}
+
+/// The time `asked` names in whole milliseconds, clamped to 30 to 10,000 ms, in microseconds; [`LONG_US`] where
+/// it names none.
+fn long_us_of(asked: Option<&str>) -> u32 {
+    asked.and_then(|a| a.trim().parse::<i64>().ok()).map_or(LONG_US, |ms| ms.clamp(30, 10_000) as u32 * 1_000)
+}
+
+/// Whether a time between presents of `interval_us` is said with lines from `long_us`, `since_said_us` after the
+/// last line said (`None`: none said yet).
+fn says(interval_us: u32, long_us: u32, since_said_us: Option<u64>) -> bool {
+    interval_us >= long_us && since_said_us.is_none_or(|us| us >= SPACING_US)
+}
+
+/// The layer's own D3D12 creation calls since the start ([`create`]): how many, their microseconds, and the bytes
+/// of memory they asked for where the size is at hand (a heap's size, a committed buffer's width, a committed
+/// texture's size where the memory account asks it, [`created_bytes`]; a placed or reserved resource asks for
+/// none). Not the title's textures placed in D3D12 Memory Allocator's heaps ([`TEX_PLACE`]), nor tile mappings
+/// ([`TILE_MAP`]).
+static CREATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The layer's `UpdateTileMappings` calls since the start (`crate::sparse`, `update`): how many, their
+/// microseconds, and the bytes of the tiles they map to memory (64 KiB each; a tile taken away counts none).
+static TILE_MAP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The title's textures placed in D3D12 Memory Allocator's heaps since the start (`crate::texheap`, `texture`),
+/// each call timed whole (it may make a heap, `crate::texheap::heaps_made`): how many, their microseconds, the
+/// bytes of their pieces.
+static TEX_PLACE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The title's ray-tracing calls since the start (`crate::bvh`), in microseconds: its builds, rehydrates and
+/// copies, recorded as host work on its lists, and its size asks (prebuilds).
+static RT_CALL_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn add(counter: &[AtomicU64; 3], started: Instant, bytes: u64) {
+    counter[0].fetch_add(1, Relaxed);
+    counter[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    counter[2].fetch_add(bytes, Relaxed);
+}
+
+/// `call`, timed into `counter` with `bytes`: three relaxed adds and two clock reads.
+#[inline]
+fn timed<T>(counter: &[AtomicU64; 3], bytes: u64, call: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let done = call();
+    add(counter, started, bytes);
+    done
+}
+
+/// One D3D12 creation call of the layer's, `make`, that asks for `bytes` of memory (0: none, or not at hand):
+/// timed into [`CREATE`].
+#[inline]
+pub(crate) fn create<T>(bytes: u64, make: impl FnOnce() -> T) -> T {
+    timed(&CREATE, bytes, make)
+}
+
+/// One `UpdateTileMappings` call of the layer's, `map`, that maps `bytes` of tiles to memory ([`TILE_MAP`]).
+#[inline]
+pub(crate) fn tile_map<T>(bytes: u64, map: impl FnOnce() -> T) -> T {
+    timed(&TILE_MAP, bytes, map)
+}
+
+/// The bytes a creation asked for known only after it ([`CREATE`]): a committed texture's size, as the memory
+/// account asks it (`crate::hostmem::committed`).
+pub(crate) fn created_bytes(bytes: u64) {
+    CREATE[2].fetch_add(bytes, Relaxed);
+}
+
+/// A title's texture of `bytes` placed in D3D12 Memory Allocator's heaps, by a call begun at `started`
+/// ([`TEX_PLACE`]).
+pub(crate) fn tex_placed(started: Instant, bytes: u64) {
+    add(&TEX_PLACE, started, bytes);
+}
+
+/// A ray-tracing call of the title's, `call` (a size ask with `prebuild`), timed into [`RT_CALL_US`].
+#[inline]
+pub(crate) fn rt_call<T>(prebuild: bool, call: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let done = call();
+    RT_CALL_US[usize::from(prebuild)].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    done
 }
 
 /// Title threads' waits for a pipeline not made yet, of a millisecond or more ([`pipeline_wait`]), since the last
@@ -300,6 +380,21 @@ struct Counts {
     /// The title's holds at a load's end until its pipelines are made, begun and ended
     /// (`crate::pipeline::load_hold_edges`).
     load_hold_edges: u64,
+    /// The layer's own D3D12 creation calls: how many, microseconds, bytes asked for ([`CREATE`]).
+    create: [u64; 3],
+    /// The layer's `UpdateTileMappings` calls: how many, microseconds, bytes mapped ([`TILE_MAP`]).
+    tile_map: [u64; 3],
+    /// The title's textures placed in D3D12 Memory Allocator's heaps: how many, microseconds, bytes
+    /// ([`TEX_PLACE`]); and the heaps the allocator made: how many, microseconds, bytes
+    /// (`crate::texheap::heaps_made`).
+    tex_place: [u64; 3],
+    tex_heaps: [u64; 3],
+    /// Microseconds in the title's ray-tracing builds, rehydrates and copies, and in its size asks
+    /// ([`RT_CALL_US`]).
+    rt_call_us: [u64; 2],
+    /// Microseconds the submissions spent preparing, and waiting for the card (the frame line's `preparing` and
+    /// `gpu_wait`, `crate::host::submission_us`).
+    submission_us: [u64; 2],
 }
 
 impl Counts {
@@ -317,19 +412,34 @@ impl Counts {
             tex_us: profile_total(place_idx(Place::TextureSend)),
             scene_cuts: SCENE_CUTS.load(Relaxed),
             load_hold_edges: crate::pipeline::load_hold_edges(),
+            create: CREATE.each_ref().map(|c| c.load(Relaxed)),
+            tile_map: TILE_MAP.each_ref().map(|c| c.load(Relaxed)),
+            tex_place: TEX_PLACE.each_ref().map(|c| c.load(Relaxed)),
+            tex_heaps: crate::texheap::heaps_made(),
+            rt_call_us: RT_CALL_US.each_ref().map(|c| c.load(Relaxed)),
+            submission_us: crate::host::submission_us(),
         }
     }
 
     /// What grew from `before` to these.
     fn since(&self, before: &Counts) -> Counts {
+        fn grew<const N: usize>(now: &[u64; N], before: &[u64; N]) -> [u64; N] {
+            std::array::from_fn(|i| now[i].wrapping_sub(before[i]))
+        }
         Counts {
             draws: self.draws.wrapping_sub(before.draws),
-            rt: std::array::from_fn(|i| self.rt[i].wrapping_sub(before.rt[i])),
+            rt: grew(&self.rt, &before.rt),
             blocked_sweep_us: self.blocked_sweep_us.wrapping_sub(before.blocked_sweep_us),
             land_us: self.land_us.wrapping_sub(before.land_us),
             tex_us: self.tex_us.wrapping_sub(before.tex_us),
             scene_cuts: self.scene_cuts.wrapping_sub(before.scene_cuts),
             load_hold_edges: self.load_hold_edges.wrapping_sub(before.load_hold_edges),
+            create: grew(&self.create, &before.create),
+            tile_map: grew(&self.tile_map, &before.tile_map),
+            tex_place: grew(&self.tex_place, &before.tex_place),
+            tex_heaps: grew(&self.tex_heaps, &before.tex_heaps),
+            rt_call_us: grew(&self.rt_call_us, &before.rt_call_us),
+            submission_us: grew(&self.submission_us, &before.submission_us),
         }
     }
 }
@@ -350,6 +460,8 @@ pub(crate) struct Watch {
     unsaid: u64,
     /// The time between presents now counted in [`WAITS`], in full ([`TIMES`]).
     time: u64,
+    /// The time between presents from which a line is said ([`long_us`]).
+    long_us: u32,
 }
 
 impl Watch {
@@ -358,7 +470,11 @@ impl Watch {
         let _ = take_waits(&WAITS, &TIMES, time);
         SEEN.store(0, Relaxed);
         HEAP_PASSES.store(0, Relaxed);
-        Watch { last: Counts::now(), said: None, unsaid: 0, time }
+        let long_us = long_us();
+        if long_us != LONG_US {
+            tracing::info!(ms = long_us / 1_000, "frames: a long time between the title's presents is said from VICITY_LONG_FRAME_MS");
+        }
+        Watch { last: Counts::now(), said: None, unsaid: 0, time, long_us }
     }
 
     /// A present at `at`, `interval_us` after the one before (`None` for the first), with the counters `now`:
@@ -366,9 +482,9 @@ impl Watch {
     fn step(&mut self, interval_us: Option<u32>, at: Instant, now: Counts) -> Option<Said> {
         let over = now.since(&self.last);
         self.last = now;
-        let interval_us = interval_us.filter(|&us| us >= LONG_US)?;
+        let interval_us = interval_us.filter(|&us| us >= self.long_us)?;
         let since_said = self.said.map(|s| at.saturating_duration_since(s).as_micros().min(u128::from(u64::MAX)) as u64);
-        if !says(interval_us, since_said) {
+        if !says(interval_us, self.long_us, since_said) {
             self.unsaid += 1;
             return None;
         }
@@ -462,6 +578,7 @@ pub(crate) fn say_due() {
         return;
     };
     let ms = |us: u64| format!("{:.1}", us as f64 / 1e3);
+    let mb = |bytes: u64| format!("{:.1}", bytes as f64 / 1e6);
     // A wait figure at its largest is said with a `+`.
     let wait_ms = |us: u64| if us == US_CAP { format!("{}+", ms(us)) } else { ms(us) };
     let heap_ms = |us: u64| if us == HEAP_US_CAP { format!("{}+", ms(us)) } else { ms(us) };
@@ -493,6 +610,22 @@ pub(crate) fn say_due() {
         tex_ms = %ms(over.tex_us),
         heap_pass_ms = %heap_ms(due.heap_passes.0),
         heap_passes_full = due.heap_passes.1,
+        create_calls = over.create[0],
+        create_ms = %ms(over.create[1]),
+        create_mb = %mb(over.create[2]),
+        tile_map_calls = over.tile_map[0],
+        tile_map_ms = %ms(over.tile_map[1]),
+        tile_map_mb = %mb(over.tile_map[2]),
+        tex_place_calls = over.tex_place[0],
+        tex_place_ms = %ms(over.tex_place[1]),
+        tex_place_mb = %mb(over.tex_place[2]),
+        tex_heaps_made = over.tex_heaps[0],
+        tex_heap_ms = %ms(over.tex_heaps[1]),
+        tex_heap_mb = %mb(over.tex_heaps[2]),
+        rt_record_ms = %ms(over.rt_call_us[0]),
+        rt_prebuild_ms = %ms(over.rt_call_us[1]),
+        preparing_ms = %ms(over.submission_us[0]),
+        gpu_wait_ms = %ms(over.submission_us[1]),
         draws = over.draws,
         sys_pause = %hex(due.sys_pause),
         sys_pause_seen = %hex(sys_pause_seen),
@@ -515,12 +648,32 @@ mod tests {
 
     #[test]
     fn a_long_time_is_said_at_most_once_in_two_seconds() {
-        assert!(!says(LONG_US - 1, None));
-        assert!(says(LONG_US, None));
-        assert!(says(1_184_000, Some(SPACING_US)));
-        assert!(!says(1_184_000, Some(SPACING_US - 1)));
-        assert!(!says(16_000, Some(u64::MAX)));
-        assert!(says(LONG_US, Some(u64::MAX)));
+        assert!(!says(LONG_US - 1, LONG_US, None));
+        assert!(says(LONG_US, LONG_US, None));
+        assert!(says(1_184_000, LONG_US, Some(SPACING_US)));
+        assert!(!says(1_184_000, LONG_US, Some(SPACING_US - 1)));
+        assert!(!says(16_000, LONG_US, Some(u64::MAX)));
+        assert!(says(LONG_US, LONG_US, Some(u64::MAX)));
+        // From VICITY_LONG_FRAME_MS=50.
+        assert!(says(50_000, 50_000, None));
+        assert!(!says(49_999, 50_000, None));
+    }
+
+    #[test]
+    fn the_long_time_is_read_in_milliseconds_and_clamped() {
+        assert_eq!(long_us_of(None), LONG_US);
+        assert_eq!(long_us_of(Some("")), LONG_US);
+        assert_eq!(long_us_of(Some("fast")), LONG_US);
+        assert_eq!(long_us_of(Some("75.5")), LONG_US);
+        assert_eq!(long_us_of(Some("75")), 75_000);
+        assert_eq!(long_us_of(Some(" 100 \n")), 100_000);
+        assert_eq!(long_us_of(Some("30")), 30_000);
+        assert_eq!(long_us_of(Some("29")), 30_000);
+        assert_eq!(long_us_of(Some("0")), 30_000);
+        assert_eq!(long_us_of(Some("-5")), 30_000);
+        assert_eq!(long_us_of(Some("10000")), 10_000_000);
+        assert_eq!(long_us_of(Some("10001")), 10_000_000);
+        assert_eq!(long_us_of(Some("99999999999999999999")), LONG_US);
     }
 
     #[test]
@@ -533,6 +686,12 @@ mod tests {
             tex_us: u64::MAX,
             scene_cuts: 2,
             load_hold_edges: 1,
+            create: [5, 1_000, 64 << 20],
+            tile_map: [2, 30, 1 << 16],
+            tex_place: [100, 2_000, 1 << 20],
+            tex_heaps: [1, 3_000, 32 << 20],
+            rt_call_us: [10, 20],
+            submission_us: [1_300, u64::MAX],
         };
         let now = Counts {
             draws: 4_010,
@@ -542,6 +701,12 @@ mod tests {
             tex_us: 4,
             scene_cuts: 3,
             load_hold_edges: 3,
+            create: [7, 81_000, 192 << 20],
+            tile_map: [9, 230, 5 << 16],
+            tex_place: [600, 9_000, 3 << 20],
+            tex_heaps: [3, 9_000, 96 << 20],
+            rt_call_us: [4_010, 520],
+            submission_us: [7_300, 99],
         };
         assert_eq!(
             now.since(&before),
@@ -552,15 +717,38 @@ mod tests {
                 land_us: 2,
                 tex_us: 5,
                 scene_cuts: 1,
-                load_hold_edges: 2
+                load_hold_edges: 2,
+                create: [2, 80_000, 128 << 20],
+                tile_map: [7, 200, 4 << 16],
+                tex_place: [500, 7_000, 2 << 20],
+                tex_heaps: [2, 6_000, 64 << 20],
+                rt_call_us: [4_000, 500],
+                submission_us: [6_000, 100],
             }
         );
         assert_eq!(now.since(&now), Counts::default());
     }
 
+    /// A creation call is counted once, with its time and the bytes it asked for, and gives back what it made.
+    #[test]
+    fn a_creation_is_counted_with_its_time_and_bytes() {
+        let before = CREATE.each_ref().map(|c| c.load(Relaxed));
+        let made = create(4 << 20, || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            7
+        });
+        created_bytes(1 << 20);
+        let after = CREATE.each_ref().map(|c| c.load(Relaxed));
+        assert_eq!(made, 7);
+        // (Other tests may make things meanwhile: at least this one's.)
+        assert!(after[0] > before[0]);
+        assert!(after[1] - before[1] >= 2_000);
+        assert!(after[2] - before[2] >= 5 << 20);
+    }
+
     #[test]
     fn the_watch_says_long_times_spaced_and_counts_the_others() {
-        let mut watch = Watch { last: Counts::default(), said: None, unsaid: 0, time: 0 };
+        let mut watch = Watch { last: Counts::default(), said: None, unsaid: 0, time: 0, long_us: LONG_US };
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let counts = |draws: u64| Counts { draws, ..Counts::default() };
@@ -584,6 +772,21 @@ mod tests {
             Some(Said { interval_us: 500_000, over: counts(10), unsaid: 2 })
         );
         assert_eq!(watch.unsaid, 0);
+    }
+
+    /// With `VICITY_LONG_FRAME_MS=75`, a hitch of 80 ms is said, one of 74 ms is not.
+    #[test]
+    fn the_watch_says_from_the_long_time_asked() {
+        let mut watch = Watch { last: Counts::default(), said: None, unsaid: 0, time: 0, long_us: long_us_of(Some("75")) };
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert_eq!(watch.step(None, at(0), Counts::default()), None);
+        assert_eq!(watch.step(Some(74_000), at(74), Counts::default()), None);
+        assert_eq!(watch.unsaid, 0);
+        assert_eq!(
+            watch.step(Some(80_000), at(154), Counts::default()),
+            Some(Said { interval_us: 80_000, over: Counts::default(), unsaid: 0 })
+        );
     }
 
     #[test]

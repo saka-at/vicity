@@ -114,7 +114,7 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 /// DLL's own.
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = vicity_tracy::zone!("ray tracing: the title asks a structure's sizes");
-    match crate::rt::prebuild(inputs as u64, stream as u64) {
+    match crate::longframe::rt_call(true, || crate::rt::prebuild(inputs as u64, stream as u64)) {
         Some(sizes) if !info.is_null() => {
             // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
             unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
@@ -134,7 +134,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = vicity_tracy::zone!("ray tracing: the title builds structures");
-    crate::rt::built(list, count, descs);
+    crate::longframe::rt_call(false, || crate::rt::built(list, count, descs));
 }
 
 /// In place of `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X(
@@ -143,7 +143,7 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// build does not read the source, and answers S_OK.
 pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = vicity_tracy::zone!("ray tracing: the title rehydrates structures");
-    crate::rt::rehydrated(list, count, descs, cpu);
+    crate::longframe::rt_call(false, || crate::rt::rehydrated(list, count, descs, cpu));
     0
 }
 
@@ -152,7 +152,7 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// compacts the host's).
 pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = vicity_tracy::zone!("ray tracing: the title copies a structure");
-    crate::rt::copied(list, dest, source, mode);
+    crate::longframe::rt_call(false, || crate::rt::copied(list, dest, source, mode));
 }
 
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a block of structure memory of `size`

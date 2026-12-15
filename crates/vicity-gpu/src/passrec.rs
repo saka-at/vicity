@@ -474,7 +474,7 @@ fn buffer(kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> Opt
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation.
-    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.ok()?;
+    unsafe { crate::longframe::create(desc.Width, || host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)) }.ok()?;
     made.inspect(|b| crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, b))
 }
 

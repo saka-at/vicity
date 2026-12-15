@@ -309,7 +309,7 @@ impl Sparse {
         };
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a buffer.
-        let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
+        let r = unsafe { crate::longframe::create(0, || host.device.CreateReservedResource(&desc, state, None, &mut made)) };
         let Some(resource) = r.as_ref().ok().and(made) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -646,7 +646,9 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
             flags.clear();
             offsets.clear();
             counts.clear();
+            let mut mapped = 0u64;
             for o in group {
+                mapped += if o.heap.is_some() { u64::from(o.tiles) * TILE } else { 0 };
                 coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 });
                 sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() });
                 flags.push(if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL });
@@ -657,7 +659,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
             // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
             // in the buffer and the heap ranges in the heap (pieces of it).
             unsafe {
-                queue.UpdateTileMappings(
+                crate::longframe::tile_map(mapped, || queue.UpdateTileMappings(
                     &group[0].resource,
                     n,
                     Some(coords.as_ptr()),
@@ -668,7 +670,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                     Some(offsets.as_ptr()),
                     Some(counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
-                );
+                ));
             }
         }
     });

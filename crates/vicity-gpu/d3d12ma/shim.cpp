@@ -32,6 +32,42 @@
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
 
+#include <atomic>
+
+// The heaps the allocator made (`D3D12MemAlloc.cpp`'s two `CreateHeap` calls), since the start: how many, their
+// bytes, and the microseconds the calls took, for the long-frame line (`vicity_gpu::longframe`). A refused heap is
+// counted with its time and no bytes.
+static std::atomic<UINT64> heaps_made[3];
+
+extern "C" LONGLONG vicity_d3d12ma_now() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+// The clock's ticks a second, asked once. (No function-local static: MSVC's guard for one is a thread-local of
+// the runtime's, which would grow the engine's static TLS block, `vicity_loader` `tls`.)
+static std::atomic<LONGLONG> frequency;
+
+extern "C" void vicity_d3d12ma_heap_made(UINT64 bytes, LONGLONG started) {
+    const LONGLONG ticks = vicity_d3d12ma_now() - started;
+    LONGLONG per_second = frequency.load(std::memory_order_relaxed);
+    if (per_second == 0) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        per_second = f.QuadPart > 0 ? f.QuadPart : 1;
+        frequency.store(per_second, std::memory_order_relaxed);
+    }
+    heaps_made[0].fetch_add(1, std::memory_order_relaxed);
+    heaps_made[1].fetch_add(bytes, std::memory_order_relaxed);
+    heaps_made[2].fetch_add(ticks > 0 ? (UINT64)ticks * 1000000 / (UINT64)per_second : 0, std::memory_order_relaxed);
+}
+
+// `heaps_made` as it stands: count, bytes, microseconds. Three relaxed loads, no lock.
+extern "C" void vicity_d3d12ma_heaps_made(UINT64* out) {
+    for (int i = 0; i < 3; ++i) out[i] = heaps_made[i].load(std::memory_order_relaxed);
+}
+
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 

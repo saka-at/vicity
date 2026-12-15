@@ -186,7 +186,10 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     } else {
         let Some(host) = crate::host::host() else { return };
         // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes };
+        // (A committed buffer's width is counted where it is made: a texture's size is first known here.)
+        crate::longframe::created_bytes(bytes);
+        bytes
     };
     tag(resource, pool, place_of(heap), bytes);
 }

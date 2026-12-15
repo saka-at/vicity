@@ -388,14 +388,14 @@ fn chunk() -> Option<Chunk> {
                 &mut heap,
             )
             .and_then(|()| {
-                device.CreateCommittedResource(
+                crate::longframe::create(desc.Width, || device.CreateCommittedResource(
                     &readback,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
                     &mut back,
-                )
+                ))
             })
             .and_then(|()| back.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
     };
