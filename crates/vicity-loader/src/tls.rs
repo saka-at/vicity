@@ -11,7 +11,9 @@ use std::ffi::c_void;
 
 use anyhow::{Result, bail};
 use vicity_pe::ImageInfo;
+use vicity_pe::layout::{data_directory_offset, optional_header_offset, read_u32, read_u64};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
     VirtualAlloc, VirtualProtect,
@@ -23,6 +25,20 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 /// `mov r64, gs:[0x58]` is `65 REX 8B ModRM 25 58 00 00 00`.
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
+/// The data directory of `IMAGE_TLS_DIRECTORY64`.
+const TLS_DIRECTORY: usize = 9;
+/// `IMAGE_TLS_DIRECTORY64`: `StartAddressOfRawData` and
+/// `EndAddressOfRawData` (u64 VAs), `SizeOfZeroFill` (u32), and its size.
+const TLS64_START: usize = 0;
+const TLS64_END: usize = 8;
+const TLS64_ZERO_FILL: usize = 32;
+const TLS64_SIZE: usize = 40;
+/// `IMAGE_OPTIONAL_HEADER64`: `Magic` of a PE32+ image (u16), and
+/// `SizeOfImage` (u32).
+const PE32_PLUS: u16 = 0x20B;
+const OPT_SIZE_OF_IMAGE: usize = 56;
+/// VISE's `has_valid_title_thread_tls` reads a u32 here in slot 0's block.
+const VISE_SLOT0_THREAD_ID_OFFSET: usize = 0x1454;
 
 /// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
 static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
@@ -51,6 +67,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
     TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
+    warn_of_vise_slot0(index);
     if index == 0 {
         return Ok(0);
     }
@@ -84,6 +101,88 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     unsafe { index_at.write(0) };
     tracing::debug!(index, patched, "static TLS: redirected");
     Ok(patched)
+}
+
+/// Warns, once, if the title's static TLS has an index other than 0
+/// (`index`) and the engine's template, slot 0, reaches the word VISE checks
+/// there: the mod menu VISE (`vise_core.dll` 0.6.0) takes slot 0's block
+/// for the title's, and runs its script ticks only where that word is not
+/// 0xffffffff. Reads only the engine's own headers and template.
+fn warn_of_vise_slot0(index: u32) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if index == 0 {
+        return;
+    }
+    ONCE.call_once(|| {
+        let Some(Slot0Template { size, word: Some(word) }) = engine_slot0_template() else {
+            return;
+        };
+        tracing::warn!(
+            title_tls_index = index,
+            engine_tls_template = format_args!("{size:#x}"),
+            offset = format_args!("{VISE_SLOT0_THREAD_ID_OFFSET:#x}"),
+            word = format_args!("{word:#x}"),
+            "static TLS: the mod menu VISE reads TLS slot 0 as the title's block, but slot 0 is the engine's, \
+             whose template reaches the word VISE checks; VISE's script ticks may not run with this build"
+        );
+    });
+}
+
+/// An exe's static TLS template as VISE reads it in slot 0: its size, and
+/// its first value of the word VISE checks if the template covers it.
+#[derive(Debug, PartialEq, Eq)]
+struct Slot0Template {
+    size: u64,
+    word: Option<u32>,
+}
+
+/// [`Slot0Template`] of a template of `raw` (its data) followed by
+/// `zero_fill` zero bytes.
+fn slot0_template(raw: &[u8], zero_fill: u32) -> Slot0Template {
+    let size = raw.len() as u64 + u64::from(zero_fill);
+    let at = VISE_SLOT0_THREAD_ID_OFFSET;
+    let word = (size >= (at + 4) as u64)
+        .then(|| u32::from_le_bytes(std::array::from_fn(|i| raw.get(at + i).copied().unwrap_or(0))));
+    Slot0Template { size, word }
+}
+
+/// The RVA of the TLS directory of the PE32+ image whose headers are
+/// `headers`, and the image's size; `None` if it has no TLS directory.
+fn tls_directory(headers: &[u8]) -> Option<(usize, usize)> {
+    let opt = optional_header_offset(headers)?;
+    let magic = headers.get(opt..opt.checked_add(2)?)?;
+    if u16::from_le_bytes([magic[0], magic[1]]) != PE32_PLUS {
+        return None;
+    }
+    let size_of_image = read_u32(headers, opt.checked_add(OPT_SIZE_OF_IMAGE)?)? as usize;
+    let at = data_directory_offset(headers, TLS_DIRECTORY)?;
+    let (rva, size) = (read_u32(headers, at)? as usize, read_u32(headers, at.checked_add(4)?)?);
+    (rva != 0 && size != 0 && rva.checked_add(TLS64_SIZE)? <= size_of_image).then_some((rva, size_of_image))
+}
+
+/// [`Slot0Template`] of this process's exe (the engine, TLS index 0), read
+/// from its mapped TLS directory; `None` if it has none.
+fn engine_slot0_template() -> Option<Slot0Template> {
+    // SAFETY: a null name asks for the exe's own module; its handle is its
+    // base.
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the exe's headers are mapped, a page at least (its section
+    // alignment), and read-only.
+    let headers = unsafe { std::slice::from_raw_parts(base as *const u8, 4096) };
+    let (rva, size_of_image) = tls_directory(headers)?;
+    // SAFETY: the directory lies in the mapped exe (checked above).
+    let dir = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, TLS64_SIZE) };
+    let (start, end) = (read_u64(dir, TLS64_START)? as usize, read_u64(dir, TLS64_END)? as usize);
+    if start < base || end < start || end > base + size_of_image {
+        return None;
+    }
+    // SAFETY: the template's data lies in the mapped exe (checked above), at
+    // its relocated addresses.
+    let raw = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) };
+    Some(slot0_template(raw, read_u32(dir, TLS64_ZERO_FILL)?))
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
@@ -192,4 +291,62 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
         }
     }
     bail!("no free page near the image")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A template of `len` bytes of data, `fill` at VISE's word if they
+    /// cover it, then `zero_fill` zeros.
+    fn template(len: usize, fill: u32, zero_fill: u32) -> Slot0Template {
+        let mut raw = vec![0xAB; len];
+        let at = VISE_SLOT0_THREAD_ID_OFFSET;
+        if let Some(word) = raw.get_mut(at..at + 4) {
+            word.copy_from_slice(&fill.to_le_bytes());
+        }
+        slot0_template(&raw, zero_fill)
+    }
+
+    #[test]
+    fn vise_reads_the_word_only_where_the_template_covers_it() {
+        let at = VISE_SLOT0_THREAD_ID_OFFSET;
+        // Short of the word, or ending at its start: past the end.
+        assert_eq!(template(0x142C, u32::MAX, 0), Slot0Template { size: 0x142C, word: None });
+        assert_eq!(template(at, u32::MAX, 0), Slot0Template { size: at as u64, word: None });
+        assert_eq!(template(at + 3, u32::MAX, 0).word, None);
+        // Covering it: its value, 0xffffffff or another.
+        assert_eq!(template(0x14F4, u32::MAX, 0), Slot0Template { size: 0x14F4, word: Some(u32::MAX) });
+        assert_eq!(template(at + 4, 0x1234, 0), Slot0Template { size: at as u64 + 4, word: Some(0x1234) });
+        // The zero fill counts toward the size and reads as zeros, also for
+        // a word half in the data.
+        assert_eq!(template(0x1000, u32::MAX, 0x500), Slot0Template { size: 0x1500, word: Some(0) });
+        assert_eq!(template(at + 2, 0, 2).word, Some(0xABAB));
+        assert_eq!(template(0x1000, 0, 0x457).word, None);
+    }
+
+    #[test]
+    fn the_tls_directory_is_found_in_pe32_plus_headers() {
+        let mut headers = vec![0u8; 0x400];
+        let opt = 0x80 + 24;
+        headers[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        headers[opt..opt + 2].copy_from_slice(&PE32_PLUS.to_le_bytes());
+        headers[opt + OPT_SIZE_OF_IMAGE..][..4].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        headers[opt + 108..][..4].copy_from_slice(&16u32.to_le_bytes());
+        let tls = opt + 112 + TLS_DIRECTORY * 8;
+        assert_eq!(tls_directory(&headers), None);
+        headers[tls..tls + 4].copy_from_slice(&0x5_0000u32.to_le_bytes());
+        headers[tls + 4..tls + 8].copy_from_slice(&0x28u32.to_le_bytes());
+        assert_eq!(tls_directory(&headers), Some((0x5_0000, 0x10_0000)));
+        headers[opt] = 0x0B;
+        headers[opt + 1] = 0x01;
+        assert_eq!(tls_directory(&headers), None);
+    }
+
+    /// The test exe has static TLS (the standard library's), read as the
+    /// engine's is.
+    #[test]
+    fn this_exe_has_a_template() {
+        assert!(engine_slot0_template().is_some_and(|t| t.size > 0));
+    }
 }
