@@ -53,7 +53,8 @@ pub fn title_tls_index() -> Option<u32> {
 }
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
-/// than 0. Returns the number of loads patched.
+/// than 0, and says if VISE then misreads slot 0 ([`warn_of_vise_slot0`]).
+/// Returns the number of loads patched.
 ///
 /// # Safety
 /// `base` is the image `info` describes, mapped and not yet running.
@@ -122,8 +123,9 @@ fn warn_of_vise_slot0(index: u32) {
             engine_tls_template = format_args!("{size:#x}"),
             offset = format_args!("{VISE_SLOT0_THREAD_ID_OFFSET:#x}"),
             word = format_args!("{word:#x}"),
-            "static TLS: the mod menu VISE reads TLS slot 0 as the title's block, but slot 0 is the engine's, \
-             whose template reaches the word VISE checks; VISE's script ticks may not run with this build"
+            "static TLS: the mod menu VISE reads TLS slot 0 as the title's block, but slot 0 \
+             is the engine's, whose template reaches the word VISE checks; VISE's script \
+             ticks may not run with this build"
         );
     });
 }
@@ -141,8 +143,9 @@ struct Slot0Template {
 fn slot0_template(raw: &[u8], zero_fill: u32) -> Slot0Template {
     let size = raw.len() as u64 + u64::from(zero_fill);
     let at = VISE_SLOT0_THREAD_ID_OFFSET;
-    let word = (size >= (at + 4) as u64)
-        .then(|| u32::from_le_bytes(std::array::from_fn(|i| raw.get(at + i).copied().unwrap_or(0))));
+    let word = (size >= (at + 4) as u64).then(|| {
+        u32::from_le_bytes(std::array::from_fn(|i| raw.get(at + i).copied().unwrap_or(0)))
+    });
     Slot0Template { size, word }
 }
 
@@ -157,7 +160,8 @@ fn tls_directory(headers: &[u8]) -> Option<(usize, usize)> {
     let size_of_image = read_u32(headers, opt.checked_add(OPT_SIZE_OF_IMAGE)?)? as usize;
     let at = data_directory_offset(headers, TLS_DIRECTORY)?;
     let (rva, size) = (read_u32(headers, at)? as usize, read_u32(headers, at.checked_add(4)?)?);
-    (rva != 0 && size != 0 && rva.checked_add(TLS64_SIZE)? <= size_of_image).then_some((rva, size_of_image))
+    let inside = rva.checked_add(TLS64_SIZE)? <= size_of_image;
+    (rva != 0 && size != 0 && inside).then_some((rva, size_of_image))
 }
 
 /// [`Slot0Template`] of this process's exe (the engine, TLS index 0), read
@@ -175,7 +179,8 @@ fn engine_slot0_template() -> Option<Slot0Template> {
     let (rva, size_of_image) = tls_directory(headers)?;
     // SAFETY: the directory lies in the mapped exe (checked above).
     let dir = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, TLS64_SIZE) };
-    let (start, end) = (read_u64(dir, TLS64_START)? as usize, read_u64(dir, TLS64_END)? as usize);
+    let start = read_u64(dir, TLS64_START)? as usize;
+    let end = read_u64(dir, TLS64_END)? as usize;
     if start < base || end < start || end > base + size_of_image {
         return None;
     }
@@ -312,15 +317,17 @@ mod tests {
     fn vise_reads_the_word_only_where_the_template_covers_it() {
         let at = VISE_SLOT0_THREAD_ID_OFFSET;
         // Short of the word, or ending at its start: past the end.
-        assert_eq!(template(0x142C, u32::MAX, 0), Slot0Template { size: 0x142C, word: None });
-        assert_eq!(template(at, u32::MAX, 0), Slot0Template { size: at as u64, word: None });
+        let short = |size: u64| Slot0Template { size, word: None };
+        assert_eq!(template(0x142C, u32::MAX, 0), short(0x142C));
+        assert_eq!(template(at, u32::MAX, 0), short(at as u64));
         assert_eq!(template(at + 3, u32::MAX, 0).word, None);
         // Covering it: its value, 0xffffffff or another.
-        assert_eq!(template(0x14F4, u32::MAX, 0), Slot0Template { size: 0x14F4, word: Some(u32::MAX) });
-        assert_eq!(template(at + 4, 0x1234, 0), Slot0Template { size: at as u64 + 4, word: Some(0x1234) });
+        let covered = |size: u64, word: u32| Slot0Template { size, word: Some(word) };
+        assert_eq!(template(0x14F4, u32::MAX, 0), covered(0x14F4, u32::MAX));
+        assert_eq!(template(at + 4, 0x1234, 0), covered(at as u64 + 4, 0x1234));
         // The zero fill counts toward the size and reads as zeros, also for
         // a word half in the data.
-        assert_eq!(template(0x1000, u32::MAX, 0x500), Slot0Template { size: 0x1500, word: Some(0) });
+        assert_eq!(template(0x1000, u32::MAX, 0x500), covered(0x1500, 0));
         assert_eq!(template(at + 2, 0, 2).word, Some(0xABAB));
         assert_eq!(template(0x1000, 0, 0x457).word, None);
     }
@@ -338,6 +345,13 @@ mod tests {
         headers[tls..tls + 4].copy_from_slice(&0x5_0000u32.to_le_bytes());
         headers[tls + 4..tls + 8].copy_from_slice(&0x28u32.to_le_bytes());
         assert_eq!(tls_directory(&headers), Some((0x5_0000, 0x10_0000)));
+        // A directory past the image's end, or no directory 9: none.
+        headers[tls..tls + 4].copy_from_slice(&(0x10_0000u32 - 0x27).to_le_bytes());
+        assert_eq!(tls_directory(&headers), None);
+        headers[tls..tls + 4].copy_from_slice(&0x5_0000u32.to_le_bytes());
+        headers[opt + 108..][..4].copy_from_slice(&9u32.to_le_bytes());
+        assert_eq!(tls_directory(&headers), None);
+        headers[opt + 108..][..4].copy_from_slice(&16u32.to_le_bytes());
         headers[opt] = 0x0B;
         headers[opt + 1] = 0x01;
         assert_eq!(tls_directory(&headers), None);

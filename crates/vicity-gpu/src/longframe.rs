@@ -11,12 +11,12 @@
 //! the title over the time (its menu causes, its pause reasons) is what the input poll saw at its looks meanwhile
 //! ([`input_look`]), where it reads them anyway, with the pause reasons at the present that ends it.
 //!
-//! Nothing here waits: the present path (under the presenter's lock) and the draws' path take no lock (a key and
-//! the title's last moments are read only if their locks are free, [`TryLockError`]), the present path reads no
-//! pointer of the title's, and a present that says no line does nothing past its counters ([`Watch::presented`]).
-//! A line due is only taken under the presenter's lock and left in a slot that is never waited for ([`DUE`]); it
-//! is said after the lock is let go, by the same present ([`say_due`]). Nothing changes what is drawn or waited
-//! for.
+//! Nothing here waits: the present path (under the presenter's lock) and the draws' path take no lock (a key, the
+//! title's last moments and the line due's slot are touched only if their locks are free, [`TryLockError`]), the
+//! present path reads no pointer of the title's, and a present that says no line does nothing past its counters
+//! ([`Watch::presented`]). A line due is only taken under the presenter's lock and left in a slot that is never
+//! waited for ([`DUE`]); it is said after the lock is let go, by the present that left it (or, were the slot busy
+//! then, by a later one, [`say_due`]). Nothing changes what is drawn or waited for.
 
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, TryLockError};
@@ -351,9 +351,9 @@ impl Watch {
 
     /// The title presented at `at`, `interval_us` after its present before (`None` for the first). Under the
     /// presenter's lock: waits for no lock (it only tries [`DUE`]'s), reads no title pointer (only the pager's
-    /// fixed pause byte, for a line due) and says nothing. Beyond the counters and the words taken for the next time ([`WAITS`], [`TIMES`], [`SEEN`])
-    /// it does nothing unless a line is due and INFO is on; a line due is a few relaxed loads left in [`DUE`] (if
-    /// free), said by [`say_due`] once the lock is let go.
+    /// fixed pause byte, for a line due) and says nothing. Beyond the counters and the words taken for the next
+    /// time ([`WAITS`], [`TIMES`], [`SEEN`]) it does nothing unless a line is due and INFO is on; a line due is a
+    /// few relaxed loads left in [`DUE`] (if free), said by [`say_due`] once the lock is let go.
     pub(crate) fn presented(&mut self, interval_us: Option<u32>, at: Instant) {
         let said = self.step(interval_us, at, Counts::now());
         let ended = self.time;
@@ -756,9 +756,10 @@ mod tests {
         }
     }
 
-    /// A line due is taken once, and the next taking finds none (no subscriber here: nothing is written).
+    /// A line due is taken once, and the next taking finds none (no subscriber here: nothing is written, the
+    /// slot is only emptied).
     #[test]
-    fn a_line_due_is_said_once() {
+    fn a_line_due_is_taken_once() {
         let slot = Mutex::new(None);
         leave_due(&slot, a_due(1));
         assert_eq!(take_due(&slot).map(|due| due.frame), Some(1));
