@@ -1272,7 +1272,7 @@ fn long_wait_said(wait_us: u64, now_us: u64, said_us: u64) -> bool {
 /// wait), and whether it then made its own arena, the wait waited out
 /// (`out`): counted for [`arenas_line`], and said at INFO where it is long
 /// ([`long_wait_said`]). Called with no lock of the queue's held.
-fn waited(wait: Option<std::time::Duration>, out: bool) {
+fn arena_waited(wait: Option<std::time::Duration>, out: bool) {
     let Some(wait) = wait else { return };
     let us = wait.as_micros() as u64;
     ARENA_WAITS.fetch_add(1, Relaxed);
@@ -1304,7 +1304,12 @@ fn waited(wait: Option<std::time::Duration>, out: bool) {
 /// for another's arena, their waits in all and the longest, the makings of
 /// a cut's own after a wait waited out, the spares now, and whether arenas
 /// are made ahead. The counts begin again at every call (`crate::host`'s
-/// 5 s report).
+/// 5 s report). They are taken one by one, so a wait counted while the line
+/// is said may be in one count of this line and another of the next (a
+/// wait of 0.0 ms, say): figures for a look, not to be summed exactly.
+///
+/// On the present thread (the report follows Present): the queue's lock is
+/// only tried, and the spares are "?" where it is held.
 pub(crate) fn arenas_line(window: f64) {
     let take = |c: &AtomicU64| c.swap(0, Relaxed);
     let [waits, wait_us, longest_us, waited_out] =
@@ -1312,7 +1317,16 @@ pub(crate) fn arenas_line(window: f64) {
     if !tracing::enabled!(tracing::Level::DEBUG) || !crate::perf_flags::upload_arena_shared() {
         return;
     }
-    let (spares, making) = with_queue(|q| (q.spares.len(), q.making));
+    let queue = match QUEUE.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    let (spares, making) = match queue.as_deref() {
+        Some(q) => (q.as_ref().map_or(0, |q| q.spares.len()).to_string(), q.as_ref().is_some_and(|q| q.making)),
+        None => ("?".to_owned(), false),
+    };
+    drop(queue);
     let ahead = if !crate::perf_flags::upload_arena_ahead() {
         "off (VICITY_UPLOAD_ARENA_AHEAD=0)"
     } else if AHEAD_STOPPED.load(Relaxed) {
@@ -1364,7 +1378,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     // When this cut first found itself short of arena room.
     let mut waiting = None;
     // Its waits on `ARENA_MADE` in all, and whether it waited the wait out
-    // and made its own: counted after the lock ([`waited`]).
+    // and made its own: counted after the lock ([`arena_waited`]).
     let mut wait: Option<std::time::Duration> = None;
     let mut out = false;
     // Arenas let go under the lock: released after it.
@@ -1375,7 +1389,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         if !may(q) {
             drop(g);
             let_go(gone);
-            waited(wait, out);
+            arena_waited(wait, out);
             return None;
         }
         match q.cut(len, None) {
@@ -1390,7 +1404,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                     make_ahead();
                 }
                 let_go(gone);
-                waited(wait, out);
+                arena_waited(wait, out);
                 return Some(r);
             }
             Err(want @ Want::Own(_)) => break want,
@@ -1426,7 +1440,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                             ARENA_MADE.notify_all();
                             drop(g);
                             let_go(gone);
-                            waited(wait, out);
+                            arena_waited(wait, out);
                             return None;
                         };
                         gone.extend(q.keep_spare(arena));
@@ -1438,7 +1452,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     };
     drop(g);
     let_go(gone);
-    waited(wait, out);
+    arena_waited(wait, out);
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
@@ -1477,9 +1491,9 @@ static AHEAD_FAILED_US: AtomicU64 = AtomicU64::new(0);
 /// again at every cut, and the arena thread's tries in a row are that far
 /// apart at least.
 const AHEAD_REST_US: u64 = 1_000_000;
-/// The arena thread stops for good ([`stop_ahead`]) after this many arenas
-/// in a row it could not make (none made between them), the first
-/// [`AHEAD_SPAN_US`] or more before the last: at a try a second at most
+/// The arena thread stops for good ([`stop_ahead`]) after a series of this
+/// many arenas or more it could not make, the first [`AHEAD_SPAN_US`] or
+/// more before the last ([`Failures`]): at a try a second at most
 /// ([`AHEAD_REST_US`]), six tries over five seconds where the cuts ask at
 /// once, fewer and longer where they ask later.
 const AHEAD_TRIES: u32 = 4;
@@ -1491,12 +1505,38 @@ fn ahead_rests(failed_us: u64, now_us: u64) -> bool {
     failed_us != 0 && now_us.saturating_sub(failed_us) < AHEAD_REST_US
 }
 
-/// Whether the arena thread stops making arenas ahead at `now_us`, after
-/// `failed` in a row not made, the first at `first_us`: [`AHEAD_TRIES`] or
-/// more over [`AHEAD_SPAN_US`] or more, or at once where the run is ending
-/// or the device is removed (`removed`), which no try gets back.
-fn stop_ahead(failed: u32, first_us: u64, now_us: u64, removed: bool) -> bool {
-    removed || (failed >= AHEAD_TRIES && now_us.saturating_sub(first_us) >= AHEAD_SPAN_US)
+/// The arena thread's series of arenas it could not make ([`stop_ahead`]):
+/// how many, and when the first and the last were not made
+/// (`crate::host::now_us`). An arena made ends the series (the default,
+/// none); so does a gap of more than [`AHEAD_SPAN_US`] from the last (the
+/// thread is asked only while the title streams: a failure long ago and
+/// a quiet minute are not part of a shortage now).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Failures {
+    count: u32,
+    first_us: u64,
+    last_us: u64,
+}
+
+impl Failures {
+    /// The series after one more arena not made at `now_us`: the next of
+    /// this one, or the first of a new one where there is none or the last
+    /// was more than [`AHEAD_SPAN_US`] before.
+    fn one_more(self, now_us: u64) -> Failures {
+        if self.count == 0 || now_us.saturating_sub(self.last_us) > AHEAD_SPAN_US {
+            Failures { count: 1, first_us: now_us, last_us: now_us }
+        } else {
+            Failures { count: self.count + 1, last_us: now_us, ..self }
+        }
+    }
+}
+
+/// Whether the arena thread stops making arenas ahead after the series
+/// `failed`: [`AHEAD_TRIES`] or more over [`AHEAD_SPAN_US`] or more, or at
+/// once where the run is ending or the device is removed (`removed`),
+/// which no try gets back.
+fn stop_ahead(failed: Failures, removed: bool) -> bool {
+    removed || (failed.count >= AHEAD_TRIES && failed.last_us.saturating_sub(failed.first_us) >= AHEAD_SPAN_US)
 }
 
 /// Asks the arena thread (started at the first ask) to make the next arena,
@@ -1525,9 +1565,8 @@ fn make_ahead() {
         // by the thread's answer, so no second ask is made while one waits.
         let (send, receive) = std::sync::mpsc::sync_channel::<()>(1);
         let work = move || {
-            // Arenas in a row not made, and when the first of them was not.
-            let mut failed = 0;
-            let mut first_us = 0;
+            // The series of arenas not made ([`Failures`]).
+            let mut failed = Failures::default();
             for () in receive {
                 let mut made = None;
                 if !AHEAD_STOPPED.load(Relaxed) {
@@ -1536,23 +1575,20 @@ fn make_ahead() {
                         made = std::panic::catch_unwind(|| make_upload(Want::Arena)).ok().flatten();
                     }
                     if made.is_some() {
-                        failed = 0;
+                        failed = Failures::default();
                         AHEAD_FAILED_US.store(0, Relaxed);
                     } else {
                         // Before `making` is cleared below: the next cut
                         // that would ask sees the rest under the lock.
                         let now_us = crate::host::now_us().max(1);
-                        if failed == 0 {
-                            first_us = now_us;
-                        }
-                        failed += 1;
+                        failed = failed.one_more(now_us);
                         AHEAD_FAILED_US.store(now_us, Relaxed);
                         let removed = removed || crate::host::device_gone();
-                        if stop_ahead(failed, first_us, now_us, removed) {
+                        if stop_ahead(failed, removed) {
                             AHEAD_STOPPED.store(true, Relaxed);
                             tracing::warn!(
-                                tries = failed,
-                                over_s = %format!("{:.1}", now_us.saturating_sub(first_us) as f64 / 1e6),
+                                tries = failed.count,
+                                over_s = %format!("{:.1}", failed.last_us.saturating_sub(failed.first_us) as f64 / 1e6),
                                 device_removed = removed,
                                 "texture events: an upload arena could not be made ahead: none are from now on, \
                                  each is made when one runs out"
@@ -5756,21 +5792,49 @@ mod tests {
 
     #[test]
     fn the_arena_thread_stops_after_tries_over_seconds_or_at_once_on_a_removed_device() {
-        use super::{AHEAD_SPAN_US, AHEAD_TRIES, stop_ahead};
+        use super::{AHEAD_SPAN_US, AHEAD_TRIES, Failures, stop_ahead};
         assert_eq!((AHEAD_TRIES, AHEAD_SPAN_US), (4, 5_000_000));
-        let first = 3_000_000;
+        let first_us = 3_000_000;
+        let series = |count, last_us| Failures { count, first_us, last_us };
         // Enough tries, too close together (a moment's shortage): on.
-        assert!(!stop_ahead(AHEAD_TRIES, first, first, false));
-        assert!(!stop_ahead(AHEAD_TRIES, first, first + AHEAD_SPAN_US - 1, false));
-        assert!(!stop_ahead(100, first, first + AHEAD_SPAN_US - 1, false));
+        assert!(!stop_ahead(series(AHEAD_TRIES, first_us), false));
+        assert!(!stop_ahead(series(AHEAD_TRIES, first_us + AHEAD_SPAN_US - 1), false));
+        assert!(!stop_ahead(series(100, first_us + AHEAD_SPAN_US - 1), false));
         // Enough tries over the span: stopped.
-        assert!(stop_ahead(AHEAD_TRIES, first, first + AHEAD_SPAN_US, false));
-        assert!(stop_ahead(AHEAD_TRIES + 2, first, first + 60 * AHEAD_SPAN_US, false));
+        assert!(stop_ahead(series(AHEAD_TRIES, first_us + AHEAD_SPAN_US), false));
+        assert!(stop_ahead(series(AHEAD_TRIES + 2, first_us + 60 * AHEAD_SPAN_US), false));
         // Over the span, too few tries: on.
-        assert!(!stop_ahead(1, first, first + 60 * AHEAD_SPAN_US, false));
-        assert!(!stop_ahead(AHEAD_TRIES - 1, first, first + AHEAD_SPAN_US, false));
-        // The device removed or the run ending: at once.
-        assert!(stop_ahead(1, first, first, true));
+        assert!(!stop_ahead(series(1, first_us + 60 * AHEAD_SPAN_US), false));
+        assert!(!stop_ahead(series(AHEAD_TRIES - 1, first_us + AHEAD_SPAN_US), false));
+        // None, or one: on; the device removed or the run ending: at once.
+        assert!(!stop_ahead(Failures::default(), false));
+        assert!(stop_ahead(series(1, first_us), true));
+        assert!(stop_ahead(Failures::default(), true));
+    }
+
+    #[test]
+    fn a_series_of_arenas_not_made_begins_again_after_a_gap_over_the_span() {
+        use super::{AHEAD_SPAN_US, Failures, stop_ahead};
+        const S: u64 = 1_000_000;
+        let after = |times: &[u64]| times.iter().fold(Failures::default(), |f, &at| f.one_more(at));
+        // The first.
+        assert_eq!(after(&[7 * S]), Failures { count: 1, first_us: 7 * S, last_us: 7 * S });
+        // A gap of the span exactly: the same series; a microsecond more: a new one.
+        assert_eq!(after(&[S, S + AHEAD_SPAN_US]), Failures { count: 2, first_us: S, last_us: S + AHEAD_SPAN_US });
+        let late = S + AHEAD_SPAN_US + 1;
+        assert_eq!(after(&[S, late]), Failures { count: 1, first_us: late, last_us: late });
+        // One at 0, a quiet minute, then a shortage from 60 s: the series is
+        // the shortage's, and it stops only once it lasts 5 s.
+        assert_eq!(after(&[0, 60 * S, 61 * S, 62 * S]), Failures { count: 3, first_us: 60 * S, last_us: 62 * S });
+        assert!(!stop_ahead(after(&[0, 60 * S, 61 * S, 62 * S]), false));
+        assert!(!stop_ahead(after(&[0, 60 * S, 61 * S, 62 * S, 63 * S]), false));
+        assert!(!stop_ahead(after(&[0, 60 * S, 61 * S, 62 * S, 63 * S, 64 * S]), false));
+        assert!(stop_ahead(after(&[0, 60 * S, 61 * S, 62 * S, 63 * S, 64 * S, 65 * S]), false));
+        // Every 4 s (each gap within the span): one series, stopped at 12 s.
+        assert!(!stop_ahead(after(&[0, 4 * S, 8 * S]), false));
+        assert!(stop_ahead(after(&[0, 4 * S, 8 * S, 12 * S]), false));
+        // An arena made ends the series (the thread starts it again from none).
+        assert_eq!(after(&[]), Failures::default());
     }
 
     #[test]
