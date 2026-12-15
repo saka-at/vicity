@@ -61,7 +61,10 @@ $opts = [ordered]@{
         # The three spellings of a switch (any letter case; the later wins), the card budget in each, and names dropped.
         'subrender_workers=5', 'VICITY_SUBRENDER_WORKERS=8', 'anisotropy=0', 'VICITY_ANISOTROPY=8', 'CAPTION=detail', 'JAXE_CAPTION=detail', 'caption_note=Mine ; Jaxe_Caption=a;VICITY_CAPTION=b ;caption=c', 'AMBIENT=0.5; jaxe_rt=off',
         'upscaler=xess;JAXE_UPSCALER_SCALE=0.5', 'frame_rate=45 ;FG_REFRESH_CAP=0', 'card_budget_mb=6000; JAXE_CARD_BUDGET_MB=7000', 'VICITY_CARD_BUDGET_MB=x;CARD_BUDGET_MB=5000',
-        'JAXE_VICITY_X=1;VICITY_JAXE_Y=2;jaxe_=3;A-B=4; X Y=5;COOP=1;caption =z', 'JAXE_CAPTION_NOTE=Mine;VICITY_CAPTION_NOTE=Yours'
+        'JAXE_VICITY_X=1;VICITY_JAXE_Y=2;jaxe_=3;A-B=4; X Y=5;COOP=1;caption =z', 'JAXE_CAPTION_NOTE=Mine;VICITY_CAPTION_NOTE=Yours',
+        # Switches that move the scene (RDNA4's recording threads then stay the engine's), an empty one among them, and
+        # names that only look alike (not scene switches).
+        'resolution=1280x720', 'VICITY_UPSCALER_SCALE=0.3333', 'Jaxe_Native_1080=0', 'ultrawide_dll= ;caption=detail', 'RESOLUTION_X=1;UPSCALER_SCALES=0.5;JAXE_VICITY_UPSCALER=off'
     D_texture_detail = 'Profile', 'full', '1 level down', ([char]0x2605 + ' full')
     D_lod_scale = 'Profile', '0.25', '0.5', '1.5', '2', '4'
     D_grass_lod = 'Profile', '0.75', '2'

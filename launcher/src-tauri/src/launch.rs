@@ -625,12 +625,35 @@ pub fn is_input_script(kv: &str) -> bool {
     switch(kv).is_some_and(|(k, _)| k == "VICITY_INPUT_SCRIPT")
 }
 
+/// The variables that move the scene: the output size, the upscaler and its scale, the native 1080p scene and the
+/// ultrawide mod.
+const SCENE_KEYS: [&str; 5] = [
+    "VICITY_RESOLUTION",
+    "VICITY_UPSCALER",
+    "VICITY_UPSCALER_SCALE",
+    "VICITY_NATIVE_1080",
+    "VICITY_ULTRAWIDE_DLL",
+];
+
+/// Whether the Advanced switches name a variable that moves the scene (`SCENE_KEYS`), in any spelling they take and
+/// with any value: an empty one removes the variable.
+fn switches_move_scene(extra: &str) -> bool {
+    extra
+        .split(';')
+        .filter_map(switch)
+        .any(|(k, _)| SCENE_KEYS.contains(&k.as_str()))
+}
+
 /// The scene's size in pixels as the plan so far asks for it: the output size it sets (`VICITY_RESOLUTION`; none for
 /// the game's own size or an ultrawide one) times our upscaler's scale on each side, or the output size itself with
 /// the upscaler Off in Series X mode (the engine renders the scene at the output size there: `use_native_scene` in
 /// apps/vicity/src/hooks.rs). None where the launcher does not know it: the game's own upscaler, Off in Series S mode,
-/// our upscaler at the game's quality (no scale set).
-fn scene_pixels(e: &Env, up: &str, console: &str) -> Option<f64> {
+/// our upscaler at the game's quality (no scale set), and Advanced switches (`extra`, applied after this and read by
+/// the engine) that name a variable moving the scene.
+fn scene_pixels(e: &Env, up: &str, console: &str, extra: &str) -> Option<f64> {
+    if switches_move_scene(extra) {
+        return None;
+    }
     let (w, h) = e.get("VICITY_RESOLUTION")?.split_once('x')?;
     let (w, h): (f64, f64) = (w.parse().ok()?, h.parse().ok()?);
     let scale: f64 = if ["dlss", "fsr", "xess"]
@@ -922,19 +945,22 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     // Five threads keep the game's async compute path. Auto leaves the count to the engine (8 on CPUs with more than
     // 12 logical processors, else the title's 5; apps/vicity/src/subrender.rs), except on an AMD RDNA4 card (the
     // same test as the shader options below) whose scene is known and at least 1920x1080 pixels (scene_pixels, from
-    // the size, upscaler and frame generation code above): 5 there. The game's own size, an ultrawide size and the
-    // other cases scene_pixels does not know keep the engine's choice. RX 9070 XT with a Ryzen 7 9800X3D (16 logical
-    // processors; the only CPU measured), Ultra, gate runs with draw count as a covariate (engine c82eefd,
-    // VICITY_SHADER_OPT 487679 or 1011967), 8 against 5 threads: +0.86 ms a frame with a 2560x1440 native scene (se
-    // 0.31) and +0.60 ms with 1920x1080 native (se 0.04), both GPU-bound (as is 4K with FSR Quality, a 2560x1440
-    // scene); no difference in the 2560x1440 city scenario; but -1.28 ms (se 0.78) where the CPU limits, 1920x1080
-    // with FSR Ultra Performance (a 640x360 scene: about 53.4 fps with 8, 48.1 with 5, 1% lows about 42 and 38). Other
-    // cards (NVIDIA, Intel, other AMD generations) are not measured. A count picked by hand and Extra still win.
+    // the size, upscaler and frame generation code above): 5 there. The game's own size, an ultrawide size, Advanced
+    // switches that move the scene (applied below, where this rule cannot see their result) and the other cases
+    // scene_pixels does not know keep the engine's choice. RX 9070 XT with a Ryzen 7 9800X3D (16 logical processors;
+    // the only CPU measured), Ultra, gate runs with draw count as a covariate (engine c82eefd, VICITY_SHADER_OPT
+    // 487679 or 1011967), 8 against 5 threads: +0.86 ms a frame with a 2560x1440 native scene (se 0.31) and +0.60 ms
+    // with 1920x1080 native (se 0.04), both GPU-bound (as is 4K with FSR Quality, a 2560x1440 scene); no difference
+    // in the 2560x1440 city scenario; but -1.28 ms (se 0.78) where the CPU limits, 1920x1080 with FSR Ultra
+    // Performance (a 640x360 scene: about 53.4 fps with 8, 48.1 with 5, 1% lows about 42 and 38). Other cards
+    // (NVIDIA, Intel, other AMD generations) are not measured. A count picked by hand and Extra still win.
     let rdna4 = is_amd(&hw.gpu) && hw.family == "RDNA4";
     let workers = s.get("RecordingWorkers");
     if matches!(workers, "5" | "6" | "7" | "8") {
         e.set("VICITY_SUBRENDER_WORKERS", workers);
-    } else if rdna4 && scene_pixels(&e, &up, &console).is_some_and(|px| px >= 1920.0 * 1080.0) {
+    } else if rdna4
+        && scene_pixels(&e, &up, &console, s.get("Extra")).is_some_and(|px| px >= 1920.0 * 1080.0)
+    {
         e.set("VICITY_SUBRENDER_WORKERS", "5");
     }
     // AMD crash fix, on an AMD card only: the game's three AMD workarounds (AMD_FIXES), whose defaults it picks by
@@ -1445,13 +1471,78 @@ mod tests {
                 assert_eq!(got.as_deref(), Some(want), "{given:?}");
             }
         }
-        // The launcher's own size and upscaler decide: Advanced switches that change them do not move the count.
-        let mut given = fsr("1440p", "Native");
-        given.push(("Extra", "RESOLUTION=1280x720;UPSCALER_SCALE=0.5"));
-        assert_eq!(workers(rdna4, &given).as_deref(), Some("5"));
-        let mut given = fsr("1080p", "Ultra Performance");
-        given.push(("Extra", "upscaler_scale=1.0"));
-        assert_eq!(workers(rdna4, &given), None);
+        // Advanced switches run after the rule and the engine reads them: one that names a variable moving the scene
+        // (the size, the upscaler or its scale, the native 1080p scene, the ultrawide mod) leaves the scene unknown, so
+        // not set, in each spelling, in any letter case and with an empty value (which removes the variable).
+        let off = vec![
+            ("Resolution", "1440p"),
+            ("Upscaler", "Off"),
+            ("UpscaleQuality", "Native"),
+        ];
+        for key in [
+            "RESOLUTION",
+            "UPSCALER",
+            "UPSCALER_SCALE",
+            "NATIVE_1080",
+            "ULTRAWIDE_DLL",
+        ] {
+            let lower = key.to_ascii_lowercase();
+            for extra in [
+                format!("{key}=1"),
+                format!("VICITY_{key}=1"),
+                format!("jaxe_{lower}=1"),
+                format!("Vicity_{lower}="),
+                format!("CAPTION=detail; {lower}= 1 ;ANISOTROPY=8"),
+            ] {
+                for base in [fsr("1440p", "Native"), off.clone()] {
+                    let mut given: Vec<(&str, &str)> = base;
+                    given.push(("Extra", &extra));
+                    assert_eq!(workers(rdna4, &given), None, "{given:?}");
+                }
+            }
+        }
+        // The size and scale an Extra sets are not read: 1440p native with a 640x368 scene, 1080p native with
+        // 640x352 (where 8 won), and 1080p Ultra Performance taken back to native all stay unset.
+        for (base, extra) in [
+            (
+                fsr("1440p", "Native"),
+                "RESOLUTION=1280x720;UPSCALER_SCALE=0.5",
+            ),
+            (fsr("1080p", "Native"), "upscaler_scale=0.3333"),
+            (fsr("1080p", "Ultra Performance"), "upscaler_scale=1.0"),
+        ] {
+            let mut given = base;
+            given.push(("Extra", extra));
+            assert_eq!(workers(rdna4, &given), None, "{given:?}");
+        }
+        // Other switches, names that only look alike and entries Extra drops (a space before '=', a prefix with
+        // nothing after it): still 5.
+        for extra in [
+            "VICITY_CAPTION=detail",
+            "anisotropy=8;jaxe_card_budget_mb=7000",
+            "RESOLUTION_X=1;UPSCALER_SCALES=0.5;NATIVE=1",
+            "JAXE_VICITY_RESOLUTION=1280x720",
+            "UPSCALER =off;VICITY_=0.5;A-B=1",
+        ] {
+            let mut given = fsr("1440p", "Native");
+            given.push(("Extra", extra));
+            assert_eq!(workers(rdna4, &given).as_deref(), Some("5"), "{given:?}");
+        }
+        // A count picked by hand is kept, and a count in Extra wins, next to a switch that moves the scene.
+        for value in ["5", "6", "7", "8"] {
+            let mut given = fsr("1440p", "Native");
+            given.push(("RecordingWorkers", value));
+            given.push(("Extra", "upscaler_scale=0.3333"));
+            assert_eq!(workers(rdna4, &given).as_deref(), Some(value), "{given:?}");
+        }
+        for (extra, want) in [
+            ("upscaler_scale=0.3333;subrender_workers=5", "5"),
+            ("JAXE_SUBRENDER_WORKERS=7;RESOLUTION=1280x720", "7"),
+        ] {
+            let mut given = fsr("1440p", "Native");
+            given.push(("Extra", extra));
+            assert_eq!(workers(rdna4, &given).as_deref(), Some(want), "{given:?}");
+        }
     }
 
     #[test]

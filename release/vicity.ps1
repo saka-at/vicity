@@ -849,9 +849,11 @@ function Get-Launch($hw, $s) {
     # for the game's own size or an ultrawide one) times our upscaler's scale on each side, or the output size itself
     # with the upscaler Off in Series X mode (the engine renders the scene at the output size there: use_native_scene in
     # apps\vicity\src\hooks.rs). Not known, so the engine's choice: the game's own upscaler, Off in Series S mode, our
-    # upscaler at the game's quality (no scale set). RX 9070 XT with a Ryzen 7 9800X3D (16 logical processors; the only
-    # CPU measured), Ultra, gate runs with draw count as a covariate (engine c82eefd, VICITY_SHADER_OPT 487679 or
-    # 1011967), 8 against 5 threads: +0.86 ms a frame with a 2560x1440 native scene (se 0.31) and +0.60 ms with
+    # upscaler at the game's quality (no scale set), and Extra naming a variable that moves the scene (the size, the
+    # upscaler or its scale, the native 1080p scene, the ultrawide mod; any spelling Extra takes, any value, an empty
+    # one removing it), which runs below and the engine reads. RX 9070 XT with a Ryzen 7 9800X3D (16 logical processors;
+    # the only CPU measured), Ultra, gate runs with draw count as a covariate (engine c82eefd, VICITY_SHADER_OPT 487679
+    # or 1011967), 8 against 5 threads: +0.86 ms a frame with a 2560x1440 native scene (se 0.31) and +0.60 ms with
     # 1920x1080 native (se 0.04), both GPU-bound (as is 4K with FSR Quality, a 2560x1440 scene); no difference in the
     # 2560x1440 city scenario; but -1.28 ms (se 0.78) where the CPU limits, 1920x1080 with FSR Ultra Performance (a
     # 640x360 scene: about 53.4 fps with 8, 48.1 with 5, 1% lows about 42 and 38). Other cards (NVIDIA, Intel, other AMD
@@ -859,7 +861,10 @@ function Get-Launch($hw, $s) {
     $scale = 0
     if ($e.VICITY_UPSCALER -in 'dlss', 'fsr', 'xess') { if ($e.VICITY_UPSCALER_SCALE) { $scale = [double]$e.VICITY_UPSCALER_SCALE } }
     elseif ($up -eq 'Off' -and $console -ne 'Series S') { $scale = 1.0 }
-    $scene = if ($e.VICITY_RESOLUTION -match '^(\d+)x(\d+)$') { ([double]$Matches[1] * $scale) * ([double]$Matches[2] * $scale) } else { 0 }
+    $sceneKeys = 'VICITY_RESOLUTION', 'VICITY_UPSCALER', 'VICITY_UPSCALER_SCALE', 'VICITY_NATIVE_1080', 'VICITY_ULTRAWIDE_DLL'
+    $extraScene = $false
+    foreach ($kv in ($s.Extra -split ';')) { if ($kv.Trim() -cmatch '^([A-Za-z0-9_]+)=(.*)$' -and (Get-SwitchName $Matches[1]) -in $sceneKeys) { $extraScene = $true } }
+    $scene = if (-not $extraScene -and $e.VICITY_RESOLUTION -match '^(\d+)x(\d+)$') { ([double]$Matches[1] * $scale) * ([double]$Matches[2] * $scale) } else { 0 }
     if ($s.RecordingWorkers -in '5', '6', '7', '8') { $e.VICITY_SUBRENDER_WORKERS = $s.RecordingWorkers }
     elseif ($hw.Gpu -match 'AMD|Radeon' -and $hw.Gen -eq 'RDNA4' -and $scene -ge 1920 * 1080) { $e.VICITY_SUBRENDER_WORKERS = '5' }
     # AMD crash fix (RX 6000 "device removed" seconds into the world; RX 7000/9000 gun shop, diving and shooting range
