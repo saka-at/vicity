@@ -106,6 +106,7 @@ The benchmark results exclude that combination.
 | Minimum usable RAM | Minimum available RAM at startup | Maximum extra graphics pipelines |
 | --- | --- | --- |
 | 47 GiB | 16 GiB | 8,192 |
+| 30 GiB | 12 GiB | 6,144 |
 | 30 GiB | 10 GiB | 4,096 |
 | 23 GiB | 8 GiB | 2,048 |
 | Below these limits or unknown | — | 0 |

@@ -89,10 +89,25 @@ impl Seen {
 
 static PLAN: OnceLock<Plan> = OnceLock::new();
 
+/// Kept graphics pipelines for a PC of 30 GiB or more (a 31-32 GB one, or a
+/// larger one short of the 16 GiB free that keeps them all) with 12 GiB free
+/// at the start.
+///
+/// The learned list of such a PC outgrows 4096 in long play (a player's
+/// 23-minute session: 4224 learned, the kept set full, and bursts of
+/// 5-72 ms first uses of known pipelines left out, mostly at menu
+/// openings). A kept pipeline costs about 0.1 MB of process memory (same
+/// scenario and settings, last menu second before the world, builds with
+/// no kept set against 973-2315 kept: +48 to +314 MB, 2026-12-12 gate
+/// runs); at the 0.2 MB planned for, 6144 is 1.2 GB, 0.4 GB over 4096,
+/// against the 12 GiB asked to be free at the start.
+const ROOMY_30_GIB: usize = 6144;
+
 fn limit(total_gib: Option<u64>, available: Option<u64>, setting: Option<&str>) -> usize {
     // Leave room for the title and the workers compiling alongside it.
     let cap = match (total_gib, available.map(|n| n >> 30)) {
         (Some(47..), Some(16..)) => MAX,
+        (Some(30..), Some(12..)) => ROOMY_30_GIB,
         (Some(30..), Some(10..)) => 4096,
         (Some(23..), Some(8..)) => 2048,
         _ => 0,
@@ -506,9 +521,20 @@ mod tests {
         assert_eq!(limit(None, Some(12 << 30), None), 0);
         assert_eq!(limit(Some(31), None, Some("1024")), 0);
         assert_eq!(limit(Some(31), Some(6 << 30), None), 0);
-        assert_eq!(limit(Some(31), Some(12 << 30), Some("999999")), 4096);
+        // A 31-32 GB PC keeps a whole learned list (4,200-6,000) with 12 GiB free at the start, and so does a
+        // larger one with 12-15 GiB free.
+        assert_eq!(limit(Some(31), Some(12 << 30), None), ROOMY_30_GIB);
+        assert_eq!(limit(Some(30), Some(17 << 30), Some("999999")), ROOMY_30_GIB);
+        assert_eq!(limit(Some(31), Some(12 << 30), Some("4096")), 4096);
+        // Less free than that: the former tier.
+        assert_eq!(limit(Some(31), Some((12 << 30) - 1), None), 4096);
+        assert_eq!(limit(Some(31), Some(10 << 30), None), 4096);
         assert_eq!(limit(Some(31), Some(9 << 30), None), 2048);
+        assert_eq!(limit(Some(29), Some(20 << 30), None), 2048);
+        assert_eq!(limit(Some(47), Some(15 << 30), None), ROOMY_30_GIB);
+        assert_eq!(limit(Some(63), Some(20 << 30), None), MAX);
         assert_eq!(limit(Some(63), Some(20 << 30), Some("0")), 0);
+        const { assert!(ROOMY_30_GIB <= MAX) };
     }
 
     #[test]
