@@ -110,7 +110,8 @@ pub(crate) struct Host {
     /// value last signalled ([`Host::copies_behind_queues`]; under the
     /// submission lock). Made with the device either way; with
     /// `VICITY_PIECES_COPY_ORDERED` off (the default) never signalled nor
-    /// waited for, only read by a hang's report (at 0, reached).
+    /// waited for, only read for a long card wait's samples and a hang's
+    /// report ([`fence_values`]: 0 of 0, and no wait for them kept).
     order_fences: [ID3D12Fence; 2],
     order_sent: [std::sync::atomic::AtomicU64; 2],
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.

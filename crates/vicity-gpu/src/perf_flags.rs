@@ -118,8 +118,10 @@ mod tests {
         let cell = OnceLock::new();
         assert!(std::env::var_os(VAR).is_none());
         assert!(!env_switch(&cell, VAR, "test"));
-        // SAFETY: a name no other test reads, set and removed in this test
-        // alone.
+        // SAFETY: on Windows the standard library sets the variable under its
+        // own lock with SetEnvironmentVariableW, which is safe to call while
+        // other threads run; nothing holds a pointer into the environment.
+        // The name is one no other test reads, set and removed here alone.
         unsafe { std::env::set_var(VAR, "On") };
         assert!(!env_switch(&cell, VAR, "test"), "read once");
         assert!(env_switch(&OnceLock::new(), VAR, "test"));
