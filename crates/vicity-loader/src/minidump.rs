@@ -270,11 +270,15 @@ fn serve(setup: &Setup) {
     let result = std::fs::create_dir_all(&setup.dir)
         .map_err(|e| format!("folder not made: {e}"))
         .and_then(|()| run_writer(&setup.command, thread, exception, &setup.dir.join(&name)));
+    // Counted before the requester may go on: a requester woken by the
+    // event (Windows boosts it) can run before this thread's next line.
+    if result.is_ok() {
+        WRITTEN.fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: our event: the requester may go on.
     unsafe { SetEvent(setup.done as HANDLE) };
     let text = match &result {
         Ok(()) => {
-            WRITTEN.fetch_add(1, Ordering::Relaxed);
             format!(
                 "vicity: {} minidump {name} written to {} (every thread's stack and the module list; it stays on this PC)",
                 reason.word(),

@@ -77,10 +77,10 @@ jobs:
           "DXC=$dxc" >> $env:GITHUB_ENV
       # Every test runs on the runner, the GPU ones included (WARP, or they find no card and say so), except two, by
       # name:
-      # - vicity-loader minidump::tests::writer_child is a helper that a sibling test starts in a child process with its
-      #   own command line. The sibling sets VICITY_MINIDUMP_WRITER for the whole test process (std::env::set_var), so
-      #   the parent's own copy of the helper, run after it, finds the variable, has no arguments and panics: a race
-      #   between two tests, not a fault of the code. The child run (inside the sibling test) is not skipped.
+      # - vicity-loader minidump::tests::writer_child is a helper that a sibling test starts in a child copy of the test
+      #   binary, with the argument `vicity-dump-child` and four dump arguments. Without that argument it returns at once,
+      #   so the skip only saves a no-op (it dates from when the helper read an environment variable the sibling set).
+      #   The child run (inside the sibling test) is not skipped.
       # - vicity-gpu cardmem::tests::a_reader_never_pairs_one_looks_count_with_anothers_room is a timing test known to
       #   fail now and then under load: it runs in the next step on its own.
       - name: cargo test --workspace
