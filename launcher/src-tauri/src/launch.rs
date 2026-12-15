@@ -1011,18 +1011,46 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     // 35.4 -> 37.2 fps. WRAP_MAX and CLAMP_BOUNDS are integer rewrites proven equal (0 differences in 33.5M pairs on
     // the card); the legacy zero minimum gave 0 differences in 50.3M float pairs on the RX 9070 XT in default, ftz
     // and preserve modes, driver 32.0.32029.2010. Measured on the RX 9070 XT only: other AMD generations (RDNA1-3,
-    // Vega, integrated) are not measured and the static ISA results differed by program, so they keep 200959, as do
-    // NVIDIA and Intel cards (not verified) and a generation not known. A new value builds the shader cache once
-    // more (about 9 minutes here).
+    // Vega, integrated) are not measured and the static ISA results differed by program, so they do not get these
+    // three bits (nor NVIDIA and Intel cards, not verified, nor a generation not known). A new value builds the
+    // shader cache once more (about 9 minutes here).
     // RDNA4 also gets OPT_PLACE (524288, crates/vicity-shader/src/emit/bitcode/opt/place.rs): 1011967 = 487679 +
     // 524288. Same card and runs (batch w17, engine c82eefd): -0.81 ms a frame against 487679 (se 0.22, 9 runs that
     // passed the gate; -0.85 ms, se 0.17, all 12 runs) and -1.81 ms against 200959 (se 0.27); mean fps 35.98 (200959),
     // 37.20 (487679), 38.27 (1011967). Card timing: program 39f0e9aeb156a61c 0.842 -> 0.127 ms a frame, nothing else
     // moved by more than 0.06 ms. Exact for every lane that executes; with the bit off the translator output is
     // byte-identical.
-    let shader_opt = if rdna4 { "1011967" } else { "200959" };
+    // Every other AMD card (RDNA1-3, Vega, integrated, a generation not known): 196863, 200959 without
+    // OPT_MINMAX_EQUAL (4096, the exact float max/min by a compare). Upstream Jaxe 13.1 (9c94a11) drops that bit on
+    // every AMD card in its engine (the form the driver dies on); an RX 6750 XT was "device removed" (0x887A0006) a
+    // minute into the world with it and played 45 min clean without it (Jaxe PR #56), and Jaxe 14.1's launcher
+    // (a796120) gives RX 6000 196863. RDNA4 keeps the bit: 0 device removals in 382 lab runs on the RX 9070 XT.
+    // NVIDIA and Intel cards keep 200959.
+    let shader_opt = if rdna4 {
+        "1011967"
+    } else if is_amd(&hw.gpu) {
+        "196863"
+    } else {
+        "200959"
+    };
     e.set("VICITY_SHADER_OPT", shader_opt);
     e.set("VICITY_FEED_DIRECT", "1");
+    // RX 6000 and RX 7000 (RDNA2, RDNA3): every global barrier sent as the title asks. The engine merges repeated ones
+    // in a Barrier() call on every card (VICITY_BARRIER_DEDUP, crates/vicity-gpu/src/perf_flags.rs); the fork it was
+    // ported from took that back to off for "device removed" (0x887A0005) crashes, and upstream Jaxe turns it off on
+    // these cards (release/jaxe.ps1 since v2026.12.11.1, 1c82615; 15.1, 6734fc4; it also names RDNA3.5, integrated
+    // graphics, kept on here). RX 9000 and every other card keep it. Extra wins.
+    if is_amd(&hw.gpu) && matches!(hw.family.as_str(), "RDNA2" | "RDNA3") {
+        e.set("VICITY_BARRIER_DEDUP", "0");
+    }
+    // Cards with 16 GB or more: the alias pool's host copies kept apart (the engine shares them on a budget under
+    // 17 GiB, so on 16 GB cards: crates/vicity-gpu/src/cardmem.rs share_pool). Sharing them left a coloured tint on
+    // water edges and grass at night on 16 GB cards of every series, RX 9000 too, players found (upstream Jaxe's rule,
+    // release/jaxe.ps1 since v2026.12.11.1, 1c82615; 15.1, 6734fc4); it only saves memory. Under 16 GB the engine
+    // decides. Extra wins.
+    if hw.vram_gb >= 16 {
+        e.set("VICITY_ALIAS_SHARE", "0");
+    }
     if hw.vram_gb < 12 {
         e.set("VICITY_LOAD_RESET", "0");
     }
@@ -1637,6 +1665,52 @@ mod tests {
         }
     }
 
+    /// The cards the per-card rules are checked on, each with the family the launcher reads from its name:
+    /// RDNA4 (the AI PRO R9700 among them), RDNA3, RDNA2, other AMD cards, NVIDIA and Intel.
+    const RDNA4_CARDS: [&str; 4] = [
+        "AMD Radeon RX 9070 XT",
+        "AMD Radeon RX 9070",
+        "AMD Radeon RX 9060 XT",
+        "AMD Radeon AI PRO R9700",
+    ];
+    const RDNA3_CARDS: [&str; 3] = [
+        "AMD Radeon RX 7900 XTX",
+        "AMD Radeon RX 7800 XT",
+        "AMD Radeon RX 7600",
+    ];
+    const RDNA2_CARDS: [&str; 3] = [
+        "AMD Radeon RX 6800 XT",
+        "AMD Radeon RX 6750 XT",
+        "AMD Radeon RX 6600",
+    ];
+    const OTHER_AMD_CARDS: [&str; 4] = [
+        "AMD Radeon 890M Graphics",
+        "AMD Radeon 8060S Graphics",
+        "AMD Radeon RX 5700 XT",
+        "AMD Radeon RX Vega 64",
+    ];
+    const NOT_AMD_CARDS: [&str; 5] = [
+        "NVIDIA GeForce RTX 5090",
+        "NVIDIA GeForce RTX 5050",
+        "NVIDIA GeForce GTX 1660",
+        "Intel(R) Arc(TM) B580 Graphics",
+        "Intel(R) Arc(TM) A770 Graphics",
+    ];
+
+    /// A variable of the plan for a card named `gpu` (its family read from the name) with `vram` GB and `extra` in
+    /// the Advanced switches.
+    fn card_env(gpu: &str, vram: u32, extra: &str, k: &str) -> Option<String> {
+        let family = crate::hardware::generation(gpu);
+        plan(
+            &hw(gpu, family, crate::hardware::is_rtx(gpu), vram, 32, 16),
+            &settings(&[("Extra", extra)]),
+            &Ctx::default(),
+        )
+        .env
+        .get(k)
+        .map(str::to_owned)
+    }
+
     #[test]
     fn shader_opt_by_card() {
         let opt = |gpu: &str, family: &str, extra: &str| {
@@ -1649,41 +1723,116 @@ mod tests {
             .get("VICITY_SHADER_OPT")
             .map(str::to_owned)
         };
-        // The family as the launcher reads it from the card's name.
-        let named = |gpu: &str| opt(gpu, crate::hardware::generation(gpu), "");
         // RDNA4: 200959 + OPT_WRAP_MAX + OPT_LEGACY_ZERO_MIN + OPT_CLAMP_BOUNDS + OPT_PLACE.
         assert_eq!(200959 | 8192 | 16384 | 262144 | 524288, 1011967);
-        for gpu in [
-            "AMD Radeon RX 9070 XT",
-            "AMD Radeon RX 9070",
-            "AMD Radeon RX 9060 XT",
-            "AMD Radeon AI PRO R9700",
-        ] {
-            assert_eq!(named(gpu).as_deref(), Some("1011967"), "{gpu}");
+        // Other AMD cards: 200959 without OPT_MINMAX_EQUAL (4096), which 200959 has.
+        assert_eq!(200959 & 4096, 4096);
+        assert_eq!(200959 & !4096, 196863);
+        // By the card's name, whatever its memory.
+        for vram in [8, 12, 16, 24] {
+            let named = |gpu: &str| card_env(gpu, vram, "", "VICITY_SHADER_OPT");
+            for gpu in RDNA4_CARDS {
+                assert_eq!(named(gpu).as_deref(), Some("1011967"), "{gpu} {vram} GB");
+            }
+            for &gpu in RDNA3_CARDS
+                .iter()
+                .chain(&RDNA2_CARDS)
+                .chain(&OTHER_AMD_CARDS)
+            {
+                assert_eq!(named(gpu).as_deref(), Some("196863"), "{gpu} {vram} GB");
+            }
+            for gpu in NOT_AMD_CARDS {
+                assert_eq!(named(gpu).as_deref(), Some("200959"), "{gpu} {vram} GB");
+            }
         }
-        // Every other generation and vendor as before.
-        for gpu in [
-            "AMD Radeon RX 7900 XTX",
-            "AMD Radeon RX 6800 XT",
-            "AMD Radeon 890M Graphics",
-            "AMD Radeon RX 5700 XT",
-            "AMD Radeon RX Vega 64",
-            "NVIDIA GeForce RTX 5050",
-            "NVIDIA GeForce GTX 1660",
-            "Intel(R) Arc(TM) B580 Graphics",
-        ] {
-            assert_eq!(named(gpu).as_deref(), Some("200959"), "{gpu}");
-        }
-        // A generation not known, and an RDNA4 family on a card that is not AMD's: as before.
+        // An AMD card whose generation is not known is not RDNA4: the bit off. An RDNA4 family on a card that is
+        // not AMD's: 200959.
         let unknown = opt("AMD Radeon RX 9070 XT", "", "");
-        assert_eq!(unknown.as_deref(), Some("200959"));
+        assert_eq!(unknown.as_deref(), Some("196863"));
         let not_amd = opt("NVIDIA GeForce RTX 5050", "RDNA4", "");
         assert_eq!(not_amd.as_deref(), Some("200959"));
-        // Extra still wins over either.
+        // Extra still wins over each, in any spelling.
         let amd = opt("AMD Radeon RX 9070 XT", "RDNA4", "SHADER_OPT=200959");
         assert_eq!(amd.as_deref(), Some("200959"));
         let other = opt("NVIDIA GeForce RTX 5050", "Other", "shader_opt=487679");
         assert_eq!(other.as_deref(), Some("487679"));
+        let rx6000 = opt("AMD Radeon RX 6750 XT", "RDNA2", "VICITY_SHADER_OPT=200959");
+        assert_eq!(rx6000.as_deref(), Some("200959"));
+        let rx7000 = opt("AMD Radeon RX 7900 XTX", "RDNA3", "jaxe_shader_opt=1011967");
+        assert_eq!(rx7000.as_deref(), Some("1011967"));
+    }
+
+    #[test]
+    fn barrier_dedup_off_on_rx_6000_and_rx_7000() {
+        const K: &str = "VICITY_BARRIER_DEDUP";
+        for vram in [8, 12, 16, 24] {
+            for &gpu in RDNA3_CARDS.iter().chain(&RDNA2_CARDS) {
+                assert_eq!(card_env(gpu, vram, "", K).as_deref(), Some("0"), "{gpu}");
+            }
+            // RX 9000 (the AI PRO R9700 too), integrated RDNA3.5, older AMD cards, NVIDIA and Intel: the
+            // engine's own (on).
+            for &gpu in RDNA4_CARDS
+                .iter()
+                .chain(&OTHER_AMD_CARDS)
+                .chain(&NOT_AMD_CARDS)
+            {
+                assert_eq!(card_env(gpu, vram, "", K), None, "{gpu}");
+            }
+        }
+        // An RDNA2 or RDNA3 family on a card that is not AMD's: nothing.
+        for family in ["RDNA2", "RDNA3"] {
+            let p = plan(
+                &hw("NVIDIA GeForce RTX 5050", family, true, 8, 32, 16),
+                &settings(&[]),
+                &Ctx::default(),
+            );
+            assert_eq!(p.env.get(K), None, "{family}");
+        }
+        // Extra wins, in any spelling: back on for an RX 6000 / 7000, off for any other card.
+        let rx6000 = card_env("AMD Radeon RX 6750 XT", 12, "BARRIER_DEDUP=1", K);
+        assert_eq!(rx6000.as_deref(), Some("1"));
+        let rx7000 = card_env("AMD Radeon RX 7900 XTX", 24, "jaxe_barrier_dedup=on", K);
+        assert_eq!(rx7000.as_deref(), Some("on"));
+        let rx9000 = card_env("AMD Radeon RX 9070 XT", 16, "VICITY_BARRIER_DEDUP=0", K);
+        assert_eq!(rx9000.as_deref(), Some("0"));
+        let nvidia = card_env("NVIDIA GeForce RTX 5050", 8, "barrier_dedup=off", K);
+        assert_eq!(nvidia.as_deref(), Some("off"));
+        // An empty value: the engine's own default (it reads "" as not set).
+        let empty = card_env("AMD Radeon RX 6800 XT", 16, "BARRIER_DEDUP=", K);
+        assert_eq!(empty.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn alias_pool_apart_on_16_gb_and_more() {
+        const K: &str = "VICITY_ALIAS_SHARE";
+        let every_card = RDNA4_CARDS
+            .iter()
+            .chain(&RDNA3_CARDS)
+            .chain(&RDNA2_CARDS)
+            .chain(&OTHER_AMD_CARDS)
+            .chain(&NOT_AMD_CARDS);
+        for &gpu in every_card {
+            // Under 16 GB (and memory not known): the engine's rule by its budget.
+            for vram in [0, 4, 8, 10, 12, 15] {
+                assert_eq!(card_env(gpu, vram, "", K), None, "{gpu} {vram} GB");
+            }
+            for vram in [16, 20, 24, 32] {
+                assert_eq!(
+                    card_env(gpu, vram, "", K).as_deref(),
+                    Some("0"),
+                    "{gpu} {vram} GB"
+                );
+            }
+        }
+        // Extra wins, in any spelling: sharing back on a 16 GB card, apart on an 8 GB one.
+        let rx9000 = card_env("AMD Radeon RX 9070 XT", 16, "ALIAS_SHARE=1", K);
+        assert_eq!(rx9000.as_deref(), Some("1"));
+        let nvidia = card_env("NVIDIA GeForce RTX 5090", 32, "Jaxe_Alias_Share=1", K);
+        assert_eq!(nvidia.as_deref(), Some("1"));
+        let small = card_env("AMD Radeon RX 7600", 8, "VICITY_ALIAS_SHARE=0", K);
+        assert_eq!(small.as_deref(), Some("0"));
+        let empty = card_env("Intel(R) Arc(TM) A770 Graphics", 16, "alias_share=", K);
+        assert_eq!(empty.as_deref(), Some(""));
     }
 
     #[test]
