@@ -22,15 +22,27 @@
 //! any of its copies: replaying the trace's copies, heaps of 256 KiB held
 //! 421 MB at its end, of 1 MiB 530, of 16 MiB 1,264 (1,488 committed).
 //!
+//! Making a heap waits for the card: its memory is zeroed and made resident
+//! on the card's paging queue, which is busy while the title makes many
+//! textures and buffers at once (opening the phone: frames of 150 to 270
+//! ms with the card idle and the recording threads in `CreateHeap`). So a
+//! thread, started at the first place, keeps [`spares_kept`] heaps made
+//! ahead ([`make_spares`]), and a heap due is one of them; only where none
+//! is ready is one made on the recording thread. A spare is as new and as
+//! zeroed as a heap made when due: no copy was placed in it before. The
+//! pool counts a spare from when it is made, 4 MiB of the card's memory
+//! unless said.
+//!
 //! Packing saves memory and nothing else, so it is for a card short of it
 //! (`crate::cardmem::pack_copies`); elsewhere every copy is made committed
 //! as before. A copy that cannot be placed is made committed too.
 //!
 //! Lock order: [`FILLING`] is taken with no lock of `crate::shadow`'s held,
-//! and under it only the host device is called, to make a heap.
+//! and nothing is called under it: a heap is made with it let go, by the
+//! thread making spares as by a recording thread.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
 
@@ -77,29 +89,112 @@ fn packed(size: u64) -> bool {
 const _: () = assert!(MOST % STEP == 0);
 
 /// The heap being filled.
-struct Filling {
-    heap: ID3D12Heap,
+struct Filling<H> {
+    heap: H,
     cutter: Cutter,
 }
 
-static FILLING: Mutex<Option<Filling>> = Mutex::new(None);
+/// The heap being filled and the spares: heaps made, no copy placed in
+/// them yet.
+struct Packing<H = ID3D12Heap> {
+    filling: Option<Filling<H>>,
+    spares: Vec<H>,
+}
+
+static FILLING: Mutex<Packing> = Mutex::new(Packing { filling: None, spares: Vec::new() });
+
+/// Rung where a spare was taken: [`make_spares`] makes another.
+static TAKEN: Condvar = Condvar::new();
+
+fn packing() -> MutexGuard<'static, Packing> {
+    FILLING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Copies placed in heaps here, heaps made, and copies made committed for a
 /// place refused.
 static PLACED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Heaps taken from the spares, heaps made on a recording thread for want
+/// of one, and the longest of those makings since the last line, in
+/// microseconds.
+static FROM_SPARES: AtomicU64 = AtomicU64::new(0);
+static MADE_DUE: AtomicU64 = AtomicU64::new(0);
+static LONGEST_DUE_US: AtomicU64 = AtomicU64::new(0);
 
-/// A place for a copy of `size` bytes: a heap and the offset in it. A new
-/// heap where the one being filled has no room.
-fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
-    let mut filling = FILLING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = filling.as_mut()
+/// What [`place`] does next, with [`FILLING`] held ([`next`]).
+#[derive(Debug, PartialEq)]
+enum Step<H> {
+    /// The copy goes in `heap` at `offset`; `spare` where the heap was taken
+    /// from the spares. `full` is the heap filled until then, let go once
+    /// the lock is: with its copies gone, that destroys it.
+    At { heap: H, offset: u64, spare: bool, full: Option<H> },
+    /// No room, and no heap made or spare to fill next: one is made with
+    /// the lock let go.
+    Make,
+}
+
+/// Where a copy of `size` bytes goes: in the heap being filled where it has
+/// room, else in `made` (a heap made for it) or a spare, which is filled
+/// next. A heap made while another was put in to be filled is kept as a
+/// spare, not let go. `None` where no heap takes the size (`place` makes
+/// none for it).
+fn next<H: Clone>(packing: &mut Packing<H>, made: &mut Option<H>, size: u64) -> Option<Step<H>> {
+    if let Some(f) = packing.filling.as_mut()
         && let Some(offset) = f.cutter.cut(size)
     {
-        return Some((f.heap.clone(), offset));
+        packing.spares.extend(made.take());
+        return Some(Step::At { heap: f.heap.clone(), offset, spare: false, full: None });
     }
-    let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
+    let mut cutter = Cutter::default();
+    let offset = cutter.cut(size)?;
+    let (heap, spare) = match made.take() {
+        Some(heap) => (heap, false),
+        None => match packing.spares.pop() {
+            Some(heap) => (heap, true),
+            None => return Some(Step::Make),
+        },
+    };
+    let full = packing.filling.replace(Filling { heap: heap.clone(), cutter }).map(|f| f.heap);
+    Some(Step::At { heap, offset, spare, full })
+}
+
+/// A place for a copy of `size` bytes: a heap and the offset in it. A spare
+/// heap where the one being filled has no room, else one made here.
+fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
+    static MAKER: std::sync::Once = std::sync::Once::new();
+    let kept = spares_kept();
+    if kept > 0 {
+        MAKER.call_once(|| start_maker(kept));
+    }
+    let mut made = None;
+    loop {
+        // The guard goes at the end of the statement: nothing below is called under it.
+        let step = next(&mut packing(), &mut made, size)?;
+        match step {
+            Step::At { heap, offset, spare, full } => {
+                drop(full);
+                if spare {
+                    FROM_SPARES.fetch_add(1, Relaxed);
+                    TAKEN.notify_one();
+                }
+                return Some((heap, offset));
+            }
+            Step::Make => {
+                let began = std::time::Instant::now();
+                made = Some(new_heap(crate::host::host()?)?);
+                MADE_DUE.fetch_add(1, Relaxed);
+                LONGEST_DUE_US.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+            }
+        }
+    }
+}
+
+/// A new heap for copies, made zeroed and counted in the copies' pool;
+/// `None` where the host gives none (it says why).
+#[track_caller]
+fn new_heap(host: &crate::host::Host) -> Option<ID3D12Heap> {
+    let heap = host.buffer_heap(Pool::Copies, SLAB)?;
     crate::host::name(&heap, || "small host copies, a heap of them".to_owned());
     if HEAPS.fetch_add(1, Relaxed) == 0 {
         tracing::info!(
@@ -111,10 +206,50 @@ fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
             SLAB >> 10
         );
     }
-    let mut cutter = Cutter::default();
-    let offset = cutter.cut(size)?;
-    *filling = Some(Filling { heap: heap.clone(), cutter });
-    Some((heap, offset))
+    Some(heap)
+}
+
+/// The spare heaps kept made ahead: `VICITY_COPY_HEAP_SPARES`, else 16
+/// (4 MiB of the card's memory). 0 makes none ahead: each heap is made
+/// when due.
+fn spares_kept() -> usize {
+    static KEPT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("VICITY_COPY_HEAP_SPARES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
+    });
+    *KEPT
+}
+
+/// Starts [`make_spares`] on a thread of its own.
+fn start_maker(kept: usize) {
+    let thread = std::thread::Builder::new().name("vicity-copyheap-spares".into());
+    match thread.spawn(move || make_spares(kept)) {
+        Ok(_) => tracing::info!(
+            kept,
+            "host copies: {kept} heaps for copies kept made ahead, off the recording threads \
+             (VICITY_COPY_HEAP_SPARES)"
+        ),
+        Err(e) => tracing::warn!(error = %e, "host copies: no thread to make heaps ahead: each is made when due"),
+    }
+}
+
+/// Keeps `kept` spares made: makes one while there are fewer, with no lock
+/// held, and sleeps while there are as many. Ends where one is not made
+/// (said once): heaps are made when due from then on.
+fn make_spares(kept: usize) {
+    let Some(host) = crate::host::host() else { return };
+    loop {
+        {
+            let mut packing = packing();
+            while packing.spares.len() >= kept {
+                packing = TAKEN.wait(packing).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let Some(heap) = new_heap(host) else {
+            tracing::warn!("host copies: a heap could not be made ahead: none are from now on, each is made when due");
+            return;
+        };
+        packing().spares.push(heap);
+    }
 }
 
 /// The buffer of a copy of `size` bytes, placed by `make` in a heap shared
@@ -133,11 +268,19 @@ pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID
     placed
 }
 
-/// Copies placed, heaps made and places refused, since the start (for the
-/// copies' lines).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn counts() -> [u64; 3] {
-    [PLACED.load(Relaxed), HEAPS.load(Relaxed), REFUSED.load(Relaxed)]
+/// Copies placed, heaps made, places refused, heaps taken from the spares
+/// and heaps made on a recording thread, since the start; then the longest
+/// of those makings since the last call, in microseconds (for the copies'
+/// line, `crate::host`).
+pub(crate) fn counts() -> [u64; 6] {
+    [
+        PLACED.load(Relaxed),
+        HEAPS.load(Relaxed),
+        REFUSED.load(Relaxed),
+        FROM_SPARES.load(Relaxed),
+        MADE_DUE.load(Relaxed),
+        LONGEST_DUE_US.swap(0, Relaxed),
+    ]
 }
 
 /// `buffer`, placed in `heap`, holds it until the host destroys it.
@@ -162,9 +305,85 @@ fn hold(buffer: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cutter, MOST, SLAB, packed};
+    use super::{Cutter, Filling, MOST, Packing, SLAB, Step, next, packed};
 
     const K64: u64 = 64 << 10;
+
+    fn at(heap: u32, offset: u64, spare: bool, full: Option<u32>) -> Option<Step<u32>> {
+        Some(Step::At { heap, offset, spare, full })
+    }
+
+    fn empty() -> Packing<u32> {
+        Packing { filling: None, spares: Vec::new() }
+    }
+
+    #[test]
+    fn with_no_heap_to_fill_a_spare_is_taken_else_one_is_made() {
+        let mut p = empty();
+        assert_eq!(next(&mut p, &mut None, K64), Some(Step::Make));
+        assert!(p.filling.is_none() && p.spares.is_empty());
+
+        p.spares = vec![1, 2];
+        assert_eq!(next(&mut p, &mut None, K64), at(2, 0, true, None));
+        assert_eq!(p.spares, vec![1]);
+        assert_eq!(next(&mut p, &mut None, K64), at(2, K64, false, None), "the spare taken is filled next");
+    }
+
+    #[test]
+    fn the_heap_filled_is_used_up_before_a_spare_and_each_place_once() {
+        let mut p = empty();
+        p.spares = vec![7];
+        p.filling = Some(Filling { heap: 3, cutter: Cutter::default() });
+        for i in 0..4 {
+            assert_eq!(next(&mut p, &mut None, K64), at(3, i * K64, false, None));
+        }
+        assert_eq!(p.spares, vec![7]);
+        assert_eq!(next(&mut p, &mut None, K64), at(7, 0, true, Some(3)), "a new heap from its first byte");
+        assert!(p.spares.is_empty());
+        assert_eq!(next(&mut p, &mut None, 3 * K64), at(7, K64, false, None));
+        assert_eq!(next(&mut p, &mut None, K64), Some(Step::Make));
+    }
+
+    #[test]
+    fn a_heap_made_for_a_copy_is_filled_before_the_spares() {
+        let mut p = empty();
+        p.spares = vec![1];
+        let mut made = Some(9);
+        assert_eq!(next(&mut p, &mut made, K64), at(9, 0, false, None));
+        assert_eq!(made, None);
+        assert_eq!(p.spares, vec![1]);
+    }
+
+    #[test]
+    fn a_heap_made_while_another_was_put_in_is_kept_as_a_spare() {
+        // Another thread put heap 4 in while this one made heap 9.
+        let mut p = empty();
+        p.filling = Some(Filling { heap: 4, cutter: Cutter::default() });
+        let mut made = Some(9);
+        assert_eq!(next(&mut p, &mut made, K64), at(4, 0, false, None));
+        assert_eq!(made, None);
+        assert_eq!(p.spares, vec![9], "kept, not let go");
+
+        // Where the heap put in has no room for it, the one made is filled.
+        let mut p = empty();
+        let mut cutter = Cutter::default();
+        assert_eq!(cutter.cut(3 * K64), Some(0));
+        p.filling = Some(Filling { heap: 4, cutter });
+        let mut made = Some(9);
+        assert_eq!(next(&mut p, &mut made, 2 * K64), at(9, 0, false, Some(4)));
+        assert!(p.spares.is_empty());
+        assert_eq!(next(&mut p, &mut None, K64), at(9, 2 * K64, false, None), "the heap made replaced the full one");
+    }
+
+    #[test]
+    fn a_size_no_heap_takes_takes_no_spare() {
+        let mut p = empty();
+        p.spares = vec![1];
+        assert_eq!(next(&mut p, &mut None, SLAB), None);
+        assert_eq!(next(&mut p, &mut None, u64::MAX), None);
+        assert_eq!(p.spares, vec![1]);
+        assert!(p.filling.is_none());
+    }
 
     #[test]
     fn four_copies_of_64_kib_fill_a_heap_and_a_fifth_needs_another() {

@@ -14910,10 +14910,22 @@ impl Meter {
             }
             {
                 let per_frame = |i: usize| card[i] as f64 / frames;
+                // Where small copies are packed (`crate::copyheaps`): once a heap was made for them.
+                let [placed, heaps, refused, from_spares, made_due, longest_us] = crate::copyheaps::counts();
+                let packed = if heaps > 0 {
+                    format!(
+                        "; small copies packed in shared heaps since the start: {placed} ({refused} refused), \
+                         {heaps} heaps made ({from_spares} taken from those made ahead, {made_due} made on a \
+                         recording thread, the longest {longest_ms:.1} ms since the last line)",
+                        longest_ms = longest_us as f64 / 1e3
+                    )
+                } else {
+                    String::new()
+                };
                 tracing::debug!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms){packed}",
                     card[7],
                     card[8] >> 20,
                     card[9] >> 20,
