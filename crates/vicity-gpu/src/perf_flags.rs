@@ -34,6 +34,27 @@ pub(crate) fn barrier_dedup() -> bool {
     env_bool(&ON, "VICITY_BARRIER_DEDUP", "global barrier deduplication")
 }
 
+/// Texture events' upload arenas (`crate::texevents`): one thread makes the
+/// next arena while the others short of room wait for it, and arenas made
+/// and not needed are kept as spares (`VICITY_UPLOAD_ARENA_SHARED`, default
+/// on; Jaxe v2026.12.15.3, 78f5631, from larp 1.3.2-rc.4 / VODKA 0.6.1).
+/// Off: every thread short of room makes an arena of its own and all but
+/// one are let go, as before.
+#[inline]
+pub(crate) fn upload_arena_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "VICITY_UPLOAD_ARENA_SHARED", "shared texture upload arenas")
+}
+
+/// With shared arenas ([`upload_arena_shared`]): the next arena is made
+/// ahead, on a thread of its own, once a quarter of the current one is cut
+/// (`VICITY_UPLOAD_ARENA_AHEAD`, default on; Jaxe v2026.12.15.3).
+#[inline]
+pub(crate) fn upload_arena_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "VICITY_UPLOAD_ARENA_AHEAD", "background texture upload arena refill")
+}
+
 /// Whether a switch's value turns it on: `1`, `on` or `true` (trimmed,
 /// any case). Unset or anything else: off.
 pub(crate) fn switch_on(value: Option<&std::ffi::OsStr>) -> bool {
