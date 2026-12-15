@@ -1925,7 +1925,8 @@ pub(crate) fn menu_or_paused_cause_seeing(map_active: bool, sys_pause: &mut Opti
         if *((base + MENU_PAUSE) as *const u8) != 0 {
             return Some("menu_pause");
         }
-        let pause = *((base + SYS_PAUSE) as *const u8);
+        // Read once (volatile): the check and the byte handed back are the same read.
+        let pause = ((base + SYS_PAUSE) as *const u8).read_volatile();
         *sys_pause = Some(pause);
         if pause != 0 {
             return Some("sys_pause");
