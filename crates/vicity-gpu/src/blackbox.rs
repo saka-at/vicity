@@ -114,7 +114,8 @@ pub(crate) const FENCE_FETCH: u8 = 2;
 pub(crate) const FENCE_TILES: u8 = 3;
 /// The graphics queue's and the compute queue's own for the copy queue's
 /// uploads (`crate::host` `Host::copies_behind_queues`), which the copy
-/// queue waits for.
+/// queue waits for with `VICITY_PIECES_COPY_ORDERED` on (opt-in; off, they
+/// stay at 0 and no wait for them is kept).
 pub(crate) const FENCE_ORDER_GRAPHICS: u8 = 4;
 pub(crate) const FENCE_ORDER_COMPUTE: u8 = 5;
 

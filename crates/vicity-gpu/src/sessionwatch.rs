@@ -13,7 +13,10 @@
 //!   every pool of the layer's on the card, and the process's and the
 //!   system's commit, each in MB with its change since the last line, and
 //!   how often the copy queue's uploads were put behind the host queues'
-//!   work over the minute (`crate::host` `copy_order_minute`);
+//!   work over the minute (`crate::host` `copy_order_minute`; only with
+//!   `VICITY_PIECES_COPY_ORDERED=1`, opt-in for its cost of 2.7 ms a frame
+//!   measured on RDNA 4, as it puts uploads behind async compute too; off,
+//!   the default, the line has no such words);
 //! - **a warning** when a minute's wait for the card is [`STEP_TIMES`] the
 //!   best minute's or more (and at least [`STEP_LEAST_MS`]), once as it
 //!   begins, with what changed since the last minute that was still near
@@ -369,7 +372,8 @@ pub(crate) fn second(watch: &mut Watch, secs: f64, fps: f64, gpu_ms: f64, draws:
     ) {
         match line {
             // The minute's line, with the copy queue's waits for the host
-            // queues over the minute (`crate::host` `copy_order_minute`).
+            // queues over the minute (`crate::host` `copy_order_minute`):
+            // empty unless VICITY_PIECES_COPY_ORDERED turns them on.
             Line::Info(l) => tracing::info!("{l}{}", crate::host::copy_order_minute()),
             Line::Warn(l) => tracing::warn!("{l}"),
         }

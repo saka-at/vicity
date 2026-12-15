@@ -11,10 +11,15 @@
 //! go to the copy queue (`crate::host::Host::copy_send`, `pieces_send`);
 //! every submission's
 //! queue goes behind its fence, and neither host queue waits for the other
-//! on their account. The copy queue in turn waits, ahead of each send but
-//! the fed heap's, for everything sent to both host queues before it
+//! on their account. Opt-in with `VICITY_PIECES_COPY_ORDERED=1` (off by
+//! default), the copy queue in turn waits, ahead of each send but the fed
+//! heap's, for everything sent to both host queues before it
 //! (`crate::host::Host::copies_behind_queues`, at fence values signalled
-//! there just before; `VICITY_PIECES_COPY_UNORDERED=1` leaves it out).
+//! there just before; D3D12 debug layer error 1047). Off, as it is unless
+//! asked for, since it cost 2.7 ms a frame on an RX 9070 XT at 1440p: it
+//! puts every upload behind the async compute work as well as the
+//! graphics work sent before it; worth turning on where the device is
+//! removed after loads.
 //! Everything else of the layer's own that goes to the
 //! card ahead of a submission's lists (the readback objects' bytes,
 //! textures, the sends to copies in the card's memory, the card copies
@@ -65,7 +70,8 @@
 //!   it go behind it, so that it never reads a piece a later flight is
 //!   writing.
 //!
-//! Besides these, through the copy queue: a submission with uploads ahead
+//! Besides these, through the copy queue, with `VICITY_PIECES_COPY_ORDERED`
+//! on (opt-in; off by default, see above): a submission with uploads ahead
 //! of it (all but the fed heap's) goes behind everything sent to both host
 //! queues before them, the other queue's too, as the copy queue waits for
 //! both (`crate::host::Host::copies_behind_queues`) and the submission's

@@ -23,7 +23,8 @@
 //! layouts, the sides of title texture barriers whose sync NONE was made
 //! ALL (`title_sync_all`), the sends of uploads to the copy queue put behind
 //! the host queues' work and the waits that put on the copy queue for each
-//! (`copy_ordered`, `copy_waits_on_graphics`, `copy_waits_on_compute`), and
+//! (`copy_ordered`, `copy_waits_on_graphics`, `copy_waits_on_compute`; 0
+//! unless `VICITY_PIECES_COPY_ORDERED` turns that on), and
 //! last every time between the second's presents, in
 //! microseconds apart by spaces (`presents_us`): the frames themselves, of
 //! which a bench takes its 1% and 0.1% lows (tools/vicity-gate, board.rs).
@@ -112,8 +113,8 @@ pub(crate) const GRAPHICS_COPYBACKS_COMPUTE_LAYOUTS: usize = 9;
 /// `VICITY_BARRIERS_TITLE_SYNC_NONE=1`).
 pub(crate) const TITLE_SYNC_ALL: usize = 10;
 /// A send of uploads to the copy queue put behind the work sent to both
-/// host queues so far (`crate::host` `Host::copies_behind_queues`; off with
-/// `VICITY_PIECES_COPY_UNORDERED=1`).
+/// host queues so far (`crate::host` `Host::copies_behind_queues`; opt-in
+/// with `VICITY_PIECES_COPY_ORDERED=1`, else 0).
 pub(crate) const COPY_ORDERED: usize = 11;
 /// Of those, a wait put on the copy queue for the graphics queue's work,
 /// and for the compute queue's (the rest had run already).

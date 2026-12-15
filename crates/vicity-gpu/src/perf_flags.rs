@@ -3,8 +3,10 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
 //! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
 //! disable it for A/B testing without rebuilding. The switches at the end
-//! ([`env_switch`]) are the other way round: off unless set to `1`, each
-//! bringing back an older behaviour.
+//! ([`env_switch`]) are the other way round: off unless set to `1`, `on`
+//! or `true` ([`switch_on`]). [`title_sync_none`] brings back an older
+//! behaviour; [`pieces_copy_ordered`] turns on one that is opt-in for
+//! what it costs.
 
 use std::sync::OnceLock;
 
@@ -67,16 +69,27 @@ pub(crate) fn title_sync_none() -> bool {
     )
 }
 
-/// `VICITY_PIECES_COPY_UNORDERED=1`: the copy queue's uploads are not put
-/// behind the work sent to the host queues before them (`crate::host`
-/// `Host::copies_behind_queues`; Jaxe 12.12.1 hotfix c99dfb3, PR #40).
+/// `VICITY_PIECES_COPY_ORDERED=1` (or `on`, `true`, any case): the copy
+/// queue's uploads (all but the fed heap's) are put behind the work sent
+/// to both host queues before them (`crate::host`
+/// `Host::copies_behind_queues`; Jaxe 12.12.1 hotfix c99dfb3, PR #40,
+/// D3D12 debug layer error 1047). Off by default, opt-in: on an RX 9070 XT
+/// at 1440p it cost 2.7 ms a frame (about 38 fps to 34, the card's 3D
+/// busy from about 90% to 82%), as every upload then waits on the card for
+/// all graphics and async compute work sent before it, about 410 times a
+/// second; 382 lab runs without it had no card stop. Turn it on where the
+/// device is removed after loads. Off, the uploads go as they did before
+/// the port: no signal, no wait, no count. The port's
+/// `VICITY_PIECES_COPY_UNORDERED` (never released) is gone; off is the
+/// default it gave.
 #[inline]
-pub(crate) fn pieces_copy_unordered() -> bool {
+pub(crate) fn pieces_copy_ordered() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_switch(
         &ON,
-        "VICITY_PIECES_COPY_UNORDERED",
-        "the copy queue's uploads are not put behind the host queues' work (D3D12 debug layer error 1047 may return)",
+        "VICITY_PIECES_COPY_ORDERED",
+        "the copy queue's uploads wait behind the host queues' work (D3D12 debug layer error 1047; costs card time, \
+         about 2.7 ms a frame measured on RDNA 4)",
     )
 }
 
@@ -93,5 +106,35 @@ mod tests {
             assert!(!switch_on(Some(OsStr::new(off))), "{off:?}");
         }
         assert!(!switch_on(None));
+    }
+
+    /// A switch read through [`super::env_switch`]: off while its variable
+    /// is unset, then read once (a later change is not seen).
+    #[test]
+    fn a_switch_is_off_where_its_variable_is_unset_and_read_once() {
+        use super::env_switch;
+        use std::sync::OnceLock;
+        const VAR: &str = "VICITY_SWITCHES_TEST_PERF_FLAG";
+        let cell = OnceLock::new();
+        assert!(std::env::var_os(VAR).is_none());
+        assert!(!env_switch(&cell, VAR, "test"));
+        // SAFETY: a name no other test reads, set and removed in this test
+        // alone.
+        unsafe { std::env::set_var(VAR, "On") };
+        assert!(!env_switch(&cell, VAR, "test"), "read once");
+        assert!(env_switch(&OnceLock::new(), VAR, "test"));
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+    }
+
+    /// The copy queue's ordering behind the host queues is opt-in: off
+    /// unless `VICITY_PIECES_COPY_ORDERED` turns it on.
+    #[test]
+    fn the_copy_ordering_is_off_unless_its_switch_turns_it_on() {
+        use super::{pieces_copy_ordered, switch_on};
+        assert_eq!(pieces_copy_ordered(), switch_on(std::env::var_os("VICITY_PIECES_COPY_ORDERED").as_deref()));
+        if std::env::var_os("VICITY_PIECES_COPY_ORDERED").is_none() {
+            assert!(!pieces_copy_ordered(), "off by default");
+        }
     }
 }

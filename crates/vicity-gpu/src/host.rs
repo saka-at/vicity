@@ -108,7 +108,9 @@ pub(crate) struct Host {
     /// Per host queue, a fence signalled on it ahead of each send of
     /// uploads to the copy queue, which the copy queue waits for, and the
     /// value last signalled ([`Host::copies_behind_queues`]; under the
-    /// submission lock).
+    /// submission lock). Made with the device either way; with
+    /// `VICITY_PIECES_COPY_ORDERED` off (the default) never signalled nor
+    /// waited for, only read by a hang's report (at 0, reached).
     order_fences: [ID3D12Fence; 2],
     order_sent: [std::sync::atomic::AtomicU64; 2],
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
@@ -223,12 +225,14 @@ static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// Since the last minute's line (`crate::sessionwatch`): sends of uploads
 /// to the copy queue put behind the work sent to the host queues
 /// ([`Host::copies_behind_queues`]), and of them the waits put on the copy
-/// queue for the graphics queue's work and for the compute queue's.
+/// queue for the graphics queue's work and for the compute queue's. All 0
+/// unless `VICITY_PIECES_COPY_ORDERED` turns that on.
 static COPY_ORDER: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether the copy queue's copies of `class` go behind the work sent to
-/// the host queues before them ([`Host::copies_behind_queues`]): all but
-/// the fed heap's, as upstream has it. Those go up ahead of every
+/// the host queues before them ([`Host::copies_behind_queues`], with
+/// `VICITY_PIECES_COPY_ORDERED` on): all but the fed heap's, as upstream
+/// has it. Those go up ahead of every
 /// submission, and never into a range the card writes
 /// (`crate::heapfeed`'s notes).
 fn ordered_behind_queues(class: CopyClass) -> bool {
@@ -7740,11 +7744,11 @@ impl Host {
     /// `crate::bufobj`).
     ///
     /// Buffer objects' and taken buffers' go to the copy queue
-    /// ([`Host::copy_send`]), in the order they were taken, behind the
-    /// work sent to both host queues before them
-    /// ([`Host::copies_behind_queues`]), and order neither host queue
-    /// otherwise: every host submission from this one on goes behind them
-    /// ([`Host::behind_copies`]). Each was taken at the title's
+    /// ([`Host::copy_send`]), in the order they were taken (with
+    /// `VICITY_PIECES_COPY_ORDERED` on, opt-in, behind the work sent to both
+    /// host queues before them, [`Host::copies_behind_queues`]), and order
+    /// neither host queue otherwise: every host submission from this one on
+    /// goes behind them ([`Host::behind_copies`]). Each was taken at the title's
     /// event for its bytes (a write lock's close, initial data, a use under
     /// an open lock), into a buffer of its own in the card's memory. On the
     /// console a CPU write there is seen by all GPU work that has not run, so
@@ -7947,10 +7951,12 @@ impl Host {
         if count == 0 {
             return;
         }
-        // Behind the host queues' work (D3D12 error 1047): every class but
-        // the fed heap's ([`ordered_behind_queues`]). A call's copies are of
-        // one class, or buffer objects' and taken buffers' ([`Host::small_send`]).
-        if ordered_behind_queues(get(0).0) {
+        // Behind the host queues' work (D3D12 error 1047), opt-in with
+        // VICITY_PIECES_COPY_ORDERED (off by default: as before the port):
+        // every class but the fed heap's ([`ordered_behind_queues`]). A
+        // call's copies are of one class, or buffer objects' and taken
+        // buffers' ([`Host::small_send`]).
+        if crate::perf_flags::pieces_copy_ordered() && ordered_behind_queues(get(0).0) {
             self.copies_behind_queues();
         }
         COPY_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -8145,9 +8151,9 @@ impl Host {
     /// entry of one `ExecuteCommandLists` call, in order, its copies writing no
     /// byte another copy of the run writes; a byte two runs write is written
     /// by the later run last, the calls finishing in order on the queue),
-    /// behind the work sent to both host queues so far
-    /// ([`Host::copies_behind_queues`]; all but the fed heap's,
-    /// [`ordered_behind_queues`]).
+    /// with `VICITY_PIECES_COPY_ORDERED` on (opt-in) behind the work sent to
+    /// both host queues so far ([`Host::copies_behind_queues`]; all but the
+    /// fed heap's, [`ordered_behind_queues`]).
     /// The copy queue's fence is signalled behind them where the next host
     /// submission's queue goes behind them ([`Host::behind_copies`]), so
     /// that one submission's sends of every class take one signal. The lists
@@ -8219,9 +8225,10 @@ impl Host {
     /// graphics queue (`crate::sparse`): the mappings of every chunk taken
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
-    /// queue goes behind them ([`Host::copies_behind_tiles`]) and behind the
-    /// work sent to both host queues so far ([`Host::copies_behind_queues`],
-    /// in [`Host::copy_send`]).
+    /// queue goes behind them ([`Host::copies_behind_tiles`]) and, with
+    /// `VICITY_PIECES_COPY_ORDERED` on (opt-in), behind the work sent to
+    /// both host queues so far ([`Host::copies_behind_queues`], in
+    /// [`Host::copy_send`]).
     fn pieces_send(&self, number: u64) {
         let _zone = vicity_tracy::zone!("pieces_send");
         let copies = crate::pieces::take();
@@ -10408,6 +10415,15 @@ impl Host {
     /// queue writing while the graphics queue's writes were in flight), a
     /// suspect of the card stops on RDNA 4 after a load.
     ///
+    /// Opt-in: called only with `VICITY_PIECES_COPY_ORDERED=1` (`on`,
+    /// `true`; [`crate::perf_flags::pieces_copy_ordered`], in
+    /// [`Host::copy_send_raw`]). Off, the default, nothing of it runs: no
+    /// signal, no wait, no count, the uploads as before the port. On an
+    /// RX 9070 XT at 1440p it cost 2.7 ms a frame (the card's 3D busy about
+    /// 90% to 82%): it fires about 410 times a second, and each upload then
+    /// waits for the async compute work sent before it too. Turn it on
+    /// where the device is removed after loads.
+    ///
     /// Waits of the card's only: the CPU waits for nothing here. No queue
     /// waits for a signal sent after its wait, so no cycle: each wait here is
     /// for a value signalled on its host queue just above, on this thread;
@@ -10419,11 +10435,9 @@ impl Host {
     /// Under the submission lock, as the sends are: `order_sent` is read and
     /// written by the thread that holds it. Counted ([`COPY_ORDER`], the
     /// perf log's `copy_` columns) and kept for a hang's report
-    /// (`crate::blackbox`). `VICITY_PIECES_COPY_UNORDERED=1`: not done.
+    /// (`crate::blackbox`).
     fn copies_behind_queues(&self) {
-        if crate::perf_flags::pieces_copy_unordered() {
-            return;
-        }
+        debug_assert!(crate::perf_flags::pieces_copy_ordered(), "the copy queue's ordering is opt-in");
         COPY_ORDER[0].fetch_add(1, Ordering::Relaxed);
         crate::perflog::count(crate::perflog::COPY_ORDERED);
         for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
