@@ -105,6 +105,12 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Per host queue, a fence signalled on it ahead of each send of
+    /// uploads to the copy queue, which the copy queue waits for, and the
+    /// value last signalled ([`Host::copies_behind_queues`]; under the
+    /// submission lock).
+    order_fences: [ID3D12Fence; 2],
+    order_sent: [std::sync::atomic::AtomicU64; 2],
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -213,6 +219,40 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// and of them those for which the copy queue had not reached them (a wait
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Since the last minute's line (`crate::sessionwatch`): sends of uploads
+/// to the copy queue put behind the work sent to the host queues
+/// ([`Host::copies_behind_queues`]), and of them the waits put on the copy
+/// queue for the graphics queue's work and for the compute queue's.
+static COPY_ORDER: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether the copy queue's copies of `class` go behind the work sent to
+/// the host queues before them ([`Host::copies_behind_queues`]): all but
+/// the fed heap's, as upstream has it. Those go up ahead of every
+/// submission, and never into a range the card writes
+/// (`crate::heapfeed`'s notes).
+fn ordered_behind_queues(class: CopyClass) -> bool {
+    !matches!(class, CopyClass::Heap)
+}
+
+/// The minute line's words (`crate::sessionwatch`) on the uploads put
+/// behind the host queues since the last one ([`COPY_ORDER`], taken):
+/// nothing where none were.
+pub(crate) fn copy_order_minute() -> String {
+    copy_order_words(COPY_ORDER.each_ref().map(|c| c.swap(0, Ordering::Relaxed)))
+}
+
+/// [`copy_order_minute`]'s words for the counts `[sends, graphics waits,
+/// compute waits]`.
+fn copy_order_words([sends, graphics, compute]: [u64; 3]) -> String {
+    if sends == 0 {
+        return String::new();
+    }
+    format!(
+        "; uploads put behind the host queues' work {sends} times (the copy queue waited for the graphics queue \
+         {graphics} times, for the compute queue {compute}; the rest had run)"
+    )
+}
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
@@ -2553,6 +2593,12 @@ fn create() -> windows::core::Result<Host> {
         }
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let order_fences: [ID3D12Fence; 2] =
+            [device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?];
+        if debug || names_on() {
+            let _ = order_fences[0].SetName(windows::core::w!("ViCity graphics queue's fence for the copy queue's uploads"));
+            let _ = order_fences[1].SetName(windows::core::w!("ViCity compute queue's fence for the copy queue's uploads"));
+        }
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -2636,6 +2682,8 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            order_fences,
+            order_sent: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             event,
             rtv_size,
             messages,
@@ -7692,9 +7740,11 @@ impl Host {
     /// `crate::bufobj`).
     ///
     /// Buffer objects' and taken buffers' go to the copy queue
-    /// ([`Host::copy_send`]), in the order they were taken, and order
-    /// neither host queue: every host submission from this one on goes
-    /// behind them ([`Host::behind_copies`]). Each was taken at the title's
+    /// ([`Host::copy_send`]), in the order they were taken, behind the
+    /// work sent to both host queues before them
+    /// ([`Host::copies_behind_queues`]), and order neither host queue
+    /// otherwise: every host submission from this one on goes behind them
+    /// ([`Host::behind_copies`]). Each was taken at the title's
     /// event for its bytes (a write lock's close, initial data, a use under
     /// an open lock), into a buffer of its own in the card's memory. On the
     /// console a CPU write there is seen by all GPU work that has not run, so
@@ -7897,6 +7947,12 @@ impl Host {
         if count == 0 {
             return;
         }
+        // Behind the host queues' work (D3D12 error 1047): every class but
+        // the fed heap's ([`ordered_behind_queues`]). A call's copies are of
+        // one class, or buffer objects' and taken buffers' ([`Host::small_send`]).
+        if ordered_behind_queues(get(0).0) {
+            self.copies_behind_queues();
+        }
         COPY_STATS[0].fetch_add(1, Ordering::Relaxed);
         if count == 1 {
             COPY_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -8088,7 +8144,10 @@ impl Host {
     /// later ones write is left out; each run is a list of its own and an
     /// entry of one `ExecuteCommandLists` call, in order, its copies writing no
     /// byte another copy of the run writes; a byte two runs write is written
-    /// by the later run last, the calls finishing in order on the queue).
+    /// by the later run last, the calls finishing in order on the queue),
+    /// behind the work sent to both host queues so far
+    /// ([`Host::copies_behind_queues`]; all but the fed heap's,
+    /// [`ordered_behind_queues`]).
     /// The copy queue's fence is signalled behind them where the next host
     /// submission's queue goes behind them ([`Host::behind_copies`]), so
     /// that one submission's sends of every class take one signal. The lists
@@ -8160,7 +8219,9 @@ impl Host {
     /// graphics queue (`crate::sparse`): the mappings of every chunk taken
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
-    /// queue goes behind them ([`Host::copies_behind_tiles`]).
+    /// queue goes behind them ([`Host::copies_behind_tiles`]) and behind the
+    /// work sent to both host queues so far ([`Host::copies_behind_queues`],
+    /// in [`Host::copy_send`]).
     fn pieces_send(&self, number: u64) {
         let _zone = vicity_tracy::zone!("pieces_send");
         let copies = crate::pieces::take();
@@ -10333,6 +10394,65 @@ impl Host {
             value,
             0,
         );
+    }
+
+    /// The copy queue runs the uploads sent to it from here on behind
+    /// everything sent to both host queues so far, signalled on their own
+    /// fences or not (Jaxe 12.12.1 hotfix c99dfb3, PR #40): per host queue a
+    /// fence of its own ([`Host::order_fences`]; one for both could be
+    /// reached early by the other queue), signalled now on that queue, and a
+    /// wait on the copy queue for it, unless the fence has reached it
+    /// already (then the work behind it has run). Without it the copy queue
+    /// writes a buffer while lists of a host queue that use it may still
+    /// run: the debug layer's error 1047 (upstream: an RX 7900 XT, the copy
+    /// queue writing while the graphics queue's writes were in flight), a
+    /// suspect of the card stops on RDNA 4 after a load.
+    ///
+    /// Waits of the card's only: the CPU waits for nothing here. No queue
+    /// waits for a signal sent after its wait, so no cycle: each wait here is
+    /// for a value signalled on its host queue just above, on this thread;
+    /// a host queue waits for the copy queue only at a value signalled on
+    /// the copy queue before that wait ([`Host::behind_copies`]), so ahead
+    /// of this wait on the copy queue or, sent later, behind the host
+    /// queue's signal for it; and every other wait on a host queue is for a
+    /// value already signalled ([`Host::order`], [`Host::behind_fetch`]).
+    /// Under the submission lock, as the sends are: `order_sent` is read and
+    /// written by the thread that holds it. Counted ([`COPY_ORDER`], the
+    /// perf log's `copy_` columns) and kept for a hang's report
+    /// (`crate::blackbox`). `VICITY_PIECES_COPY_UNORDERED=1`: not done.
+    fn copies_behind_queues(&self) {
+        if crate::perf_flags::pieces_copy_unordered() {
+            return;
+        }
+        COPY_ORDER[0].fetch_add(1, Ordering::Relaxed);
+        crate::perflog::count(crate::perflog::COPY_ORDERED);
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            let fence = &self.order_fences[queue];
+            let value = self.order_sent[queue].load(Ordering::Relaxed) + 1;
+            // SAFETY: our queue and a fence of ours.
+            if let Err(e) = unsafe { self.queues[queue].Signal(fence, value) } {
+                fail(format_args!("a host queue could not signal its fence for the copy queue's uploads ({e})"));
+            }
+            self.order_sent[queue].store(value, Ordering::Release);
+            // SAFETY: a plain query.
+            if unsafe { fence.GetCompletedValue() } >= value {
+                continue;
+            }
+            // SAFETY: the copy queue and a fence of ours, at a value whose
+            // signal is on host queue `queue` (just above).
+            if let Err(e) = unsafe { self.copy_queue.Wait(fence, value) } {
+                fail(format_args!("the copy queue could not be told to wait for a host queue ({e})"));
+            }
+            COPY_ORDER[1 + queue].fetch_add(1, Ordering::Relaxed);
+            crate::perflog::count([crate::perflog::COPY_WAITS_ON_GRAPHICS, crate::perflog::COPY_WAITS_ON_COMPUTE][queue]);
+            crate::blackbox::waited(
+                crate::blackbox::COPY_QUEUE,
+                self.copy_sent.load(Ordering::Acquire),
+                [crate::blackbox::FENCE_ORDER_GRAPHICS, crate::blackbox::FENCE_ORDER_COMPUTE][queue],
+                value,
+                0,
+            );
+        }
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -14098,18 +14218,20 @@ fn card_slice(event: HANDLE, slices: u32, what: &str, started: std::time::Instan
 
 /// Each fence's completed value and the value last signalled on it, as the
 /// black box's samples place them (`crate::blackbox::Sample`: graphics,
-/// compute, copy, tile mappings, the relay's fetch), and the relay fetch
+/// compute, copy, tile mappings, the relay's fetch, the graphics and
+/// compute queues' for the copy queue's uploads), and the relay fetch
 /// value the compute queue was last told to wait for. Waits for no lock:
 /// the relay's fetch mark is tried, and if it is held the relay's fetch
 /// values are the last sample's (`crate::blackbox::last_fetch`), or with
 /// none every bit set (not read; a wait for it is then not judged).
 fn fence_values(host: &Host) -> (crate::blackbox::Sample, crate::blackbox::Sample, u64) {
     // SAFETY: plain queries on this live host's fences.
-    let (done, copy_done, tiles_done) = unsafe {
+    let (done, copy_done, tiles_done, order_done) = unsafe {
         (
             host.fences.each_ref().map(|f| f.GetCompletedValue()),
             host.copy_fence.GetCompletedValue(),
             host.tiles_fence.GetCompletedValue(),
+            host.order_fences.each_ref().map(|f| f.GetCompletedValue()),
         )
     };
     let mark = match RELAY_FETCH.try_lock() {
@@ -14125,13 +14247,15 @@ fn fence_values(host: &Host) -> (crate::blackbox::Sample, crate::blackbox::Sampl
         None => crate::blackbox::last_fetch().unwrap_or((u64::MAX, u64::MAX, u64::MAX)),
     };
     (
-        [done[0], done[1], copy_done, tiles_done, fetch_done],
+        [done[0], done[1], copy_done, tiles_done, fetch_done, order_done[0], order_done[1]],
         [
             host.signalled[0].load(Ordering::Acquire),
             host.signalled[1].load(Ordering::Acquire),
             host.copy_sent.load(Ordering::Acquire),
             host.tiles_sent.load(Ordering::Acquire),
             fetch_sent,
+            host.order_sent[0].load(Ordering::Acquire),
+            host.order_sent[1].load(Ordering::Acquire),
         ],
         fetch_told,
     )
@@ -14170,6 +14294,10 @@ fn say_long_wait(host: &Host, what: &str) {
         fetch_done = done[4],
         fetch_signalled = sent[4],
         last_fetch_wait = fetch_told,
+        uploads_order_graphics_done = done[5],
+        uploads_order_graphics_signalled = sent[5],
+        uploads_order_compute_done = done[6],
+        uploads_order_compute_signalled = sent[6],
         "card wait: not ended after 10 s"
     );
 }
@@ -17208,5 +17336,23 @@ mod copy_runs_tests {
         assert_eq!(sc.run_bounds.len(), 2);
         assert_eq!(&sc.runs_data[sc.run_bounds[0].0..sc.run_bounds[0].1], &[0, 1, 2]);
         assert_eq!(&sc.runs_data[sc.run_bounds[1].0..sc.run_bounds[1].1], &[3]);
+    }
+
+    #[test]
+    fn uploads_but_the_fed_heaps_go_behind_the_host_queues() {
+        assert!(!ordered_behind_queues(CopyClass::Heap));
+        for class in [CopyClass::Object, CopyClass::Taken, CopyClass::Pieces] {
+            assert!(ordered_behind_queues(class));
+        }
+    }
+
+    #[test]
+    fn the_minute_line_says_the_copy_queues_waits_only_where_there_were_any() {
+        assert_eq!(copy_order_words([0, 0, 0]), "");
+        assert_eq!(
+            copy_order_words([120, 80, 3]),
+            "; uploads put behind the host queues' work 120 times (the copy queue waited for the graphics queue 80 \
+             times, for the compute queue 3; the rest had run)"
+        );
     }
 }
