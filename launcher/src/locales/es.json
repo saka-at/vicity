@@ -556,6 +556,8 @@
   "ui.look.sunset": "Atardecer",
   "ui.look.midnight": "Medianoche",
   "ui.look.neon": "Neón",
+  "ui.look.cobalt": "Cobalto",
+  "ui.look.ice": "Hielo",
   "ui.look.ember": "Brasa",
   "ui.detail.experimental": "Estos ajustes son experimentales. El efecto depende de la escena y la versión del juego. Profile quita el ajuste manual y respeta los cambios realizados en F10.",
   "ui.look.mint": "Menta",

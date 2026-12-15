@@ -560,6 +560,8 @@
   "ui.look.sunset": "Закат",
   "ui.look.midnight": "Полночь",
   "ui.look.neon": "Неон",
+  "ui.look.cobalt": "Кобальт",
+  "ui.look.ice": "Лёд",
   "ui.look.ember": "Угли",
   "ui.detail.experimental": "Это экспериментальные настройки. Эффект зависит от сцены и версии игры. Profile убирает ручную настройку и учитывает изменения из меню F10.",
   "ui.look.mint": "Мята",

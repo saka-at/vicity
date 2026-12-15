@@ -556,6 +556,8 @@
   "ui.look.sunset": "Sunset",
   "ui.look.midnight": "Midnight",
   "ui.look.neon": "Neon",
+  "ui.look.cobalt": "Kobalt",
+  "ui.look.ice": "Buz",
   "ui.look.ember": "Kor",
   "ui.detail.experimental": "Bu ayarlar deneyseldir. Etki sahneye ve oyun sürümüne göre değişir. Profile elle yapılan seçimi kaldırır ve F10 değişikliklerini korur.",
   "ui.look.mint": "Mint",

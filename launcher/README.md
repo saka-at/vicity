@@ -25,7 +25,11 @@ detail 1.5 and a small-object threshold of 0. Field of view, exposure, HDR, the 
 resolution and upscaler selections are kept. Any selection still set to **Profile** follows the new profile.
 The preview uses the same tables as Play. Store a setup under **Profile slots** to switch back later.
 
-- Press **Ctrl+K** for quick settings and shortcuts. Search by label, section, INI key, engine switch or
+- Use the theme switch beside Search to change the launcher palette. **Cobalt** is the default for new
+  installations. **Mono** renders the entire window in grayscale, including the artwork.
+- In an open settings dropdown, type the first letters of a choice to highlight it. Enter confirms it
+  and Escape cancels.
+- Press **Ctrl+K** or **⌘K** on macOS to search. Filter by page or search by label, choice, section, INI key, engine switch or
   abbreviation such as **FG**, **AF** or **LOD**. Use the dropdown beside a result to change it in place.
   Select its name to open the full section. The arrow keys move between results, Enter opens the selection
   and Escape closes search.
@@ -195,7 +199,26 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
 
 Keys: F5 or Ctrl+Enter plays, 1-8 switch pages, Esc closes a dialog or a list.
 
-## Build
+## macOS design preview
+
+Install Xcode Command Line Tools, Rust via rustup, Node.js (22.12+ or 24 LTS) and pnpm.
+From the repository root on your Mac, run
+
+```sh
+cd launcher
+pnpm install
+pnpm tauri dev
+```
+
+Tauri starts Vite and opens a native window with the browser preview's mock data.
+Edit `src/style.css` and `src/main.ts` to see changes. The window controls work normally.
+All macOS builds are previews. They leave out the game backend and cannot launch the game
+or write game settings. Check the finished UI in Windows WebView2 as well as macOS WebKit.
+
+To open a specific state, use the Web Inspector console in the preview window, for example
+`location.search = "?demo=tune-done"`. Set `location.search = ""` to reset it.
+
+## Windows build
 
 Needs Rust (the repository's toolchain), Node.js and pnpm.
 
