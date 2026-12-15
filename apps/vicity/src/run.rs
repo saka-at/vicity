@@ -235,7 +235,7 @@ pub fn run(
     // Every thread's stack when the title stops for good (the stall observer).
     vicity_hle::modules::d3d12x::stacks_at_stall(vicity_loader::dump_stacks);
     // And at a long time without a present, if VICITY_HITCH_STACKS asks (a diagnostic, off by default).
-    vicity_hle::modules::d3d12x::stacks_at_hitch(vicity_loader::dump_stacks);
+    vicity_hle::modules::d3d12x::stacks_at_hitch(vicity_loader::dump_stacks_at_once);
     // Minidumps of a crash and of a stall (thread stacks and modules, no heap) in logs\dumps, kept on this PC
     // (VICITY_DUMPS=0 turns them off).
     if let Ok(exe) = std::env::current_exe() {

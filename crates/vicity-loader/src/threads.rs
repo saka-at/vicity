@@ -30,6 +30,11 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Where each title image we mapped lies: its base and its size.
+pub(crate) fn title_ranges() -> Vec<(usize, usize)> {
+    images().iter().map(|m| (m.image.base(), m.image.info().size_of_image as usize)).collect()
+}
+
 pub(crate) fn mapped(image: &LoadedImage) {
     // SAFETY: reads our own static, so the linker keeps it (and its section).
     unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };

@@ -1,15 +1,19 @@
 //! Where every thread is during a long time without a present (diagnostic): `VICITY_HITCH_STACKS=<ms>[,<max>]`
 //! (off by default; `80,24` for example) starts a thread ([`stacks_at_hitch`]) that looks every [`LOOK_MS`] at the
 //! time since the title's last present (as the frame meter counts presents, `crate::host`'s `Meter::frame`, where
-//! the long-frame line measures them too, `crate::longframe`). When that time passes `<ms>` it prints every
-//! thread's stack once (`vicity_loader::dump_stacks`, given in as a `fn()` since this crate cannot call the
+//! the long-frame line measures them too, `crate::longframe`). When that time passes `<ms>` it writes every
+//! thread's stack once (`vicity_loader::dump_stacks_at_once`, given in as a `fn` since this crate cannot call the
 //! loader), and again if the same gap is still open at twice and four times `<ms>` ([`DUMPS_PER_GAP`]); at most
-//! `<max>` dumps a run (24 if not given). Each dump follows one line, `hitch stacks: gap <n> ms since present
-//! <frame>`, where `<frame>` is the present the gap began after (the long-frame line of the same gap names the
-//! present that ended it, normally the next), and is followed by `hitch stacks: the dump took <n> ms`.
+//! `<max>` dumps a run (24 if not given). `VICITY_HITCH_STACKS_THREADS=title` writes only the title's threads and
+//! the `vicity` threads not idle (a numbered helper of a pool waiting is left out; every thread is still unwound).
+//! Each dump follows one line, `hitch stacks: gap <n> ms since present <frame>`, where `<frame>` is the present the
+//! gap began after (the long-frame line of the same gap names the present that ended it, normally the next), and
+//! is followed by `hitch stacks: the dump took <n> ms to list and unwind <threads> threads ...`, with the time
+//! making the text and writing it after.
 //!
-//! The present path stores one word (a relaxed store, [`presented`]), and only when the watch runs. A dump
-//! suspends each thread only while its context is read and unwound; the printing is done with it running again.
+//! The present path stores one word (a relaxed store, [`presented`]), and only when the watch runs. A dump first
+//! unwinds every thread, each suspended only while its context is read and unwound, then makes the text and
+//! writes it in one locked write to stderr, with every thread running again.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -113,30 +117,49 @@ impl Watch {
     }
 }
 
-/// `dump` prints every thread's stack (`vicity_loader::dump_stacks`): if `VICITY_HITCH_STACKS` asks for it,
-/// starts the watch that calls it at long times without a present (module comment). Called once, at start.
-pub fn stacks_at_hitch(dump: fn()) {
+/// Whether `asked` (`VICITY_HITCH_STACKS_THREADS`) asks for only the title's threads and ours not idle (`title`).
+fn some_of(asked: Option<&str>) -> bool {
+    asked.is_some_and(|a| a.trim().eq_ignore_ascii_case("title"))
+}
+
+/// What writes every thread's stack (`vicity_loader::dump_stacks_at_once`): given whether only some threads are
+/// written (`VICITY_HITCH_STACKS_THREADS=title`), it returns how many threads it unwound and wrote, and the time it
+/// took listing them, unwinding them, making the text and writing it.
+pub type Dump = fn(bool) -> ([usize; 2], [Duration; 4]);
+
+/// `dump` writes every thread's stack ([`Dump`]): if `VICITY_HITCH_STACKS` asks for it, starts the watch that calls
+/// it at long times without a present (module comment). Called once, at start.
+pub fn stacks_at_hitch(dump: Dump) {
     let Some((ms, max)) = asked_of(std::env::var("VICITY_HITCH_STACKS").ok().as_deref()) else {
         return;
     };
+    let some = some_of(std::env::var("VICITY_HITCH_STACKS_THREADS").ok().as_deref());
     let epoch = *EPOCH.get_or_init(Instant::now);
     tracing::info!(
         ms,
         max,
+        threads = if some { "the title's and ours not idle" } else { "all" },
         "hitch stacks: every thread's stack at a gap of this long since the title's last present, again at twice \
-         and four times it (VICITY_HITCH_STACKS)"
+         and four times it (VICITY_HITCH_STACKS, VICITY_HITCH_STACKS_THREADS)"
     );
     let watched = std::thread::Builder::new().name("vicity: hitch stacks".into()).spawn(move || {
         let mut watch = Watch::new(ms, max);
+        let ms_of = |d: Duration| d.as_secs_f64() * 1e3;
         while !watch.done() {
             std::thread::sleep(Duration::from_millis(LOOK_MS));
             let Some((gap_ms, frame)) = watch.look(LAST_PRESENT.load(Relaxed), micros(epoch, Instant::now())) else {
                 continue;
             };
             tracing::info!("hitch stacks: gap {gap_ms} ms since present {frame}");
-            let started = Instant::now();
-            dump();
-            tracing::info!("hitch stacks: the dump took {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+            let ([unwound, written], [listing, unwinding, making, writing]) = dump(some);
+            tracing::info!(
+                "hitch stacks: the dump took {:.1} ms to list and unwind {unwound} threads (listing {:.1} ms), then \
+                 {:.1} ms making the text of {written} threads and {:.1} ms writing it",
+                ms_of(listing + unwinding),
+                ms_of(listing),
+                ms_of(making),
+                ms_of(writing)
+            );
         }
         tracing::info!(max, "hitch stacks: the run's dumps are all taken");
     });
@@ -160,6 +183,14 @@ mod tests {
         assert_eq!(asked_of(Some("80,0")), None);
         assert_eq!(asked_of(Some("80,x")), None);
         assert_eq!(asked_of(Some("999999")), Some((60_000, DEFAULT_MAX)));
+    }
+
+    #[test]
+    fn only_title_asks_for_some_threads() {
+        assert!(!some_of(None));
+        assert!(!some_of(Some("all")));
+        assert!(some_of(Some("title")));
+        assert!(some_of(Some(" Title ")));
     }
 
     #[test]
