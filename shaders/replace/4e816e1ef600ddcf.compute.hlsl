@@ -51,10 +51,12 @@
 // The rest is the translation as it came: every name is a number of the decompile; the stores (two of three
 // dwords, four texture stores, four atomics) are the translation's.
 //
-// The cross-lane code after the reductions is the translation's, over each host wave's 32 lanes: it serves
-// console lane 0 (_190), whose half holds every lane its ballots name. The translation's read at 0x1ef0
-// (_6363) runs in every lane, at the address register's value in the lanes outside the console's exec
-// there, past the group-shared array (in the translation as here); only lane 0's code uses what it reads.
+// Not established: the other cross-lane code is the translation's, over each host wave's 32 lanes. Its
+// ballots after X are of console lane 0 (_190), which the first half holds; its first-lane reads take each
+// half's own first active lane (in the second half console lane 32, where the console's take lane 0 of the
+// 64). The translation's read at 0x1ef0 (_6363) runs in every lane, at the address register's value in the
+// lanes outside the console's exec there, past the group-shared array (in the translation as here); only
+// lane 0's code uses what it reads.
 
 static uint _1338;
 static bool _7550;
