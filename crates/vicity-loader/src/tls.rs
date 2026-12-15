@@ -98,6 +98,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<(usize, S
             unparked,
             late,
             unrestored,
+            held_ms,
             "static TLS: some threads were not seen stopped while the title's code was \
              rewritten, or some of its pages kept a writable protection"
         );
