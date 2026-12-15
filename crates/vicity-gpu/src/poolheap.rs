@@ -39,7 +39,9 @@
 //! them, and a heap of what that comes to. A host whose heaps hold one kind
 //! of resource gets a heap for targets, one for other textures and one for
 //! buffers. A member made after the layout, or whose description is not
-//! the one laid out, gets memory of its own as before (counted).
+//! the one laid out, gets memory of its own as before (counted). A member
+//! of a format kept apart ([`own_format`]; by default the scene colour the
+//! water reads from the previous frame) overlaps nothing in its heap.
 //!
 //! A placed resource holds its heap (private data), so a layout whose
 //! reservation the title freed is dropped here and its heap goes with the
@@ -336,8 +338,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
+        // A format kept apart shares no page here: memory of its own in the
+        // pack.
+        let apart = own_format(m.desc.Format.0);
         for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
+            if !apart {
+                by_page.entry(page).or_default().push(ones.len());
+            }
             any = true;
         }
         if !any {
@@ -515,4 +522,66 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+/// Formats whose members get memory of their own in the pack, whatever pages the title has them share
+/// (`VICITY_ALIAS_OWN`: DXGI format numbers, comma or space separated; empty keeps none apart). By default
+/// R11G11B10_FLOAT: the scene colour the water reads from the previous frame, which an overlap could clobber
+/// (coloured dots along waterlines). From larp 1.3.2-rc.4 (clancy-larp adae0edb via VODKA 0.7.1).
+/// A word that is no number is left out, so a list of none keeps nothing apart and the dots come back:
+/// said once. `0` does not turn it off: it is UNKNOWN, the format of every buffer of the pool
+/// ([`buffer_desc`]), so no buffer would share and the heap grows on every card that shares the pool
+/// (`crate::cardmem::share_pool`); said once as well.
+fn own_format(format: i32) -> bool {
+    static OWN: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        let asked = std::env::var("VICITY_ALIAS_OWN").ok();
+        let own = own_formats(asked.as_deref());
+        if let Some(text) = asked.as_deref() {
+            let unread = unread_formats(text);
+            if !unread.is_empty() {
+                tracing::warn!(
+                    "alias pool: VICITY_ALIAS_OWN={text:?}: {unread:?} no DXGI format number, left out; formats \
+                     kept apart: {own:?}"
+                );
+            }
+        }
+        if own.contains(&0) {
+            tracing::warn!(
+                "alias pool: VICITY_ALIAS_OWN names 0 (UNKNOWN), the format of every buffer of the pool: no buffer \
+                 shares memory and the heap grows (an empty value keeps none apart)"
+            );
+        }
+        own
+    })
+    .contains(&format)
+}
+
+fn own_formats(asked: Option<&str>) -> Vec<i32> {
+    match asked {
+        None => vec![windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT.0],
+        Some(text) => {
+            text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.trim().parse().ok()).collect()
+        }
+    }
+}
+
+/// The words of `text` that [`own_formats`] leaves out (no number).
+fn unread_formats(text: &str) -> Vec<&str> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.parse::<i32>().is_err())
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn the_scene_colour_format_is_kept_apart_unless_asked_otherwise() {
+    assert_eq!(own_formats(None), vec![26]);
+    assert_eq!(own_formats(Some("")), Vec::<i32>::new());
+    assert_eq!(own_formats(Some("26, 10 x")), vec![26, 10]);
+    assert_eq!(unread_formats("26, 10 x"), ["x"]);
+    assert_eq!(unread_formats(" 26,,10 "), Vec::<&str>::new());
+    assert_eq!(unread_formats("R11G11B10 0x1A"), ["R11G11B10", "0x1A"]);
+    assert_eq!(own_formats(Some("R11G11B10 0x1A")), Vec::<i32>::new());
 }

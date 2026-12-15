@@ -53,6 +53,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
+    fn vicity_d3d12ma_info_cache(on: i32);
     fn vicity_d3d12ma_create(
         device: *mut c_void,
         adapter: *mut c_void,
@@ -152,6 +153,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
+                    vicity_d3d12ma_info_cache(i32::from(info_cache()));
                     vicity_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, pools, &mut allocator).ok()?;
                     Ok(Allocator { heaps: allocator, block, pools })
                 })()
@@ -283,13 +285,38 @@ pub(crate) fn layout() -> Option<(u64, i32)> {
     ALLOCATOR.get()?.as_ref().map(|a| (a.block, a.pools))
 }
 
+/// Whether the device's answers for a placed texture's description are
+/// kept (`d3d12ma/shim.cpp` `allocation_info`, from larp 1.3.2-rc.4 via
+/// VODKA: streamed textures share a few descriptions, and each placing
+/// asked the device once or twice); `VICITY_TEXTURE_ALLOC_INFO_CACHE=0`
+/// asks each time. Read once, before the allocator is made.
+fn info_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "VICITY_TEXTURE_ALLOC_INFO_CACHE", "placed textures' allocation info asked once")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice, ID3D12Device,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    };
+
     unsafe extern "C" {
         fn vicity_d3d12ma_pool_block(count: i32, block: u64, pool: i32) -> u64;
         fn vicity_d3d12ma_pool_of(count: i32, block: u64, bytes: u64, target: i32, on_small: i32, samples: i32) -> i32;
+        fn vicity_d3d12ma_allocation_info(
+            device: *mut c_void,
+            desc: *const D3D12_RESOURCE_DESC,
+            info: *mut D3D12_RESOURCE_ALLOCATION_INFO,
+        ) -> u64;
     }
 
     const KIB: u64 = 1 << 10;
@@ -409,5 +436,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The device's answers kept by description (`VICITY_TEXTURE_ALLOC_INFO_CACHE`, the shim's
+    /// `allocation_info`) are the device's, on the software adapter: descriptions that differ in a
+    /// field each, small ones at the default alignment and at 4 KiB as `on_4k` asks, each kept once
+    /// (no two share a key) and answered as the device does, the first time and again. One the
+    /// device refuses is not kept, and past 16,384 descriptions the cache starts again.
+    #[test]
+    fn kept_allocation_info_is_the_devices() {
+        // SAFETY: plain factory and device creation.
+        let device = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("D3D12 device on WARP");
+            device.expect("device")
+        };
+        let ask = |desc: &D3D12_RESOURCE_DESC| {
+            let mut kept = D3D12_RESOURCE_ALLOCATION_INFO::default();
+            // SAFETY: the device is live; the description and the answer are ours.
+            let count = unsafe { vicity_d3d12ma_allocation_info(device.as_raw(), desc, &mut kept) };
+            // SAFETY: a plain query on a live device.
+            let devices = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
+            assert_eq!((kept.SizeInBytes, kept.Alignment), (devices.SizeInBytes, devices.Alignment), "{desc:?}");
+            (kept, count)
+        };
+        // SAFETY: a store to the shim's switch.
+        unsafe { vicity_d3d12ma_info_cache(1) };
+
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let refused = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_UNKNOWN, ..base };
+        let (info, before) = ask(&refused);
+        assert_eq!(info.SizeInBytes, u64::MAX);
+        let target = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..base };
+        let mut descs = vec![
+            base,
+            D3D12_RESOURCE_DESC { Width: 512, ..base },
+            D3D12_RESOURCE_DESC { Height: 512, ..base },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 6, ..base },
+            D3D12_RESOURCE_DESC { MipLevels: 9, ..base },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ..base },
+            target,
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..target },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, DepthOrArraySize: 4, ..base },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D, Height: 1, ..base },
+        ];
+        for side in [16u32, 32, 64, 128] {
+            let small = D3D12_RESOURCE_DESC { Width: u64::from(side), Height: side, ..base };
+            descs.push(small);
+            descs.push(D3D12_RESOURCE_DESC { Alignment: 4096, ..small });
+        }
+        let mut kept = before;
+        for desc in &descs {
+            let (info, count) = ask(desc);
+            // A host may refuse 4 KiB; the default alignment it answers.
+            assert!(desc.Alignment != 0 || info.SizeInBytes != u64::MAX, "{desc:?}");
+            if info.SizeInBytes != u64::MAX {
+                kept += 1;
+            }
+            assert_eq!(count, kept, "{desc:?}");
+        }
+        for desc in &descs {
+            assert_eq!(ask(desc).1, kept, "{desc:?}");
+        }
+        assert_eq!(ask(&refused).1, kept);
+
+        // 16,400 descriptions more: kept up to 16,384, where it starts again once.
+        let (mut last, mut started_again) = (kept, 0);
+        for i in 0..16_400u64 {
+            let desc = D3D12_RESOURCE_DESC { Width: 1 + i % 16_384, Height: 3 + 2 * (i / 16_384) as u32, ..base };
+            let (_, count) = ask(&desc);
+            assert!(count <= 16_384, "{desc:?}");
+            if count == 1 {
+                started_again += 1;
+            } else {
+                assert_eq!(count, last + 1, "{desc:?}");
+            }
+            last = count;
+        }
+        assert_eq!((started_again, last), (1, kept + 16_400 - 16_384));
     }
 }
