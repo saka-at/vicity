@@ -5192,6 +5192,63 @@ fn across(
     (shared, (latest > 0).then_some((latest, found)))
 }
 
+/// [`Host::graphics_send`]: of the compute `flights` in the air (oldest
+/// first, each with what it touches; `None`: not known), those above
+/// `waited` (the compute queue's fence value the graphics queue was told to
+/// wait for so far): the newest one's fence value, which the send goes
+/// behind whatever it touches, and whether one of them names what the send
+/// touches (`touches`) or is of unknown touch. `None`: none above.
+fn send_target(flights: &[(u64, Option<&Touch>)], waited: u64, touches: impl Fn(&Touch) -> bool) -> Option<(u64, bool)> {
+    let mut latest = None;
+    let mut named = false;
+    for f in flights.iter().filter(|f| f.0 > waited) {
+        latest = Some(f.0);
+        if f.1.is_none_or(&touches) {
+            named = true;
+        }
+    }
+    latest.map(|l| (l, named))
+}
+
+#[cfg(test)]
+mod send_target_tests {
+    use super::*;
+
+    fn naming(texture: usize) -> Touch {
+        let mut t = Touch::default();
+        t.textures.insert(texture, TexUse { write: false, bracket: false });
+        t
+    }
+
+    #[test]
+    fn a_send_goes_behind_the_newest_flight_whether_or_not_one_names_what_it_touches() {
+        let (a, b) = (naming(1), naming(2));
+        let flights = [(5, Some(&a)), (7, Some(&b))];
+        let names = |t: &Touch| t.textures.contains_key(&1);
+        // The older one names it: still the newest is waited for.
+        assert_eq!(send_target(&flights, 0, names), Some((7, true)));
+        // Neither names it (every flight may read any texture through a
+        // heap): the newest all the same.
+        assert_eq!(send_target(&flights, 0, |_| false), Some((7, false)));
+    }
+
+    #[test]
+    fn a_flight_of_unknown_touch_counts_as_named() {
+        let a = naming(1);
+        assert_eq!(send_target(&[(5, Some(&a)), (6, None)], 0, |_| false), Some((6, true)));
+        assert_eq!(send_target(&[(6, None), (8, Some(&a))], 0, |_| false), Some((8, true)));
+    }
+
+    #[test]
+    fn flights_the_queue_waits_for_already_are_passed_over() {
+        let (a, b) = (naming(1), naming(2));
+        let flights = [(5, None), (7, Some(&b)), (9, Some(&a))];
+        assert_eq!(send_target(&flights, 5, |_| false), Some((9, false)));
+        assert_eq!(send_target(&flights, 9, |_| false), None);
+        assert_eq!(send_target(&[], 0, |_| false), None);
+    }
+}
+
 /// Whether `ranges` (sorted and joined, of one host copy) meet any of
 /// `other`'s.
 fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
@@ -8114,10 +8171,21 @@ impl Host {
             let has_drain_uploads = drained.as_ref().is_some_and(|d| !d.uploads.is_empty());
 
             if has_mips || has_drain_uploads {
-                self.graphics_send(
-                    if has_mips { crate::queues::SEND_MIP_HANDLES } else { crate::queues::SEND_EVENT_TEXTURES },
-                    |_| false,
-                );
+                let kind = if has_mips { crate::queues::SEND_MIP_HANDLES } else { crate::queues::SEND_EVENT_TEXTURES };
+                // `VICITY_SEND_WAITS` (`crate::queues::SendWaits`): a list
+                // whose every operation shows a texture that rests in its
+                // resting state already (a kept texture's exchange) is to
+                // record no barrier and no copy. With `narrow` its wait is
+                // decided once it is recorded ([`Host::send_bare`]).
+                let waits = crate::queues::send_waits();
+                let bare = waits != crate::queues::SendWaits::Off
+                    && !has_drain_uploads
+                    && sc.ops.iter().all(|op| matches!(op, Op::Shows { hosted, .. } if hosted.ready()));
+                let deferred = bare && waits == crate::queues::SendWaits::Narrow;
+                let waited = !deferred && self.graphics_send(kind, |_| false);
+                // A copy recorded into the list (with a barrier counted
+                // below, what makes it not bare).
+                let mut copied = false;
                 let Some((lease, list)) = self.small_list() else {
                     fail(format_args!("no host list for the texture sends"));
                 };
@@ -8249,6 +8317,7 @@ impl Host {
                                 move_to(&mut sc.seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut sc.barriers);
                                 sc.seen[i].batch_gen = batch_gen;
                                 sc.batch_ops.push((op_idx, i, 0));
+                                copied = true;
                             }
                             Op::Copy { from, into, .. } => {
                                 let (Some(f), Some(i)) = (
@@ -8281,6 +8350,7 @@ impl Host {
                                 sc.seen[f].batch_gen = batch_gen;
                                 sc.seen[i].batch_gen = batch_gen;
                                 sc.batch_ops.push((op_idx, f, i));
+                                copied = true;
                             }
                             Op::Shows { handle, hosted } => {
                                 let _ = find(&mut sc.seen, &mut sc.seen_idx, hosted);
@@ -8368,6 +8438,20 @@ impl Host {
                     }
                 }
 
+                // A list that was to record nothing (`VICITY_SEND_WAITS`):
+                // with `narrow` its wait is decided now, ahead of its close
+                // and its send; with `count`, counted.
+                if bare {
+                    let recorded = copied || mips_barriers > 0;
+                    if deferred {
+                        self.send_bare(kind, recorded);
+                    } else if !recorded {
+                        crate::queues::count_bare(crate::queues::BARE_COULD);
+                        if waited {
+                            crate::queues::count_bare(crate::queues::BARE_COULD_WAITED);
+                        }
+                    }
+                }
                 // Close and submit the combined list once.
                 let t_exec = std::time::Instant::now();
                 let sent = unsafe {
@@ -10092,25 +10176,47 @@ impl Host {
     /// says a flight names what it writes, else as could not tell, by the
     /// send's `kind` (a `SEND_` place of `crate::queues`). The send is
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
-    fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
+    /// Whether a wait was put on the queue.
+    fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) -> bool {
         self.sends_made.store(true, Ordering::Relaxed);
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let mut latest = None;
-            let mut named = false;
-            for f in flights.iter().filter(|f| f.0 > waited) {
-                latest = Some(f.0);
-                if f.1.is_none_or(&touches) {
-                    named = true;
-                }
-            }
-            latest.map(|l| (l, named))
-        });
+        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| send_target(flights, waited, &touches));
         if let Some(Some((latest, named))) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
-            if self.order(crate::queues::GRAPHICS, latest, why) && !named {
+            let put = self.order(crate::queues::GRAPHICS, latest, why);
+            if put && !named {
                 crate::queues::untold_send(kind);
             }
+            if put {
+                crate::queues::send_waited(kind);
+            }
+            return put;
         }
+        false
+    }
+
+    /// `VICITY_SEND_WAITS=narrow`: a list of the texture sends that was to
+    /// record nothing, recorded and about to be sent (`recorded`: it holds
+    /// a barrier or a copy after all). It goes behind every compute flight
+    /// in the air as [`Host::graphics_send`] puts it unless
+    /// `crate::queues::send_wait_needed` says it need not: it records
+    /// nothing and every flight's touch is known. Either way it is marked
+    /// as a send, so the compute queue's lists from here on go behind it
+    /// ([`Host::sends_signal`]): its list is given back, and what the drain
+    /// lets go of is dropped, once its submission has finished, which a
+    /// compute submission does only behind it.
+    fn send_bare(&self, kind: usize, recorded: bool) {
+        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| send_target(flights, waited, |_| false));
+        let (due, untold) = match decided {
+            Some(Some((_, untold))) => (true, untold),
+            _ => (false, false),
+        };
+        if crate::queues::send_wait_needed(crate::queues::SendWaits::Narrow, recorded, untold) {
+            self.graphics_send(kind, |_| false);
+            crate::queues::count_bare(if recorded { crate::queues::BARE_RECORDED } else { crate::queues::BARE_UNTOLD });
+            return;
+        }
+        self.sends_made.store(true, Ordering::Relaxed);
+        crate::queues::count_bare(if due { crate::queues::BARE_SKIPPED_DUE } else { crate::queues::BARE_SKIPPED_NONE });
     }
 
     /// After a submission's sends to the graphics queue (if it made any):
@@ -15093,6 +15199,7 @@ impl Meter {
                     to_ms(dd[9]),
                     to_ms(dd[10]),
                 );
+                crate::queues::send_waits_line(prof_frames);
             }
             crate::cardzones::report();
             crate::shadow::memory_line();

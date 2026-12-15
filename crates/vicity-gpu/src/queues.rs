@@ -51,7 +51,9 @@
 //!   title orders them by its fences;
 //! - the layer's sends to the graphics queue: one goes behind every
 //!   compute flight the card may still run (what their shaders read
-//!   through views picked from a heap is not tracked); compute lists go
+//!   through views picked from a heap is not tracked), but with
+//!   `VICITY_SEND_WAITS=narrow` a texture send's list that records nothing
+//!   ([`SendWaits`]); compute lists go
 //!   behind every send before them (the graphics queue's fence is
 //!   signalled behind a submission's sends), so a compute submission with
 //!   sends of its own goes behind everything sent to the graphics queue
@@ -205,6 +207,147 @@ pub(crate) const SEND_OBJECT_TEXTURES: usize = 3;
 pub(crate) const SEND_COPIES: usize = 4;
 pub(crate) const SEND_TILES: usize = 5;
 
+/// `VICITY_SEND_WAITS` (read once): what the layer's sends to the graphics
+/// queue do about the compute flights in the air.
+/// - unset (or any other value): [`SendWaits::Off`], every send goes behind
+///   every compute flight the card may still run, as always, and nothing
+///   is counted;
+/// - `count`: as unset, with the waits counted ([`send_waits_line`]);
+/// - `narrow`: as `count`, and a list of the texture sends that records no
+///   barrier and no copy (every operation shows a texture in its resting
+///   state already: a kept texture's exchange, `crate::mips`) goes to the
+///   queue with no wait for the compute flights (`crate::host`
+///   `Host::texture_send`). It is still marked as a send, so the compute
+///   queue's lists from then on go behind it as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendWaits {
+    Off,
+    Count,
+    Narrow,
+}
+
+impl SendWaits {
+    /// The mode `VICITY_SEND_WAITS` set to `value` names.
+    fn parse(value: Option<&str>) -> SendWaits {
+        match value.map(str::trim) {
+            Some("narrow") => SendWaits::Narrow,
+            Some("count") => SendWaits::Count,
+            _ => SendWaits::Off,
+        }
+    }
+}
+
+/// The mode of this run ([`SendWaits`]).
+pub(crate) fn send_waits() -> SendWaits {
+    static MODE: std::sync::OnceLock<SendWaits> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = SendWaits::parse(std::env::var("VICITY_SEND_WAITS").ok().as_deref());
+        if mode != SendWaits::Off {
+            tracing::info!(?mode, "host queues: the layer's sends' waits for compute flights (VICITY_SEND_WAITS)");
+        }
+        mode
+    })
+}
+
+/// Whether a send to the graphics queue goes behind the compute flights in
+/// the air: always, but with [`SendWaits::Narrow`] for a list that records
+/// nothing (`records` false: no barrier, no copy, so it touches no
+/// resource and no memory any flight may reach, through views picked from
+/// a heap or any other way) where no flight in the air is of unknown touch
+/// (`untold`). Every compute flight counts as one whose shaders read any
+/// texture through views picked from a heap: none is passed over for
+/// what it holds, only for what the send does not touch.
+pub(crate) fn send_wait_needed(mode: SendWaits, records: bool, untold: bool) -> bool {
+    mode != SendWaits::Narrow || records || untold
+}
+
+/// What became of a list of the texture sends that was to record nothing
+/// ([`count_bare`]; `crate::host` `Host::send_bare`): with `narrow`, not
+/// put behind the compute flights while one was in the air it would have
+/// waited for, or while none was; put behind them as a flight in the air
+/// has no known touch, or as it recorded a barrier or a copy after all (0
+/// expected); with `count`, one that recorded nothing, and of those, one
+/// before which a wait was put.
+pub(crate) const BARE_SKIPPED_DUE: usize = 0;
+pub(crate) const BARE_SKIPPED_NONE: usize = 1;
+pub(crate) const BARE_UNTOLD: usize = 2;
+pub(crate) const BARE_RECORDED: usize = 3;
+pub(crate) const BARE_COULD: usize = 4;
+pub(crate) const BARE_COULD_WAITED: usize = 5;
+
+/// With [`SendWaits`] on, since the last report: per host queue the waits
+/// for the other it was told by reason (the `WHY_` places), the graphics
+/// queue's waits put by the layer's sends through `Host::graphics_send` by
+/// kind (the `SEND_` places), and the `BARE_` counts.
+static SEND_WAIT_WHYS: [[std::sync::atomic::AtomicU64; 6]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 2];
+static SEND_WAIT_KINDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static SEND_WAIT_BARE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// A send of `kind` (a `SEND_` place) put the graphics queue behind the
+/// compute flights (counted with [`SendWaits`] on).
+pub(crate) fn send_waited(kind: usize) {
+    if send_waits() != SendWaits::Off {
+        SEND_WAIT_KINDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A list of the texture sends that was to record nothing: what became of
+/// it (a `BARE_` place; counted with [`SendWaits`] on).
+pub(crate) fn count_bare(what: usize) {
+    if send_waits() != SendWaits::Off {
+        SEND_WAIT_BARE[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// With [`SendWaits`] on, the report's line of the waits between the host
+/// queues and of the sends' waits, per frame over `frames`.
+pub(crate) fn send_waits_line(frames: f64) {
+    let mode = send_waits();
+    if mode == SendWaits::Off {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let frames = frames.max(1.0);
+    let w = SEND_WAIT_WHYS.each_ref().map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
+    let k = SEND_WAIT_KINDS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let b = SEND_WAIT_BARE.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let (g, c) = (&w[GRAPHICS], &w[COMPUTE]);
+    tracing::info!(
+        "send waits (VICITY_SEND_WAITS={mode:?}) per frame: the graphics queue told to wait for compute flights: the \
+         title's value waits {:.2}, a texture or range both touch {:.2}, a send touching what a flight names {:.2}, \
+         could not tell {:.2}, a title list's wait for earlier work {:.2}; of them put by the layer's sends ahead of \
+         their lists: readback objects' bytes {:.2}, the texture events' uploads {:.2}, mip handles' copies {:.2}, \
+         uploads into texture objects {:.2}, tile mappings taken out {:.2} (card copies not counted here); the compute \
+         queue told to wait for the graphics queue: the title's {:.2}, shared {:.2}, the sends {:.2}, could not tell \
+         {:.2}, earlier work {:.2}, the relay's fetch {:.2}; texture sends' lists with nothing to record: not put behind \
+         the compute flights {:.2} with a flight to wait for and {:.2} with none, put behind them for a flight of \
+         unknown touch {:.2} or as they recorded after all {:.2} (0 expected); with count: such lists {:.2}, a wait put \
+         before {:.2} of them",
+        g[WHY_TITLE],
+        g[WHY_SHARED],
+        g[WHY_SEND],
+        g[WHY_UNTOLD],
+        g[WHY_SETUP],
+        k[SEND_READBACK],
+        k[SEND_EVENT_TEXTURES],
+        k[SEND_MIP_HANDLES],
+        k[SEND_OBJECT_TEXTURES],
+        k[SEND_TILES],
+        c[WHY_TITLE],
+        c[WHY_SHARED],
+        c[WHY_SEND],
+        c[WHY_UNTOLD],
+        c[WHY_SETUP],
+        c[WHY_FETCH],
+        b[BARE_SKIPPED_DUE],
+        b[BARE_SKIPPED_NONE],
+        b[BARE_UNTOLD],
+        b[BARE_RECORDED],
+        b[BARE_COULD],
+        b[BARE_COULD_WAITED],
+    );
+}
+
 /// Diagnostics, since the last report, per host queue: of its
 /// submissions against the flights of the other queue the card may still
 /// run that the title's waits leave unordered, the pairs where one writes
@@ -267,8 +410,11 @@ pub(crate) fn sent(queue: usize, beside: bool) {
 }
 
 /// Host queue `queue` was told to wait for the other, for `why`
-/// (diagnostics).
+/// (diagnostics; and with [`SendWaits`] on, [`send_waits_line`]).
 pub(crate) fn waited(queue: usize, why: usize) {
+    if send_waits() != SendWaits::Off {
+        SEND_WAIT_WHYS[queue][why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
     #[cfg(not(feature = "diagnostics"))]
@@ -475,4 +621,52 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod send_waits_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_off_unless_it_names_a_mode() {
+        assert_eq!(SendWaits::parse(None), SendWaits::Off);
+        assert_eq!(SendWaits::parse(Some("")), SendWaits::Off);
+        assert_eq!(SendWaits::parse(Some("0")), SendWaits::Off);
+        assert_eq!(SendWaits::parse(Some("1")), SendWaits::Off);
+        assert_eq!(SendWaits::parse(Some("wide")), SendWaits::Off);
+        assert_eq!(SendWaits::parse(Some("Narrow")), SendWaits::Off);
+        assert_eq!(SendWaits::parse(Some("count")), SendWaits::Count);
+        assert_eq!(SendWaits::parse(Some("narrow")), SendWaits::Narrow);
+        assert_eq!(SendWaits::parse(Some(" narrow ")), SendWaits::Narrow);
+    }
+
+    #[test]
+    fn off_and_count_always_wait() {
+        for mode in [SendWaits::Off, SendWaits::Count] {
+            for records in [false, true] {
+                for untold in [false, true] {
+                    assert!(send_wait_needed(mode, records, untold), "{mode:?} records={records} untold={untold}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_waits_for_every_flight_where_the_list_records_anything() {
+        // Every compute flight counts as one that reads any texture
+        // through a heap: a list that records a barrier or a copy waits
+        // whatever the flights hold.
+        assert!(send_wait_needed(SendWaits::Narrow, true, false));
+        assert!(send_wait_needed(SendWaits::Narrow, true, true));
+    }
+
+    #[test]
+    fn narrow_waits_for_a_flight_of_unknown_touch() {
+        assert!(send_wait_needed(SendWaits::Narrow, false, true));
+    }
+
+    #[test]
+    fn narrow_passes_over_the_flights_only_for_a_list_that_records_nothing() {
+        assert!(!send_wait_needed(SendWaits::Narrow, false, false));
+    }
 }
