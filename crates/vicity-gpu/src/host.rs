@@ -1307,7 +1307,7 @@ fn title_events_say_the_newest_first() {
 }
 
 /// The title's newest moment ([`title_event`]) and how long ago it was, for the long-frame line (`crate::longframe`),
-/// under the presenter's lock: `-` without one, `busy` where the moments' lock is taken (never waited for).
+/// on the present's thread: `-` without one, `busy` where the moments' lock is taken (never waited for).
 pub(crate) fn newest_title_event_text() -> String {
     let events = match TITLE_EVENTS.try_lock() {
         Ok(events) => events,
@@ -15177,6 +15177,20 @@ impl Host {
     /// at a submission if they are not. `None` if nothing was shown; else,
     /// in diagnostics builds, whether the frame was black.
     pub(crate) fn present(
+        &self,
+        shown: &crate::resource::HostTexture,
+        over: &[std::sync::Arc<crate::resource::HostTexture>],
+        spaces: [u32; 2],
+        frame: u64,
+    ) -> Option<bool> {
+        let shown = self.present_under_lock(shown, over, spaces, frame);
+        // The long-frame line this present left due, said with the presenter's lock let go (`crate::longframe`).
+        crate::longframe::say_due();
+        shown
+    }
+
+    /// [`Host::present`] under the presenter's lock, let go as it returns.
+    fn present_under_lock(
         &self,
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
