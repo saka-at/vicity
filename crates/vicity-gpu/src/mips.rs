@@ -461,32 +461,71 @@ unsafe impl Sync for Memory {}
 /// (`apps/vicity` `mips.rs`, `commit_levels`).
 const PAGES_FROM: usize = 64 << 10;
 
+/// A buffer's region of pages lies at or above this address (4 GiB). The
+/// title's 32-bit memory comes from the low 4 GiB, which the host keeps
+/// for it (`vicity-hle` `xmem.rs`, `low_bank`: all its free space but the
+/// lowest 64 MiB and gaps under 16 MiB, left to the host's own stacks and
+/// early heaps); a region where the system chooses may land in what is
+/// left there, or in what the title has freed, and take it from the
+/// title's next 32-bit pools.
+const PAGES_ABOVE: usize = 1 << 32;
+
 impl Memory {
     /// `len` zeroed bytes (not none): from [`PAGES_FROM`] on, a region of
-    /// pages committed for them alone, whose pages the system zeroes as
-    /// each is first touched (by the storage worker that writes into it,
-    /// or by the detiling's read of bytes no request wrote: a zlib stream
-    /// may end short of its destination), so having them writes nothing
-    /// here; under that, or where the system refuses the region, the
-    /// heap's ([`Memory::heap`]).
+    /// pages committed for them alone ([`Memory::pages`]), whose pages the
+    /// system zeroes as each is first touched (by the storage worker that
+    /// writes into it, or by the detiling's read of bytes no request wrote:
+    /// a zlib stream may end short of its destination), so having them
+    /// writes nothing here; under that, or where the system refuses the
+    /// region, the heap's ([`Memory::heap`]).
     fn zeroed(len: usize) -> Arc<Memory> {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         if len >= PAGES_FROM {
-            // SAFETY: a new region, wherever the system puts it: it names
-            // no memory of anyone's.
-            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
-            if !at.is_null() {
-                return Arc::new(Memory { at, len, pages: true });
-            }
-            if PAGES_REFUSED.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(
-                    len = format_args!("{len:#x}"),
-                    error = std::io::Error::last_os_error().to_string(),
-                    "mip handles: the system refused pages for a transient buffer; it is the heap's (said once)"
-                );
+            match Memory::pages(len) {
+                Ok(at) => return Arc::new(Memory { at, len, pages: true }),
+                Err(error) => {
+                    if PAGES_REFUSED.fetch_add(1, Relaxed) == 0 {
+                        tracing::warn!(
+                            len = format_args!("{len:#x}"),
+                            error = error.to_string(),
+                            "mip handles: the system refused pages above 4 GiB for a transient buffer; it is the \
+                             heap's (said once)"
+                        );
+                    }
+                }
             }
         }
         Memory::heap(len)
+    }
+
+    /// A region of `len` bytes of pages reserved and committed for them
+    /// alone, read-write, at or above [`PAGES_ABOVE`]; the system's error
+    /// where it refuses one, read at once after its call (anything this
+    /// thread does next may set it again).
+    fn pages(len: usize) -> Result<*mut u8, std::io::Error> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
+            MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // From 4 GiB, as `vicity-hle` `xmem.rs` places the title's memory
+        // that is not 32-bit (`address_range`), with no end (null: the
+        // highest address a region may have) and at the system's granule
+        // (alignment 0).
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: PAGES_ABOVE as *mut std::ffi::c_void,
+            HighestEndingAddress: std::ptr::null_mut(),
+            Alignment: 0,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: a new region of this process's, wherever the system puts
+        // it above 4 GiB: it names no memory of anyone's. The one parameter
+        // points at `requirements`; both are locals that outlive the call.
+        let at = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &mut parameter, 1)
+        };
+        if at.is_null() { Err(std::io::Error::last_os_error()) } else { Ok(at.cast()) }
     }
 
     /// `len` zeroed bytes of the heap's, which writes every one of them
@@ -503,7 +542,7 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s or `heap`'s allocation of `len` bytes, every
+        // SAFETY: `pages`'s or `heap`'s allocation of `len` bytes, every
         // one of them zeroed or written since, live while `self` is; the
         // caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
@@ -514,14 +553,22 @@ impl Drop for Memory {
     fn drop(&mut self) {
         if self.pages {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-            // SAFETY: the region `zeroed` reserved for this memory alone,
+            let started = std::time::Instant::now();
+            // SAFETY: the region `pages` reserved for this memory alone,
             // given back only here: the last reference to it is gone, and
             // with it every request that could write it.
-            if unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) } == 0 && PAGES_KEPT.fetch_add(1, Relaxed) == 0 {
+            let kept = unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) } == 0;
+            // The system's error, read at once (anything this thread does
+            // next may set it again).
+            let error = kept.then(std::io::Error::last_os_error);
+            pages_given_back(started.elapsed().as_nanos() as u64);
+            if let Some(error) = error
+                && PAGES_KEPT.fetch_add(1, Relaxed) == 0
+            {
                 tracing::warn!(
                     at = format_args!("{:#x}", self.at as usize),
                     len = format_args!("{:#x}", self.len),
-                    error = std::io::Error::last_os_error().to_string(),
+                    error = error.to_string(),
                     "mip handles: the system would not take a transient buffer's pages back; they stay (said once)"
                 );
             }
@@ -601,12 +648,25 @@ fn buffer_memory(len: usize, old: bool) -> Arc<Memory> {
     memory
 }
 
+/// A buffer's region of pages was given back at its drop, which took `ns`
+/// nanoseconds (counted: [`BUFFER_WINDOW`], and the diagnostics line).
+fn pages_given_back(ns: u64) {
+    let w = &BUFFER_WINDOW;
+    w.given_back.fetch_add(1, Relaxed);
+    w.back_nanos.fetch_add(ns, Relaxed);
+    w.back_longest_ns.fetch_max(ns, Relaxed);
+    add(PAGES_BACK_NS, ns);
+}
+
 /// The transient buffers had since the 5 s report's last look, for its
 /// INFO line ([`buffers_line`]), which a release build says (the line of
 /// the handles' counts per frame is a diagnostics build's): reads, their
 /// bytes, buffers of pages of their own and of the heap's, and the time
-/// spent having their memory, in all and the longest. In relaxed steps: a
-/// buffer had as the line takes them may be split between two lines.
+/// spent having their memory, in all and the longest; and the regions of
+/// pages given back at their drop (a block of the heap's is not timed),
+/// with the time that took, in all and the longest. In relaxed steps: a
+/// buffer had or given back as the line takes them may be split between
+/// two lines.
 struct BufferWindow {
     reads: AtomicU64,
     bytes: AtomicU64,
@@ -614,6 +674,9 @@ struct BufferWindow {
     heap: AtomicU64,
     nanos: AtomicU64,
     longest_ns: AtomicU64,
+    given_back: AtomicU64,
+    back_nanos: AtomicU64,
+    back_longest_ns: AtomicU64,
 }
 
 static BUFFER_WINDOW: BufferWindow = BufferWindow {
@@ -623,27 +686,43 @@ static BUFFER_WINDOW: BufferWindow = BufferWindow {
     heap: AtomicU64::new(0),
     nanos: AtomicU64::new(0),
     longest_ns: AtomicU64::new(0),
+    given_back: AtomicU64::new(0),
+    back_nanos: AtomicU64::new(0),
+    back_longest_ns: AtomicU64::new(0),
 };
 
-/// A buffer whose memory took longer than this to have (nanoseconds) has
-/// the 5 s INFO line said: the stream tick holds the title's mip lock
-/// meanwhile, and the title's render thread may wait behind it.
+/// A buffer whose memory took longer than this to have, or its region of
+/// pages to give back (nanoseconds), has the 5 s INFO line said: the
+/// stream tick holds the title's mip lock as it has a buffer, and the
+/// title's render thread may wait behind it; a drop may come under the
+/// handles' lock, which the stream tick waits for.
 const SLOW_BUFFER_NS: u64 = 2_000_000;
 
 /// Whether the 5 s INFO line of the transient buffers is said: one took
-/// over [`SLOW_BUFFER_NS`] to have.
-fn buffers_line_said(longest_ns: u64) -> bool {
-    longest_ns > SLOW_BUFFER_NS
+/// over [`SLOW_BUFFER_NS`] to have (`longest_ns`), or to give back
+/// (`back_longest_ns`).
+fn buffers_line_said(longest_ns: u64, back_longest_ns: u64) -> bool {
+    longest_ns.max(back_longest_ns) > SLOW_BUFFER_NS
 }
 
-/// The report's INFO line of the transient buffers had over its last
-/// `window` seconds ([`BufferWindow`]), said only where
+/// The report's INFO line of the transient buffers had and given back over
+/// its last `window` seconds ([`BufferWindow`]), said only where
 /// [`buffers_line_said`]; the counts begin again at every call.
 pub(crate) fn buffers_line(window: f64) {
     let w = &BUFFER_WINDOW;
-    let [reads, bytes, pages, heap, nanos, longest_ns] =
-        [&w.reads, &w.bytes, &w.pages, &w.heap, &w.nanos, &w.longest_ns].map(|c| c.swap(0, Relaxed));
-    if !buffers_line_said(longest_ns) {
+    let [reads, bytes, pages, heap, nanos, longest_ns, given_back, back_nanos, back_longest_ns] = [
+        &w.reads,
+        &w.bytes,
+        &w.pages,
+        &w.heap,
+        &w.nanos,
+        &w.longest_ns,
+        &w.given_back,
+        &w.back_nanos,
+        &w.back_longest_ns,
+    ]
+    .map(|c| c.swap(0, Relaxed));
+    if !buffers_line_said(longest_ns, back_longest_ns) {
         return;
     }
     tracing::info!(
@@ -654,9 +733,12 @@ pub(crate) fn buffers_line(window: f64) {
         heap,
         total_us = nanos / 1000,
         longest_us = longest_ns / 1000,
+        given_back,
+        back_total_us = back_nanos / 1000,
+        back_longest_us = back_longest_ns / 1000,
         way = if buffers_old() { "old (VICITY_MIP_BUFFERS)" } else { "new" },
-        "mip handles: a transient buffer's memory took over 2 ms to have since the last line (the stream tick holds \
-         the title's mip lock meanwhile)"
+        "mip handles: a transient buffer's memory took over 2 ms to have, or its pages to give back, since the last \
+         line (the stream tick holds the title's mip lock as it has one)"
     );
 }
 
@@ -919,6 +1001,13 @@ pub fn not_read(len: u64) {
 /// handle not known, or with no open change, the bytes are dropped when they
 /// have landed (counted, said once).
 pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    read_into_as(handle, offset, len, buffers_old())
+}
+
+/// [`read_into`], its buffer's memory had the old way where `old`
+/// (`VICITY_MIP_BUFFERS`, [`buffers_old`], read once per process: a test
+/// says which it means whatever the variable is).
+fn read_into_as(handle: u64, offset: u64, len: u64, old: bool) -> *mut u8 {
     if len == 0 {
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
     }
@@ -931,7 +1020,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     // measured 15 December 2026). Every read gets a buffer, so none had
     // here goes unused. `VICITY_MIP_BUFFERS=old`: the heap's, under the
     // lock, as before.
-    let old = buffers_old();
     let ahead = (!old).then(|| buffer_memory(len as usize, false));
     with_mips(|m| {
         let mut check = None;
@@ -2811,7 +2899,8 @@ const CHECK_UNCOMPARED: usize = 43;
 const BUFFERS_PAGES: usize = 44;
 const BUFFERS_HEAP: usize = 45;
 const BUFFER_NS: usize = 46;
-const COUNTS: usize = 47;
+const PAGES_BACK_NS: usize = 47;
+const COUNTS: usize = 48;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2842,10 +2931,11 @@ pub(crate) fn line(frames: f64) {
             tracing::debug!(
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB (their memory: {:.2} regions of pages of \
-                 their own, {:.2} blocks of the heap's, {:.3} ms having it); detiled {:.2} MB (reads with no upload \
-                 memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
-                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
-                 objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
+                 their own, {:.2} blocks of the heap's, {:.3} ms having it, {:.3} ms giving regions back); detiled \
+                 {:.2} MB (reads with no upload memory {:.2}, slices not detiled {:.2}); card copies {:.1} \
+                 subresources, {:.2} MB; views of handles {:.1}, through device 0x230 {:.2}; textures exchanged \
+                 {:.2}, slots made again {:.1}; resource objects asked for at a handle {:.2}; now {live} handles, \
+                 {buffers} buffers waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
                 c[GROWN],
@@ -2856,6 +2946,7 @@ pub(crate) fn line(frames: f64) {
                 c[BUFFERS_PAGES],
                 c[BUFFERS_HEAP],
                 c[BUFFER_NS] / 1e6,
+                c[PAGES_BACK_NS] / 1e6,
                 mb(DETILED_BYTES),
                 c[NO_UPLOAD],
                 c[NOT_DETILED],
@@ -2978,16 +3069,17 @@ mod kept_limit_tests {
 #[cfg(test)]
 mod buffer_tests {
     use super::{
-        Destination, HANDLE, Memory, PAGES_FROM, buffer_memory, buffers_line_said, buffers_old_of, destination, landed,
-        read_into, with_mips,
+        BUFFER_WINDOW, Destination, HANDLE, Memory, PAGES_ABOVE, PAGES_FROM, buffer_memory, buffers_line_said,
+        buffers_old_of, destination, landed, read_into_as, with_mips,
     };
+    use std::sync::atomic::Ordering::Relaxed;
 
     /// The system's granule of reservations: where a region of pages starts.
     const GRANULE: usize = 64 << 10;
 
     /// From [`PAGES_FROM`] bytes on a buffer's memory is a region of pages
-    /// of its own (it starts at a granule), under it a block of the heap's;
-    /// the old way has the heap's at every size.
+    /// of its own (it starts at a granule, above 4 GiB), under it a block
+    /// of the heap's; the old way has the heap's at every size.
     #[test]
     fn buffers_are_pages_from_64_kib_and_the_heaps_under_it() {
         for (len, pages) in
@@ -2997,9 +3089,13 @@ mod buffer_tests {
             assert_eq!((new.len, new.pages), (len, pages), "{len:#x} bytes");
             if pages {
                 assert_eq!(new.at as usize % GRANULE, 0, "{len:#x} bytes: a region of its own");
+                assert!(new.at as usize >= PAGES_ABOVE, "{len:#x} bytes: above 4 GiB, at {:#x}", new.at as usize);
             }
             let counted = buffer_memory(len, false);
             assert_eq!((counted.len, counted.pages), (len, pages), "{len:#x} bytes, counted");
+            if pages {
+                assert!(counted.at as usize >= PAGES_ABOVE, "{len:#x} bytes, counted: above 4 GiB");
+            }
             let old = buffer_memory(len, true);
             assert_eq!((old.len, old.pages), (len, false), "{len:#x} bytes the old way");
         }
@@ -3067,25 +3163,39 @@ mod buffer_tests {
         assert_eq!(buffers_old_of("older"), None);
     }
 
-    /// The INFO line is said only for a buffer that took over 2 ms to have.
+    /// The INFO line is said only for a buffer that took over 2 ms to have,
+    /// or whose pages took over 2 ms to give back.
     #[test]
     fn the_line_is_said_only_over_2_ms() {
-        assert!(!buffers_line_said(0));
-        assert!(!buffers_line_said(2_000_000));
-        assert!(buffers_line_said(2_000_001));
+        assert!(!buffers_line_said(0, 0));
+        assert!(!buffers_line_said(2_000_000, 2_000_000));
+        assert!(buffers_line_said(2_000_001, 0));
+        assert!(buffers_line_said(0, 2_000_001));
+    }
+
+    /// A region of pages given back at its drop is counted. (Other tests
+    /// only add to the counts meanwhile: none takes the report's line.)
+    #[test]
+    fn regions_given_back_are_counted() {
+        let given_back = || BUFFER_WINDOW.given_back.load(Relaxed);
+        let before = given_back();
+        drop(buffer_memory(PAGES_FROM, false));
+        assert!(given_back() > before, "a region given back");
     }
 
     /// A read into a handle no record has: its buffer of pages is had,
     /// registered at its address, named by the requests into it, and goes
     /// when all its bytes have landed, one request having written only
-    /// part of its own (a short stream: the rest reads as zero).
+    /// part of its own (a short stream: the rest reads as zero). The new
+    /// way, whatever `VICITY_MIP_BUFFERS` says to this process.
     #[test]
     fn a_read_into_pages_is_registered_and_goes_when_landed() {
         let len = 3 * PAGES_FROM + 4096;
         let half = len / 2;
-        let at = read_into(HANDLE, 0, len as u64);
+        let at = read_into_as(HANDLE, 0, len as u64, false);
         assert!(!at.is_null());
         assert_eq!(at as usize % GRANULE, 0, "a region of pages");
+        assert!(at as usize >= PAGES_ABOVE, "above 4 GiB");
         let registered = |at: *mut u8| with_mips(|m| m.buffers.get(&(at as usize)).map(|b| (b.memory.len, b.memory.pages)));
         assert_eq!(registered(at), Some((len, true)));
 
