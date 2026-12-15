@@ -1217,7 +1217,8 @@ fn retire_as<T: 'static>(object: T, here: bool) {
         if here {
             drop(object);
         } else {
-            crate::release::release_retired(std::iter::once(Box::new(object) as Box<dyn std::any::Any>));
+            // SAFETY: a retired object, sent by `Retired`'s rule.
+            unsafe { crate::release::release_retired(std::iter::once(Box::new(object) as Box<dyn std::any::Any>)) };
         }
         return;
     }
@@ -1241,7 +1242,10 @@ pub(crate) fn retire_vec<T: 'static>(objects: Vec<T>) {
 /// thread (`crate::release`), but for what was retired to be dropped here
 /// ([`retire_here`]). The landing that calls this is what a settle for a
 /// fence waits on, so a slow destruction here held up the title's waits.
+/// Where the release thread has ended (it does not, but by a fault of its
+/// own), what it left is dropped here first, where no lock is held.
 fn bury(finished: u64) {
+    crate::release::after_end();
     bury_in(&RETIRED, finished, crate::release::running);
 }
 
@@ -1262,7 +1266,8 @@ fn bury_in(retired: &Mutex<Vec<(u64, Retired)>>, finished: u64, thread: impl FnO
     }
     let (here, given): (Vec<Retired>, Vec<Retired>) = done.into_iter().map(|(_, r)| r).partition(|r| r.here);
     drop(here);
-    crate::release::release_retired(given.into_iter().map(|r| r.object));
+    // SAFETY: retired objects, sent by `Retired`'s rule.
+    unsafe { crate::release::release_retired(given.into_iter().map(|r| r.object)) };
 }
 
 /// What waits in `retired` for submissions up to `finished`, taken out, in

@@ -1597,7 +1597,10 @@ impl Going {
     /// the drop have not finished (`finished` is the last that has), or
     /// [`GOING_FRAMES`] have not passed (`frame` is now), or, those past,
     /// the release thread has not dropped what it had been given then
-    /// (`progress`, its figures now).
+    /// (`progress`, its figures now). The texture's resource is among that
+    /// as a rule; one let go later than the frames (a slot that held it
+    /// longer), or given to the thread a second time from a drop there, is
+    /// not waited for, as it was not before the thread.
     ///
     /// The texture's piece goes back to its heap only at the release of its
     /// resource, the release thread's (`crate::release`): `Hosted`'s drop
