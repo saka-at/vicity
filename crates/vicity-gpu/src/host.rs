@@ -15218,6 +15218,9 @@ impl Meter {
             // At INFO, only where a drop on the release thread took over 20 ms
             // or an object waited over 50 ms for it.
             crate::release::line(window);
+            // At DEBUG: the cuts that waited for another thread's texture
+            // upload arena (`VICITY_UPLOAD_ARENA_SHARED`).
+            crate::texevents::arenas_line(window);
             // At INFO, only where a mip read's buffer took over 2 ms to have,
             // or its pages to give back.
             crate::mips::buffers_line(window);
