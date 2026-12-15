@@ -13,11 +13,21 @@ use std::sync::OnceLock;
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = std::env::var_os(var)
-            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
+}
+
+/// Whether a flag's value leaves its optimization on: unset, or anything
+/// but `0` / `off` (any case). The value is trimmed first: `set
+/// VICITY_BARRIER_DEDUP=0 ` in a `.cmd` keeps the space, and the flag must
+/// still turn the path off (Jaxe v2026.12.15.3's `flag_on`).
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
 #[inline]
@@ -32,6 +42,27 @@ pub(crate) fn fast_heap_tables() -> bool {
 pub(crate) fn barrier_dedup() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "VICITY_BARRIER_DEDUP", "global barrier deduplication")
+}
+
+/// Texture events' upload arenas (`crate::texevents`): one thread makes the
+/// next arena while the others short of room wait for it, and arenas made
+/// and not needed are kept as spares (`VICITY_UPLOAD_ARENA_SHARED`, default
+/// on; Jaxe v2026.12.15.3, 78f5631, from larp 1.3.2-rc.4 / VODKA 0.6.1).
+/// Off: every thread short of room makes an arena of its own and all but
+/// one are let go, as before.
+#[inline]
+pub(crate) fn upload_arena_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "VICITY_UPLOAD_ARENA_SHARED", "shared texture upload arenas")
+}
+
+/// With shared arenas ([`upload_arena_shared`]): the next arena is made
+/// ahead, on a thread of its own, once a quarter of the current one is cut
+/// (`VICITY_UPLOAD_ARENA_AHEAD`, default on; Jaxe v2026.12.15.3).
+#[inline]
+pub(crate) fn upload_arena_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "VICITY_UPLOAD_ARENA_AHEAD", "background texture upload arena refill")
 }
 
 /// Whether a switch's value turns it on: `1`, `on` or `true` (trimmed,
@@ -95,6 +126,25 @@ pub(crate) fn pieces_copy_ordered() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unset_or_other_values_leave_the_optimization_on() {
+        use super::flag_on;
+        use std::ffi::OsStr;
+        assert!(flag_on(None));
+        for on in ["1", "on", "", " ", "00", "0ff", "false", "no"] {
+            assert!(flag_on(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn zero_or_off_turn_it_off_even_with_spaces() {
+        use super::flag_on;
+        use std::ffi::OsStr;
+        for off in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
+            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should turn the flag off");
+        }
+    }
+
     #[test]
     fn a_switch_is_on_only_for_1_on_or_true() {
         use super::switch_on;
