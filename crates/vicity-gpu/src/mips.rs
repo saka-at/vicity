@@ -472,7 +472,7 @@ const PAGES_ABOVE: usize = 1 << 32;
 
 impl Memory {
     /// `len` zeroed bytes (not none): from [`PAGES_FROM`] on, a region of
-    /// pages committed for them alone ([`Memory::pages`]), whose pages the
+    /// pages committed for them alone ([`Memory::region`]), whose pages the
     /// system zeroes as each is first touched (by the storage worker that
     /// writes into it, or by the detiling's read of bytes no request wrote:
     /// a zlib stream may end short of its destination), so having them
@@ -480,7 +480,7 @@ impl Memory {
     /// region, the heap's ([`Memory::heap`]).
     fn zeroed(len: usize) -> Arc<Memory> {
         if len >= PAGES_FROM {
-            match Memory::pages(len) {
+            match Memory::region(len) {
                 Ok(at) => return Arc::new(Memory { at, len, pages: true }),
                 Err(error) => {
                     if PAGES_REFUSED.fetch_add(1, Relaxed) == 0 {
@@ -501,7 +501,7 @@ impl Memory {
     /// alone, read-write, at or above [`PAGES_ABOVE`]; the system's error
     /// where it refuses one, read at once after its call (anything this
     /// thread does next may set it again).
-    fn pages(len: usize) -> Result<*mut u8, std::io::Error> {
+    fn region(len: usize) -> Result<*mut u8, std::io::Error> {
         use windows_sys::Win32::System::Memory::{
             MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
             MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
@@ -542,7 +542,7 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `pages`'s or `heap`'s allocation of `len` bytes, every
+        // SAFETY: `region`'s or `heap`'s allocation of `len` bytes, every
         // one of them zeroed or written since, live while `self` is; the
         // caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
@@ -554,17 +554,19 @@ impl Drop for Memory {
         if self.pages {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
             let started = std::time::Instant::now();
-            // SAFETY: the region `pages` reserved for this memory alone,
-            // given back only here: the last reference to it is gone, and
-            // with it every request that could write it.
-            let kept = unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) } == 0;
+            // SAFETY: the region `Memory::region` reserved for this memory
+            // alone, given back only here: the last reference to it is gone,
+            // and with it every request that could write it.
+            let given_back = unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) } != 0;
+            if given_back {
+                // (Only what the system took back is counted.)
+                pages_given_back(started.elapsed().as_nanos() as u64);
+                return;
+            }
             // The system's error, read at once (anything this thread does
             // next may set it again).
-            let error = kept.then(std::io::Error::last_os_error);
-            pages_given_back(started.elapsed().as_nanos() as u64);
-            if let Some(error) = error
-                && PAGES_KEPT.fetch_add(1, Relaxed) == 0
-            {
+            let error = std::io::Error::last_os_error();
+            if PAGES_KEPT.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(
                     at = format_args!("{:#x}", self.at as usize),
                     len = format_args!("{:#x}", self.len),
@@ -3179,7 +3181,9 @@ mod buffer_tests {
     fn regions_given_back_are_counted() {
         let given_back = || BUFFER_WINDOW.given_back.load(Relaxed);
         let before = given_back();
-        drop(buffer_memory(PAGES_FROM, false));
+        let memory = buffer_memory(PAGES_FROM, false);
+        assert!(memory.pages, "a region of pages");
+        drop(memory);
         assert!(given_back() > before, "a region given back");
     }
 

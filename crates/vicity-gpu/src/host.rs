@@ -14945,7 +14945,8 @@ impl Meter {
             crate::allocators::log(frames);
             // At INFO, only where a pass looked at every slot or took over 20 ms.
             crate::draw::heap_pass_line(window);
-            // At INFO, only where a mip read's buffer took over 2 ms to have.
+            // At INFO, only where a mip read's buffer took over 2 ms to have,
+            // or its pages to give back.
             crate::mips::buffers_line(window);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
