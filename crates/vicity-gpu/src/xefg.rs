@@ -433,15 +433,19 @@ pub(crate) fn tag(
         view,
         projection,
         jitter: input.jitter,
-        motion_scale: input.vectors_scale,
+        motion_scale: motion_scale(input.vectors_scale),
         reset_history: u32::from(input.reset || !r.enabled),
+        // (Upstream a796120 gives the time between presents here; not ported: it may disturb the 60 Hz hold of
+        // XeSS FG at 30 fps.)
         frame_render_time: 0.0,
     };
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
     // kept by the next frame's dispatch only after this present).
     let code = unsafe {
-        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest));
+        // The depth is the render size's (the upscaler's input), also where the motion vectors are at the output's
+        // (upstream Jaxe a796120).
+        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.render, rest));
         if code == SUCCESS {
             code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
         }
@@ -717,9 +721,24 @@ pub(crate) fn hudless_like(device: &ID3D12Device, back: &ID3D12Resource) -> Opti
     Some(made)
 }
 
+/// The motion vector scale XeSS FG is given: the upscaler's, where a title that gives 0 (none said) means 1, as the
+/// DLSS-G and FSR FG paths take it (upstream Jaxe a796120).
+fn motion_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v == 0.0 { 1.0 } else { v })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::per_present;
+    use super::{motion_scale, per_present};
+
+    #[test]
+    fn a_motion_scale_of_zero_is_one() {
+        assert_eq!(motion_scale([0.0, 0.0]), [1.0, 1.0]);
+        assert_eq!(motion_scale([-0.0, 0.0]), [1.0, 1.0]);
+        assert_eq!(motion_scale([0.0, -2.5]), [1.0, -2.5]);
+        assert_eq!(motion_scale([3840.0, -2160.0]), [3840.0, -2160.0]);
+        assert_eq!(motion_scale([1.0, 1.0]), [1.0, 1.0]);
+    }
 
     #[test]
     fn waits_are_per_present_in_milliseconds() {
