@@ -33,19 +33,27 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessIdOfThread, OpenThread,
-    ResumeThread, Sleep, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION,
-    THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+    GetProcessIdOfThread, GetThreadPriority, OpenThread, ResumeThread, SetThreadPriority, Sleep,
+    SuspendThread, THREAD_GET_CONTEXT, THREAD_PRIORITY_TIME_CRITICAL,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
-    SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
+    SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION, THREAD_PRIORITY_ERROR_RETURN,
 };
 
 use crate::crash::Aligned16;
 
 /// How long to wait for every suspended thread to park before the writes
 /// go ahead anyway (a thread held in the kernel; it is still suspended).
-const PARK_WAIT_MS: u64 = 250;
+/// A suspended thread parks the next time it gets a CPU, which on CPUs busy
+/// with threads not yet suspended can take a few of their time slices (31
+/// ms each, three times that in the foreground process); 1 s is room for
+/// ten such. It is waited out only when a thread never parks, once, at
+/// start-up.
+const PARK_WAIT_MS: u64 = 1000;
+/// Rounds past [`PARK_WAIT_MS`] that may still find threads new to suspend.
+const PAST_DEADLINE_ROUNDS: u32 = 8;
 /// `KTHREAD_STATE`: `Terminated`, `Waiting`.
 const TERMINATED: u32 = 4;
 const WAITING: u32 = 5;
@@ -115,6 +123,8 @@ unsafe fn write_code_with_room<R>(
     regions: usize,
 ) -> Result<(R, Stopped)> {
     let _alone = alone();
+    // Put back on return, once the threads are resumed.
+    let _boost = Boost::raise();
     // Room reserved now: nothing grows while the threads are stopped. A
     // table that runs out lets them go, grows, and starts again.
     let mut threads = Vec::with_capacity(threads.max(1));
@@ -145,6 +155,42 @@ unsafe fn write_code_with_room<R>(
         }
     }
     bail!("threads or regions kept outgrowing their table")
+}
+
+/// The calling thread at `THREAD_PRIORITY_TIME_CRITICAL` until dropped, then
+/// at its own priority again. Stopping the others, writing and resuming them
+/// is a run of short system calls; at its own priority the thread shares
+/// busy CPUs with the threads not yet stopped or already resumed, waiting
+/// out a time slice of each in turn, and the others are held all that time.
+/// Raised, it runs as soon as it is ready; the threads it gets ahead of are
+/// to stop anyway. A priority that could not be read is left as it is, as
+/// it could not be put back.
+struct Boost {
+    /// The priority to put back, if it was raised.
+    old: Option<i32>,
+}
+
+impl Boost {
+    fn raise() -> Boost {
+        // SAFETY: a query of this thread through its pseudo-handle.
+        let old = unsafe { GetThreadPriority(GetCurrentThread()) };
+        if old == THREAD_PRIORITY_ERROR_RETURN as i32 || old >= THREAD_PRIORITY_TIME_CRITICAL {
+            return Boost { old: None };
+        }
+        // SAFETY: as above; the pseudo-handle has every access.
+        let raised =
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
+        Boost { old: raised.then_some(old) }
+    }
+}
+
+impl Drop for Boost {
+    fn drop(&mut self) {
+        if let Some(old) = self.old {
+            // SAFETY: as in `raise`.
+            unsafe { SetThreadPriority(GetCurrentThread(), old) };
+        }
+    }
 }
 
 /// A thread we suspended.
@@ -204,12 +250,21 @@ fn open<'a>(
 /// suspension: not running, and not inside a system call that could still
 /// change memory once we look. Returns how many were not seen parked.
 /// Allocates nothing: `threads` has room reserved ([`Fail::Full`] if not).
+///
+/// It returns 0 only from a snapshot in which every other thread is held
+/// and parked. A parked thread runs nothing until resumed, not even the
+/// rest of a system call it was in (one starting a thread, say), so after
+/// that snapshot no thread of the process can start another, and a further
+/// snapshot would find nothing new. A thread can then appear only by
+/// another process's hand or the system's (a thread pool's worker), which
+/// no suspending prevents; [`Stopped::late`] counts it if it is still there
+/// after the writes. Past the deadline, threads not seen parked may run on.
 fn freeze(threads: &mut Vec<Thread>, snapshot: &mut Snapshot) -> Result<usize, Fail> {
     // SAFETY: plain queries of the calling thread and process.
     let (me, pid) = unsafe { (GetCurrentThreadId(), GetCurrentProcessId()) };
     // SAFETY: as above.
     let deadline = unsafe { GetTickCount64() } + PARK_WAIT_MS;
-    let mut rounds = 0u32;
+    let (mut rounds, mut past) = (0u32, 0u32);
     loop {
         rounds += 1;
         snapshot.take()?;
@@ -260,20 +315,30 @@ fn freeze(threads: &mut Vec<Thread>, snapshot: &mut Snapshot) -> Result<usize, F
             }
             threads.push(Thread { id, handle });
             fresh += 1;
-            // `SuspendThread` only asks; reading the context waits until the
-            // thread has stopped running its own code.
+        }
+        // `SuspendThread` only asks; reading the context waits until the
+        // thread has stopped running its own code. Read only once every
+        // thread of the round is asked: on busy CPUs each wait lasts until
+        // its thread gets a turn, and threads not yet asked would spend
+        // whole time slices of that wait running on.
+        for t in &threads[threads.len() - fresh..] {
             // SAFETY: zeroed is a valid context; the handle has context access.
             let mut context = Aligned16(unsafe { std::mem::zeroed() });
             context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
             // SAFETY: as above.
-            unsafe { GetThreadContext(handle, &mut context.0) };
+            unsafe { GetThreadContext(t.handle, &mut context.0) };
         }
         if fresh == 0 && unparked == 0 {
             return Ok(0);
         }
         // SAFETY: a plain query.
         if unsafe { GetTickCount64() } >= deadline {
-            return Ok(unparked + fresh);
+            // A thread just suspended may have started another before it
+            // stopped: rounds go on, a few at most, while they find any.
+            if fresh == 0 || past == PAST_DEADLINE_ROUNDS {
+                return Ok(unparked + fresh);
+            }
+            past += 1;
         }
         if fresh == 0 {
             // SAFETY: a plain wait.
@@ -650,6 +715,44 @@ mod tests {
             assert_eq!(((base + PAGE + 200) as *const u8).read(), 0x90);
             VirtualFree(base as _, 0, MEM_RELEASE);
         }
+    }
+
+    /// The writing thread is at time-critical priority while the others are
+    /// stopped, and at its own again once `write_code` returns, also when it
+    /// fails.
+    #[test]
+    fn the_writer_is_raised_only_meanwhile() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        // SAFETY: a query of this thread's priority.
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        // SAFETY: a change of this thread's priority.
+        let set = |p| assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), p) }, 0);
+        let own = priority();
+        // Reserved, not committed: making it writable fails, and the threads
+        // are let go again.
+        // SAFETY: a fresh reservation of our own, released at the end.
+        let reserved =
+            unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(reserved, 0);
+        // Not below normal: the spinning threads of the other tests would
+        // starve this one for seconds.
+        for p in [THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL] {
+            set(p);
+            // SAFETY: no range; the closure only queries this thread.
+            let (during, _) = unsafe { write_code(&[], priority) }.unwrap();
+            assert_eq!(during, THREAD_PRIORITY_TIME_CRITICAL);
+            assert_eq!(priority(), p);
+            // SAFETY: the protection change fails before the closure could
+            // run; it would only query this thread.
+            let failed = unsafe { write_code(&[(reserved, PAGE)], priority) };
+            assert!(failed.is_err());
+            assert_eq!(priority(), p);
+        }
+        set(own);
+        // SAFETY: our reservation, released whole.
+        unsafe { VirtualFree(reserved as _, 0, MEM_RELEASE) };
     }
 
     /// A table that runs out lets the threads go, grows, and starts again.
