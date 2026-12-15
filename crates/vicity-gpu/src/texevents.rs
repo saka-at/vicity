@@ -1394,8 +1394,12 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         }
         match q.cut(len, None) {
             Ok((cut, _)) => {
-                let ahead = shared && q.make_ahead();
                 let r = then(q, cut);
+                // After `then`, in the same lock section: where it panics,
+                // `making` is not left set with no ask on its way (every
+                // cut short of room after would wait `ARENA_WAIT`). `then`
+                // touches neither the arenas nor `making`.
+                let ahead = shared && q.make_ahead();
                 drop(g);
                 // The ask first: with the release thread off
                 // (`VICITY_RELEASE_THREAD=0`) an arena let go is destroyed
@@ -5854,5 +5858,68 @@ mod tests {
         assert!(long_wait_said(2_000_000, now + LONG_WAIT_EVERY_US, now));
         // A clock read before the last said (another thread's): not said.
         assert!(!long_wait_said(2_000_000, now - 1, now));
+    }
+
+    /// A cut whose `then` panics leaves no arena said to be made with no
+    /// ask on its way to the arena thread: else every cut short of room
+    /// after it would wait [`super::ARENA_WAIT`] for it, for the run. Its
+    /// arena's buffer is made on the software adapter.
+    #[test]
+    fn a_cut_whose_then_panics_leaves_no_making_without_an_ask() {
+        use super::{ARENA, Arena, PLACEMENT, QUEUE, Queue, upload_then};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        // Turned off where the test runs: no cut asks.
+        if !crate::perf_flags::upload_arena_shared() || !crate::perf_flags::upload_arena_ahead() {
+            return;
+        }
+        // SAFETY: plain factory, device and buffer creation; the buffer is
+        // mapped whole, as `Host::upload_buffer`'s.
+        let (buffer, data) = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("D3D12 device on WARP");
+            let device = device.expect("device");
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: ARENA,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            let state = D3D12_RESOURCE_STATE_GENERIC_READ;
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut buffer)
+                .expect("upload buffer");
+            let buffer = buffer.expect("buffer");
+            let mut data = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut data)).expect("Map");
+            (buffer, data.cast::<u8>())
+        };
+        // Half the arena cut, no spare, none being made: a cut asks for the
+        // next arena.
+        let queue = Queue { arena: Some(Arena { buffer, data, used: ARENA / 2 }), ..Queue::default() };
+        *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = Some(queue);
+        // (The panic's message on the test's output is this one's.)
+        let cut = std::panic::catch_unwind(|| -> Option<()> {
+            upload_then(PLACEMENT, |_| true, |_, _| panic!("a cut's then that panics"))
+        });
+        assert!(cut.is_err());
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.as_mut().expect("the queue");
+        assert!(!q.making, "an arena said to be made, and no ask on its way");
+        // The next cut asks itself, and waits for none.
+        assert!(q.make_ahead());
+        *g = None;
+        drop(g);
+        QUEUE.clear_poison();
     }
 }
