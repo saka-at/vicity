@@ -5220,16 +5220,29 @@ mod send_target_tests {
         t
     }
 
+    // A compute flight's shaders may read any texture through views picked
+    // from a heap: every flight above what the queue waits for already is
+    // waited for (the newest one's value: the compute queue runs them in
+    // order), whatever it names.
+
     #[test]
-    fn a_send_goes_behind_the_newest_flight_whether_or_not_one_names_what_it_touches() {
+    fn a_flight_that_reads_through_the_heap_is_always_waited_for() {
         let (a, b) = (naming(1), naming(2));
-        let flights = [(5, Some(&a)), (7, Some(&b))];
-        let names = |t: &Touch| t.textures.contains_key(&1);
-        // The older one names it: still the newest is waited for.
-        assert_eq!(send_target(&flights, 0, names), Some((7, true)));
-        // Neither names it (every flight may read any texture through a
-        // heap): the newest all the same.
-        assert_eq!(send_target(&flights, 0, |_| false), Some((7, false)));
+        // Neither names what the send touches.
+        assert_eq!(send_target(&[(5, Some(&a))], 0, |_| false), Some((5, false)));
+        assert_eq!(send_target(&[(5, Some(&a)), (7, Some(&b))], 0, |_| false), Some((7, false)));
+        let names_3 = |t: &Touch| t.textures.contains_key(&3);
+        assert_eq!(send_target(&[(5, Some(&a)), (7, Some(&b))], 0, names_3), Some((7, false)));
+    }
+
+    #[test]
+    fn a_named_flight_is_always_waited_for() {
+        let (a, b) = (naming(1), naming(2));
+        let names_1 = |t: &Touch| t.textures.contains_key(&1);
+        assert_eq!(send_target(&[(5, Some(&a))], 0, names_1), Some((5, true)));
+        // The older one names it: the wait is for the newest, behind it.
+        assert_eq!(send_target(&[(5, Some(&a)), (7, Some(&b))], 0, names_1), Some((7, true)));
+        assert_eq!(send_target(&[(5, Some(&b)), (7, Some(&a))], 0, names_1), Some((7, true)));
     }
 
     #[test]
@@ -5240,10 +5253,11 @@ mod send_target_tests {
     }
 
     #[test]
-    fn flights_the_queue_waits_for_already_are_passed_over() {
+    fn only_flights_the_queue_waits_for_already_are_passed_over() {
         let (a, b) = (naming(1), naming(2));
         let flights = [(5, None), (7, Some(&b)), (9, Some(&a))];
         assert_eq!(send_target(&flights, 5, |_| false), Some((9, false)));
+        assert_eq!(send_target(&flights, 8, |_| false), Some((9, false)));
         assert_eq!(send_target(&flights, 9, |_| false), None);
         assert_eq!(send_target(&[], 0, |_| false), None);
     }
@@ -8171,21 +8185,17 @@ impl Host {
             let has_drain_uploads = drained.as_ref().is_some_and(|d| !d.uploads.is_empty());
 
             if has_mips || has_drain_uploads {
-                let kind = if has_mips { crate::queues::SEND_MIP_HANDLES } else { crate::queues::SEND_EVENT_TEXTURES };
-                // `VICITY_SEND_WAITS` (`crate::queues::SendWaits`): a list
-                // whose every operation shows a texture that rests in its
-                // resting state already (a kept texture's exchange) is to
-                // record no barrier and no copy. With `narrow` its wait is
-                // decided once it is recorded ([`Host::send_bare`]).
-                let waits = crate::queues::send_waits();
-                let bare = waits != crate::queues::SendWaits::Off
+                let waited = self.graphics_send(
+                    if has_mips { crate::queues::SEND_MIP_HANDLES } else { crate::queues::SEND_EVENT_TEXTURES },
+                    |_| false,
+                );
+                // `VICITY_SEND_WAITS=count`: a list whose every operation
+                // shows a texture already in its resting state (a kept
+                // texture's exchange) is to record no barrier and no copy
+                // (`crate::queues::BARE_LISTS`).
+                let bare = crate::queues::send_waits_counted()
                     && !has_drain_uploads
                     && sc.ops.iter().all(|op| matches!(op, Op::Shows { hosted, .. } if hosted.ready()));
-                let deferred = bare && waits == crate::queues::SendWaits::Narrow;
-                let waited = !deferred && self.graphics_send(kind, |_| false);
-                // A copy recorded into the list (with a barrier counted
-                // below, what makes it not bare).
-                let mut copied = false;
                 let Some((lease, list)) = self.small_list() else {
                     fail(format_args!("no host list for the texture sends"));
                 };
@@ -8317,7 +8327,6 @@ impl Host {
                                 move_to(&mut sc.seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut sc.barriers);
                                 sc.seen[i].batch_gen = batch_gen;
                                 sc.batch_ops.push((op_idx, i, 0));
-                                copied = true;
                             }
                             Op::Copy { from, into, .. } => {
                                 let (Some(f), Some(i)) = (
@@ -8350,7 +8359,6 @@ impl Host {
                                 sc.seen[f].batch_gen = batch_gen;
                                 sc.seen[i].batch_gen = batch_gen;
                                 sc.batch_ops.push((op_idx, f, i));
-                                copied = true;
                             }
                             Op::Shows { handle, hosted } => {
                                 let _ = find(&mut sc.seen, &mut sc.seen_idx, hosted);
@@ -8438,18 +8446,12 @@ impl Host {
                     }
                 }
 
-                // A list that was to record nothing (`VICITY_SEND_WAITS`):
-                // with `narrow` its wait is decided now, ahead of its close
-                // and its send; with `count`, counted.
-                if bare {
-                    let recorded = copied || mips_barriers > 0;
-                    if deferred {
-                        self.send_bare(kind, recorded);
-                    } else if !recorded {
-                        crate::queues::count_bare(crate::queues::BARE_COULD);
-                        if waited {
-                            crate::queues::count_bare(crate::queues::BARE_COULD_WAITED);
-                        }
+                // `VICITY_SEND_WAITS=count`: a list that recorded nothing,
+                // and whether a wait was put before it.
+                if bare && mips_barriers == 0 {
+                    crate::queues::count_bare(crate::queues::BARE_LISTS);
+                    if waited {
+                        crate::queues::count_bare(crate::queues::BARE_WAITED);
                     }
                 }
                 // Close and submit the combined list once.
@@ -10192,31 +10194,6 @@ impl Host {
             return put;
         }
         false
-    }
-
-    /// `VICITY_SEND_WAITS=narrow`: a list of the texture sends that was to
-    /// record nothing, recorded and about to be sent (`recorded`: it holds
-    /// a barrier or a copy after all). It goes behind every compute flight
-    /// in the air as [`Host::graphics_send`] puts it unless
-    /// `crate::queues::send_wait_needed` says it need not: it records
-    /// nothing and every flight's touch is known. Either way it is marked
-    /// as a send, so the compute queue's lists from here on go behind it
-    /// ([`Host::sends_signal`]): its list is given back, and what the drain
-    /// lets go of is dropped, once its submission has finished, which a
-    /// compute submission does only behind it.
-    fn send_bare(&self, kind: usize, recorded: bool) {
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| send_target(flights, waited, |_| false));
-        let (due, untold) = match decided {
-            Some(Some((_, untold))) => (true, untold),
-            _ => (false, false),
-        };
-        if crate::queues::send_wait_needed(crate::queues::SendWaits::Narrow, recorded, untold) {
-            self.graphics_send(kind, |_| false);
-            crate::queues::count_bare(if recorded { crate::queues::BARE_RECORDED } else { crate::queues::BARE_UNTOLD });
-            return;
-        }
-        self.sends_made.store(true, Ordering::Relaxed);
-        crate::queues::count_bare(if due { crate::queues::BARE_SKIPPED_DUE } else { crate::queues::BARE_SKIPPED_NONE });
     }
 
     /// After a submission's sends to the graphics queue (if it made any):
