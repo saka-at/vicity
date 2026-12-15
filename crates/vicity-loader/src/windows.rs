@@ -81,7 +81,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     };
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
-        // SAFETY: just mapped, and no title code has run.
+        // SAFETY: just mapped, and no title code has run (a mod's thread may
+        // already patch it: `redirect` stops every other thread to write).
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
     tracing::debug!(
@@ -182,7 +183,7 @@ impl ImportResolver for WithTitleDlls<'_> {
     }
 }
 
-fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
         return Ok(());
     }

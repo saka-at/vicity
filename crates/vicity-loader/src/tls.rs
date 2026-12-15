@@ -6,6 +6,10 @@
 //! another index. Every such load is turned into a call to a thunk that
 //! yields `&array[index]` instead, and the image's `_tls_index` (which CRT
 //! code does read, and adds to the array pointer) is set to 0.
+//!
+//! A mod may hook the image's code from its own thread meanwhile (VISE
+//! does), so the loads are rewritten with every other thread stopped
+//! ([`crate::freeze::write_code`]).
 
 use std::ffi::c_void;
 
@@ -15,10 +19,11 @@ use vicity_pe::layout::{data_directory_offset, optional_header_offset, read_u32,
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::freeze::Stopped;
 
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
@@ -57,7 +62,8 @@ pub fn title_tls_index() -> Option<u32> {
 /// Returns the number of loads patched.
 ///
 /// # Safety
-/// `base` is the image `info` describes, mapped and not yet running.
+/// `base` is the image `info` describes, mapped and not yet running (other
+/// threads, a mod's, may patch its code meanwhile).
 pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     let Some(tls) = &info.tls else { return Ok(0) };
     // SAFETY: the TLS directory and the index it points to are in the image;
@@ -73,35 +79,54 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         return Ok(0);
     }
     let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
-    let mut patched = 0;
-    for section in info
+    let code: Vec<(usize, usize)> = info
         .sections
         .iter()
         .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
-    {
-        let start = base + section.rva as usize;
-        let len = section.virtual_size as usize;
-        let mut old = 0;
-        // SAFETY: the section is part of the mapped image.
-        if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-            bail!(
-                "VirtualProtect(code) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        // SAFETY: writable now, and no title code runs yet.
-        let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        patched += patch(code, start, thunks);
-        // SAFETY: restoring the protection we changed; flushing our own code.
-        unsafe {
-            VirtualProtect(start as _, len, old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), start as _, len);
-        }
-    }
+        .map(|s| (base + s.rva as usize, s.virtual_size as usize))
+        .collect();
+    // SAFETY: the image's code sections, mapped; no title code runs yet.
+    let (patched, stopped) = unsafe { redirect_loads(&code, thunks) }?;
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
-    tracing::debug!(index, patched, "static TLS: redirected");
+    let Stopped { threads, unparked, late, regions, unrestored } = stopped;
+    tracing::debug!(index, patched, threads, regions, "static TLS: redirected");
+    if unparked + late + unrestored != 0 {
+        tracing::warn!(
+            unparked,
+            late,
+            unrestored,
+            "static TLS: some threads were not seen stopped while the title's code was \
+             rewritten, or some of its pages kept a writable protection"
+        );
+    }
     Ok(patched)
+}
+
+/// Rewrites each `mov r64, gs:[0x58]` in `code` (address, length: mapped
+/// code) as `call thunks[r]; nop4`, with every other thread stopped and each
+/// page's protection put back as it was. Returns the count. `thunks` must
+/// be within 2 GiB of `code`.
+///
+/// # Safety
+/// `code` is mapped code of this process that no thread executes yet.
+unsafe fn redirect_loads(code: &[(usize, usize)], thunks: usize) -> Result<(usize, Stopped)> {
+    // Found first, while other threads still run: reading never faults, and
+    // the scan is most of the time. Each load is checked again before it is
+    // written, so one a mod overwrote meanwhile is left alone, as if the
+    // scan had come after it.
+    let mut sites = Vec::new();
+    for &(start, len) in code {
+        // SAFETY: mapped code (the caller's promise), readable.
+        unsafe { find_loads(start, len, &mut sites) };
+    }
+    // SAFETY: the closure reads and writes only the loads found in `code`
+    // (made writable), and allocates, logs and locks nothing.
+    unsafe {
+        crate::freeze::write_code(code, || {
+            sites.iter().filter(|&&at| rewrite_load(at, thunks)).count()
+        })
+    }
 }
 
 /// Warns, once, if the title's static TLS has an index other than 0
@@ -190,36 +215,61 @@ fn engine_slot0_template() -> Option<Slot0Template> {
     Some(slot0_template(raw, read_u32(dir, TLS64_ZERO_FILL)?))
 }
 
-/// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
-/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
-fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
-    let mut count = 0;
+/// The register `c` loads if it is `mov r64, gs:[0x58]` (not `rsp`).
+fn load_reg(c: &[u8; LOAD_LEN]) -> Option<usize> {
+    let rex = c[1];
+    let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+    // shortcut: a byte match, not a decode. In the title all
+    // 53,246 hits are instruction starts and none is missed (checked
+    // against a full disassembly); decode .text if a title shows one.
+    (c[0] == 0x65
+        && (rex == 0x48 || rex == 0x4C)
+        && c[2] == 0x8B
+        && c[3] & 0xC7 == 0x04
+        && c[4..] == [0x25, 0x58, 0, 0, 0]
+        && reg != 4)
+        .then_some(reg)
+}
+
+/// Appends the address of each `mov r64, gs:[0x58]` in the `len` bytes at
+/// `start` to `sites`: from the start, a match is skipped whole, anything
+/// else by a byte.
+///
+/// # Safety
+/// The bytes are readable. Another thread may write them meanwhile.
+unsafe fn find_loads(start: usize, len: usize, sites: &mut Vec<usize>) {
+    let code = start as *const u8;
+    // SAFETY (all reads): inside the `len` readable bytes; volatile, as a
+    // mod's thread may write the code meanwhile.
+    let byte = |i: usize| unsafe { code.add(i).read_volatile() };
     let mut i = 0;
-    while i + LOAD_LEN <= code.len() {
-        let c = &code[i..i + LOAD_LEN];
-        let rex = c[1];
-        let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
-        // shortcut: a byte match, not a decode. In the title all
-        // 53,246 hits are instruction starts and none is missed (checked
-        // against a full disassembly); decode .text if a title shows one.
-        if c[0] == 0x65
-            && (rex == 0x48 || rex == 0x4C)
-            && c[2] == 0x8B
-            && c[3] & 0xC7 == 0x04
-            && c[4..] == [0x25, 0x58, 0, 0, 0]
-            && reg != 4
-        {
-            let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
-            code[i] = 0xE8;
-            code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
-            code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
-            count += 1;
+    while i + LOAD_LEN <= len {
+        if byte(i) == 0x65 && load_reg(&std::array::from_fn(|k| byte(i + k))).is_some() {
+            sites.push(start + i);
             i += LOAD_LEN;
         } else {
             i += 1;
         }
     }
-    count
+}
+
+/// Rewrites the load at `at` as `call thunks[r]; nop4` if it still is one;
+/// says if it did. `thunks` must be within 2 GiB of `at`.
+///
+/// # Safety
+/// The 9 bytes at `at` are writable, and no other thread uses them.
+unsafe fn rewrite_load(at: usize, thunks: usize) -> bool {
+    let site = at as *mut [u8; LOAD_LEN];
+    // SAFETY: the caller's promise.
+    let Some(reg) = load_reg(&unsafe { site.read_unaligned() }) else {
+        return false;
+    };
+    let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + 5) as i64;
+    let mut call = [0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x40, 0x00];
+    call[1..5].copy_from_slice(&(rel as i32).to_le_bytes());
+    // SAFETY: the caller's promise.
+    unsafe { site.write_unaligned(call) };
+    true
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
@@ -362,5 +412,318 @@ mod tests {
     #[test]
     fn this_exe_has_a_template() {
         assert!(engine_slot0_template().is_some_and(|t| t.size > 0));
+    }
+
+    /// The byte loop `redirect` used before the loads were found first and
+    /// written with every other thread stopped: the reference for what is
+    /// rewritten, and how.
+    fn old_patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
+        let mut count = 0;
+        let mut i = 0;
+        while i + LOAD_LEN <= code.len() {
+            let c = &code[i..i + LOAD_LEN];
+            let rex = c[1];
+            let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+            if c[0] == 0x65
+                && (rex == 0x48 || rex == 0x4C)
+                && c[2] == 0x8B
+                && c[3] & 0xC7 == 0x04
+                && c[4..] == [0x25, 0x58, 0, 0, 0]
+                && reg != 4
+            {
+                let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
+                code[i] = 0xE8;
+                code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+                code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
+                count += 1;
+                i += LOAD_LEN;
+            } else {
+                i += 1;
+            }
+        }
+        count
+    }
+
+    /// Code full of loads, loads that just miss (other REX, ModRM, `rsp`,
+    /// displacement), loads that overlap, and one cut by the end.
+    fn code_with_loads(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let mut code = Vec::with_capacity(len + 32);
+        while code.len() < len {
+            let pick = next();
+            let reg = next() & 7;
+            let rex = [0x48, 0x4C, 0x49, 0x4D][usize::from(next() & 3)];
+            let modrm = [0x04, 0x44, 0x05, 0x84][usize::from(next() & 3)] | reg << 3;
+            let disp = [0x58, 0x58, 0x58, 0x60][usize::from(next() & 3)];
+            let load = [0x65, rex, 0x8B, modrm, 0x25, disp, 0, 0, 0];
+            match pick % 8 {
+                0..=2 => code.extend(load),
+                3 => code.extend(&load[..usize::from(next() % 9)]),
+                4 => code.extend([0x65, 0x65, 0x48, 0x8B, 0x04 | reg << 3, 0x25, 0x58, 0, 0, 0]),
+                _ => code.push(next()),
+            }
+        }
+        code.truncate(len - 4);
+        code.extend([0x65, 0x48, 0x8B, 0x04]);
+        code
+    }
+
+    /// The loads found, checked again and written are the old loop's, and
+    /// become the same bytes.
+    #[test]
+    fn the_loads_rewritten_are_the_old_loops() {
+        for seed in 0..16 {
+            let mut old = code_with_loads(seed, 1 << 16);
+            let mut new = old.clone();
+            let thunks = 0x7000_0000;
+            let at = old.as_ptr() as usize;
+            let old_count = old_patch(&mut old, at, at + thunks);
+            let start = new.as_mut_ptr() as usize;
+            let mut sites = Vec::new();
+            // SAFETY: the bytes of `new`, which no other thread uses.
+            unsafe { find_loads(start, new.len(), &mut sites) };
+            // SAFETY: as above, and every site lies inside `new`.
+            let written = sites.iter().filter(|&&at| unsafe { rewrite_load(at, start + thunks) });
+            assert_eq!(written.count(), old_count, "seed {seed}");
+            assert!(old_count > 1000, "seed {seed}: {old_count}");
+            assert!(old == new, "seed {seed}: other bytes");
+            // A load overwritten meanwhile is left as it is.
+            let mut again = code_with_loads(seed, 1 << 16);
+            let at = again.as_mut_ptr() as usize;
+            let mut sites = Vec::new();
+            // SAFETY: as above, for `again`.
+            unsafe { find_loads(at, again.len(), &mut sites) };
+            let first = sites[0] - at;
+            again[first + 5] = 0x60; // now `gs:[0x60]`
+            // SAFETY: as above.
+            assert!(!unsafe { rewrite_load(sites[0], at + thunks) });
+        }
+    }
+}
+
+/// `redirect` while the mod menu VISE hooks the title: on a mapped image
+/// (this test exe, prepared like a title: static TLS of its own), a thread
+/// keeps hooking the code as VISE does (make a byte's page writable, the
+/// work of a hook, write the byte, put the old protection back) while
+/// `redirect` runs, round after round. A write into the code that faults,
+/// ours or the mod's, is counted, and its page made writable so the write
+/// goes on: a race fails the test instead of ending the process.
+#[cfg(test)]
+mod vise_race {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
+
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, FreeLibrary};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+        EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
+    };
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
+        VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    use super::{LOAD_LEN, SCN_MEM_EXECUTE, find_loads, redirect};
+
+    const PAGE: usize = 4096;
+    const ROUNDS: usize = 24;
+
+    /// The code being watched (start, end).
+    static WATCHED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    /// Writes into it that faulted: by the mod's thread, and by any other.
+    static MOD_FAULTS: AtomicUsize = AtomicUsize::new(0);
+    static OUR_FAULTS: AtomicUsize = AtomicUsize::new(0);
+    static MOD_THREAD: AtomicU32 = AtomicU32::new(0);
+    /// Odd while the mod hooks [`TARGETS`]; [`IDLE`] is the even value it
+    /// last saw once it stopped touching the code.
+    static ARMED: AtomicUsize = AtomicUsize::new(0);
+    static IDLE: AtomicUsize = AtomicUsize::new(0);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static HOOKS: AtomicUsize = AtomicUsize::new(0);
+    static TARGETS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes a valid record.
+        let record = unsafe { &*(*info).ExceptionRecord };
+        let at = record.ExceptionInformation[1];
+        let watched = WATCHED[0].load(SeqCst)..WATCHED[1].load(SeqCst);
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+            || record.NumberParameters < 2
+            || record.ExceptionInformation[0] != 1
+            || !watched.contains(&at)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // SAFETY: a plain query.
+        if unsafe { GetCurrentThreadId() } == MOD_THREAD.load(SeqCst) {
+            MOD_FAULTS.fetch_add(1, SeqCst);
+        } else {
+            OUR_FAULTS.fetch_add(1, SeqCst);
+        }
+        let mut old = 0;
+        // SAFETY: a page of the mapped test image.
+        unsafe { VirtualProtect(at as *const c_void, 1, PAGE_EXECUTE_READWRITE, &mut old) };
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+
+    /// The mod's thread: hooks one target after another while armed.
+    fn hook_like_vise() {
+        // SAFETY: a plain query.
+        MOD_THREAD.store(unsafe { GetCurrentThreadId() }, SeqCst);
+        let (mut targets, mut armed_as, mut i) = (Vec::new(), 0, 0usize);
+        while !STOP.load(SeqCst) {
+            let armed = ARMED.load(SeqCst);
+            if armed.is_multiple_of(2) {
+                IDLE.store(armed, SeqCst);
+                std::thread::yield_now();
+                continue;
+            }
+            if armed != armed_as {
+                targets = TARGETS.lock().unwrap().clone();
+                armed_as = armed;
+            }
+            let Some(&at) = targets.get(i % targets.len().max(1)) else { continue };
+            i = i.wrapping_add(7);
+            let at = at as *mut u8;
+            let mut old = 0;
+            // SAFETY: a byte of the mapped test image's code, outside every
+            // TLS load; the image stays mapped while armed.
+            unsafe {
+                assert_ne!(VirtualProtect(at.cast(), 1, PAGE_EXECUTE_READWRITE, &mut old), 0);
+                for _ in 0..200 {
+                    std::hint::spin_loop(); // the hook's own work (a trampoline)
+                }
+                at.write_volatile(at.read_volatile());
+                VirtualProtect(at.cast(), 1, old, &mut old);
+            }
+            HOOKS.fetch_add(1, SeqCst);
+        }
+    }
+
+    /// One byte outside every load in each page of `code` that holds one.
+    fn targets(code: &[(usize, usize)], sites: &[usize]) -> Vec<usize> {
+        let in_load = |b: usize| {
+            let k = sites.partition_point(|&s| s <= b);
+            k > 0 && b < sites[k - 1] + LOAD_LEN
+        };
+        let mut pages: Vec<usize> = sites.iter().map(|s| s & !(PAGE - 1)).collect();
+        pages.dedup();
+        pages
+            .into_iter()
+            .filter_map(|page| {
+                let (start, len) = code.iter().find(|(s, l)| (*s..s + l).contains(&page.max(*s)))?;
+                (page.max(*start)..(page + PAGE).min(start + len)).find(|&b| !in_load(b))
+            })
+            .collect()
+    }
+
+    fn protection(at: usize) -> u32 {
+        // SAFETY: zeroed is a valid MEMORY_BASIC_INFORMATION.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        assert_ne!(unsafe { VirtualQuery(at as _, &mut info, size_of_val(&info)) }, 0);
+        info.Protect
+    }
+
+    #[test]
+    fn loads_are_redirected_while_a_mod_hooks_the_code() {
+        let exe = std::env::current_exe().unwrap();
+        let prepared = crate::prepare(&std::fs::read(&exe).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join("vicity-loader-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(prepared.file_name());
+        crate::windows::write_if_changed(&path, &prepared.bytes).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+
+        // SAFETY: counts and mends only faults in the watched code.
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
+        assert!(!handler.is_null());
+        let vise = std::thread::spawn(hook_like_vise);
+        let (mut loads, mut overlapping, mut left, mut moved, mut writable) = (0, 0, 0, 0, 0);
+        for round in 0..ROUNDS {
+            // SAFETY: the prepared copy has no entry point and no imports:
+            // mapping it runs none of its code.
+            let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+            assert!(!module.is_null(), "{}", std::io::Error::last_os_error());
+            let base = module as usize;
+            let code: Vec<(usize, usize)> = prepared
+                .info
+                .sections
+                .iter()
+                .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+                .map(|s| (base + s.rva as usize, s.virtual_size as usize))
+                .collect();
+            let mut sites = Vec::new();
+            for &(start, len) in &code {
+                // SAFETY: the mapped image's code.
+                unsafe { find_loads(start, len, &mut sites) };
+            }
+            assert!(sites.len() > 10, "round {round}: {} loads", sites.len());
+            let targets = targets(&code, &sites);
+            // SAFETY: readable code of the mapped image.
+            let bytes: Vec<u8> = targets.iter().map(|&t| unsafe { (t as *const u8).read() }).collect();
+            *TARGETS.lock().unwrap() = targets.clone();
+            let end = code.iter().map(|(s, l)| s + l).max().unwrap();
+            WATCHED[1].store(end, SeqCst);
+            WATCHED[0].store(code[0].0, SeqCst);
+
+            // The mod hooks; `redirect` runs in the midst of it.
+            let hooks = HOOKS.load(SeqCst);
+            ARMED.fetch_add(1, SeqCst);
+            while HOOKS.load(SeqCst) < hooks + 50 {
+                std::thread::yield_now();
+            }
+            let before = HOOKS.load(SeqCst);
+            // SAFETY: just mapped, none of its code runs.
+            let patched = unsafe { redirect(base, &prepared.info) }.unwrap();
+            overlapping += HOOKS.load(SeqCst) - before;
+            let armed = ARMED.fetch_add(1, SeqCst) + 1;
+            while IDLE.load(SeqCst) != armed {
+                std::thread::yield_now();
+            }
+
+            loads += patched;
+            assert_eq!(patched, sites.len(), "round {round}");
+            let mut rest = Vec::new();
+            for &(start, len) in &code {
+                // SAFETY: as above.
+                unsafe { find_loads(start, len, &mut rest) };
+            }
+            left += rest.len();
+            // SAFETY: as above.
+            moved += targets.iter().zip(&bytes).filter(|(t, b)| unsafe { *(**t as *const u8) } != **b).count();
+            for &(start, len) in &code {
+                writable += (start..start + len)
+                    .step_by(PAGE)
+                    .filter(|&page| protection(page) != PAGE_EXECUTE_READ)
+                    .count();
+            }
+            WATCHED[0].store(0, SeqCst);
+            WATCHED[1].store(0, SeqCst);
+            // SAFETY: none of its code ran, and nothing of it is used again.
+            unsafe { FreeLibrary(module) };
+        }
+        STOP.store(true, SeqCst);
+        vise.join().unwrap();
+        // SAFETY: the handler added above.
+        unsafe { RemoveVectoredExceptionHandler(handler) };
+
+        let (ours, mods) = (OUR_FAULTS.load(SeqCst), MOD_FAULTS.load(SeqCst));
+        let summary = format!(
+            "{ROUNDS} rounds, {loads} loads rewritten, {overlapping} hooks while redirecting: \
+             {ours} faults of ours, {mods} of the mod's, {left} loads left, {moved} hooked \
+             bytes changed, {writable} code pages left with another protection"
+        );
+        eprintln!("vise race: {summary}");
+        assert!(overlapping > 0, "the mod never hooked while redirecting: {summary}");
+        assert_eq!((ours, mods, left, moved, writable), (0, 0, 0, 0, 0), "{summary}");
     }
 }

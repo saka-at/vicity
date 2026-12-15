@@ -24,6 +24,7 @@
 mod console_insn;
 mod crash;
 mod detour;
+mod freeze;
 mod hooks;
 pub mod minidump;
 pub mod prepare;
