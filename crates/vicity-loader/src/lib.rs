@@ -34,6 +34,7 @@ mod relocate;
 mod replay;
 pub mod rt_prune;
 pub mod resolve;
+mod samples;
 mod stacks;
 mod threads;
 mod thunks;
@@ -53,6 +54,7 @@ pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for
 pub use hooks::watchdog_heartbeat;
 pub use minidump::{hang_dump, write_dumps_to};
 pub use resolve::{ImportResolver, Provenance, Resolution};
+pub use samples::{hitch_samples_begin, hitch_samples_end, hitch_samples_take};
 pub use stacks::{dump_stacks, dump_stacks_at_once, dump_stacks_on_schedule};
 pub use threads::{disable_thread_calls, title_thread_start};
 pub use thunks::UnimplementedPolicy;

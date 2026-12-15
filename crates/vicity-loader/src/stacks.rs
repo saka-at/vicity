@@ -44,18 +44,18 @@ pub fn dump_stacks_on_schedule() {
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).
 #[repr(C)]
-struct BasicInfo {
-    exit_status: i32,
-    teb: *const usize,
-    client_id: [usize; 2],
-    affinity: usize,
-    priority: i32,
-    base_priority: i32,
+pub(crate) struct BasicInfo {
+    pub(crate) exit_status: i32,
+    pub(crate) teb: *const usize,
+    pub(crate) client_id: [usize; 2],
+    pub(crate) affinity: usize,
+    pub(crate) priority: i32,
+    pub(crate) base_priority: i32,
 }
 
 /// `GetThreadContext` wants a 16-byte aligned context.
 #[repr(C, align(16))]
-struct Aligned(CONTEXT);
+pub(crate) struct Aligned(pub(crate) CONTEXT);
 
 /// Prints every other thread's stack to stderr. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated
@@ -124,7 +124,7 @@ struct Taken {
 }
 
 /// The ids of this process's threads other than the calling one.
-fn other_threads() -> Vec<u32> {
+pub(crate) fn other_threads() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -178,7 +178,7 @@ fn take_all(ids: &[u32]) -> Vec<Taken> {
 }
 
 /// Whether `name` is a numbered helper of ours (`vicity-wide-3`, `vicity Opus decoder 1`): one of a pool.
-fn pooled(name: &str) -> bool {
+pub(crate) fn pooled(name: &str) -> bool {
     name.starts_with("vicity") && name.ends_with(|c: char| c.is_ascii_digit())
 }
 
@@ -200,7 +200,7 @@ fn wanted(name: &str, start: usize, frames: &[u64], title: &[(usize, usize)], ow
 }
 
 /// Our own image's base and size (its headers' `SizeOfImage`).
-fn own_image() -> (usize, usize) {
+pub(crate) fn own_image() -> (usize, usize) {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     // SAFETY: the process's own image, mapped for its life: its DOS header gives the NT headers, whose optional
     // header holds `SizeOfImage` at +0x50 from their start.
@@ -275,7 +275,7 @@ pub fn dump_stacks_at_once(some: bool) -> ([usize; 2], [std::time::Duration; 4])
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).
-fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
+pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
@@ -319,7 +319,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     (frames, (info.priority, info.base_priority))
 }
 
-fn start_of(thread: HANDLE) -> usize {
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -334,7 +334,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {
@@ -349,9 +349,12 @@ fn name_of(thread: HANDLE) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+    /// Held by the tests that suspend threads, so that they do not suspend each other's.
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn some_threads_are_the_titles_ours_and_busy_helpers() {
@@ -368,7 +371,7 @@ mod tests {
     }
 
     /// Threads named `names`, each waiting until the returned release is called; their ids.
-    fn waiting(names: &[String]) -> (Vec<u32>, impl FnOnce()) {
+    pub(crate) fn waiting(names: &[String]) -> (Vec<u32>, impl FnOnce()) {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let (tx, rx) = mpsc::channel();
         let threads: Vec<_> = names
@@ -402,6 +405,7 @@ mod tests {
 
     #[test]
     fn the_threads_are_unwound_first_and_written_as_dump_stacks_writes_them() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut names: Vec<String> = (0..100).map(|i| format!("vicity-test-{i}")).collect();
         names.push("vicity-test-waiter".into());
         let (ids, release) = waiting(&names);

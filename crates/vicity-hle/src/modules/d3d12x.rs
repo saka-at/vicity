@@ -53,7 +53,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
 
 pub use vicity_gpu::pipeline::{dump_at_stall, precompile, save_pipeline_cache, stacks_at_stall, wait_until_all_made};
 /// Every thread's stack at a long time without a present, as `VICITY_HITCH_STACKS` asks (diagnostic).
-pub use vicity_gpu::hitchstacks::stacks_at_hitch;
+pub use vicity_gpu::hitchstacks::{Sampler as HitchSampler, stacks_at_hitch};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use vicity_gpu::shader_replace;

@@ -245,6 +245,11 @@ pub fn title_thread_start(start: usize) {
     TITLE_START.store(start, Ordering::Relaxed);
 }
 
+/// [`TITLE_START`], 0 until named.
+pub(crate) fn title_start() -> usize {
+    TITLE_START.load(Ordering::Relaxed)
+}
+
 /// Windows calls every pointer between the CRT's markers `.CRT$XLA` and
 /// `.CRT$XLZ`; `XLAV` sorts ahead of the usual `XLB`, so ours runs before
 /// any other callback linked into the exe.
