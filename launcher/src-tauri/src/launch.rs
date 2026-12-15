@@ -954,8 +954,14 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     // Vega, integrated) are not measured and the static ISA results differed by program, so they keep 200959, as do
     // NVIDIA and Intel cards (not verified) and a generation not known. A new value builds the shader cache once
     // more (about 9 minutes here).
+    // RDNA4 also gets OPT_PLACE (524288, crates/vicity-shader/src/emit/bitcode/opt/place.rs): 1011967 = 487679 +
+    // 524288. Same card and runs (batch w17, engine c82eefd): -0.81 ms a frame against 487679 (se 0.22, 9 runs that
+    // passed the gate; -0.85 ms, se 0.17, all 12 runs) and -1.81 ms against 200959 (se 0.27); mean fps 35.98 (200959),
+    // 37.20 (487679), 38.27 (1011967). Card timing: program 39f0e9aeb156a61c 0.842 -> 0.127 ms a frame, nothing else
+    // moved by more than 0.06 ms. Exact for every lane that executes; with the bit off the translator output is
+    // byte-identical.
     let rdna4 = is_amd(&hw.gpu) && hw.family == "RDNA4";
-    let shader_opt = if rdna4 { "487679" } else { "200959" };
+    let shader_opt = if rdna4 { "1011967" } else { "200959" };
     e.set("VICITY_SHADER_OPT", shader_opt);
     e.set("VICITY_FEED_DIRECT", "1");
     if hw.vram_gb < 12 {
@@ -1281,13 +1287,14 @@ mod tests {
         };
         // The family as the launcher reads it from the card's name.
         let named = |gpu: &str| opt(gpu, crate::hardware::generation(gpu), "");
-        // RDNA4: 200959 + OPT_WRAP_MAX + OPT_LEGACY_ZERO_MIN + OPT_CLAMP_BOUNDS.
+        // RDNA4: 200959 + OPT_WRAP_MAX + OPT_LEGACY_ZERO_MIN + OPT_CLAMP_BOUNDS + OPT_PLACE.
+        assert_eq!(200959 | 8192 | 16384 | 262144 | 524288, 1011967);
         for gpu in [
             "AMD Radeon RX 9070 XT",
             "AMD Radeon RX 9070",
             "AMD Radeon RX 9060 XT",
         ] {
-            assert_eq!(named(gpu).as_deref(), Some("487679"), "{gpu}");
+            assert_eq!(named(gpu).as_deref(), Some("1011967"), "{gpu}");
         }
         // Every other generation and vendor as before.
         for gpu in [

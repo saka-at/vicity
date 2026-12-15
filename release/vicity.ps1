@@ -876,7 +876,12 @@ function Get-Launch($hw, $s) {
     # generations (RDNA1-3, Vega, integrated) are not measured and the static ISA results differed by program, so they
     # keep 200959, as do NVIDIA and Intel cards (not verified) and a generation not known. A new value builds the
     # shaders once more (about 9 minutes here).
-    $e.VICITY_SHADER_OPT = if ($hw.Gpu -match 'AMD|Radeon' -and $hw.Gen -eq 'RDNA4') { 487679 } else { 200959 }; $e.VICITY_FEED_DIRECT = 1
+    # RDNA4 also gets 524288 (OPT_PLACE): 1011967 = 487679 + 524288. Same card and runs (batch w17, engine c82eefd):
+    # -0.81 ms a frame against 487679 (se 0.22, 9 runs that passed the gate; -0.85 ms, se 0.17, all 12 runs) and
+    # -1.81 ms against 200959 (se 0.27); mean fps 35.98 (200959), 37.20 (487679), 38.27 (1011967). Card timing: program
+    # 39f0e9aeb156a61c 0.842 -> 0.127 ms a frame, nothing else moved by more than 0.06 ms. Exact for every lane that
+    # executes; with the bit off the translator output is byte-identical.
+    $e.VICITY_SHADER_OPT = if ($hw.Gpu -match 'AMD|Radeon' -and $hw.Gen -eq 'RDNA4') { 1011967 } else { 200959 }; $e.VICITY_FEED_DIRECT = 1
     # The automatic frame reset after loads (flicker cure) only with 12 GB+: it makes the renderer's resources again,
     # and on 8 GB cards testers saw the frame rate fall after such a change.
     if ($hw.VramGB -lt 12) { $e.VICITY_LOAD_RESET = '0' }
