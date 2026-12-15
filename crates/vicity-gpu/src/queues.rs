@@ -227,12 +227,13 @@ fn counts_send_waits(value: Option<&str>) -> bool {
 }
 
 /// Mip handles' lists with nothing to record ([`count_bare`]): every
-/// operation shows a kept texture (`crate::mips`) already in its resting
-/// state, so the list holds no barrier and no copy; and of them, those
-/// before which `crate::host` `Host::graphics_send` put a wait. That wait
-/// stays: what the graphics queue runs after such a list (the title's
-/// lists) goes behind the compute flights through it too, and the
-/// ordering those lists have without it is not known to be complete.
+/// operation shows a texture already drained (as a kept texture's
+/// exchange does, `crate::mips`), in its resting state, so the list holds
+/// no barrier and no copy; and of them, those before which `crate::host`
+/// `Host::graphics_send` put a wait. That wait stays: what the graphics
+/// queue runs after such a list (the title's lists) goes behind the
+/// compute flights through it too, and the ordering those lists have
+/// without it is not known to be complete.
 pub(crate) const BARE_LISTS: usize = 0;
 pub(crate) const BARE_WAITED: usize = 1;
 
@@ -261,7 +262,8 @@ pub(crate) fn count_bare(what: usize) {
 }
 
 /// With [`send_waits_counted`], the report's line of the waits between the
-/// host queues and of the sends' waits, per frame over `frames`.
+/// host queues and of the sends' waits, per frame over `frames`: the waits
+/// put (kept), by reason. None is skipped: no mode passes over a wait.
 pub(crate) fn send_waits_line(frames: f64) {
     if !send_waits_counted() {
         return;
@@ -273,8 +275,9 @@ pub(crate) fn send_waits_line(frames: f64) {
     let b = SEND_WAIT_BARE.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
     let (g, c) = (&w[GRAPHICS], &w[COMPUTE]);
     tracing::info!(
-        "send waits (VICITY_SEND_WAITS=count) per frame: the graphics queue told to wait for compute flights: the \
-         title's value waits {:.2}, a texture or range both touch {:.2}, a send or card copy a flight names or the \
+        "send waits (VICITY_SEND_WAITS=count; none skipped) per frame: the graphics queue told to wait for compute \
+         flights: the title's value waits {:.2}, a texture or range both touch {:.2}, a send or card copy a flight \
+         names or the \
          relay's fetch {:.2}, could not tell {:.2}, a title list's wait for earlier work {:.2}; of them put by the \
          layer's sends ahead of their lists: readback objects' bytes {:.2}, the texture events' uploads {:.2}, mip \
          handles' copies {:.2}, uploads into texture objects {:.2}, tile mappings taken out {:.2} (card copies not \
