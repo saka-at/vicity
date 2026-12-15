@@ -77,7 +77,7 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
-    /// When the title first created it ([`created`]; `crate::host::now_us`, 0: not yet), for the slow
+    /// When the title first created it ([`created`]; [`clock_us`], 0: not yet), for the slow
     /// first-use line.
     title_created_us: AtomicU64,
     /// How its last making went ([`Made`]; 0: none recorded), for the slow first-use line.
@@ -555,6 +555,18 @@ fn note_wait(us: u64, compute: bool) {
     }
 }
 
+/// Microseconds from this clock's first use to `at`: the title's creation of a pipeline and its first ask on one
+/// scale (the slow first-use line's `created_to_ask_ms`), read from instants already taken.
+fn clock_us(at: Instant) -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    at.saturating_duration_since(*EPOCH.get_or_init(Instant::now)).as_micros() as u64
+}
+
+/// From the title's creation ([`clock_us`] of it, 0: not known) to the ask at `asked`, in microseconds.
+fn created_to_ask_us(created_us: u64, asked: Instant) -> Option<u64> {
+    (created_us != 0).then(|| clock_us(asked).saturating_sub(created_us))
+}
+
 /// [`WAITS`] since the last call, cleared: waits, µs in all, the longest in µs, waits for compute pipelines.
 pub(crate) fn take_waits() -> [u64; 4] {
     std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()))
@@ -571,7 +583,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::created::note_quad(&base.key);
     }
     let mut wait_time = None;
-    // How long the wait was (any ask's, [`WaitCounted`]).
+    // When the first ask began its wait, and how long the wait was (any ask's, [`WaitCounted`]).
+    let mut asked_at = None;
     let waited_us = std::cell::Cell::new(0);
     let mut cause = resident::Miss::Unlisted;
     // Which wait it had, for the slow first-use line.
@@ -618,6 +631,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         if first {
             wait_time = Some(_counted.0.elapsed());
+            asked_at = Some(_counted.0);
         }
     }
     let made = p.made.get();
@@ -658,7 +672,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             let made = Made::unpack(p.made_how.load(Ordering::Relaxed));
             let wait_us = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX);
             let created = source.title_created_us.load(Ordering::Relaxed);
-            let asked = crate::host::now_us().saturating_sub(wait_us);
             tracing::info!(
                 frame,
                 key = %p.key,
@@ -669,7 +682,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 protection = %protection_of(source),
                 wait_kind,
                 maker = made.map_or("-", |m| m.maker()),
-                created_to_ask_ms = %ms_text((created != 0).then(|| asked.saturating_sub(created))),
+                created_to_ask_ms = %ms_text(asked_at.and_then(|at| created_to_ask_us(created, at))),
                 make_ms = %ms_text(made.map(|m| m.total_us)),
                 translate_ms = %ms_text(made.map(|m| m.translate_us)),
                 driver_ms = %ms_text(made.map(|m| m.driver_us)),
@@ -1279,7 +1292,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let p = shared(p);
     // (A listed one was queued before the title creates it: the title's own first creation is what is timed.)
     if p.title_created_us.load(Ordering::Relaxed) == 0 {
-        let _ = p.title_created_us.compare_exchange(0, crate::host::now_us().max(1), Ordering::Relaxed, Ordering::Relaxed);
+        let _ = p.title_created_us.compare_exchange(0, clock_us(Instant::now()).max(1), Ordering::Relaxed, Ordering::Relaxed);
     }
     queue(&p);
     p
@@ -3063,6 +3076,20 @@ mod tests {
         assert_eq!((waits, compute), (1, 1));
         assert!(us == longest_us && (5_000..1_000_000).contains(&us), "{us}");
         assert_eq!(waited.get(), us);
+    }
+
+    /// The time from the creation to the ask is to the ask itself: a delay after the wait (a thread descheduled
+    /// before the line) adds nothing to it.
+    #[test]
+    fn created_to_ask_is_to_the_ask_not_to_the_line() {
+        let created = clock_us(Instant::now()).max(1);
+        std::thread::sleep(Duration::from_millis(5));
+        let asked = Instant::now();
+        let before = created_to_ask_us(created, asked).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(created_to_ask_us(created, asked), Some(before));
+        assert!(before >= 5_000, "{before}");
+        assert_eq!(created_to_ask_us(0, asked), None);
     }
 
     #[test]

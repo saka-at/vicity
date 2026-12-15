@@ -562,6 +562,31 @@ mod driver_tests {
             assert!(sample_load(&mut sample, Duration::ZERO).is_none());
         }
     }
+
+    /// The driver's time of a making is its creation call alone: a wait for the creations' list ([`CALLS`],
+    /// held elsewhere here for 40 ms) and the time after the call are not counted.
+    #[test]
+    fn driver_time_is_the_creation_call_alone() {
+        let held = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let maker = std::thread::spawn(|| {
+            let (ns, compiles) = in_driver_here();
+            let made = {
+                let _call = call("make", "driver_time_test");
+                driver_call(true, || {
+                    std::thread::sleep(Duration::from_millis(2));
+                    7
+                })
+            };
+            std::thread::sleep(Duration::from_millis(40));
+            let (after_ns, after_compiles) = in_driver_here();
+            (made, after_ns - ns, after_compiles - compiles)
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        drop(held);
+        let (made, ns, compiles) = maker.join().unwrap();
+        assert_eq!((made, compiles), (7, 1));
+        assert!((2_000_000..40_000_000).contains(&ns), "{ns}");
+    }
 }
 
 struct Counts {
@@ -633,6 +658,15 @@ pub(crate) fn in_driver_here() -> (u64, u64) {
     IN_DRIVER.with(|d| d.get())
 }
 
+/// `create`, the host's creation call alone, timed into [`IN_DRIVER`] (`compile`: one without a blob). Called
+/// inside the creation's [`Call`], so the list's lock and the label are not counted as the driver's.
+fn driver_call<T>(compile: bool, create: impl FnOnce() -> T) -> T {
+    let began = Instant::now();
+    let made = create();
+    in_driver(began.elapsed(), compile);
+    made
+}
+
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
@@ -655,18 +689,33 @@ pub(crate) fn pipeline(
     let began = Instant::now();
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
-            let created = Instant::now();
-            let made = {
-                let _call = call("load", name);
-                guarded("load", || create(Some(&blob)))
+            // A compute load's time feeds the driver cache's estimate (`observe_load`, then the warm start's hold
+            // and rewarming): it is timed as it always was, with nothing added in it, and that same time is its
+            // driver time for the slow first-use line, counted after (with its creation's bookkeeping, a few
+            // microseconds). The others' host call is timed alone ([`driver_call`]); their time here is only
+            // counted.
+            let (created, made) = if KINDS[kind] == "compute" {
+                let created = Instant::now();
+                let made = {
+                    let _call = call("load", name);
+                    guarded("load", || create(Some(&blob)))
+                };
+                (created, made)
+            } else {
+                let created = Instant::now();
+                let made = {
+                    let _call = call("load", name);
+                    driver_call(false, || guarded("load", || create(Some(&blob))))
+                };
+                (created, made)
             };
-            in_driver(created.elapsed(), false);
             match made {
                 Ok(pso) => {
                     let elapsed = created.elapsed();
                     COUNTS.with_blob[kind].add(elapsed);
                     if KINDS[kind] == "compute" {
                         observe_load(elapsed);
+                        in_driver(elapsed, false);
                     }
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
@@ -680,6 +729,9 @@ pub(crate) fn pipeline(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    if KINDS[kind] == "compute" {
+                        in_driver(created.elapsed(), false);
+                    }
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -708,12 +760,10 @@ pub(crate) fn pipeline(
         }
     };
     let created = Instant::now();
-    let made = {
+    let pso = {
         let _call = call("make", name);
-        guarded("make", || create(None))
+        driver_call(true, || guarded("make", || create(None)))?
     };
-    in_driver(created.elapsed(), true);
-    let pso = made?;
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
