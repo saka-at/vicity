@@ -1930,6 +1930,19 @@ fn menu_cause_for_log() -> Option<&'static str> {
     unsafe { title_cause(base) }
 }
 
+/// `g_sys_pause_q` now (`SYS_PAUSE`: one bit per kind of pause request the title holds, bit k - 1 for kind k),
+/// `None` before the title's build is known: for the capture line, whose cause `sys_pause` alone does not say
+/// which kind holds it (`vicity_gpu::pager::sys_pause_kinds`).
+pub(crate) fn sys_pause_byte() -> Option<u8> {
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `READ_BASE` is non-zero only after matching the title's executable
+    // 1.0.2.1's prologue; the RVA lies within its mapped `.data` section.
+    Some(unsafe { ((base + SYS_PAUSE) as *const u8).read_volatile() })
+}
+
 /// The title's own checks of [`menu_or_paused_cause_with_map`], in its order, at `base`.
 ///
 /// # Safety

@@ -1985,6 +1985,12 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
     let in_menu = menu_cause.is_some();
     // For the long-frame line: what held the title between two presents, also if it is over at the second.
     vicity_gpu::longframe::input_look(menu_cause);
+    if menu_cause.is_some() {
+        // Its pause reasons are not 0 only while some cause holds.
+        if let Some(byte) = crate::mousehook::sys_pause_byte() {
+            vicity_gpu::longframe::saw_sys_pause(byte);
+        }
+    }
     let want = should_capture_mouse(
         native_mouse_enabled(),
         USER_WANT_CAPTURE.load(Ordering::Relaxed),
@@ -1992,11 +1998,16 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
         in_menu,
     );
     if CAPTURED.load(Ordering::Relaxed) != want {
+        // The title's pause reasons with their kinds (a streaming hold is kind 2): `sys_pause` as the cause does
+        // not say which.
+        let sys_pause = crate::mousehook::sys_pause_byte();
         tracing::info!(
             want,
             window_focused = focused.is_some(),
             in_menu,
             menu_cause = menu_cause.unwrap_or("none"),
+            sys_pause = %sys_pause.map_or_else(|| "-".to_owned(), |b| format!("{b:#04x}")),
+            sys_pause_kinds = %sys_pause.map_or_else(|| "-".to_owned(), crate::pager::sys_pause_kinds),
             map_active,
             user_wants = USER_WANT_CAPTURE.load(Ordering::Relaxed),
             "native mouse capture changes"
