@@ -2003,8 +2003,7 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
     );
     if CAPTURED.load(Ordering::Relaxed) != want {
         // The title's pause reasons with their kinds (a streaming hold is kind 2): `sys_pause` as the cause does
-        // not say which.
-        let sys_pause = crate::mousehook::sys_pause_byte();
+        // not say which. The look's byte, the one the cause was read from.
         tracing::info!(
             want,
             window_focused = focused.is_some(),

@@ -18,7 +18,7 @@
 //! ([`say_due`]). Nothing changes what is drawn or waited for.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, TryLockError};
 use std::time::Instant;
 
@@ -77,9 +77,14 @@ impl Waits {
     }
 }
 
-/// The longest wait's time between presents (as [`WAITS`] counts them), microseconds and key. Written only by a
-/// wait that is the longest of its time so far while that time lasts, and only if the lock is free; read only for
-/// a line, and only if free: no thread ever waits for it.
+/// The times between presents counted so far, in full (a [`WAITS`] word has only their last 6 bits), set by each
+/// present before it takes the word ([`take_waits`]): a key is tagged with it, so that it is never said with a time
+/// 64 presents later.
+static TIMES: AtomicU64 = AtomicU64::new(0);
+
+/// The longest wait's time between presents (in full, [`TIMES`]), microseconds and key. Written only by a wait
+/// that is the longest of its time so far while that time lasts, and only if the lock is free; read only for a
+/// line, and only if free: no thread ever waits for it.
 static LONGEST_KEY: Mutex<(u64, u64, String)> = Mutex::new((u64::MAX, 0, String::new()));
 
 /// A title thread waited `us` (a millisecond or more) for the pipeline `key` (`crate::pipeline::make`, `ready`,
@@ -87,48 +92,53 @@ static LONGEST_KEY: Mutex<(u64, u64, String)> = Mutex::new((u64::MAX, 0, String:
 /// its lock is free.
 pub(crate) fn pipeline_wait(us: u64, key: &str) {
     if let Some(time) = count_wait(&WAITS, us) {
-        keep_key(&WAITS, &LONGEST_KEY, time, us, key);
+        keep_key(&WAITS, &TIMES, &LONGEST_KEY, time, us, key);
     }
 }
 
-/// Adds a wait of `us` to `waits` in one atomic step: the time between presents it is of, if it is the longest of
-/// that time so far.
+/// Adds a wait of `us` to `waits` in one atomic step: the time between presents it is of (its last 6 bits), if it
+/// is the longest of that time so far. (Acquire: a time begun by a present is seen with its full count,
+/// [`take_waits`].)
 fn count_wait(waits: &AtomicU64, us: u64) -> Option<u64> {
-    let before = waits.fetch_update(Relaxed, Relaxed, |word| Some(with_wait(word, us))).unwrap_or_else(|word| word);
+    let before = waits.fetch_update(Acquire, Acquire, |word| Some(with_wait(word, us))).unwrap_or_else(|word| word);
     ((before & US_CAP) < us.min(US_CAP)).then_some(before >> TIME_SHIFT)
 }
 
-/// Keeps `key` as that of the longest wait of the time `time`, of `us`, if the key's lock is free and that time
-/// still lasts: a time a present has taken meanwhile is said without its key, and no later time can take it.
-fn keep_key(waits: &AtomicU64, longest: &Mutex<(u64, u64, String)>, time: u64, us: u64, key: &str) {
+/// Keeps `key` as that of the longest wait of the time whose last bits are `time`, of `us`, if the key's lock is
+/// free and that time still lasts: a time a present has taken meanwhile is said without its key, and no later time
+/// can take it. The key is tagged with the time in full ([`TIMES`]).
+fn keep_key(waits: &AtomicU64, times: &AtomicU64, longest: &Mutex<(u64, u64, String)>, time: u64, us: u64, key: &str) {
     let mut longest = match longest.try_lock() {
         Ok(longest) => longest,
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => return,
     };
-    if waits.load(Relaxed) >> TIME_SHIFT != time {
+    let full = times.load(Relaxed);
+    if full & TIME_MASK != time || waits.load(Relaxed) >> TIME_SHIFT != time {
         return;
     }
     let us = us.min(US_CAP);
-    if longest.0 != time || us > longest.1 {
-        longest.0 = time;
+    if longest.0 != full || us > longest.1 {
+        longest.0 = full;
         longest.1 = us;
         longest.2.clear();
         longest.2.push_str(key);
     }
 }
 
-/// Takes the waits of the time between presents now ending from `waits` whole, and begins the time `next`.
-fn take_waits(waits: &AtomicU64, next: u64) -> Waits {
-    Waits::of(waits.swap((next & TIME_MASK) << TIME_SHIFT, Relaxed))
+/// Takes the waits of the time between presents now ending from `waits` whole, and begins the time `next` (in
+/// full, set in `times` first; Release: a wait counted in the new time sees it, [`count_wait`]).
+fn take_waits(waits: &AtomicU64, times: &AtomicU64, next: u64) -> Waits {
+    times.store(next, Relaxed);
+    Waits::of(waits.swap((next & TIME_MASK) << TIME_SHIFT, Release))
 }
 
-/// The key of the longest of `waits`: `-` where none is known for it (no wait, its key's lock was taken as it
-/// ended, or its time was taken as it ended), `busy` where the lock is taken now (never waited for). (A key 64
-/// presents old could be said only for a longest wait of the very same microseconds whose own key was not kept.)
-fn longest_key(longest: &Mutex<(u64, u64, String)>, waits: &Waits) -> String {
+/// The key of the longest of `waits`, of the time `time` (in full): `-` where none is known for it (no wait, its
+/// key's lock was taken as it ended, or its time was taken as it ended), `busy` where the lock is taken now (never
+/// waited for).
+fn longest_key(longest: &Mutex<(u64, u64, String)>, waits: &Waits, time: u64) -> String {
     let pick = |longest: &(u64, u64, String)| {
-        if waits.count != 0 && longest.0 == waits.time && longest.1 == waits.longest_us {
+        if waits.count != 0 && longest.0 == time && longest.1 == waits.longest_us {
             longest.2.clone()
         } else {
             "-".to_owned()
@@ -140,7 +150,6 @@ fn longest_key(longest: &Mutex<(u64, u64, String)>, waits: &Waits) -> String {
         Err(TryLockError::WouldBlock) => "busy".to_owned(),
     }
 }
-
 
 /// The title's upscaler dispatches that asked for a reset of its history (a cut of the scene or of the camera)
 /// since the start (`crate::dlss`, `dispatch`).
@@ -309,14 +318,14 @@ pub(crate) struct Watch {
     said: Option<Instant>,
     /// Long times between presents not said since the last line (within [`SPACING_US`] of it).
     unsaid: u64,
-    /// The time between presents now counted in [`WAITS`] (its bits 58 to 63).
+    /// The time between presents now counted in [`WAITS`], in full ([`TIMES`]).
     time: u64,
 }
 
 impl Watch {
     pub(crate) fn new() -> Self {
-        let time = ((WAITS.load(Relaxed) >> TIME_SHIFT) + 1) & TIME_MASK;
-        let _ = take_waits(&WAITS, time);
+        let time = TIMES.load(Relaxed).wrapping_add(1);
+        let _ = take_waits(&WAITS, &TIMES, time);
         SEEN.store(0, Relaxed);
         Watch { last: Counts::now(), said: None, unsaid: 0, time }
     }
@@ -337,13 +346,15 @@ impl Watch {
     }
 
     /// The title presented at `at`, `interval_us` after its present before (`None` for the first). Under the
-    /// presenter's lock: takes no lock, reads no title memory and says nothing. Beyond the counters and the two
-    /// words taken for the next time ([`WAITS`], [`SEEN`]) it does nothing unless a line is due and INFO is on; a
-    /// line due is a few relaxed loads left on this thread, said by [`say_due`] once the lock is let go.
+    /// presenter's lock: takes no lock, reads no title pointer (only the pager's fixed pause byte, for a line due)
+    /// and says nothing. Beyond the counters and the words taken for the next time ([`WAITS`], [`TIMES`], [`SEEN`])
+    /// it does nothing unless a line is due and INFO is on; a line due is a few relaxed loads left on this thread,
+    /// said by [`say_due`] once the lock is let go.
     pub(crate) fn presented(&mut self, interval_us: Option<u32>, at: Instant) {
         let said = self.step(interval_us, at, Counts::now());
-        self.time = (self.time + 1) & TIME_MASK;
-        let waits = take_waits(&WAITS, self.time);
+        let ended = self.time;
+        self.time = self.time.wrapping_add(1);
+        let waits = take_waits(&WAITS, &TIMES, self.time);
         let seen = Seen::of(SEEN.swap(0, Relaxed));
         let Some(said) = said else {
             return;
@@ -354,6 +365,7 @@ impl Watch {
         DUE.set(Some(Due {
             frame: crate::queue::presented(),
             said,
+            time: ended,
             waits,
             seen,
             // The title's pause reasons: a byte at a fixed place in its image, as the pager reads it.
@@ -369,6 +381,8 @@ impl Watch {
 struct Due {
     frame: u64,
     said: Said,
+    /// The time between presents it ends, in full ([`TIMES`]), and its waits.
+    time: u64,
     waits: Waits,
     seen: Seen,
     sys_pause: Option<u8>,
@@ -408,7 +422,7 @@ pub(crate) fn say_due() {
         pipeline_waits = %count,
         pipeline_wait_ms = %wait_ms(waits.total_us),
         longest_wait_ms = %wait_ms(waits.longest_us),
-        longest_wait_key = %longest_key(&LONGEST_KEY, &waits),
+        longest_wait_key = %longest_key(&LONGEST_KEY, &waits, due.time),
         pipelines_queued = due.queued,
         rt_builds = over.rt[0],
         rt_updates = over.rt[1],
@@ -573,7 +587,8 @@ mod tests {
             pipeline_wait(7_000, "held");
             let after = Waits::of(WAITS.load(Relaxed));
             let counted = after.count > before || after.count == COUNT_CAP;
-            let _ = sent.send((counted, longest_key(&LONGEST_KEY, &after), crate::host::newest_title_event_text()));
+            let times = TIMES.load(Relaxed);
+            let _ = sent.send((counted, longest_key(&LONGEST_KEY, &after, times), crate::host::newest_title_event_text()));
         });
         let answer = got.recv_timeout(std::time::Duration::from_secs(5));
         drop((key, moments));
@@ -601,7 +616,7 @@ mod tests {
     /// the sum and the longest of the same waits, and no wait is lost.
     #[test]
     fn a_present_takes_the_waits_figures_together() {
-        let waits = std::sync::Arc::new(AtomicU64::new(0));
+        let (waits, times) = (std::sync::Arc::new(AtomicU64::new(0)), AtomicU64::new(0));
         let draws = {
             let waits = waits.clone();
             std::thread::spawn(move || {
@@ -614,48 +629,70 @@ mod tests {
                 }
             })
         };
-        let (mut time, mut taken, mut done) = (0, 0, false);
-        while !done {
-            done = draws.is_finished();
-            time = (time + 1) & TIME_MASK;
-            let w = take_waits(&waits, time);
+        let (mut time, mut taken) = (0, 0);
+        let mut take = || {
+            time += 1;
+            let w = take_waits(&waits, &times, time);
             assert_eq!(
                 (w.total_us, w.longest_us),
                 (w.count * 2_000, if w.count == 0 { 0 } else { 2_000 }),
                 "{w:?}"
             );
             taken += w.count;
+        };
+        while !draws.is_finished() {
+            take();
         }
         draws.join().unwrap();
+        take();
         assert_eq!(taken, 1_000);
     }
 
     /// A wait's key is said only with its own time's figures: a writer late past the present keeps no key (else a
-    /// wait of the same microseconds in the next time, whose own key was not kept, would be said with it).
+    /// wait of the same microseconds in the next time, whose own key was not kept, would be said with it), and a
+    /// key is never said with a time 64 presents later, whose waits' word has the same last bits.
     #[test]
-    fn a_late_key_is_not_said_with_the_next_time() {
-        let waits = AtomicU64::new(0);
+    fn a_key_is_said_only_with_its_own_time() {
+        let (waits, times) = (AtomicU64::new(0), AtomicU64::new(0));
         let longest = Mutex::new((u64::MAX, 0, String::new()));
         // A waits 100 ms in time 0; a present takes the time before A's thread comes to keep its key.
         let a = count_wait(&waits, 100_000).unwrap();
-        let first = take_waits(&waits, 1);
+        let first = take_waits(&waits, &times, 1);
         assert_eq!((first.count, first.total_us, first.longest_us), (1, 100_000, 100_000));
-        keep_key(&waits, &longest, a, 100_000, "a");
-        assert_eq!(longest_key(&longest, &first), "-");
+        keep_key(&waits, &times, &longest, a, 100_000, "a");
+        assert_eq!(longest_key(&longest, &first, 0), "-");
         // B waits as long in time 1 and cannot keep its key (its lock taken): said with none, not with A's.
         let b = count_wait(&waits, 100_000).unwrap();
         {
             let _taken = longest.lock().unwrap();
-            keep_key(&waits, &longest, b, 100_000, "b");
+            keep_key(&waits, &times, &longest, b, 100_000, "b");
         }
-        assert_eq!(longest_key(&longest, &take_waits(&waits, 2)), "-");
+        assert_eq!(longest_key(&longest, &take_waits(&waits, &times, 2), 1), "-");
         // C waits as long in time 2 and keeps its key; a shorter wait after it is not the longest.
         let c = count_wait(&waits, 100_000).unwrap();
-        keep_key(&waits, &longest, c, 100_000, "c");
+        keep_key(&waits, &times, &longest, c, 100_000, "c");
         assert_eq!(count_wait(&waits, 50_000), None);
-        let third = take_waits(&waits, 3);
+        let third = take_waits(&waits, &times, 3);
         assert_eq!((third.count, third.total_us, third.longest_us), (2, 150_000, 100_000));
-        assert_eq!(longest_key(&longest, &third), "c");
+        assert_eq!(longest_key(&longest, &third, 2), "c");
+        // Time 66, 64 presents on (the same last bits as C's): D waits as long and cannot keep its key; C's is not
+        // said with it.
+        for next in 4..=66 {
+            take_waits(&waits, &times, next);
+        }
+        let d = count_wait(&waits, 100_000).unwrap();
+        {
+            let _taken = longest.lock().unwrap();
+            keep_key(&waits, &times, &longest, d, 100_000, "d");
+        }
+        assert_eq!(longest_key(&longest, &take_waits(&waits, &times, 67), 66), "-");
+        // Time 130: a shorter wait than C's keeps its own key over C's.
+        for next in 68..=130 {
+            take_waits(&waits, &times, next);
+        }
+        let e = count_wait(&waits, 50_000).unwrap();
+        keep_key(&waits, &times, &longest, e, 50_000, "e");
+        assert_eq!(longest_key(&longest, &take_waits(&waits, &times, 131), 130), "e");
     }
 
     /// A line due is left on the present's thread and said once, after the present (no subscriber here: nothing
@@ -666,6 +703,7 @@ mod tests {
         DUE.set(Some(Due {
             frame: 1,
             said: Said { interval_us: 400_000, over: Counts::default(), unsaid: 0 },
+            time: 0,
             waits: Waits::default(),
             seen: Seen::of(0),
             sys_pause: None,
