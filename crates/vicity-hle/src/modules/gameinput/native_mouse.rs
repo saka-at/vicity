@@ -696,6 +696,13 @@ static UI_STATE: Mutex<UiState> = Mutex::new(UiState {
     wheel_phase: UiWheelPhase::Idle,
 });
 
+/// The pause reasons a poll's look says (`vicity_gpu::longframe::input_look`): the byte the cause's own check read
+/// (`checked`), so that a `sys_pause` cause always comes with its bits; else, while a cause before that check holds
+/// (none of which depends on the byte), the byte `read` now; none where nothing holds and the check was not reached.
+fn look_pause(cause: Option<&str>, checked: Option<u8>, read: impl FnOnce() -> Option<u8>) -> Option<u8> {
+    checked.or_else(|| cause.and_then(|_| read()))
+}
+
 fn should_capture_mouse(enabled: bool, user_wants: bool, focused: bool, in_menu: bool) -> bool {
     enabled && user_wants && focused && !in_menu
 }
@@ -1981,11 +1988,12 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
         GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
     }
     let map_active = crate::mousehook::is_map_active();
-    let menu_cause = crate::mousehook::menu_or_paused_cause_with_map(map_active);
+    let mut checked_pause = None;
+    let menu_cause = crate::mousehook::menu_or_paused_cause_seeing(map_active, &mut checked_pause);
     let in_menu = menu_cause.is_some();
     // For the long-frame line: what held the title between two presents, also if it is over at the second, as
-    // one look. Its pause reasons are not 0 only while some cause holds (`sys_pause` is one of them).
-    let sys_pause = menu_cause.and_then(|_| crate::mousehook::sys_pause_byte());
+    // one look.
+    let sys_pause = look_pause(menu_cause, checked_pause, crate::mousehook::sys_pause_byte);
     vicity_gpu::longframe::input_look(menu_cause, sys_pause);
     let want = should_capture_mouse(
         native_mouse_enabled(),
@@ -2232,6 +2240,19 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A look says the pause byte its cause's check read: cleared before a second read, a `sys_pause` cause still
+    /// comes with its bits; the byte is read again only for a cause before that check.
+    #[test]
+    fn a_look_says_the_pause_byte_its_cause_was_read_from() {
+        let unread = || -> Option<u8> { unreachable!("read again") };
+        assert_eq!(look_pause(Some("sys_pause"), Some(0x02), unread), Some(0x02));
+        assert_eq!(look_pause(Some("no_local_player"), Some(0), unread), Some(0));
+        assert_eq!(look_pause(None, Some(0), unread), Some(0));
+        assert_eq!(look_pause(None, None, unread), None);
+        assert_eq!(look_pause(Some("map"), None, || Some(0x02)), Some(0x02));
+        assert_eq!(look_pause(Some("frontend"), None, || None), None);
+    }
 
     #[test]
     fn azerty_keys_match_bindings_by_place_only() {

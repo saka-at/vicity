@@ -1896,6 +1896,13 @@ pub fn menu_or_paused_cause() -> Option<&'static str> {
 
 /// Fast path for the 8 ms poll loop when `map_active` was already checked.
 pub(crate) fn menu_or_paused_cause_with_map(map_active: bool) -> Option<&'static str> {
+    menu_or_paused_cause_seeing(map_active, &mut None)
+}
+
+/// [`menu_or_paused_cause_with_map`], leaving in `sys_pause` the title's pause reasons (`SYS_PAUSE`) as its own
+/// check read them, where it reached that check: the poll's look for the long-frame line says that byte, so that
+/// a `sys_pause` cause always comes with its bits (a second read could find them cleared).
+pub(crate) fn menu_or_paused_cause_seeing(map_active: bool, sys_pause: &mut Option<u8>) -> Option<&'static str> {
     if crate::settings::menu_open() {
         return Some("f1_menu");
     }
@@ -1918,7 +1925,9 @@ pub(crate) fn menu_or_paused_cause_with_map(map_active: bool) -> Option<&'static
         if *((base + MENU_PAUSE) as *const u8) != 0 {
             return Some("menu_pause");
         }
-        if *((base + SYS_PAUSE) as *const u8) != 0 {
+        let pause = *((base + SYS_PAUSE) as *const u8);
+        *sys_pause = Some(pause);
+        if pause != 0 {
             return Some("sys_pause");
         }
         if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
