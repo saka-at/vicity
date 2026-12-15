@@ -433,19 +433,68 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// A region of pages the system committed for these bytes alone
+    /// ([`Memory::zeroed`]), given back whole at the drop; else a block of
+    /// the heap's ([`Memory::heap`]).
+    pages: bool,
 }
 
-// SAFETY: plain heap memory, written by the storage workers through their
+// SAFETY: memory of its own (a block of the heap's, or a region of pages
+// reserved for it alone), written by the storage workers through their
 // requests' destinations (each request its own bytes) and read by the
-// detiling once every byte has landed.
+// detiling once every byte has landed; freed once, at the drop of the last
+// reference to it.
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+/// From this many bytes on a buffer's memory is pages of its own from the
+/// system ([`Memory::zeroed`]). The system gives committed pages zeroed as
+/// each is first touched, so having them costs one call into the kernel
+/// whatever their size; the heap writes every byte of a zeroed block
+/// before it hands it out, and a block it has no free room for comes on
+/// fresh pages, each faulted in by that writing. At 64 KiB the region is
+/// one granule of the system's reservations, none of it unused, and the
+/// heap's zeroing of sixteen pages costs about what the call does; under
+/// it the heap's blocks mostly come from pages it has touched before, and
+/// a region would take 64 KiB of address space for less. The reads' sizes
+/// are whole pages, and an in-place slice's whole 64 KiB granules
+/// (`apps/vicity` `mips.rs`, `commit_levels`).
+const PAGES_FROM: usize = 64 << 10;
+
 impl Memory {
-    /// `len` zeroed bytes.
+    /// `len` zeroed bytes (not none): from [`PAGES_FROM`] on, a region of
+    /// pages committed for them alone, whose pages the system zeroes as
+    /// each is first touched (by the storage worker that writes into it,
+    /// or by the detiling's read of bytes no request wrote: a zlib stream
+    /// may end short of its destination), so having them writes nothing
+    /// here; under that, or where the system refuses the region, the
+    /// heap's ([`Memory::heap`]).
     fn zeroed(len: usize) -> Arc<Memory> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if len >= PAGES_FROM {
+            // SAFETY: a new region, wherever the system puts it: it names
+            // no memory of anyone's.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            if !at.is_null() {
+                return Arc::new(Memory { at, len, pages: true });
+            }
+            if PAGES_REFUSED.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    len = format_args!("{len:#x}"),
+                    error = std::io::Error::last_os_error().to_string(),
+                    "mip handles: the system refused pages for a transient buffer; it is the heap's (said once)"
+                );
+            }
+        }
+        Memory::heap(len)
+    }
+
+    /// `len` zeroed bytes of the heap's, which writes every one of them
+    /// before it hands the block out: every buffer's memory before
+    /// `VICITY_MIP_BUFFERS` ([`buffers_old`]).
+    fn heap(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, pages: false })
     }
 
     /// The bytes, to read.
@@ -454,16 +503,161 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: `zeroed`'s or `heap`'s allocation of `len` bytes, every
+        // one of them zeroed or written since, live while `self` is; the
+        // caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        if self.pages {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the region `zeroed` reserved for this memory alone,
+            // given back only here: the last reference to it is gone, and
+            // with it every request that could write it.
+            if unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) } == 0 && PAGES_KEPT.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    at = format_args!("{:#x}", self.at as usize),
+                    len = format_args!("{:#x}", self.len),
+                    error = std::io::Error::last_os_error().to_string(),
+                    "mip handles: the system would not take a transient buffer's pages back; they stay (said once)"
+                );
+            }
+        } else {
+            // SAFETY: the box `heap` made, freed only here.
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        }
     }
+}
+
+/// Buffers whose region of pages the system refused ([`Memory::zeroed`]:
+/// they are the heap's), and regions it would not take back at a drop;
+/// since the start, each said at its first.
+static PAGES_REFUSED: AtomicU64 = AtomicU64::new(0);
+static PAGES_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// `VICITY_MIP_BUFFERS=old`: a read's buffer memory is had as before 15
+/// December 2026, for A/B runs: the heap's at every size, zeroed by it,
+/// under the handles' lock ([`read_into`]). Unset, `new` or anything else
+/// (said): [`Memory::zeroed`], before the lock. Read once, said at INFO
+/// when set.
+fn buffers_old() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| {
+        let Some(set) = std::env::var("VICITY_MIP_BUFFERS").ok().filter(|s| !s.trim().is_empty()) else {
+            return false;
+        };
+        match buffers_old_of(&set) {
+            Some(old) => {
+                tracing::info!(
+                    set = %set,
+                    "VICITY_MIP_BUFFERS: transient buffers' memory {}",
+                    if old {
+                        "is the heap's, under the handles' lock (as before)"
+                    } else {
+                        "is had before the handles' lock, pages of its own from 64 KiB on (the default)"
+                    }
+                );
+                old
+            }
+            None => {
+                tracing::warn!(set = %set, "VICITY_MIP_BUFFERS: not `old` or `new`; new");
+                false
+            }
+        }
+    })
+}
+
+/// What `VICITY_MIP_BUFFERS` set to `set` asks for: `Some(true)` for
+/// `old`, `Some(false)` for `new`, `None` for anything else.
+fn buffers_old_of(set: &str) -> Option<bool> {
+    let set = set.trim();
+    if set.eq_ignore_ascii_case("old") {
+        Some(true)
+    } else if set.eq_ignore_ascii_case("new") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// A read's buffer memory of `len` bytes ([`Memory::zeroed`]; `old`:
+/// [`Memory::heap`]), counted with the time it took to have
+/// ([`BUFFER_WINDOW`], and the diagnostics line).
+fn buffer_memory(len: usize, old: bool) -> Arc<Memory> {
+    let started = std::time::Instant::now();
+    let memory = if old { Memory::heap(len) } else { Memory::zeroed(len) };
+    let ns = started.elapsed().as_nanos() as u64;
+    let w = &BUFFER_WINDOW;
+    w.reads.fetch_add(1, Relaxed);
+    w.bytes.fetch_add(len as u64, Relaxed);
+    (if memory.pages { &w.pages } else { &w.heap }).fetch_add(1, Relaxed);
+    w.nanos.fetch_add(ns, Relaxed);
+    w.longest_ns.fetch_max(ns, Relaxed);
+    add(if memory.pages { BUFFERS_PAGES } else { BUFFERS_HEAP }, 1);
+    add(BUFFER_NS, ns);
+    memory
+}
+
+/// The transient buffers had since the 5 s report's last look, for its
+/// INFO line ([`buffers_line`]), which a release build says (the line of
+/// the handles' counts per frame is a diagnostics build's): reads, their
+/// bytes, buffers of pages of their own and of the heap's, and the time
+/// spent having their memory, in all and the longest. In relaxed steps: a
+/// buffer had as the line takes them may be split between two lines.
+struct BufferWindow {
+    reads: AtomicU64,
+    bytes: AtomicU64,
+    pages: AtomicU64,
+    heap: AtomicU64,
+    nanos: AtomicU64,
+    longest_ns: AtomicU64,
+}
+
+static BUFFER_WINDOW: BufferWindow = BufferWindow {
+    reads: AtomicU64::new(0),
+    bytes: AtomicU64::new(0),
+    pages: AtomicU64::new(0),
+    heap: AtomicU64::new(0),
+    nanos: AtomicU64::new(0),
+    longest_ns: AtomicU64::new(0),
+};
+
+/// A buffer whose memory took longer than this to have (nanoseconds) has
+/// the 5 s INFO line said: the stream tick holds the title's mip lock
+/// meanwhile, and the title's render thread may wait behind it.
+const SLOW_BUFFER_NS: u64 = 2_000_000;
+
+/// Whether the 5 s INFO line of the transient buffers is said: one took
+/// over [`SLOW_BUFFER_NS`] to have.
+fn buffers_line_said(longest_ns: u64) -> bool {
+    longest_ns > SLOW_BUFFER_NS
+}
+
+/// The report's INFO line of the transient buffers had over its last
+/// `window` seconds ([`BufferWindow`]), said only where
+/// [`buffers_line_said`]; the counts begin again at every call.
+pub(crate) fn buffers_line(window: f64) {
+    let w = &BUFFER_WINDOW;
+    let [reads, bytes, pages, heap, nanos, longest_ns] =
+        [&w.reads, &w.bytes, &w.pages, &w.heap, &w.nanos, &w.longest_ns].map(|c| c.swap(0, Relaxed));
+    if !buffers_line_said(longest_ns) {
+        return;
+    }
+    tracing::info!(
+        window_s = %format!("{window:.1}"),
+        reads,
+        mb = %format!("{:.1}", bytes as f64 / 1e6),
+        pages,
+        heap,
+        total_us = nanos / 1000,
+        longest_us = longest_ns / 1000,
+        way = if buffers_old() { "old (VICITY_MIP_BUFFERS)" } else { "new" },
+        "mip handles: a transient buffer's memory took over 2 ms to have since the last line (the stream tick holds \
+         the title's mip lock meanwhile)"
+    );
 }
 
 /// What a storage request whose destination lies in a transient buffer
@@ -730,6 +924,15 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // The memory is had before the handles' lock: zeroed memory of some
+    // size takes time to have, and the stream tick calls this under the
+    // title's mip lock, which the title's render thread may wait for (40 to
+    // 105 ms at a time in the heap's zeroing as the title's phone opens,
+    // measured 15 December 2026). Every read gets a buffer, so none had
+    // here goes unused. `VICITY_MIP_BUFFERS=old`: the heap's, under the
+    // lock, as before.
+    let old = buffers_old();
+    let ahead = (!old).then(|| buffer_memory(len as usize, false));
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -781,7 +984,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
+        let memory = ahead.unwrap_or_else(|| buffer_memory(len as usize, true));
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -2605,7 +2808,10 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const BUFFERS_PAGES: usize = 44;
+const BUFFERS_HEAP: usize = 45;
+const BUFFER_NS: usize = 46;
+const COUNTS: usize = 47;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2635,7 +2841,8 @@ pub(crate) fn line(frames: f64) {
             let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
             tracing::debug!(
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
-                 released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
+                 released {:.2}; reads into transient buffers {:.2}, {:.2} MB (their memory: {:.2} regions of pages of \
+                 their own, {:.2} blocks of the heap's, {:.3} ms having it); detiled {:.2} MB (reads with no upload \
                  memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
                  {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
                  objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
@@ -2646,6 +2853,9 @@ pub(crate) fn line(frames: f64) {
                 c[RELEASED],
                 c[READS],
                 mb(READ_BYTES),
+                c[BUFFERS_PAGES],
+                c[BUFFERS_HEAP],
+                c[BUFFER_NS] / 1e6,
                 mb(DETILED_BYTES),
                 c[NO_UPLOAD],
                 c[NOT_DETILED],
@@ -2762,5 +2972,145 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::{
+        Destination, HANDLE, Memory, PAGES_FROM, buffer_memory, buffers_line_said, buffers_old_of, destination, landed,
+        read_into, with_mips,
+    };
+
+    /// The system's granule of reservations: where a region of pages starts.
+    const GRANULE: usize = 64 << 10;
+
+    /// From [`PAGES_FROM`] bytes on a buffer's memory is a region of pages
+    /// of its own (it starts at a granule), under it a block of the heap's;
+    /// the old way has the heap's at every size.
+    #[test]
+    fn buffers_are_pages_from_64_kib_and_the_heaps_under_it() {
+        for (len, pages) in
+            [(1, false), (4096, false), (PAGES_FROM - 1, false), (PAGES_FROM, true), (PAGES_FROM + 1, true), (16 << 20, true)]
+        {
+            let new = Memory::zeroed(len);
+            assert_eq!((new.len, new.pages), (len, pages), "{len:#x} bytes");
+            if pages {
+                assert_eq!(new.at as usize % GRANULE, 0, "{len:#x} bytes: a region of its own");
+            }
+            let counted = buffer_memory(len, false);
+            assert_eq!((counted.len, counted.pages), (len, pages), "{len:#x} bytes, counted");
+            let old = buffer_memory(len, true);
+            assert_eq!((old.len, old.pages), (len, false), "{len:#x} bytes the old way");
+        }
+    }
+
+    /// Bytes no request wrote read as zero, in a region of pages and in a
+    /// block of the heap's alike: a zlib stream that ends short of its
+    /// destination leaves the buffer's tail as it was had.
+    #[test]
+    fn bytes_not_written_read_as_zero() {
+        for len in [PAGES_FROM - 4096 + 123, PAGES_FROM, 3 * PAGES_FROM + 4096 + 7, 5 << 20] {
+            for old in [false, true] {
+                let memory = buffer_memory(len, old);
+                let written = len / 3;
+                // SAFETY: the memory's own bytes, `written` of its `len`;
+                // nothing else names them.
+                unsafe { std::ptr::write_bytes(memory.at, 0xA5, written) };
+                // SAFETY: no request writes them.
+                let bytes = unsafe { memory.bytes() };
+                assert_eq!(bytes.len(), len);
+                assert!(bytes[..written].iter().all(|&b| b == 0xA5), "{len:#x} bytes (old {old}): those written");
+                assert!(bytes[written..].iter().all(|&b| b == 0), "{len:#x} bytes (old {old}): the rest is zero");
+            }
+        }
+    }
+
+    /// The drop gives the memory back: a thousand buffers of a MiB each,
+    /// had, written at both ends and dropped in turn, leave the process's
+    /// commit where it was, give or take what other tests do meanwhile;
+    /// kept, they would add a GiB. The heap's blocks the same.
+    #[test]
+    fn dropped_buffers_give_their_memory_back() {
+        const LEN: usize = 1 << 20;
+        const TIMES: usize = 1024;
+        for old in [false, true] {
+            let before = crate::host::private_bytes();
+            for _ in 0..TIMES {
+                let memory = buffer_memory(LEN, old);
+                assert_eq!(memory.pages, !old);
+                // SAFETY: the memory's own first and last bytes.
+                unsafe {
+                    memory.at.write(1);
+                    memory.at.add(LEN - 1).write(1);
+                }
+            }
+            let after = crate::host::private_bytes();
+            assert!(
+                after.saturating_sub(before) < (TIMES * LEN / 2) as u64,
+                "old {old}: commit grew by {} MB over {TIMES} buffers of a MiB",
+                after.saturating_sub(before) >> 20
+            );
+        }
+    }
+
+    /// `VICITY_MIP_BUFFERS`: `old` is the old way, `new` the new, in any
+    /// case and with spaces around; anything else is neither (the new way,
+    /// said).
+    #[test]
+    fn the_switch_reads_old_and_new() {
+        assert_eq!(buffers_old_of("old"), Some(true));
+        assert_eq!(buffers_old_of(" OLD "), Some(true));
+        assert_eq!(buffers_old_of("new"), Some(false));
+        assert_eq!(buffers_old_of("New"), Some(false));
+        assert_eq!(buffers_old_of("1"), None);
+        assert_eq!(buffers_old_of("older"), None);
+    }
+
+    /// The INFO line is said only for a buffer that took over 2 ms to have.
+    #[test]
+    fn the_line_is_said_only_over_2_ms() {
+        assert!(!buffers_line_said(0));
+        assert!(!buffers_line_said(2_000_000));
+        assert!(buffers_line_said(2_000_001));
+    }
+
+    /// A read into a handle no record has: its buffer of pages is had,
+    /// registered at its address, named by the requests into it, and goes
+    /// when all its bytes have landed, one request having written only
+    /// part of its own (a short stream: the rest reads as zero).
+    #[test]
+    fn a_read_into_pages_is_registered_and_goes_when_landed() {
+        let len = 3 * PAGES_FROM + 4096;
+        let half = len / 2;
+        let at = read_into(HANDLE, 0, len as u64);
+        assert!(!at.is_null());
+        assert_eq!(at as usize % GRANULE, 0, "a region of pages");
+        let registered = |at: *mut u8| with_mips(|m| m.buffers.get(&(at as usize)).map(|b| (b.memory.len, b.memory.pages)));
+        assert_eq!(registered(at), Some((len, true)));
+
+        let (Destination::Buffer(first), Destination::Buffer(second)) =
+            (destination(at as usize, half), destination(at as usize + half, len - half))
+        else {
+            panic!("the requests name the buffer");
+        };
+        assert_eq!((first.from, first.len, second.from, second.len), (0, half, half, len - half));
+        // The first request writes its bytes, the second a tenth of its.
+        // SAFETY: each request's own bytes of the live buffer.
+        unsafe {
+            std::ptr::write_bytes(at, 0x5A, half);
+            std::ptr::write_bytes(at.add(half), 0x3C, (len - half) / 10);
+        }
+        {
+            // SAFETY: the buffer is live (the map and the holds keep it),
+            // and nothing writes it now.
+            let bytes = unsafe { std::slice::from_raw_parts(at, len) };
+            assert!(bytes[half + (len - half) / 10..].iter().all(|&b| b == 0), "what no request wrote is zero");
+        }
+
+        landed(Destination::Buffer(first), true);
+        assert_eq!(registered(at), Some((len, true)), "half its bytes have landed");
+        landed(Destination::Buffer(second), true);
+        assert_eq!(registered(at), None, "every byte has landed: the buffer went");
     }
 }
