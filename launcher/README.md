@@ -240,8 +240,8 @@ Put `vicity.exe` in the install folder, beside `vicity.ps1` and `bin\`. It finds
   folder).
 - `powershell -File tools\parity.ps1`, then `$env:VICITY_PARITY="$env:TEMP\vicity-parity"; cargo test parity`: the
   launch plan against `vicity.ps1`'s own Get-Launch for 3000 random settings and PCs, then every card in its list at
-  8, 12, 16 and 24 GB with the per-card switches set by hand (environment, command line, game settings, summary,
-  OptiScaler pick).
+  8, 12, 16 and 24 GB with the default settings, alone and with the per-card switches set by hand (environment,
+  command line, game settings, summary, OptiScaler pick).
 - `powershell -File tools\card-defaults.ps1`: `vicity.ps1`'s per-card defaults by card name and memory (shader
   options, barrier merging on RX 6000 / 7000, the alias pool from 16 GB) and Extra winning over each; `cargo test
   launch` checks the same cases in this launcher.
