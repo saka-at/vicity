@@ -218,6 +218,28 @@ pub fn set_menu_paused_probe(probe: fn() -> bool) {
     let _ = MENU_PAUSED.set(probe);
 }
 
+/// The title's pause reasons now (`g_sys_pause_q`, one bit per kind of pause request held, [`STREAMING_PAUSE`]
+/// among them), `None` where they are not known ([`install`]): for the long-frame line (`crate::longframe`).
+pub(crate) fn sys_pause() -> Option<u8> {
+    let t = TITLE.get().filter(|t| t.pause != 0)?;
+    // SAFETY: the title's pause reasons, a byte in its mapped image.
+    Some(unsafe { (t.pause as *const u8).read_volatile() })
+}
+
+/// The kinds of pause request a `g_sys_pause_q` byte holds (bit k - 1 for kind k), joined by `+`: kind 2 as
+/// `streaming` ([`STREAMING_PAUSE`], the one kind whose request site is known), the others as `kind<k>`; `none`
+/// for none. For the lines that say the byte.
+pub fn sys_pause_kinds(byte: u8) -> String {
+    if byte == 0 {
+        return "none".to_owned();
+    }
+    (0..8u8)
+        .filter(|bit| byte & (1 << bit) != 0)
+        .map(|bit| if 1 << bit == STREAMING_PAUSE { "streaming".to_owned() } else { format!("kind{}", bit + 1) })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 /// Whether the title is on a pause menu or map (asked at most every 200 ms).
 fn menu_paused_now() -> bool {
     #[cfg(test)]
@@ -1694,6 +1716,14 @@ mod tests {
     use std::sync::Mutex;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn sys_pause_kinds_name_each_bit_and_the_streaming_hold() {
+        assert_eq!(sys_pause_kinds(0), "none");
+        assert_eq!(sys_pause_kinds(STREAMING_PAUSE), "streaming");
+        assert_eq!(sys_pause_kinds(0b101), "kind1+kind3");
+        assert_eq!(sys_pause_kinds(0x83), "kind1+streaming+kind8");
+    }
 
     /// In the pause a hand-out is lent up to the title's own budget even with
     /// no room on the card: a refusal there is the title's deadlock `int3`.

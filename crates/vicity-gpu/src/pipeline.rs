@@ -1094,6 +1094,16 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// Whether a title thread stands in [`wait_until_all_made`] now (`make::held_at_phases`).
+pub(crate) fn held_at_phases() -> bool {
+    make::held_at_phases()
+}
+
+/// Holds in [`wait_until_all_made`] begun and ended since the start (`make::load_hold_edges`).
+pub(crate) fn load_hold_edges() -> u64 {
+    make::load_hold_edges()
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();

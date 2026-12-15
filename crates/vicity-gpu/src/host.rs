@@ -1306,6 +1306,13 @@ fn title_events_say_the_newest_first() {
     assert_eq!(title_events_text(&std::collections::VecDeque::new(), 5, 5), "");
 }
 
+/// The title's newest moment ([`title_event`]) and how long ago it was, in microseconds: for the long-frame line
+/// (`crate::longframe`).
+pub(crate) fn newest_title_event() -> Option<(&'static str, u64)> {
+    let events = TITLE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    events.back().map(|&(at, _, what)| (what, now_us().saturating_sub(at)))
+}
+
 /// Microseconds since the first call.
 pub(crate) fn now_us() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -14559,6 +14566,8 @@ struct Meter {
     generated: u64,
     /// The session watch's state (`crate::sessionwatch`), fed each second.
     session: crate::sessionwatch::Watch,
+    /// The long-frame line's state (`crate::longframe`), fed each present.
+    long: crate::longframe::Watch,
 }
 
 impl Meter {
@@ -14580,6 +14589,7 @@ impl Meter {
             plots: Plots::new(),
             generated: crate::fgrate::generated_so_far(),
             session: crate::sessionwatch::Watch::default(),
+            long: crate::longframe::Watch::new(),
         }
     }
 
@@ -14625,6 +14635,7 @@ impl Meter {
             self.intervals.push(us);
             crate::perflog::presented(us);
         }
+        self.long.presented(interval, now);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "vicity_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]

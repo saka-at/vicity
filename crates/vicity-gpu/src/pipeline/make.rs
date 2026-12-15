@@ -531,23 +531,27 @@ pub(crate) fn waiting() -> u64 {
 /// by the line: the four are of the same waits.
 static WAITS: Mutex<[u64; 4]> = Mutex::new([0; 4]);
 
-/// Counts a wait in [`ready`] when dropped: when it was asked, and whether the pipeline is a compute one.
-struct WaitCounted(Instant, bool);
+/// Counts a wait in [`ready`] when dropped: when it was asked, whether the pipeline is a compute one, and its key.
+struct WaitCounted<'a>(Instant, bool, &'a str);
 
-impl Drop for WaitCounted {
+impl Drop for WaitCounted<'_> {
     fn drop(&mut self) {
-        note_wait(self.0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64, self.1);
+        note_wait(self.0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64, self.1, self.2);
     }
 }
 
-/// Counts a wait of `us` in [`WAITS`] if it is a millisecond or more.
-fn note_wait(us: u64, compute: bool) {
+/// Counts a wait of `us` for the pipeline `key` in [`WAITS`] if it is a millisecond or more, and for the
+/// long-frame line (`crate::longframe`).
+fn note_wait(us: u64, compute: bool, key: &str) {
     if us >= 1000 {
-        let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
-        waits[0] += 1;
-        waits[1] = waits[1].saturating_add(us);
-        waits[2] = waits[2].max(us);
-        waits[3] += u64::from(compute);
+        {
+            let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+            waits[0] += 1;
+            waits[1] = waits[1].saturating_add(us);
+            waits[2] = waits[2].max(us);
+            waits[3] += u64::from(compute);
+        }
+        crate::longframe::pipeline_wait(us, key);
     }
 }
 
@@ -578,7 +582,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 cause = resident::Miss::Listed;
             }
         }
-        let _counted = WaitCounted(Instant::now(), p.computes());
+        let _counted = WaitCounted(Instant::now(), p.computes(), &p.key);
         start(p, REQUESTED);
         // Quad variants inherit their base graphics state. Smooth mode
         // must never spend a wait budget on geometry, shadows or mesh work.
@@ -1648,6 +1652,22 @@ pub(super) fn say_counts(at: &str) {
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+/// Whether the title stands in [`wait_until_all_made`] now: on a loading screen, held until every queued pipeline
+/// is made (for the long-frame line, `crate::longframe`).
+pub(crate) fn held_at_phases() -> bool {
+    AT_PHASES.load(Ordering::Relaxed)
+}
+
+/// [`AT_PHASES`] set and cleared since the start, where pipelines were queued as it was set (a hold, not a return
+/// at once): a hold that began or ended between two presents shows in their difference even when it is over at the
+/// second (the long-frame line).
+static AT_PHASES_EDGES: AtomicU64 = AtomicU64::new(0);
+
+/// [`AT_PHASES_EDGES`].
+pub(crate) fn load_hold_edges() -> u64 {
+    AT_PHASES_EDGES.load(Ordering::Relaxed)
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -1668,6 +1688,7 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    AT_PHASES_EDGES.fetch_add(u64::from(waiting > 0), Ordering::Relaxed);
     // After 60 s without a pipeline finished (the driver stuck on a last few), the title goes on: they are made
     // when drawn.
     let mut moved = (FINISHED.load(Ordering::Relaxed), Instant::now());
@@ -1682,6 +1703,7 @@ pub fn wait_until_all_made() {
         }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    AT_PHASES_EDGES.fetch_add(u64::from(waiting > 0), Ordering::Relaxed);
     // A warm start's early end of the hold (VICITY_WARM_NO_HOLD=1): the menu's limit ends with the title's wait,
     // also when that wait gave up on a last few.
     EARLY.store(false, Ordering::Relaxed);
@@ -3024,12 +3046,12 @@ mod tests {
     #[test]
     fn waits_of_a_millisecond_or_more_are_counted_and_taken_once() {
         let _ = take_waits();
-        note_wait(999, true);
-        note_wait(3_000, false);
-        note_wait(7_000, true);
+        note_wait(999, true, "a");
+        note_wait(3_000, false, "b");
+        note_wait(7_000, true, "c");
         assert_eq!(take_waits(), [2, 10_000, 7_000, 1]);
         assert_eq!(take_waits(), [0; 4]);
-        drop(WaitCounted(Instant::now() - Duration::from_millis(5), true));
+        drop(WaitCounted(Instant::now() - Duration::from_millis(5), true, "d"));
         let [waits, us, longest_us, compute] = take_waits();
         assert_eq!((waits, compute), (1, 1));
         assert!(us == longest_us && (5_000..1_000_000).contains(&us), "{us}");

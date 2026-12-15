@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use vicity_tracy::Zone;
 
-/// Always-on lock-free per-stage microsecond accumulators (read and reset
-/// once per second in `Host::frame`).
+/// Always-on lock-free per-stage microsecond accumulators since the start
+/// (the 5 s profile line takes their growth, [`take_profile`]).
 static PLACE_US: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 
 thread_local! {
@@ -57,8 +57,21 @@ pub(crate) fn place_idx(place: Place) -> usize {
     }
 }
 
+/// [`PLACE_US`] as [`take_profile`] last took it. [`PLACE_US`] itself only grows, so that the long-frame line
+/// (`crate::longframe`) can take its own differences between presents ([`profile_total`]).
+static TAKEN_US: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+
+/// Each place's microseconds since the last call (one caller: the 5 s profile line).
 pub(crate) fn take_profile() -> [u64; 26] {
-    std::array::from_fn(|i| PLACE_US[i].swap(0, Ordering::Relaxed))
+    std::array::from_fn(|i| {
+        let total = PLACE_US[i].load(Ordering::Relaxed);
+        total.wrapping_sub(TAKEN_US[i].swap(total, Ordering::Relaxed))
+    })
+}
+
+/// The microseconds of the place at `idx` ([`place_idx`]) since the start.
+pub(crate) fn profile_total(idx: usize) -> u64 {
+    PLACE_US[idx].load(Ordering::Relaxed)
 }
 
 /// A place or stage that has a zone.

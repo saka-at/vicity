@@ -99,6 +99,7 @@ mod host;
 pub use host::{note_title_window, set_cursor_wanted, set_on_close};
 mod indirect;
 pub mod list;
+pub mod longframe;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;

@@ -361,7 +361,18 @@ pub(crate) fn submitted(lists: &[&HostList]) {
     let triangles = lists.iter().map(|l| l.streamed_triangles.load(Ordering::Relaxed)).sum::<u64>();
     if triangles != 0 {
         STREAMED.fetch_add(triangles, Ordering::Relaxed);
+        SINCE_START[4].fetch_add(triangles, Ordering::Relaxed);
     }
+}
+
+/// Bottom-level builds, updates, top-level builds and rehydrates made, and streamed triangles submitted, since the
+/// start, never taken (unlike [`C`], which the report takes in builds with diagnostics, and [`STREAMED`]): the
+/// long-frame line's differences between presents (`crate::longframe`).
+static SINCE_START: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`SINCE_START`]: builds, updates, top-level builds, rehydrates, streamed triangles.
+pub(crate) fn since_start() -> [u64; 5] {
+    std::array::from_fn(|i| SINCE_START[i].load(Ordering::Relaxed))
 }
 
 fn over_budget(triangles: u64) -> bool {
@@ -3806,6 +3817,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 _ => (C_BUILDS, crate::blackbox::RT_BUILDS),
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            let slot = match counter {
+                C_BUILDS => 0,
+                C_UPDATES => 1,
+                C_TOPS => 2,
+                _ => 3,
+            };
+            SINCE_START[slot].fetch_add(1, Ordering::Relaxed);
             // Per list, for a hang's report of the flights (`crate::blackbox`).
             crate::blackbox::rt_built(l, kind);
             #[cfg(feature = "diagnostics")]

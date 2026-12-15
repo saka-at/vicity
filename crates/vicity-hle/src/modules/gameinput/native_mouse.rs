@@ -1983,6 +1983,8 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
     let map_active = crate::mousehook::is_map_active();
     let menu_cause = crate::mousehook::menu_or_paused_cause_with_map(map_active);
     let in_menu = menu_cause.is_some();
+    // For the long-frame line: what held the title between two presents, also if it is over at the second.
+    vicity_gpu::longframe::input_look(menu_cause);
     let want = should_capture_mouse(
         native_mouse_enabled(),
         USER_WANT_CAPTURE.load(Ordering::Relaxed),
