@@ -53,11 +53,27 @@ fn rx_number(name: &str) -> Option<u32> {
     None
 }
 
+/// "AI PRO R9" and three digits (spaces allowed between the words): "AMD Radeon AI PRO R9700"
+/// and its kin, RDNA4 workstation cards (gfx1201) whose names have no "RX".
+fn ai_pro_r9(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    up.match_indices("AI").any(|(i, _)| {
+        let Some(rest) = up[i + 2..].trim_start().strip_prefix("PRO") else {
+            return false;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix("R9") else {
+            return false;
+        };
+        rest.len() >= 3 && rest.as_bytes()[..3].iter().all(u8::is_ascii_digit)
+    })
+}
+
 pub fn generation(name: &str) -> &'static str {
     match rx_number(name).map(|n| n / 1000) {
         Some(9) => "RDNA4",
         Some(7) => "RDNA3",
         Some(6) => "RDNA2",
+        _ if ai_pro_r9(name) => "RDNA4",
         _ => {
             // Radeon 8x0M / 8x00S (Strix Point, Strix Halo).
             let up = name.to_ascii_uppercase();
@@ -526,6 +542,8 @@ mod tests {
         assert_eq!(generation("AMD Radeon RX6700XT"), "RDNA2");
         assert_eq!(generation("AMD Radeon 890M Graphics"), "RDNA3.5");
         assert_eq!(generation("AMD Radeon 8060S Graphics"), "RDNA3.5");
+        assert_eq!(generation("AMD Radeon AI PRO R9700"), "RDNA4");
+        assert_eq!(generation("AMD Radeon R9 390 Series"), "Other");
         assert_eq!(generation("NVIDIA GeForce RTX 5050"), "Other");
     }
 

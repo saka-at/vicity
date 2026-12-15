@@ -257,8 +257,9 @@ function Get-Hardware {
         if ($hz -le 1) { $hz = 0 }
         if ($modeH -lt 0) { $modeH = 0 }
     } catch { $hz = 0; $modeH = 0 }
+    # RDNA4 also: the Radeon AI PRO R9700 and its kin (workstation cards, gfx1201), whose names have no "RX".
     $gen = switch -Regex ($name) {
-        'RX\s*9\d{3}' { 'RDNA4' } 'RX\s*7\d{3}' { 'RDNA3' } 'RX\s*6\d{3}' { 'RDNA2' } 'Radeon\s*(8\d{2}0S|8\d0M)' { 'RDNA3.5' } default { 'Other' }
+        'RX\s*9\d{3}|AI\s*PRO\s*R9\d{3}' { 'RDNA4' } 'RX\s*7\d{3}' { 'RDNA3' } 'RX\s*6\d{3}' { 'RDNA2' } 'Radeon\s*(8\d{2}0S|8\d0M)' { 'RDNA3.5' } default { 'Other' }
     }
     [pscustomobject]@{
         Gpu = $name; Gen = $gen

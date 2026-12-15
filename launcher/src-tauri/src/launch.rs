@@ -1293,6 +1293,7 @@ mod tests {
             "AMD Radeon RX 9070 XT",
             "AMD Radeon RX 9070",
             "AMD Radeon RX 9060 XT",
+            "AMD Radeon AI PRO R9700",
         ] {
             assert_eq!(named(gpu).as_deref(), Some("1011967"), "{gpu}");
         }
