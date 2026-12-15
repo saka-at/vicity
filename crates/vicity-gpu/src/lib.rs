@@ -94,6 +94,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod hitchstacks;
 pub(crate) mod hudless;
 mod host;
 pub use host::{note_title_window, set_cursor_wanted, set_on_close};

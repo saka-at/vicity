@@ -14663,6 +14663,8 @@ impl Meter {
             crate::perflog::presented(us);
         }
         self.long.presented(interval, now);
+        // When this was, for the hitch stacks' watch (`crate::hitchstacks`, `VICITY_HITCH_STACKS`).
+        crate::hitchstacks::presented(now);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "vicity_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
