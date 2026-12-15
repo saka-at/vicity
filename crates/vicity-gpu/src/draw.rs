@@ -4689,7 +4689,7 @@ impl State {
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
             let _z_slot = vicity_tracy::zone_fine!("heap pass: a slot");
-            let _before = picks.take(index);
+            let before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4733,7 +4733,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
-                && let before = &_before
+                && let before = &before
                 && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
                 && !written
             {
@@ -4775,6 +4775,14 @@ impl State {
             }
             if let Some(now) = now {
                 picks.put(index, now);
+            }
+            // What the pass kept of the slot may be the last count of a host
+            // copy the title let go of: its buffer's destruction waits behind
+            // the card's paging (60 ms on this recording thread as the phone
+            // opened, the pass's lock held), and is the release thread's
+            // (`crate::release`). Another count is let go here.
+            if let Some(Picked { copy: Some((copy, ..)), .. }) = before {
+                crate::release::last_count(copy);
             }
         }
         let _z_spans = vicity_tracy::zone_fine!("heap pass: spans refreshed");

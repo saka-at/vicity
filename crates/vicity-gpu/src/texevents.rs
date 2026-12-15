@@ -1127,15 +1127,23 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
+    // What is let go here (the memory made and not used, or the arena it
+    // replaced, destroyed here once no upload holds it) is the release
+    // thread's to drop (`crate::release`): a destruction waits behind the
+    // card's paging, and the storage thread was found waiting here in most
+    // of the samples over the phone's long frames (runs of 15 December
+    // 2026).
     if !may(q) {
         drop(g);
-        drop(made);
+        crate::release::release(made);
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
-    drop(spare);
+    if let Some(spare) = spare {
+        crate::release::release(spare);
+    }
     Some(r)
 }
 

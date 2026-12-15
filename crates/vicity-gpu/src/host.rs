@@ -642,8 +642,13 @@ pub(crate) fn copy_line(frames: f64) {
     );
 }
 
-/// A retired object, dropped on whatever thread finishes the submission.
-struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
+/// A retired object, dropped once the submissions it waits for have
+/// finished: by the release thread (`crate::release`), or, where `here`
+/// ([`retire_here`]), on whatever thread finishes the submission.
+struct Retired {
+    object: Box<dyn std::any::Any>,
+    here: bool,
+}
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
@@ -1188,19 +1193,41 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 }
 
 /// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// if none is. The drop itself is the release thread's (`crate::release`):
+/// the last release of a D3D12 object waits behind the card's paging, 255 ms
+/// on the title's present thread as the phone opened, and nothing waits for
+/// a retired object to be gone.
 pub(crate) fn retire<T: 'static>(object: T) {
+    retire_as(object, false);
+}
+
+/// [`retire`] of an object whose drop does work the layer counts on where
+/// the submission is seen finished (`crate::rt`'s `Remake` shows a built
+/// top level in the view heap's slots): dropped there, or at once if no
+/// submission is running, never by the release thread, which may hold it
+/// behind slow destructions given before it.
+pub(crate) fn retire_here<T: 'static>(object: T) {
+    retire_as(object, true);
+}
+
+fn retire_as<T: 'static>(object: T, here: bool) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        if here {
+            drop(object);
+        } else {
+            crate::release::release(object);
+        }
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+    retire_after(&RETIRED, started, Retired { object: Box::new(object), here });
+}
+
+/// `object` waits in `retired` for submission `started` to finish.
+fn retire_after(retired: &Mutex<Vec<(u64, Retired)>>, started: u64, object: Retired) {
+    retired.lock().unwrap_or_else(|e| e.into_inner()).push((started, object));
 }
 
 /// Drops a whole `Vec` of objects once active submissions finish (1 lock + 1 box instead of N).
@@ -1210,30 +1237,96 @@ pub(crate) fn retire_vec<T: 'static>(objects: Vec<T>) {
     }
 }
 
-/// Drops what waited for submissions up to `finished`.
+/// Drops what waited for submissions up to `finished`: on the release
+/// thread (`crate::release`), but for what was retired to be dropped here
+/// ([`retire_here`]). The landing that calls this is what a settle for a
+/// fence waits on, so a slow destruction here held up the title's waits.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
-        }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
-        done
-    };
-    drop(done);
+    bury_in(&RETIRED, finished);
 }
 
-/// Objects [`retire`] dropped at once (no submission was running) and
-/// kept until a running submission finished, since the start.
+/// [`bury`] of what waits in `retired`.
+fn bury_in(retired: &Mutex<Vec<(u64, Retired)>>, finished: u64) {
+    let done = unearth(retired, finished);
+    if done.is_empty() {
+        return;
+    }
+    let (here, given): (Vec<Retired>, Vec<Retired>) = done.into_iter().map(|(_, r)| r).partition(|r| r.here);
+    drop(here);
+    crate::release::release_boxed(given.into_iter().map(|r| r.object).collect());
+}
+
+/// What waits in `retired` for submissions up to `finished`, taken out, in
+/// the order retired.
+fn unearth(retired: &Mutex<Vec<(u64, Retired)>>, finished: u64) -> Vec<(u64, Retired)> {
+    let mut retired = retired.lock().unwrap_or_else(|e| e.into_inner());
+    if retired.is_empty() {
+        return Vec::new();
+    }
+    let (done, keep) = std::mem::take(&mut *retired)
+        .into_iter()
+        .partition(|(at, _)| *at <= finished);
+    *retired = keep;
+    done
+}
+
+/// Objects [`retire`] let go at once (no submission was running: given to
+/// the release thread, or dropped) and kept until a running submission
+/// finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`]).
 pub(crate) fn retired_waiting() -> usize {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use super::{Retired, bury_in, retire, retire_after, unearth};
+    use crate::release::tests::{dropped_on, told};
+    use std::sync::Mutex;
+
+    /// With no submission running (none in a test), a retired object is
+    /// dropped at once, by the release thread.
+    #[test]
+    fn with_none_running_the_release_thread_drops_it() {
+        let (object, seen) = told();
+        retire(object);
+        assert_eq!(dropped_on(&seen).as_deref(), Some("vicity-release"));
+    }
+
+    /// An object retired while submission 5 runs is not taken out before 5
+    /// has finished; then the release thread drops it.
+    #[test]
+    fn a_retired_object_waits_for_the_running_submission() {
+        let retired = Mutex::new(Vec::new());
+        let (object, seen) = told();
+        retire_after(&retired, 5, Retired { object: Box::new(object), here: false });
+        assert!(unearth(&retired, 4).is_empty());
+        bury_in(&retired, 4);
+        assert_eq!(retired.lock().unwrap().len(), 1);
+        assert!(seen.0.lock().unwrap().is_none());
+        bury_in(&retired, 5);
+        assert!(retired.lock().unwrap().is_empty());
+        assert_eq!(dropped_on(&seen).as_deref(), Some("vicity-release"));
+    }
+
+    /// One retired to be dropped where the submission is seen finished
+    /// (`retire_here`) is dropped by the thread that buries it, before the
+    /// call returns; the rest goes to the release thread.
+    #[test]
+    fn one_retired_here_is_dropped_by_the_burying_thread() {
+        let retired = Mutex::new(Vec::new());
+        let (here, seen_here) = told();
+        let (given, seen_given) = told();
+        retire_after(&retired, 3, Retired { object: Box::new(given), here: false });
+        retire_after(&retired, 3, Retired { object: Box::new(here), here: true });
+        bury_in(&retired, 7);
+        let me = std::thread::current().name().unwrap_or("").to_owned();
+        assert_eq!(seen_here.0.lock().unwrap().clone(), Some(me));
+        assert_eq!(dropped_on(&seen_given).as_deref(), Some("vicity-release"));
+    }
 }
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -9791,6 +9884,8 @@ impl Host {
         // counts on these objects being gone when it wakes (a settle is for
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
+        // The drops are the release thread's: a slow destruction held the
+        // relay here, and a settle waits on the relay.
         if last > 0 {
             bury(last);
         }
@@ -11211,8 +11306,9 @@ impl Host {
         }
         // What waited for this submission goes once the submission lock is
         // let go (the drops need no lock of ours, and no other submission
-        // need wait for them), and still before the caller hears that the
-        // submission is done.
+        // need wait for them): to the release thread, so the caller hears
+        // that the submission is done with no destruction waited for (none
+        // counts on these objects being gone, as at the relay's landing).
         drop(submitted);
         bury(this_submission);
         working(was_working);
@@ -14945,6 +15041,8 @@ impl Meter {
             crate::allocators::log(frames);
             // At INFO, only where a pass looked at every slot or took over 20 ms.
             crate::draw::heap_pass_line(window);
+            // At INFO, only where a drop on the release thread took over 20 ms.
+            crate::release::line(window);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
