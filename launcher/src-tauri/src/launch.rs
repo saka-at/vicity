@@ -625,6 +625,27 @@ pub fn is_input_script(kv: &str) -> bool {
     switch(kv).is_some_and(|(k, _)| k == "VICITY_INPUT_SCRIPT")
 }
 
+/// The scene's size in pixels as the plan so far asks for it: the output size it sets (`VICITY_RESOLUTION`; none for
+/// the game's own size or an ultrawide one) times our upscaler's scale on each side, or the output size itself with
+/// the upscaler Off in Series X mode (the engine renders the scene at the output size there: `use_native_scene` in
+/// apps/vicity/src/hooks.rs). None where the launcher does not know it: the game's own upscaler, Off in Series S mode,
+/// our upscaler at the game's quality (no scale set).
+fn scene_pixels(e: &Env, up: &str, console: &str) -> Option<f64> {
+    let (w, h) = e.get("VICITY_RESOLUTION")?.split_once('x')?;
+    let (w, h): (f64, f64) = (w.parse().ok()?, h.parse().ok()?);
+    let scale: f64 = if ["dlss", "fsr", "xess"]
+        .iter()
+        .any(|u| is(e.val("VICITY_UPSCALER"), u))
+    {
+        e.get("VICITY_UPSCALER_SCALE")?.parse().ok()?
+    } else if is(up, "Off") && !is(console, "Series S") {
+        1.0
+    } else {
+        return None;
+    };
+    Some((w * scale) * (h * scale))
+}
+
 /// `Get-Launch`.
 pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     let prof = profile(hw, s);
@@ -900,16 +921,20 @@ pub fn plan(hw: &Hardware, s: &Settings, ctx: &Ctx) -> Plan {
     }
     // Five threads keep the game's async compute path. Auto leaves the count to the engine (8 on CPUs with more than
     // 12 logical processors, else the title's 5; apps/vicity/src/subrender.rs), except on an AMD RDNA4 card (the
-    // same test as the shader options below): 5 there. RX 9070 XT, Ryzen 7 9800X3D (16 logical processors), native
-    // Ultra, gate runs with draw count as a covariate (engine c82eefd): 8 against 5 threads +0.86 ms a frame at
-    // 2560x1440 on the coast route (se 0.31, 4+4 runs; 36.04 against 37.56 fps), +0.60 ms at 1920x1080 (se 0.04,
-    // 2+2 runs; 44.36 against 45.33 fps), no difference in the 2560x1440 city scenario; 5 was never worse. Other
-    // cards (NVIDIA, Intel, other AMD generations) are not measured and keep the engine's choice. Extra still wins.
+    // same test as the shader options below) whose scene is known and at least 1920x1080 pixels (scene_pixels, from
+    // the size, upscaler and frame generation code above): 5 there. The game's own size, an ultrawide size and the
+    // other cases scene_pixels does not know keep the engine's choice. RX 9070 XT with a Ryzen 7 9800X3D (16 logical
+    // processors; the only CPU measured), Ultra, gate runs with draw count as a covariate (engine c82eefd,
+    // VICITY_SHADER_OPT 487679 or 1011967), 8 against 5 threads: +0.86 ms a frame with a 2560x1440 native scene (se
+    // 0.31) and +0.60 ms with 1920x1080 native (se 0.04), both GPU-bound (as is 4K with FSR Quality, a 2560x1440
+    // scene); no difference in the 2560x1440 city scenario; but -1.28 ms (se 0.78) where the CPU limits, 1920x1080
+    // with FSR Ultra Performance (a 640x360 scene: about 53.4 fps with 8, 48.1 with 5, 1% lows about 42 and 38). Other
+    // cards (NVIDIA, Intel, other AMD generations) are not measured. A count picked by hand and Extra still win.
     let rdna4 = is_amd(&hw.gpu) && hw.family == "RDNA4";
     let workers = s.get("RecordingWorkers");
     if matches!(workers, "5" | "6" | "7" | "8") {
         e.set("VICITY_SUBRENDER_WORKERS", workers);
-    } else if rdna4 {
+    } else if rdna4 && scene_pixels(&e, &up, &console).is_some_and(|px| px >= 1920.0 * 1080.0) {
         e.set("VICITY_SUBRENDER_WORKERS", "5");
     }
     // AMD crash fix, on an AMD card only: the game's three AMD workarounds (AMD_FIXES), whose defaults it picks by
@@ -1192,10 +1217,17 @@ mod tests {
 
     #[test]
     fn recording_workers_five_on_rdna4_in_auto() {
+        // A 2560x1440 native scene (FSR at 1.0), where 5 was measured to win.
         let workers = |gpu: &str, family: &str, pairs: &[(&str, &str)]| {
+            let mut given = vec![
+                ("Resolution", "1440p"),
+                ("Upscaler", "FSR"),
+                ("UpscaleQuality", "Native"),
+            ];
+            given.extend_from_slice(pairs);
             plan(
                 &hw(gpu, family, false, 16, 32, 16),
-                &settings(pairs),
+                &settings(&given),
                 &Ctx::default(),
             )
             .env
@@ -1263,6 +1295,163 @@ mod tests {
             &[("Extra", "subrender_workers=5")],
         );
         assert_eq!(got.as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn recording_workers_five_on_rdna4_only_with_a_scene_of_1080p_or_more() {
+        // Ultra on a 2560x1440 monitor unless a case says otherwise.
+        let at = |gpu: &str, pairs: &[(&str, &str)], ctx: &Ctx| {
+            let mut given = vec![("Profile", "Ultra")];
+            given.extend_from_slice(pairs);
+            let family = crate::hardware::generation(gpu);
+            plan(&hw(gpu, family, false, 16, 32, 16), &settings(&given), ctx)
+                .env
+                .get("VICITY_SUBRENDER_WORKERS")
+                .map(str::to_owned)
+        };
+        let qhd = Ctx {
+            monitor_width: 2560,
+            monitor_height: 1440,
+            ..Default::default()
+        };
+        let workers = |gpu: &str, pairs: &[(&str, &str)]| at(gpu, pairs, &qhd);
+        let rdna4 = "AMD Radeon RX 9070 XT";
+        let fsr = |res: &'static str, quality: &'static str| {
+            vec![
+                ("Resolution", res),
+                ("Upscaler", "FSR"),
+                ("UpscaleQuality", quality),
+            ]
+        };
+        // Scenes of 1920x1080 pixels or more: 5.
+        let big: Vec<Vec<(&str, &str)>> = vec![
+            // 2560x1440 native: FSR at 1.0, and the upscaler Off (the engine's native scene in Series X mode).
+            fsr("1440p", "Native"),
+            vec![
+                ("Resolution", "1440p"),
+                ("Upscaler", "Off"),
+                ("UpscaleQuality", "Native"),
+            ],
+            // 1920x1080 native: Ultra's own 1080p (upscaler Off), FSR at 1.0, Off with frame generation (FSR at 1.0).
+            vec![("Resolution", "1080p")],
+            fsr("1080p", "Native"),
+            vec![
+                ("Resolution", "1080p"),
+                ("Upscaler", "Off"),
+                ("FrameGen", "FSR 2x"),
+            ],
+            // 4K with FSR Quality (0.6667): 2560x1440.
+            fsr("4K", "Quality"),
+            // 1440p at 75% (Ultra's own at 1440p, and picked with XeSS): 1920x1080, the edge itself.
+            vec![("Resolution", "1440p")],
+            vec![
+                ("Resolution", "1440p"),
+                ("Upscaler", "XeSS"),
+                ("UpscaleQuality", "75%"),
+            ],
+            // 4K at Performance (0.5): 1920x1080; 4K Balanced (0.58) and 1440p Ultra Quality (0.77): more.
+            fsr("4K", "Performance"),
+            fsr("4K", "Balanced"),
+            fsr("1440p", "Ultra Quality"),
+            // Monitor on this monitor: 1440p.
+            fsr("Monitor", "Native"),
+        ];
+        // Smaller scenes, and those the launcher does not know: not set.
+        let small: Vec<Vec<(&str, &str)>> = vec![
+            // 1080p with FSR Quality (1280x720) and Ultra Performance (640x360, where 8 won).
+            fsr("1080p", "Quality"),
+            fsr("1080p", "Ultra Performance"),
+            // 1440p Quality (1707x960), 4K Ultra Performance (1280x720), 936p and 720p native.
+            fsr("1440p", "Quality"),
+            fsr("4K", "Ultra Performance"),
+            fsr("936p", "Native"),
+            vec![("Resolution", "720p"), ("Upscaler", "Off")],
+            // The game's own size: no size set.
+            fsr("Game", "Native"),
+            fsr("Game", "Quality"),
+            vec![("Resolution", "Game"), ("Upscaler", "Off")],
+            // An ultrawide size, through the mod: no size set.
+            vec![
+                ("Resolution", "1440p"),
+                ("Ultrawide", "3440x1440 (21:9)"),
+                ("Upscaler", "FSR"),
+                ("UpscaleQuality", "Native"),
+            ],
+            // The game's own upscaler, Off in Series S mode, FSR at the game's quality: the title picks the scene.
+            vec![
+                ("Resolution", "4K"),
+                ("Upscaler", "Game"),
+                ("UpscaleQuality", "Native"),
+            ],
+            vec![
+                ("Console", "Series S"),
+                ("Resolution", "1440p"),
+                ("Upscaler", "Off"),
+                ("UpscaleQuality", "Native"),
+            ],
+            fsr("4K", "Game"),
+            // High end's own: 1080p with FSR Quality.
+            vec![("Profile", "High end")],
+        ];
+        for pairs in &big {
+            assert_eq!(workers(rdna4, pairs).as_deref(), Some("5"), "{pairs:?}");
+        }
+        for pairs in &small {
+            assert_eq!(workers(rdna4, pairs), None, "{pairs:?}");
+        }
+        // Monitor on a 4K monitor is the game's own size; Auto ultrawide on a 21:9 monitor: not set.
+        let monitor = |w: u32, h: u32| Ctx {
+            monitor_width: w,
+            monitor_height: h,
+            ..Default::default()
+        };
+        assert_eq!(at(rdna4, &fsr("Monitor", "Native"), &monitor(3840, 2160)), None);
+        let uw = [
+            ("Resolution", "1440p"),
+            ("Ultrawide", "Auto (this monitor)"),
+            ("Upscaler", "FSR"),
+            ("UpscaleQuality", "Native"),
+        ];
+        assert_eq!(at(rdna4, &uw, &monitor(3440, 1440)), None);
+        assert_eq!(at(rdna4, &uw, &qhd).as_deref(), Some("5"));
+        for pairs in big.iter().chain(&small) {
+            // Cards that are not RDNA4: not set at any size.
+            for gpu in [
+                "AMD Radeon RX 7900 XTX",
+                "AMD Radeon RX 6800 XT",
+                "NVIDIA GeForce RTX 5050",
+                "Intel(R) Arc(TM) B580 Graphics",
+            ] {
+                assert_eq!(workers(gpu, pairs), None, "{gpu} {pairs:?}");
+            }
+            // A count picked by hand is kept at any size and on any card.
+            for value in ["5", "6", "7", "8"] {
+                let mut given = pairs.clone();
+                given.push(("RecordingWorkers", value));
+                for gpu in [rdna4, "NVIDIA GeForce RTX 5050"] {
+                    let got = workers(gpu, &given);
+                    assert_eq!(got.as_deref(), Some(value), "{gpu} {given:?}");
+                }
+            }
+            // Extra wins at any size, in any spelling.
+            for (extra, want) in [
+                ("subrender_workers=8", "8"),
+                ("VICITY_SUBRENDER_WORKERS=5", "5"),
+                ("jaxe_subrender_workers=6", "6"),
+            ] {
+                let mut given = pairs.clone();
+                given.push(("Extra", extra));
+                let got = workers(rdna4, &given);
+                assert_eq!(got.as_deref(), Some(want), "{given:?}");
+            }
+        }
+        // The launcher's own size and upscaler decide: Advanced switches that change them do not move the count.
+        let mut given = fsr("1440p", "Native");
+        given.push(("Extra", "RESOLUTION=1280x720;UPSCALER_SCALE=0.5"));
+        assert_eq!(workers(rdna4, &given).as_deref(), Some("5"));
+        let mut given = fsr("1080p", "Ultra Performance");
+        given.push(("Extra", "upscaler_scale=1.0"));
+        assert_eq!(workers(rdna4, &given), None);
     }
 
     #[test]

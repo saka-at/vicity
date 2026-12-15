@@ -32,9 +32,15 @@ Measure throughput with frame generation off and an uncapped frame rate.
 
 **Graphics → Frame rate → Render threads** controls CPU recording workers.
 Auto leaves the engine choice in place, except on an AMD RDNA4 card (RX 9000,
-Radeon AI PRO R9700), where the launchers pick five: on an RX 9070 XT five was
-up to 0.86 ms a frame faster than eight and never slower. Other cards are not
-measured. Five allows the title to schedule GPU
+Radeon AI PRO R9700) when the scene is at least 1920x1080 pixels (the output
+size times the upscaler's scale on each side), where the launchers pick five.
+On an RX 9070 XT with a Ryzen 7 9800X3D (16 threads, the only CPU measured),
+five was 0.86 ms a frame faster than eight with a 2560x1440 scene and 0.60 ms
+with 1920x1080, both limited by the GPU; with a 640x360 scene (1080p with FSR
+Ultra Performance), where the CPU limits, eight was 1.28 ms faster. Smaller
+scenes keep the engine choice, as do the game's own size, ultrawide sizes and
+the game's own upscaler (the launcher does not know their scene size) and
+other cards (not measured). Five allows the title to schedule GPU
 compute in parallel with graphics. Six to eight increase CPU recording
 capacity and disable that overlap because the title has twelve tracking
 slots. With async compute the title needs one plus twice the worker count.

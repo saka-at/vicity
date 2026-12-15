@@ -844,13 +844,24 @@ function Get-Launch($hw, $s) {
     if ($s.AntiLag -eq 'On' -and $fgPick -in 'Off', 'FSR 2x') { $e.VICITY_ANTILAG2 = 1 }
     # Recording threads: five keep the game's async compute path. Auto leaves the count to the engine (8 on CPUs with
     # more than 12 logical processors, else the title's 5; apps\vicity\src\subrender.rs), except on an AMD RDNA4 card
-    # (the same test as the shader options below): 5 there. RX 9070 XT, Ryzen 7 9800X3D (16 logical processors), native
-    # Ultra, gate runs with draw count as a covariate (engine c82eefd): 8 against 5 threads +0.86 ms a frame at
-    # 2560x1440 on the coast route (se 0.31, 4+4 runs; 36.04 against 37.56 fps), +0.60 ms at 1920x1080 (se 0.04, 2+2
-    # runs; 44.36 against 45.33 fps), no difference in the 2560x1440 city scenario; 5 was never worse. Other cards
-    # (NVIDIA, Intel, other AMD generations) are not measured and keep the engine's choice. Extra still wins.
+    # (the same test as the shader options below) whose scene is known and at least 1920x1080 pixels: 5 there. The
+    # scene, from the size, upscaler and frame generation code above: the output size set here (VICITY_RESOLUTION; none
+    # for the game's own size or an ultrawide one) times our upscaler's scale on each side, or the output size itself
+    # with the upscaler Off in Series X mode (the engine renders the scene at the output size there: use_native_scene in
+    # apps\vicity\src\hooks.rs). Not known, so the engine's choice: the game's own upscaler, Off in Series S mode, our
+    # upscaler at the game's quality (no scale set). RX 9070 XT with a Ryzen 7 9800X3D (16 logical processors; the only
+    # CPU measured), Ultra, gate runs with draw count as a covariate (engine c82eefd, VICITY_SHADER_OPT 487679 or
+    # 1011967), 8 against 5 threads: +0.86 ms a frame with a 2560x1440 native scene (se 0.31) and +0.60 ms with
+    # 1920x1080 native (se 0.04), both GPU-bound (as is 4K with FSR Quality, a 2560x1440 scene); no difference in the
+    # 2560x1440 city scenario; but -1.28 ms (se 0.78) where the CPU limits, 1920x1080 with FSR Ultra Performance (a
+    # 640x360 scene: about 53.4 fps with 8, 48.1 with 5, 1% lows about 42 and 38). Other cards (NVIDIA, Intel, other AMD
+    # generations) are not measured. A count picked by hand and Extra still win.
+    $scale = 0
+    if ($e.VICITY_UPSCALER -in 'dlss', 'fsr', 'xess') { if ($e.VICITY_UPSCALER_SCALE) { $scale = [double]$e.VICITY_UPSCALER_SCALE } }
+    elseif ($up -eq 'Off' -and $console -ne 'Series S') { $scale = 1.0 }
+    $scene = if ($e.VICITY_RESOLUTION -match '^(\d+)x(\d+)$') { ([double]$Matches[1] * $scale) * ([double]$Matches[2] * $scale) } else { 0 }
     if ($s.RecordingWorkers -in '5', '6', '7', '8') { $e.VICITY_SUBRENDER_WORKERS = $s.RecordingWorkers }
-    elseif ($hw.Gpu -match 'AMD|Radeon' -and $hw.Gen -eq 'RDNA4') { $e.VICITY_SUBRENDER_WORKERS = '5' }
+    elseif ($hw.Gpu -match 'AMD|Radeon' -and $hw.Gen -eq 'RDNA4' -and $scene -ge 1920 * 1080) { $e.VICITY_SUBRENDER_WORKERS = '5' }
     # AMD crash fix (RX 6000 "device removed" seconds into the world; RX 7000/9000 gun shop, diving and shooting range
     # crashes): the game's three AMD workarounds (heap indices read as one value per wave, killed pixels leave at the
     # kill, coherent views in compute programs that share data across barriers), whose defaults the game picks by

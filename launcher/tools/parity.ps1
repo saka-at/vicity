@@ -80,7 +80,10 @@ $opts = [ordered]@{
     D_hdr_peak_nits = 'Profile', 'default', '1000'
 }
 $gpus = @(
+    # Three RDNA4 cards: the rules for RDNA4 alone (recording threads by scene size, shader options) get more cases.
     @{ Gpu = 'AMD Radeon RX 9070 XT'; Gen = 'RDNA4'; Rtx = $false }
+    @{ Gpu = 'AMD Radeon RX 9060 XT'; Gen = 'RDNA4'; Rtx = $false }
+    @{ Gpu = 'AMD Radeon AI PRO R9700'; Gen = 'RDNA4'; Rtx = $false }
     @{ Gpu = 'AMD Radeon RX 7800 XT'; Gen = 'RDNA3'; Rtx = $false }
     @{ Gpu = 'AMD Radeon RX 6700 XT'; Gen = 'RDNA2'; Rtx = $false }
     @{ Gpu = 'AMD Radeon RX 5700 XT'; Gen = 'Other'; Rtx = $false }
