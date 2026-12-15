@@ -14,7 +14,8 @@
 //! on their account. The copy queue in turn waits, ahead of each send but
 //! the fed heap's, for everything sent to both host queues before it
 //! (`crate::host::Host::copies_behind_queues`, at fence values signalled
-//! there just before; `VICITY_PIECES_COPY_UNORDERED=1` leaves it out). Everything else of the layer's own that goes to the
+//! there just before; `VICITY_PIECES_COPY_UNORDERED=1` leaves it out).
+//! Everything else of the layer's own that goes to the
 //! card ahead of a submission's lists (the readback objects' bytes,
 //! textures, the sends to copies in the card's memory, the card copies
 //! between host copies) goes to [`GRAPHICS`],
@@ -63,6 +64,14 @@
 //!   behind every compute flight sent before it): compute lists sent after
 //!   it go behind it, so that it never reads a piece a later flight is
 //!   writing.
+//!
+//! Besides these, through the copy queue: a submission with uploads ahead
+//! of it (all but the fed heap's) goes behind everything sent to both host
+//! queues before them, the other queue's too, as the copy queue waits for
+//! both (`crate::host::Host::copies_behind_queues`) and the submission's
+//! queue for the copy queue (`Host::behind_copies`). Not a reason above,
+//! nor counted with them: the perf log's `copy_waits_on_graphics` and
+//! `copy_waits_on_compute` count those waits.
 //!
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.

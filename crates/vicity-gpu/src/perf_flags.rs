@@ -2,7 +2,9 @@
 
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
 //! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! disable it for A/B testing without rebuilding. The switches at the end
+//! ([`env_switch`]) are the other way round: off unless set to `1`, each
+//! bringing back an older behaviour.
 
 use std::sync::OnceLock;
 

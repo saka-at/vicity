@@ -278,9 +278,11 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
 /// access, not the layout (UNDEFINED takes NO_ACCESS alone, and keeps it).
 /// A later barrier of the same call on the subresource must have a
 /// SyncBefore that "fully-contains the preceding barrier `SyncAfter`"
-/// ("Sequential Barriers"): the title's next entry's NONE becomes ALL too;
-/// one with named stages after an ALL breaks it, but after a NONE it broke
-/// "there MUST be no subsequent barriers" already.
+/// ("Sequential Barriers"): the title's next entry's NONE becomes ALL too
+/// (but on a depth texture with unordered access, below). One that keeps
+/// a NONE or names stages after an ALL breaks that rule, but after a NONE
+/// it broke "there MUST be no subsequent barriers" already: no case is
+/// made invalid that was valid.
 ///
 /// Not the SyncBefore of a depth texture with unordered access (its layout
 /// mapped by [`side`]): upstream found that there the debug layer then loses
@@ -794,9 +796,6 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
-    /// Sides of texture entries whose sync NONE was made ALL
-    /// ([`title_sync`]), for the perf log (`title_sync_all`).
-    synced: u32,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -822,7 +821,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
-    read.synced = 0;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -843,6 +841,10 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let objects = objects.get_or_insert_with(Default::default);
+        // Sides of texture entries made ALL ([`title_sync`]), for the perf
+        // log: counted here, not kept in `Read` (a thread's own, in the
+        // exe's static TLS, [`title_groups`]).
+        let mut synced = 0u32;
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -887,7 +889,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                                 read.told.push((r.resource, r.layout[1]));
                             }
                         }
-                        read.texture(r);
+                        synced += read.texture(r);
                     }
                 }
                 _ => {
@@ -897,6 +899,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 }
             }
         }
+        crate::perflog::count_by(crate::perflog::TITLE_SYNC_ALL, u64::from(synced));
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1025,18 +1028,19 @@ impl Read {
 
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
-    /// says to the list and to the texture's twin.
-    fn texture(&mut self, r: &TextureRecord) {
+    /// says to the list and to the texture's twin. How many of its sides'
+    /// sync NONE were made ALL ([`title_sync`]).
+    fn texture(&mut self, r: &TextureRecord) -> u32 {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
-            return;
+            return 0;
         };
         // A texture of the layer's own (an object at a loaded handle,
         // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {
-            return;
+            return 0;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
@@ -1061,7 +1065,6 @@ impl Read {
             }
         }
         let sync = title_sync(before.2, after.2, depth_unordered, crate::perf_flags::title_sync_none());
-        self.synced += u32::from(sync[0] != before.2) + u32::from(sync[1] != after.2);
         self.textures.push(Texture {
             sync,
             access: [before.1, after.1],
@@ -1071,6 +1074,7 @@ impl Read {
             flags: r.flags,
         });
         self.says.push((at, written_layout(r.layout[1])));
+        u32::from(sync[0] != before.2) + u32::from(sync[1] != after.2)
     }
 
     fn keep(&mut self, g: Global) {
@@ -1355,7 +1359,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if list.kind == crate::allocators::COMPUTE {
                 graphics_bits_on_compute(read);
             }
-            crate::perflog::count_by(crate::perflog::TITLE_SYNC_ALL, u64::from(read.synced));
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
@@ -2076,11 +2079,12 @@ mod tests {
     }
 
     #[test]
-    fn sync_all_from_none_is_a_valid_pair_on_every_list() {
-        // Entries with no access on a side (entering a layout from UNDEFINED,
-        // leaving one for it, a depth texture's unordered access), each side
-        // as `side` maps it: the pairs stay valid, and a compute list takes
-        // what a compute list could before.
+    fn sync_all_from_none_keeps_the_pairs_valid_and_compute_legal() {
+        // A guard (it holds by construction today): entries with no access
+        // on a side (entering a layout from UNDEFINED, leaving one for it, a
+        // depth texture's unordered access), each side as `side` maps it,
+        // keep pairs the specification takes, and a compute list takes what
+        // it took before.
         let entries = [
             ((LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, SYNC_COPY), false),
             ((LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING), (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), false),
