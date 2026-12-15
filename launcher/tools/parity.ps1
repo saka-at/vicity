@@ -65,7 +65,11 @@ $opts = [ordered]@{
         # Switches that move the scene (RDNA4's recording threads then stay the engine's), an empty one among them, names
         # that only look alike and scene names in entries Extra drops (neither counts).
         'resolution=1280x720', 'VICITY_UPSCALER_SCALE=0.3333', 'Jaxe_Native_1080=0', 'ultrawide_dll= ;caption=detail', 'RESOLUTION_X=1;UPSCALER_SCALES=0.5;JAXE_VICITY_UPSCALER=off',
-        'UPSCALER =off; upscaler_scale x=0.5;VICITY_=1280x720'
+        'UPSCALER =off; upscaler_scale x=0.5;VICITY_=1280x720',
+        # The per-card switches (shader options, barrier merging, the alias pool) set by hand in each spelling, an
+        # empty value among them: Extra wins over the card's rule.
+        'ALIAS_SHARE=1', 'VICITY_ALIAS_SHARE=0', 'jaxe_alias_share=', 'BARRIER_DEDUP=1', 'Vicity_Barrier_Dedup=off',
+        'SHADER_OPT=200959', 'shader_opt=1011967;ALIAS_SHARE=1;JAXE_BARRIER_DEDUP=1', 'VICITY_SHADER_OPT=196863; barrier_dedup= '
     D_texture_detail = 'Profile', 'full', '1 level down', ([char]0x2605 + ' full')
     D_lod_scale = 'Profile', '0.25', '0.5', '1.5', '2', '4'
     D_grass_lod = 'Profile', '0.75', '2'
@@ -89,20 +93,37 @@ $gpus = @(
     @{ Gpu = 'AMD Radeon RX 9060 XT'; Gen = 'RDNA4'; Rtx = $false }
     @{ Gpu = 'AMD Radeon AI PRO R9700'; Gen = 'RDNA4'; Rtx = $false }
     @{ Gpu = 'AMD Radeon RX 7800 XT'; Gen = 'RDNA3'; Rtx = $false }
+    @{ Gpu = 'AMD Radeon RX 7900 XTX'; Gen = 'RDNA3'; Rtx = $false }
     @{ Gpu = 'AMD Radeon RX 6700 XT'; Gen = 'RDNA2'; Rtx = $false }
+    @{ Gpu = 'AMD Radeon RX 6750 XT'; Gen = 'RDNA2'; Rtx = $false }
     @{ Gpu = 'AMD Radeon RX 5700 XT'; Gen = 'Other'; Rtx = $false }
+    @{ Gpu = 'AMD Radeon RX Vega 64'; Gen = 'Other'; Rtx = $false }
     @{ Gpu = 'AMD Radeon 890M Graphics'; Gen = 'RDNA3.5'; Rtx = $false }
     @{ Gpu = 'NVIDIA GeForce RTX 5050'; Gen = 'Other'; Rtx = $true }
     @{ Gpu = 'NVIDIA GeForce GTX 1660'; Gen = 'Other'; Rtx = $false }
+    @{ Gpu = 'Intel(R) Arc(TM) B580 Graphics'; Gen = 'Other'; Rtx = $false }
 )
 $cases = New-Object System.Collections.ArrayList
 $expected = New-Object System.Collections.ArrayList
-for ($i = 0; $i -lt $Count; $i++) {
-    $g = Pick $gpus
-    $hw = [pscustomobject]@{ Gpu = $g.Gpu; Gen = $g.Gen; Rtx = $g.Rtx; VramGB = (Pick @(6, 8, 10, 12, 16, 24)); RamGB = (Pick @(8, 16, 24, 32)); Threads = (Pick @(6, 8, 12, 16, 32)); Hz = (Pick @(0, 1, 59, 60, 60, 119, 120, 144, 165)); ModeHeight = (Pick @(0, 0, 1080, 1152, 1440, 1600, 2160)) }
-    $s = [ordered]@{}; foreach ($k in $Defaults.Keys) { $s[$k] = $Defaults[$k] }
-    $given = [ordered]@{}
-    foreach ($k in $opts.Keys) { if ($rnd.Next(3) -ne 0) { $v = Pick $opts[$k]; $s[$k] = $v; $given[$k] = $v } }
+# After the random cases, every card above at 8, 12, 16 and 24 GB with the settings' defaults, alone and with the
+# per-card switches set by hand in Extra (the rules by card and memory, and Extra over them).
+$matrix = @(foreach ($g in $gpus) { foreach ($vram in 8, 12, 16, 24) { foreach ($x in '', 'ALIAS_SHARE=1', 'BARRIER_DEDUP=1', 'SHADER_OPT=200959', 'jaxe_shader_opt=1011967;VICITY_ALIAS_SHARE=0;barrier_dedup=0', 'alias_share=;BARRIER_DEDUP=') {
+            [pscustomobject]@{ G = $g; VramGB = $vram; Extra = $x } } } })
+$total = $Count + $matrix.Count
+for ($i = 0; $i -lt $total; $i++) {
+    if ($i -lt $Count) {
+        $g = Pick $gpus
+        $hw = [pscustomobject]@{ Gpu = $g.Gpu; Gen = $g.Gen; Rtx = $g.Rtx; VramGB = (Pick @(6, 8, 10, 12, 16, 20, 24)); RamGB = (Pick @(8, 16, 24, 32)); Threads = (Pick @(6, 8, 12, 16, 32)); Hz = (Pick @(0, 1, 59, 60, 60, 119, 120, 144, 165)); ModeHeight = (Pick @(0, 0, 1080, 1152, 1440, 1600, 2160)) }
+        $s = [ordered]@{}; foreach ($k in $Defaults.Keys) { $s[$k] = $Defaults[$k] }
+        $given = [ordered]@{}
+        foreach ($k in $opts.Keys) { if ($rnd.Next(3) -ne 0) { $v = Pick $opts[$k]; $s[$k] = $v; $given[$k] = $v } }
+    } else {
+        $m = $matrix[$i - $Count]; $g = $m.G
+        $hw = [pscustomobject]@{ Gpu = $g.Gpu; Gen = $g.Gen; Rtx = $g.Rtx; VramGB = $m.VramGB; RamGB = 32; Threads = 16; Hz = 60; ModeHeight = 1440 }
+        $s = [ordered]@{}; foreach ($k in $Defaults.Keys) { $s[$k] = $Defaults[$k] }
+        $given = [ordered]@{}
+        if ($m.Extra) { $s.Extra = $m.Extra; $given.Extra = $m.Extra }
+    }
     $l = Get-Launch $hw $s
     $env = [ordered]@{}; foreach ($k in $l.Env.Keys) { $env[$k] = [string]$l.Env[$k] }
     $game = [ordered]@{}; foreach ($k in $l.Game.Keys) { $game[$k] = [string]$l.Game[$k] }
@@ -113,4 +134,4 @@ for ($i = 0; $i -lt $Count; $i++) {
 $utf8 = New-Object Text.UTF8Encoding $false
 [IO.File]::WriteAllText((Join-Path $out 'cases.json'), (ConvertTo-Json -InputObject $cases.ToArray() -Depth 5 -Compress), $utf8)
 [IO.File]::WriteAllText((Join-Path $out 'expected.json'), (ConvertTo-Json -InputObject $expected.ToArray() -Depth 5 -Compress), $utf8)
-"$Count cases in $out; now: `$env:VICITY_PARITY='$out'; cargo test parity -- --nocapture (in launcher\src-tauri)"
+"$total cases ($Count random, $($matrix.Count) by card and memory) in $out; now: `$env:VICITY_PARITY='$out'; cargo test parity -- --nocapture (in launcher\src-tauri)"
