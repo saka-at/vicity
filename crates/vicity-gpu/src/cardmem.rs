@@ -288,14 +288,94 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// on the card: the rest is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+/// For [`RESET_GRACE`] after a frame reset ([`frame_reset`]) the use is the
+/// lower of it and the use at the reset, the line [`grace_limit`].
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
+    // For [`RESET_GRACE`] after a frame reset other than the first (the upscaler or its quality changed in the F10
+    // menu) the use is the lower of the use and the use at the reset: the title makes its render-size set again while
+    // the old one is still released, so the use is past the budget for seconds and every copy went to PC memory for
+    // the rest of the run (upstream measured 31-33 fps before such a change, 19 after). The line is the target, but
+    // under [`SMALL_BUDGET`] it stays [`place_limit`]'s ([`grace_limit`]). Ported from upstream Jaxe v2026.12.15.3
+    // (78f5631; there from larp 1.3.2-rc.4); `VICITY_PLACE_AT_RESET=0` turns it off.
+    if let Some(at_reset) = after_reset() {
+        let may = place_in_grace(&PLACED_SINCE_RESET, f, at_reset, bytes);
+        if may {
+            PLACED_SINCE.fetch_add(bytes, Relaxed);
+        }
+        return may;
+    }
     reserve_placement(&PLACED_SINCE, f.used, place_limit(f), bytes)
 }
 
 fn place_limit(f: Figures) -> u64 {
     let tenths = if f.budget < SMALL_BUDGET { 8 } else { 9 };
     f.target().min(f.budget / 10 * tenths)
+}
+
+/// How long after a frame reset copies are placed by the use at it
+/// ([`frame_reset`], [`may_place`]).
+const RESET_GRACE: Duration = Duration::from_secs(20);
+/// The title's frame resets so far ([`frame_reset`]).
+static RESETS: AtomicU64 = AtomicU64::new(0);
+/// The time of the last frame reset that began a grace, and the use then.
+static GRACE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+/// The bytes [`may_place`] allowed since that reset.
+static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
+
+/// The title's frame reset (`crate::dlss::resetting`): after the first (the
+/// start's), copies of title memory are placed by the use at it for
+/// [`RESET_GRACE`] ([`may_place`]). An F10 change of the upscaler or its
+/// quality makes one, and so does the reset after a load (`apps/vicity`
+/// `hooks.rs` `after_load_reset`, 12 GB cards and up by the launcher), whose
+/// two resets 2 s apart each begin the grace again. `VICITY_PLACE_AT_RESET=0`
+/// turns it off.
+pub(crate) fn frame_reset() {
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("VICITY_PLACE_AT_RESET").is_ok_and(|v| v.trim() == "0"));
+    let n = RESETS.fetch_add(1, Relaxed) + 1;
+    if !grace_after(n, *OFF) {
+        return;
+    }
+    let Some(f) = figures() else { return };
+    PLACED_SINCE_RESET.store(0, Relaxed);
+    *GRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), f.used));
+    tracing::info!(
+        "card memory: frame reset {n} at a use of {} MB of a target of {} MB: for {} s copies of title memory are \
+         placed on the card up to {} MB",
+        f.used >> 20,
+        f.target() >> 20,
+        RESET_GRACE.as_secs(),
+        grace_limit(f) >> 20
+    );
+}
+
+/// Whether the `n`th frame reset (from 1) begins a grace: not the first,
+/// the start's, and not with the switch `off`.
+fn grace_after(n: u64, off: bool) -> bool {
+    n >= 2 && !off
+}
+
+/// The use at the last frame reset, while within [`RESET_GRACE`] of it.
+fn after_reset() -> Option<u64> {
+    let g = GRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.and_then(|(at, used)| (at.elapsed() < RESET_GRACE).then_some(used))
+}
+
+/// The line copies are placed up to in a frame reset's grace: the target.
+/// Under [`SMALL_BUDGET`] [`place_limit`]'s, four fifths of the budget, as
+/// out of it: upstream raises the line to the target on every card, but
+/// there placing past four fifths stalls the card for seconds. What the
+/// grace gives those cards is the use at the reset.
+fn grace_limit(f: Figures) -> u64 {
+    if f.budget < SMALL_BUDGET { place_limit(f) } else { f.target() }
+}
+
+/// Takes `bytes` for a copy in a frame reset's grace (`placed`: what was
+/// taken since the reset), by the lower of the use and `at_reset`, the use
+/// at the reset, under [`grace_limit`].
+fn place_in_grace(placed: &AtomicU64, f: Figures, at_reset: u64, bytes: u64) -> bool {
+    reserve_placement(placed, f.used.min(at_reset), grace_limit(f), bytes)
 }
 
 /// Under this budget (8 GB cards) placing past four fifths stalls the card
@@ -509,6 +589,51 @@ mod tests {
             assert!(16 * GIB < SHARE_UNDER);
             assert!(17 * GIB >= SHARE_UNDER);
         };
+    }
+
+    #[test]
+    fn a_grace_begins_at_every_frame_reset_but_the_first_unless_turned_off() {
+        assert!(!grace_after(1, false));
+        for n in [2, 3, 100] {
+            assert!(grace_after(n, false), "reset {n}");
+            assert!(!grace_after(n, true), "reset {n}, off");
+        }
+    }
+
+    /// Upstream 78f5631's case: the use past the budget while the old
+    /// render-size set is still released. In the grace a copy is placed by
+    /// the use at the reset, up to the target; on a small card up to four
+    /// fifths of the budget, as out of it.
+    #[test]
+    fn in_a_reset_grace_copies_go_by_the_use_at_the_reset() {
+        const GIB: u64 = 1 << 30;
+        // A 16 GB card: the target (15 GiB less a sixteenth), past the nine tenths out of the grace.
+        let f16 = Figures { budget: 15 * GIB, system: 15 * GIB, used: 15 * GIB + GIB / 2 };
+        assert_eq!(grace_limit(f16), f16.target());
+        assert!(grace_limit(f16) > place_limit(f16));
+        assert!(!reserve_placement(&AtomicU64::new(0), f16.used, place_limit(f16), 1));
+        let placed = AtomicU64::new(0);
+        let room = f16.target() - 12 * GIB;
+        assert!(place_in_grace(&placed, f16, 12 * GIB, room - GIB));
+        assert!(place_in_grace(&placed, f16, 12 * GIB, GIB));
+        assert!(!place_in_grace(&placed, f16, 12 * GIB, 1), "the room since the reset is taken");
+        // The use fallen under the use at the reset: the lower holds.
+        let fallen = Figures { used: 10 * GIB, ..f16 };
+        assert!(place_in_grace(&AtomicU64::new(0), fallen, 12 * GIB, f16.target() - 10 * GIB));
+        // A 16 GB card with desktop apps open, a budget over the small line: the target too.
+        let busy16 = Figures { budget: 11_600 << 20, system: 15 * GIB, used: 0 };
+        assert_eq!(grace_limit(busy16), busy16.target());
+
+        // An 8 GB card (a budget of 7 GiB): four fifths, as out of the grace, by the use at the reset.
+        let f8 = Figures { budget: 7 * GIB, system: 7 * GIB, used: 6 * GIB + GIB / 2 };
+        assert_eq!(grace_limit(f8), place_limit(f8));
+        assert_eq!(grace_limit(f8), (7 * GIB) / 10 * 8);
+        assert!(grace_limit(f8) < f8.target());
+        let placed = AtomicU64::new(0);
+        let room = (7 * GIB) / 10 * 8 - 5 * GIB;
+        assert!(!place_in_grace(&placed, f8, 5 * GIB, room + 1));
+        assert!(place_in_grace(&placed, f8, 5 * GIB, room));
+        assert!(!place_in_grace(&placed, f8, 5 * GIB, 1));
     }
 
     #[test]
