@@ -3082,6 +3082,10 @@ mod tests {
     /// before the line) adds nothing to it.
     #[test]
     fn created_to_ask_is_to_the_ask_not_to_the_line() {
+        // The clock started a while before the creation: else a creation at its start, read as 0 and kept as 1,
+        // would take a microsecond off.
+        let _ = clock_us(Instant::now());
+        std::thread::sleep(Duration::from_millis(1));
         let created = clock_us(Instant::now()).max(1);
         std::thread::sleep(Duration::from_millis(5));
         let asked = Instant::now();

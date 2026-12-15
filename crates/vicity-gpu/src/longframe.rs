@@ -67,8 +67,8 @@ pub(crate) fn pipeline_wait(us: u64, key: &str) {
 }
 
 /// The key of the longest wait of the time between presents `gap`, of `longest_us`: `-` where none is known for
-/// it (no wait, its key's lock was taken as it ended, or it ended as the present came), `busy` where the lock is
-/// taken now (never waited for).
+/// it (no wait, its key's lock was taken as it ended, it ended as the present came, or a wait of the next time
+/// has put its own key since), `busy` where the lock is taken now (never waited for).
 fn longest_key(gap: u64, longest_us: u64) -> String {
     let pick = |longest: &(u64, u64, String)| {
         if longest_us != 0 && longest.0 == gap && longest.1 == longest_us { longest.2.clone() } else { "-".to_owned() }
