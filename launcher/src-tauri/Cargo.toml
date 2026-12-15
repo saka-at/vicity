@@ -21,6 +21,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 # Downloads (the mod menu, multiplayer, DLSS, XeSS, ...): Windows' own TLS (SChannel), no TLS stack built in.
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }

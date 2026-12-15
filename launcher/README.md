@@ -195,7 +195,26 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
 
 Keys: F5 or Ctrl+Enter plays, 1-8 switch pages, Esc closes a dialog or a list.
 
-## Build
+## macOS design preview
+
+Install Xcode Command Line Tools, Rust via rustup, Node.js (22.12+ or 24 LTS) and pnpm.
+From the repository root on your Mac, run
+
+```sh
+cd launcher
+pnpm install
+pnpm tauri dev
+```
+
+Tauri starts Vite and opens a native window with the browser preview's mock data.
+Edit `src/style.css` and `src/main.ts` to see changes. The window controls work normally.
+All macOS builds are previews. They leave out the game backend and cannot launch the game
+or write game settings. Check the finished UI in Windows WebView2 as well as macOS WebKit.
+
+To open a specific state, use the Web Inspector console in the preview window, for example
+`location.search = "?demo=tune-done"`. Set `location.search = ""` to reset it.
+
+## Windows build
 
 Needs Rust (the repository's toolchain), Node.js and pnpm.
 

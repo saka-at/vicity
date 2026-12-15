@@ -49,12 +49,13 @@ interface GameCheck { build: string; version: string; files: GameFile[]; verifie
 /** How far the full check is (`verify-progress`), in bytes and files. */
 interface VerifyProgress { done: number; total: number; filesDone: number; files: number; current: string }
 
-// Outside Tauri (a plain browser on the dev server) the page runs on made-up data, to work on the look.
+// The browser and macOS preview share mock data. Both Tauri shells have native window controls.
 // ?demo=running, ?demo=preparing, ?demo=compiling, ?demo=crash and ?demo=nofolder show those states; ?demo=update a
 // newer release, ?demo=kept an update's previous version kept and ?demo=nomods an empty mods folder; ?demo=files game files that
 // differ, ?demo=fullcheck the full check running. ?support=0: no PayPal
 // link set (no Support button).
-const demo = !isTauri();
+const nativeWindow = isTauri();
+const demo = !nativeWindow || "__VICITY_PREVIEW__" in window;
 const demoState = demo ? (new URLSearchParams(location.search).get("demo") ?? "") : "";
 // i18n-ignore-start
 // The preview speaks the language of ?lang= (a saved name, e.g. ?lang=Deutsch); its made-up backend texts use the
@@ -3643,8 +3644,8 @@ function shell() {
   <div id="layer"></div>`;
   $("#search").onclick = searchSettings;
   if (hw.gpu || cpu) $("#hardware").onclick = () => go("setup");
-  $("#w-min").onclick = () => !demo && getCurrentWindow().minimize();
-  $("#w-max").onclick = () => !demo && getCurrentWindow().toggleMaximize();
+  $("#w-min").onclick = () => nativeWindow && getCurrentWindow().minimize();
+  $("#w-max").onclick = () => nativeWindow && getCurrentWindow().toggleMaximize();
   $("#w-close").onclick = async () => {
     if ((transfer || (fetchingWhat && !removing)) && !(await ask(t("ui.downloads.close_ask"), { title: "ViCity", kind: "warning" }).catch(() => false))) return;
     // Closing ends a compile that runs (else vicity-engine.exe would go on with no window): asked first.
@@ -3662,7 +3663,7 @@ function shell() {
       render();
     }
     await flush();
-    if (!demo) getCurrentWindow().close();
+    if (nativeWindow) getCurrentWindow().close();
   };
   document.querySelectorAll<HTMLButtonElement>(".nav").forEach((b) => (b.onclick = () => go(b.dataset.page!)));
 
