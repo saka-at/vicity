@@ -442,7 +442,7 @@
   "ui.rail.link_aria": "{head}: {line}",
   "ui.rail.build": "Build {version}",
   "ui.rail.check": "Actualizaciones",
-  "ui.rail.check.title": "Buscar actualizaciones (Herramientas)",
+  "ui.rail.check.title": "Buscar actualizaciones",
   "ui.play.no_install": "Instalación no encontrada",
   "ui.play.pick_first": "Elige primero la carpeta del juego",
   "ui.play.shaders_pct": "Shaders {pct}% · {left}",

@@ -442,7 +442,7 @@
   "ui.rail.link_aria": "{head}: {line}",
   "ui.rail.build": "빌드 {version}",
   "ui.rail.check": "업데이트 확인",
-  "ui.rail.check.title": "업데이트 확인 (도구)",
+  "ui.rail.check.title": "업데이트 확인",
   "ui.play.no_install": "설치본을 찾을 수 없음",
   "ui.play.pick_first": "먼저 게임 폴더를 고르세요",
   "ui.play.shaders_pct": "셰이더 {pct}% · {left}",

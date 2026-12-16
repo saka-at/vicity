@@ -43,8 +43,9 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
   or diagnostics builds. Regenerate the search list with `node tools/argument-names.mjs` from `launcher`.
 - **PC setup** checks live hardware scheduling on the preferred hardware GPU. It reports an unknown
   state if Windows cannot answer and does not change Windows settings.
-- **Tools → Look** chooses launcher colours. Ember is the orange default for new installations.
-  Previously chosen colours stay in place. The background and fonts are bundled for offline use.
+- **Tools → Look** also chooses launcher colours. Previously chosen colours stay in place.
+  Ember and Sunset use the sunset bay scene. The other palettes use the bridge scene.
+  Both backgrounds and the fonts are bundled for offline use.
 - **Graphics → Textures and distance** includes per-preset or manual anisotropic filtering. The section list also opens
   independent controls for texture distances, geometry, foliage, shadows, lighting and water.
   See [Ultra detail and pipeline readiness](../docs/ultra-performance.md).
@@ -117,13 +118,11 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
   info, the Switches and Controls guides, the Changelog (the release notes, newest release on top), the VISE scripts
   folder, AMD Fluid Motion Frames (AMD cards: opens AMD Software), logs, mods, saves, shader cache and install
   folders. The code is in `src-tauri/src/tools.rs`.
-- **Above Play** (every page): **Join Fluxer** opens the ViCity community (https://fluxer.gg/C2pOGQfG) and
-  **Support ViCity** the PayPal page, in the browser; then the build's version with **Check updates** (it runs
-  Tools > Updates' check and shows it there). The window passes only a link's id; the address is fixed in
-  `src-tauri/src/pcsetup.rs` (`link_target`). Support shows only once `SUPPORT_PAYPAL` there is filled in. A window
-  under 760 pixels tall shows them on one line each and the pages' rows a little lower, one under 640 shows them as
-  icons in one row with the version; Play and what is above it never shrink, and when even that does not fit (a high
-  display scale on a small screen) the pages scroll in their own area above them.
+- **Footer** on every page. **Join Fluxer** opens the [ViCity community](https://fluxer.gg/C2pOGQfG) and
+  **Support ViCity** opens PayPal in the browser. The window passes only a link's ID to
+  `link_target` in `src-tauri/src/pcsetup.rs`. Support appears when `SUPPORT_PAYPAL` is set.
+  **Check updates** runs the same check as Tools › Updates and shows the result without leaving the page.
+  When a newer version is available, **Release page** opens it in your browser. Use Tools › Updates to install it.
 - The window opens at 1360×884 and supports sizes down to 860×580 (`tauri.conf.json`). On a screen whose work area is
   smaller (1366x768 at 150% leaves about 910x480 above the taskbar) the start makes the window, and its minimum, fit
   the work area and moves it inside (`src-tauri/src/winfit.rs`); the launcher keeps no size or position between
@@ -247,6 +246,7 @@ Put `vicity.exe` in the install folder, beside `vicity.ps1` and `bin\`. It finds
 
 `pnpm dev` serves the UI alone at http://127.0.0.1:1420 with made-up data (no backend), for work on the look
 (`?support=0`: no PayPal link set; `?demo=files` game files that differ, `?demo=files&open=play` Play's warning;
+`?demo=update` shows a newer release and `?demo=update-error` simulates a failed check.
 `?demo=tune-running`, `tune-done`, `tune-stopped`, `tune-none`, `tune-failed`: Tune's states; `bench-running`,
 `bench-done`: the Benchmark's);
 `pnpm tauri dev` runs the real window with hot reload.
