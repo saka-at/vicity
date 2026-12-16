@@ -762,9 +762,18 @@ pub fn open_amd_software() -> R<()> {
         .map_err(|e| e.to_string())
 }
 
-/// The Controls guide's Open bindings.ini: `bin\bindings.ini` in Notepad.
+/// Match the engine's default search order, including installs without a
+/// bundled bindings.ini where F10 saves to the player's local folder.
+fn bindings_file(root: &Path, local: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    let bundled = root.join("bin").join("bindings.ini");
+    if bundled.is_file() {
+        return bundled;
+    }
+    local().unwrap_or_else(|| root.join("bindings.ini"))
+}
+
 pub fn open_bindings(root: &Path) -> R<()> {
-    let p = root.join("bin").join("bindings.ini");
+    let p = bindings_file(root, || crate::renamed::local_item("bindings.ini"));
     if !p.is_file() {
         return Err(tr!("tools.bindings_missing"));
     }
@@ -779,6 +788,19 @@ pub fn open_bindings(root: &Path) -> R<()> {
 mod tests {
     use super::*;
     use crate::fetch::TempDir;
+
+    #[test]
+    fn controls_guide_prefers_the_installed_file_then_the_player_copy() {
+        let temp = TempDir::new("tools-bindings").unwrap();
+        let root = &temp.0;
+        let local = root.join("player").join("bindings.ini");
+        assert_eq!(bindings_file(root, || Some(local.clone())), local);
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let bundled = bin.join("bindings.ini");
+        fs::write(&bundled, "MoveUp = W").unwrap();
+        assert_eq!(bindings_file(root, || panic!("unexpected migration")), bundled);
+    }
 
     fn ini_of(root: &Path) -> BTreeMap<String, String> {
         settings::load(&root.join("vicity.ini"))
