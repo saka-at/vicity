@@ -1,8 +1,8 @@
 //! `gameinput.dll`: input devices from the host. Gamepads (host slots 0-3)
 //! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
 //! and the DualShock 4 and DualSense too), else from XInput (`host`);
-//! while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
+//! keyboard and mouse controls join a pad or drive a stand-in when
+//! none is connected. The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `VICITY_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`).
@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 #[cfg(windows)]
 mod haptics;
+mod analog;
 pub mod mnk;
 pub mod mouse;
 mod native_mouse;
@@ -65,6 +66,7 @@ pub fn shutdown() {
 }
 
 pub use mnk::{printed_letters, prompt_keys, prompt_keys_driving, want_key_prompts};
+pub(super) use native_mouse::{select_window, is_game_window, set_window_focus, focused_window};
 pub use native_mouse::{
     MapDragStep, adjust_mouse_sensitivity, apply_effective_capture, cached_radial_wheel_active,
     has_pending_menu_hover, is_map_dragging, is_ui_map_button_held, map_drag_invert,
@@ -122,25 +124,6 @@ const DEVICES: usize = PADS + 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
-
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
-];
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -215,7 +198,7 @@ impl Packets {
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
+            tracing::debug!(slot, "input: first host pad activity");
         }
     }
 
@@ -251,28 +234,70 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    if mouse::mnk_enabled() {
-        return mouse::mnk_pad(keys);
+/// Gate physical input before the script layer, so unattended input scripts
+/// keep their timing. An inactive pad stays connected with a neutral reading.
+struct PhysicalInput {
+    source: Box<dyn Source>,
+    focused: Option<bool>,
+    connected: [bool; PADS],
+    shortcuts: WindowShortcuts,
+}
+
+fn physical_pad(pad: Option<PadState>, focused: bool) -> Option<PadState> {
+    pad.map(|p| if focused { p } else { PadState::default() })
+}
+
+/// Alt+Tab belongs to Windows and Alt+Enter to the display layer. A
+/// swallowed Tab or Enter must not become LB or A if Alt comes up first.
+#[derive(Default)]
+struct WindowShortcuts {
+    tab: bool,
+    enter: bool,
+}
+
+impl WindowShortcuts {
+    fn filter(&mut self, keys: &mut Vec<KeyState>) {
+        let alt = keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5));
+        self.tab = (alt || self.tab) && keys.iter().any(|k| k.virtual_key == 9);
+        self.enter = (alt || self.enter) && keys.iter().any(|k| k.virtual_key == 13);
+        keys.retain(|k| match k.virtual_key {
+            9 => !self.tab,
+            13 => !self.enter,
+            0x12 | 0xA4 | 0xA5 => !self.tab && !self.enter,
+            _ => true,
+        });
     }
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
+}
+
+impl Source for PhysicalInput {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        // Hub::poll reads slots in order, then keys.
+        if slot == 0 {
+            let focused = native_mouse::focused_window().is_some();
+            if self.focused.replace(focused) != Some(focused) {
+                tracing::info!(focused, "input focus changed");
+                if !focused {
+                    native_mouse::on_window_unfocused(std::ptr::null_mut());
+                }
+            }
         }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        let pad = self.source.pad(slot);
+        let connected = pad.is_some();
+        if self.connected[slot] != connected {
+            self.connected[slot] = connected;
+            tracing::info!(slot, connected, "input controller changed");
+        }
+        physical_pad(pad, self.focused == Some(true))
+    }
+
+    fn keys(&mut self) -> Vec<KeyState> {
+        let mut keys = self.source.keys();
+        self.shortcuts.filter(&mut keys);
+        keys
+    }
+
+    fn rumbler(&self) -> Rumbler {
+        self.source.rumbler()
     }
 }
 
@@ -427,8 +452,12 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
             }
         }
     }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
+    // Rebind by the same physical letter position used during play. Keep
+    // original VKs for release tracking and the title's keyboard device.
+    let raw_vks: Vec<u8> = keys.iter().map(native_mouse::binding_key).collect();
+    // Wait for keys and the confirm button to be released during a rebind.
+    // Trigger pressure or a drifting stick must never trap the player here.
+    let anything = rebind_waits_for_release(&keys, &pads);
     let was_open = menu::menu_open();
     let taken = menu::input_with_keys(held, anything, &raw_vks);
     // Closed: the title gets its input back at once, but buttons and keys still held as the menu closed (its chord,
@@ -437,7 +466,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
     let mut held_at_close = HELD_AT_CLOSE.lock().unwrap_or_else(|e| e.into_inner());
     if was_open && !menu::menu_open() {
         held_at_close.0 = pads.map(|p| p.map_or(0, |p| p.buttons));
-        held_at_close.1.clone_from(&raw_vks);
+        held_at_close.1 = keys.iter().map(|k| k.virtual_key).collect();
     }
     if taken {
         return (pads.map(|p| p.map(|_| PadState::default())), Vec::new());
@@ -465,6 +494,10 @@ fn keep_held_at_close(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeySta
     }
 }
 
+fn rebind_waits_for_release(keys: &[KeyState], pads: &[Option<PadState>; PADS]) -> bool {
+    !keys.is_empty() || pads.iter().flatten().any(|pad| pad.buttons & A != 0)
+}
+
 /// What [`menu_input`] keeps from the title after the settings menu closed: per pad the buttons, and the keys, held
 /// at the close and not let go since.
 static HELD_AT_CLOSE: std::sync::Mutex<([u32; PADS], Vec<u8>)> = std::sync::Mutex::new(([0; PADS], Vec::new()));
@@ -472,6 +505,30 @@ static HELD_AT_CLOSE: std::sync::Mutex<([u32; PADS], Vec<u8>)> = std::sync::Mute
 #[cfg(test)]
 mod held_at_close_tests {
     use super::*;
+
+    #[test]
+    fn rebind_ignores_drift_and_trigger_pressure() {
+        let mut pads = [None; PADS];
+        pads[0] = Some(PadState { left_y: 0.4, left_trigger: 0.8, ..Default::default() });
+        assert!(!rebind_waits_for_release(&[], &pads));
+        pads[0].as_mut().unwrap().buttons = A;
+        assert!(rebind_waits_for_release(&[], &pads));
+    }
+
+    #[test]
+    fn window_shortcuts_stay_out_of_play_until_release() {
+        let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+        for vk in [9, 13] {
+            let mut shortcuts = WindowShortcuts::default();
+            for mut keys in [vec![key(0xA4), key(vk)], vec![key(vk)], vec![key(vk)], vec![]] {
+                shortcuts.filter(&mut keys);
+                assert!(keys.is_empty());
+            }
+            let mut next = vec![key(vk)];
+            shortcuts.filter(&mut next);
+            assert_eq!(next, [key(vk)]);
+        }
+    }
 
     #[test]
     fn only_what_was_held_at_the_close_waits_for_its_release() {
@@ -839,6 +896,7 @@ impl Hub {
         let mut overlay = native_mouse::sample_overlay(&pads, &keys);
         if vicity_gpu::pipeline::holding_input() {
             overlay.pad = PadState::default();
+            overlay.pointer = Default::default();
             overlay.lt_override = None;
             overlay.rt_override = None;
         }
@@ -893,23 +951,25 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
-        let mnk_active = mnk::enabled() || native_mouse::native_mouse_enabled();
-        let typed = if crate::settings::menu_open() || vicity_gpu::pipeline::holding_input() {
+        let mnk_active = mnk::enabled();
+        let mut typed = if crate::settings::menu_open() || vicity_gpu::pipeline::holding_input() {
             PadState::default()
         } else if mnk_active {
-            native_mouse::fallback_for_seat(&keys, overlay.seat, overlay.cinematic)
-        } else if HOST_PAD_USED.load(Ordering::Relaxed) {
+            native_mouse::fallback_for_seat(&keys, overlay.seat, overlay.cinematic, overlay.pointer)
+        } else if !mouse::mnk_enabled() || native_mouse::focused_window().is_none() {
             PadState::default()
         } else {
-            fallback(&keys)
+            mouse::mnk_pad(&keys)
         };
+        // Before any host pad is merged in: a controller's triggers stay its own.
+        native_mouse::analog_triggers(&keys, overlay.seat, &mut typed, overlay.pointer);
         // The pause menu's store entry as Exit to Desktop (`crate::mousehook::watch_store_page`): A (the OK of the
         // store page's message) held for the title while its store page is closed.
         crate::mousehook::watch_store_page();
         let confirm = crate::mousehook::confirm_wanted();
         // The camera key (V) cycles the title's camera distances and first person (`crate::firstperson::camera`);
         // the controller's View is the title's map and stays its own.
-        crate::firstperson::camera(mnk_active && native_mouse::camera_key_held(&keys));
+        crate::firstperson::camera(mnk_active && native_mouse::camera_key_held(&keys, overlay.pointer));
         let confirm_filter = |mut pad: PadState| {
             if confirm {
                 pad.buttons |= A;
@@ -1021,7 +1081,15 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    let physical = PhysicalInput {
+        source: host(),
+        focused: None,
+        connected: [false; PADS],
+        shortcuts: WindowShortcuts::default(),
+    };
+    Hub::start(script::wrap(Box::new(physical)))
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1603,9 +1671,8 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1616,7 +1683,7 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        GetWindowThreadProcessId,
     };
 
     use super::*;
@@ -1768,39 +1835,22 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
-        let mut down = Vec::new();
-        if focused() {
-            // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                // SAFETY: plain queries.
-                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                .collect();
-            down.extend(held);
-        }
-        down.into_iter()
+        let Some(hwnd) = native_mouse::focused_window() else { return Vec::new() };
+        // The title window and the poll thread need not have the same layout.
+        // SAFETY: plain queries. Poll levels (no typematic repeats), reporting
+        // sided modifiers once and leaving mouse buttons to the mouse mapper.
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+        let layout = unsafe { GetKeyboardLayout(thread) };
+        (0x08..=0xFE_u8)
+            .filter(|vk| !(0x10..=0x12).contains(vk))
+            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
             .map(|vk| KeyState {
-                // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                scan_code: unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, layout) },
                 virtual_key: vk,
-                // shortcut: no characters (code point 0);
-                // the title reads scan codes and virtual keys only.
                 ..Default::default()
             })
             .collect()
-    }
-
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
-        let mut process = 0;
-        // SAFETY: plain queries; a null window gives process 0.
-        unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
-        }
     }
 
 }
@@ -1907,6 +1957,14 @@ fn keyboard_value(
 #[cfg(test)]
 mod keyboard_value_tests {
     use super::*;
+
+    #[test]
+    fn focus_loss_neutralizes_a_connected_pad_without_unplugging_it() {
+        let held = PadState { buttons: A, left_x: 0.9, right_trigger: 0.6, ..Default::default() };
+        assert_eq!(physical_pad(None, false), None);
+        assert_eq!(physical_pad(Some(held), false), Some(PadState::default()));
+        assert_eq!(physical_pad(Some(held), true), Some(held));
+    }
 
     fn key_a() -> KeyState {
         KeyState { scan_code: 0x1E, code_point: b'a' as u32, virtual_key: b'A', dead_key: false }

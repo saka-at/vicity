@@ -5,7 +5,7 @@
 //!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`VICITY_WHEEL_SENS`, `VICITY_WHEEL_SCROLL_INVERT`)
 //! - Natural PC keybinds + customizable `controls.ini` beside `vicity`
-//! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
+//! - Auto cursor capture on window click in Auto and Mouse and keyboard modes,
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
 
 use std::collections::HashMap;
@@ -49,7 +49,6 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
-static REGISTERED: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
@@ -173,7 +172,7 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
         0x10 => keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
         0x11 => keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
         0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
-        _ => keys.iter().any(|k| k.virtual_key == vk),
+        _ => keys.iter().any(|k| super::native_mouse::binding_key(k) == vk),
     }
 }
 
@@ -325,31 +324,14 @@ pub fn mouse_captured() -> bool {
 }
 
 #[cfg(windows)]
-pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    let _ = load_config();
-    let rid = RAWINPUTDEVICE {
-        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
-        usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
-        dwFlags: 0,
-        hwndTarget: hwnd,
-    };
-    let ok = unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
-    if ok == 0 {
-        tracing::warn!("mouse: RegisterRawInputDevices failed");
-    } else {
-        tracing::info!("mouse: Raw Input registered for KB+M camera control");
-    }
-}
-
-#[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, ShowCursor};
+    if !capture {
+        WHEEL_ACCUM.store(0, Ordering::Relaxed);
+        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+    }
     let prev = CAPTURED.swap(capture, Ordering::Relaxed);
     if prev == capture {
         return;
@@ -399,9 +381,6 @@ pub fn handle_window_message(
     if !mnk_enabled() {
         return false;
     }
-    if !REGISTERED.load(Ordering::Relaxed) {
-        register_raw_mouse(hwnd);
-    }
 
     match message {
         wm::WM_KILLFOCUS => {
@@ -416,8 +395,8 @@ pub fn handle_window_message(
         }
         wm::WM_LBUTTONDOWN => {
             if !CAPTURED.load(Ordering::Relaxed)
-                && (controls_mode() == ControlsMode::Mnk
-                    || !super::HOST_PAD_USED.load(Ordering::Relaxed))
+                && !crate::settings::menu_open()
+                && super::native_mouse::focused_window() == Some(hwnd)
             {
                 set_capture(hwnd, true);
                 return true;
@@ -592,7 +571,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         .fold(0u32, |all, (_, bit)| all | bit);
 
     let mb = if CAPTURED.load(Ordering::Relaxed) {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
+        // A release outside the client may never reach the window procedure.
+        let physical = super::native_mouse::physical_buttons().into_iter()
+            .enumerate().fold(0u32, |bits, (i, down)| bits | (u32::from(down) << i));
+        MOUSE_BUTTONS.fetch_and(physical, Ordering::Relaxed) & physical
     } else {
         0
     };

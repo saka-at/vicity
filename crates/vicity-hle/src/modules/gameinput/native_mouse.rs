@@ -69,6 +69,7 @@ static MAP_DRAG_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct PadOverlay {
     pub(super) pad: PadState,
+    pub(super) pointer: PointerKeys,
     pub(super) lt_override: Option<f32>,
     pub(super) rt_override: Option<f32>,
     pub(super) seat: VehicleSeat,
@@ -162,9 +163,7 @@ static PAD_DELIVERED_TS: AtomicU64 = AtomicU64::new(0);
 static WAS_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static USER_WANT_CAPTURE: AtomicBool = AtomicBool::new(true);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
-static SWALLOW_LMB: AtomicBool = AtomicBool::new(false);
-static SWALLOW_RMB: AtomicBool = AtomicBool::new(false);
-static SWALLOW_MMB: AtomicBool = AtomicBool::new(false);
+static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 static WHEEL_HOLD_LATCH: AtomicBool = AtomicBool::new(false);
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
@@ -707,13 +706,13 @@ fn should_capture_mouse(enabled: bool, user_wants: bool, focused: bool, in_menu:
     enabled && user_wants && focused && !in_menu
 }
 
-fn swallow_on_capture(
-    swallow_lmb_arg: bool,
-    lmb_down: bool,
-    rmb_down: bool,
-    mmb_down: bool,
-) -> (bool, bool, bool) {
-    (swallow_lmb_arg || lmb_down, rmb_down, mmb_down)
+pub(super) fn physical_buttons() -> [bool; 5] {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    };
+    // SAFETY: plain virtual-key queries.
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .map(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
 }
 
 fn map_drag_stick_fallback(dx: i32, dy: i32, sens: f32, invert: bool) -> (f32, f32) {
@@ -928,71 +927,36 @@ pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
     next
 }
 
-/// Evaluates all bound mouse buttons (`Mouse1`..`Mouse5`) and scroll wheel
-/// (`WheelUp`/`WheelDown`) from `bindings.ini` during live gameplay capture,
-/// honoring click-to-capture swallow and driver-seat aiming/firing rules.
-fn overlay_mouse_mapping(
-    seat: VehicleSeat,
-    cinematic: bool,
-    wheel_active: bool,
-    swallow_lmb: bool,
-    swallow_rmb: bool,
-    swallow_mmb: bool,
-) -> (u32, f32, f32, bool) {
-    let b = mnk::current();
-    let wheel_key = if wheel_active {
-        None
-    } else {
-        mnk::poll_wheel_key()
-    };
-    let held =
-        |vk: u8| mnk::mouse_or_wheel_held(vk, wheel_key, swallow_lmb, swallow_rmb, swallow_mmb);
+/// One snapshot for all bindings in this poll, including the click consumed
+/// on recapture and a single wheel pulse. These never reach the keyboard device.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct PointerKeys(u16);
 
-    let handbrake_active = seat == VehicleSeat::Driver && !cinematic;
-    let mut buttons = b
-        .buttons
-        .iter()
-        .filter(|&&(vk, bit)| !(handbrake_active && bit == X && b.handbrake.contains(&vk)))
-        .filter(|&&(vk, _)| held(vk))
-        .fold(0u32, |acc, &(_, bit)| acc | bit);
-
-    if handbrake_active && b.handbrake.iter().copied().any(held) {
-        buttons |= A;
-    }
-    if b.focus.iter().copied().any(held) {
-        buttons |= LEFT_STICK | RIGHT_STICK;
-    }
-
-    let lt_mouse = b.axes[0].iter().copied().any(held);
-    let rt_mouse = b.axes[1].iter().copied().any(held);
-
-    if seat == VehicleSeat::Driver {
-        if wheel_active {
-            // The shoulder that opened the wheel stays held with its mouse button: dropping it closed the wheel,
-            // which sent it again, and the wheel popped in and out until the button was let go.
-            if lt_mouse {
-                buttons |= LEFT_SHOULDER;
+impl PointerKeys {
+    fn new(buttons: [bool; 5], wheel: Option<u8>) -> Self {
+        let mut bits = 0;
+        for (vk, down) in [1, 2, 4, 5, 6].into_iter().zip(buttons) {
+            if down {
+                bits |= 1 << vk;
             }
-            if rt_mouse {
-                buttons |= RIGHT_SHOULDER;
-            }
-            (buttons, 0.0, 0.0, lt_mouse)
-        } else {
-            if lt_mouse {
-                buttons |= LEFT_SHOULDER;
-            }
-            if rt_mouse {
-                buttons |= RIGHT_SHOULDER;
-            }
-            (buttons, 0.0, 0.0, lt_mouse)
         }
-    } else {
-        (
-            buttons,
-            if lt_mouse { 1.0 } else { 0.0 },
-            if rt_mouse { 1.0 } else { 0.0 },
-            lt_mouse,
-        )
+        if let Some(vk @ (mnk::WHEEL_UP | mnk::WHEEL_DOWN)) = wheel {
+            bits |= 1 << vk;
+        }
+        Self(bits)
+    }
+
+    fn after_capture(self, swallowed: &AtomicU32) -> Self {
+        let held = swallowed.fetch_and(self.0.into(), Ordering::Relaxed);
+        Self(self.0 & !(held as u16))
+    }
+
+    fn down(self, vk: u8) -> bool {
+        vk < 16 && self.0 & (1 << vk) != 0
+    }
+
+    fn held(self, keys: &[KeyState], vk: u8) -> bool {
+        self.down(vk) || keys.iter().any(|k| binding_held(vk, k))
     }
 }
 
@@ -1310,12 +1274,34 @@ fn take_mouse_delta_at(block_addr: usize, now_us: u64) -> (i32, i32) {
     (dx, dy)
 }
 
+static LOST_FOCUS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_game_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    GAME_HWND.load(Ordering::Acquire) == hwnd as usize
+}
+
+pub(crate) fn select_window(hwnd: windows_sys::Win32::Foundation::HWND, class: &[u8]) -> bool {
+    // Keep a first top-level fallback for other builds, but sgaWindowClass
+    // takes priority even when a helper window was created first.
+    if class.eq_ignore_ascii_case(b"sgaWindowClass") {
+        GAME_HWND.store(hwnd as usize, Ordering::Release);
+    } else if GAME_HWND.compare_exchange(0, hwnd as usize, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    set_window_focus(true);
+    tracing::info!(class = %String::from_utf8_lossy(class), ?hwnd, "input window selected");
+    true
+}
+
+pub(crate) fn set_window_focus(focused: bool) {
+    LOST_FOCUS.store(!focused, Ordering::Release);
+}
+
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !native_mouse_hooks_wanted() || hwnd.is_null() {
+    if !super::mouse::mnk_enabled() || hwnd.is_null() || !is_game_window(hwnd) {
         return;
     }
-    GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01,
         usUsage: 0x02,
@@ -1526,6 +1512,9 @@ pub fn on_ui_xbutton_down(button: u16) {
 }
 
 pub fn on_ui_xbutton_up(button: u16) {
+    if matches!(button, 1 | 2) {
+        SWALLOWED.fetch_and(!(1 << (button + 4)), Ordering::Relaxed);
+    }
     lock(&UI_STATE).on_xbutton_up(button);
 }
 
@@ -1534,38 +1523,30 @@ pub fn apply_effective_capture(
     capture: bool,
     swallow_lmb: bool,
 ) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
     let capture = capture && native_mouse_enabled();
+    if capture && !mouse_captured() && focused_window() != Some(hwnd) {
+        return;
+    }
     let prev = CAPTURED.swap(capture, Ordering::SeqCst);
     if prev == capture {
         return;
     }
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
+    *lock(&BLEND_LATCH) = (0, 0, 0, 0);
+    WHEEL_HOLD_LATCH.store(false, Ordering::Relaxed);
+    mnk::clear_wheel();
     clear_map_inputs();
     let target_hwnd = if !hwnd.is_null() {
-        GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
         hwnd
     } else {
         GAME_HWND.load(Ordering::Relaxed) as windows_sys::Win32::Foundation::HWND
     };
     if capture {
-        // SAFETY: plain virtual key queries so clicking in cannot misfire.
-        let (lmb_down, rmb_down, mmb_down) = unsafe {
-            (
-                GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0,
-                GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0,
-                GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0,
-            )
-        };
-        let (sw_lmb, sw_rmb, sw_mmb) =
-            swallow_on_capture(swallow_lmb, lmb_down, rmb_down, mmb_down);
-        SWALLOW_LMB.store(sw_lmb, Ordering::Relaxed);
-        SWALLOW_RMB.store(sw_rmb, Ordering::Relaxed);
-        SWALLOW_MMB.store(sw_mmb, Ordering::Relaxed);
+        let mut held = physical_buttons();
+        held[0] |= swallow_lmb;
+        SWALLOWED.store(PointerKeys::new(held, None).0.into(), Ordering::Relaxed);
         lock(&UI_STATE).reset();
         refresh_cursor_clip(target_hwnd);
         notify_window_cursor(target_hwnd);
@@ -1583,9 +1564,7 @@ pub fn apply_effective_capture(
             use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
             while ShowCursor(1) < 0 {}
         }
-        SWALLOW_LMB.store(false, Ordering::Relaxed);
-        SWALLOW_RMB.store(false, Ordering::Relaxed);
-        SWALLOW_MMB.store(false, Ordering::Relaxed);
+        SWALLOWED.store(0, Ordering::Relaxed);
         *lock(&WHEEL_STATE) = WheelState::default();
         lock(&UI_STATE).reset();
         // SAFETY: releases desktop cursor clip immediately.
@@ -1604,8 +1583,8 @@ pub fn on_client_lbutton_down(
     if !native_mouse_enabled() {
         return false;
     }
-    if !hwnd.is_null() {
-        GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
+    if focused_window() != Some(hwnd) {
+        return false;
     }
     USER_WANT_CAPTURE.store(true, Ordering::SeqCst);
     if crate::mousehook::is_menu_or_paused() {
@@ -1651,13 +1630,14 @@ pub fn on_window_unfocused(destroyed_hwnd: windows_sys::Win32::Foundation::HWND)
     }
     MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     clear_map_inputs();
+    mnk::forget_buttons();
     mnk::clear_wheel();
     lock(&UI_STATE).reset();
     apply_effective_capture(std::ptr::null_mut(), false, false);
 }
 
 pub fn on_lbutton_up(hwnd: windows_sys::Win32::Foundation::HWND) {
-    SWALLOW_LMB.store(false, Ordering::Relaxed);
+    SWALLOWED.fetch_and(!(1 << 1), Ordering::Relaxed);
     let mode = current_ui_mode();
     let ctx = ui_step_ctx();
     let drag_ended = lock(&UI_STATE).on_lmb_up(mode, ctx);
@@ -1667,12 +1647,12 @@ pub fn on_lbutton_up(hwnd: windows_sys::Win32::Foundation::HWND) {
 }
 
 pub fn on_rbutton_up() {
-    SWALLOW_RMB.store(false, Ordering::Relaxed);
+    SWALLOWED.fetch_and(!(1 << 2), Ordering::Relaxed);
     lock(&UI_STATE).on_rmb_up();
 }
 
 pub fn on_mbutton_up(hwnd: windows_sys::Win32::Foundation::HWND) {
-    SWALLOW_MMB.store(false, Ordering::Relaxed);
+    SWALLOWED.fetch_and(!(1 << 4), Ordering::Relaxed);
     let mode = current_ui_mode();
     let ctx = ui_step_ctx();
     let drag_ended = lock(&UI_STATE).on_mmb_up(mode, ctx);
@@ -1738,32 +1718,22 @@ pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
     }
 }
 
-fn focused_window() -> Option<windows_sys::Win32::Foundation::HWND> {
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
-    };
-    // SAFETY: plain foreground window queries.
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        (pid == GetCurrentProcessId()).then_some(hwnd)
-    }
+fn accepts_input(game: usize, foreground: usize, minimized: bool, lost_focus: bool) -> bool {
+    game != 0 && game == foreground && !minimized && !lost_focus
 }
 
-fn pad_key(key: &KeyState) -> u8 {
-    match mnk::LETTER_POSITIONS
-        .iter()
-        .find(|(scan, _)| *scan == key.scan_code)
-    {
-        Some(&(_, letter)) => letter,
-        None if key.virtual_key.is_ascii_uppercase() => 0,
-        None => key.virtual_key,
-    }
+pub(crate) fn focused_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+    let game = GAME_HWND.load(Ordering::Acquire);
+    // SAFETY: foreground and window-state queries only.
+    let hwnd = unsafe { GetForegroundWindow() };
+    let minimized = !hwnd.is_null() && unsafe { IsIconic(hwnd) } != 0;
+    accepts_input(game, hwnd as usize, minimized, LOST_FOCUS.load(Ordering::Acquire)).then_some(hwnd)
+}
+
+pub(super) fn binding_key(key: &KeyState) -> u8 {
+    mnk::LETTER_POSITIONS.iter().find(|(scan, _)| *scan == key.scan_code)
+        .map_or(key.virtual_key, |&(_, letter)| letter)
 }
 
 fn same_key(bound: u8, held: u8) -> bool {
@@ -1775,22 +1745,18 @@ fn same_key(bound: u8, held: u8) -> bool {
 }
 
 /// Whether `key` is the key a `bindings.ini` binding `bound` names. A key at one of the
-/// letter places is read by its place only ([`pad_key`]): on AZERTY the key printed Q sits at
+/// letter places is read by its place only ([`binding_key`]): on AZERTY the key printed Q sits at
 /// the US A place and is A, not also the Q a binding like `RB = Q` names (moving left took
 /// cover too). Other keys by the layout's virtual key, and Shift, Ctrl and Alt either side
 /// ([`same_key`]).
-fn binding_held(bound: u8, key: &KeyState) -> bool {
-    if mnk::LETTER_POSITIONS.iter().any(|(scan, _)| *scan == key.scan_code) {
-        pad_key(key) == bound
-    } else {
-        same_key(bound, key.virtual_key)
-    }
+pub(super) fn binding_held(bound: u8, key: &KeyState) -> bool {
+    same_key(bound, binding_key(key))
 }
 
 /// Whether a key bound to the camera (`bindings.ini` `Camera`) is held (`crate::firstperson::camera`).
-pub(crate) fn camera_key_held(keys: &[KeyState]) -> bool {
+pub(super) fn camera_key_held(keys: &[KeyState], pointer: PointerKeys) -> bool {
     let b = mnk::current();
-    b.camera.iter().any(|&vk| keys.iter().any(|k| binding_held(vk, k)))
+    b.camera.iter().any(|&vk| pointer.held(keys, vk))
 }
 
 fn scale_key_sticks(mut pad: PadState, factor: f32, in_menu: bool, scale_right: bool) -> PadState {
@@ -1817,7 +1783,7 @@ fn fallback_with_bindings(
     seat: VehicleSeat,
     cinematic: bool,
     in_menu: bool,
-    wheel_key: Option<u8>,
+    pointer: PointerKeys,
 ) -> PadState {
     if !b.enabled {
         return PadState::default();
@@ -1827,18 +1793,12 @@ fn fallback_with_bindings(
     // and Shift and Ctrl are the triggers, the throttle and the brake; on foot's sprint keys do not click the stick.
     let flying = seat == VehicleSeat::AircraftPilot;
     let handbrake_active = driving && !cinematic;
-    let held = |vk: u8| {
-        if mnk::is_mouse_button(vk) {
-            return false; // Mouse buttons are handled with swallow + seat awareness in `sample_overlay`.
-        }
-        if matches!(vk, mnk::WHEEL_UP | mnk::WHEEL_DOWN) {
-            return wheel_key == Some(vk);
-        }
-        keys.iter()
-            .any(|k| binding_held(vk, k))
-    };
+    let held = |vk: u8| pointer.held(keys, vk);
+    // In a car the pointer triggers are the shoulders (including while the
+    // radial menu is up). Keyboard triggers and throttle keep their roles.
+    let trigger = |i: usize| b.axes[i].iter().any(|&vk| pointer.down(vk));
     let axis = |i: usize| -> f32 {
-        if b.axes[i].iter().any(|&vk| held(vk)) {
+        if b.axes[i].iter().any(|&vk| held(vk) && !(driving && i < 2 && pointer.down(vk))) {
             1.0
         } else {
             0.0
@@ -1865,6 +1825,12 @@ fn fallback_with_bindings(
     }
     if b.focus.iter().any(|&vk| held(vk)) {
         buttons |= LEFT_STICK | RIGHT_STICK;
+    }
+    if driving && trigger(0) {
+        buttons |= LEFT_SHOULDER;
+    }
+    if driving && trigger(1) {
+        buttons |= RIGHT_SHOULDER;
     }
     let (lt, rt, left_x, up, down) = (axis(0), axis(1), axis(3) - axis(2), axis(5), axis(4));
     let (left_trigger, right_trigger, left_y) = if driving {
@@ -1904,20 +1870,15 @@ fn fallback_with_bindings(
 
 /// Builds the stand-in gamepad state from held keys + `bindings.ini` (and legacy
 /// cursor recentering when `VICITY_NATIVE_MOUSE=0`).
-pub(super) fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat, cinematic: bool) -> PadState {
+pub(super) fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat, cinematic: bool, pointer: PointerKeys) -> PadState {
     let in_menu = crate::mousehook::is_menu_or_paused();
     if !native_mouse_enabled()
-        && let Some(state) = mnk::sample()
+        && let Some(state) = mnk::sample(keys)
     {
         return scale_key_sticks(state, *KEY_STICK_MENU, in_menu, false);
     }
     let b = mnk::current();
-    let wheel_key = if !in_menu && !crate::settings::menu_open() && !mouse_captured() {
-        mnk::poll_wheel_key()
-    } else {
-        None
-    };
-    fallback_with_bindings(&b, keys, seat, cinematic, in_menu, wheel_key)
+    fallback_with_bindings(&b, keys, seat, cinematic, in_menu, pointer)
 }
 
 pub(super) fn merged(a: PadState, b: PadState) -> PadState {
@@ -1931,6 +1892,40 @@ pub(super) fn merged(a: PadState, b: PadState) -> PadState {
         right_x: further(a.right_x, b.right_x),
         right_y: further(a.right_y, b.right_y),
     }
+}
+
+/// Makes the triggers mouse and keyboard ask for (`typed`) gradual while the
+/// safe drill runs or a light-trigger key is held ([`super::analog`]). Call once a poll.
+pub(super) fn analog_triggers(
+    keys: &[KeyState],
+    seat: VehicleSeat,
+    typed: &mut PadState,
+    pointer: PointerKeys,
+) {
+    static STATE: Mutex<Option<(super::analog::AnalogTriggers, std::time::Instant)>> =
+        Mutex::new(None);
+    let active = native_mouse_enabled()
+        && seat == VehicleSeat::None
+        && !crate::settings::menu_open()
+        && !vicity_gpu::pipeline::holding_input()
+        && !cached_radial_wheel_active()
+        && focused_window().is_some()
+        && !crate::mousehook::is_menu_or_paused();
+    let b = mnk::current();
+    let held = |i: usize| b.analog[i].iter().any(|&vk| pointer.held(keys, vk));
+    let pressed = super::analog::Keys {
+        light: [held(0), held(1)],
+        less: [held(2), held(4)],
+        more: [held(3), held(5)],
+        full_rt: held(6),
+    };
+    let now = std::time::Instant::now();
+    let mut state = lock(&STATE);
+    let (triggers, last) = state.get_or_insert_with(|| (Default::default(), now));
+    let dt = now.duration_since(std::mem::replace(last, now)).as_secs_f32();
+    let drill = crate::drillhook::context() == crate::drillhook::TriggerContext::Drill;
+    let digital = [typed.left_trigger, typed.right_trigger];
+    [typed.left_trigger, typed.right_trigger] = triggers.step(dt, active, drill, digital, pressed);
 }
 
 pub(super) fn apply_trigger_overrides(
@@ -1952,26 +1947,18 @@ fn effective_base_triggers(
     keys: &[KeyState],
     seat: VehicleSeat,
     cinematic: bool,
-    overlay_lt: f32,
-    overlay_rt: f32,
+    pointer: PointerKeys,
 ) -> (f32, f32) {
     let base = pads
         .iter()
         .flatten()
-        .fold(fallback_for_seat(keys, seat, cinematic), |a, b| merged(a, *b));
-    (
-        base.left_trigger.max(overlay_lt),
-        base.right_trigger.max(overlay_rt),
-    )
+        .fold(fallback_for_seat(keys, seat, cinematic, pointer), |a, b| merged(a, *b));
+    (base.left_trigger, base.right_trigger)
 }
 
 /// Samples the per-poll native mouse overlay (auto-capture transitions,
 /// mouse triggers/buttons, radial weapon wheel, and pause/map UI pulses).
 pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> PadOverlay {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
-    };
-
     if !native_mouse_enabled() {
         CACHED_RADIAL_WHEEL_ACTIVE.store(false, Ordering::Relaxed);
         apply_effective_capture(std::ptr::null_mut(), false, false);
@@ -1984,9 +1971,6 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
         crate::mousehook::sync_vehicle_auto_center_from_env();
     }
     let focused = focused_window();
-    if let Some(hwnd) = focused {
-        GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
-    }
     let map_active = crate::mousehook::is_map_active();
     let mut checked_pause = None;
     let menu_cause = crate::mousehook::menu_or_paused_cause_seeing(map_active, &mut checked_pause);
@@ -2021,7 +2005,9 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
     let seat = crate::mousehook::vehicle_seat_with_menu(in_menu);
     let cinematic = !in_menu && crate::mousehook::is_cinematic_camera_active();
     let wheel_active = crate::mousehook::is_radial_wheel_active_with_flags(in_menu, map_active);
-    CACHED_RADIAL_WHEEL_ACTIVE.store(wheel_active, Ordering::Relaxed);
+    if CACHED_RADIAL_WHEEL_ACTIVE.swap(wheel_active, Ordering::Relaxed) != wheel_active {
+        mnk::clear_wheel();
+    }
     let mode = resolve_input_mode(
         menu_open,
         map_active,
@@ -2030,16 +2016,8 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
         mouse_captured(),
     );
 
-    // SAFETY: plain async key state queries for button release / entry-exit swallow.
-    let (phys_lmb, phys_rmb, phys_mmb, phys_xb1, phys_xb2) = unsafe {
-        (
-            GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0,
-            GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0,
-            GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0,
-            GetAsyncKeyState(i32::from(VK_XBUTTON1)) < 0,
-            GetAsyncKeyState(i32::from(VK_XBUTTON2)) < 0,
-        )
-    };
+    let physical = physical_buttons();
+    let [phys_lmb, phys_rmb, phys_mmb, phys_xb1, phys_xb2] = physical;
 
     let ui_mode = if focused.is_some() {
         resolve_ui_mode(menu_open, menu_mouse_enabled(), map_active, in_menu)
@@ -2115,21 +2093,13 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
         }
         InputMode::RadialWheel | InputMode::Gameplay => {
             clear_map_inputs();
-            if !phys_lmb {
-                SWALLOW_LMB.store(false, Ordering::Relaxed);
-            }
-            if !phys_rmb {
-                SWALLOW_RMB.store(false, Ordering::Relaxed);
-            }
-            if !phys_mmb {
-                SWALLOW_MMB.store(false, Ordering::Relaxed);
-            }
-            let sw_lmb = SWALLOW_LMB.load(Ordering::Relaxed);
-            let sw_rmb = SWALLOW_RMB.load(Ordering::Relaxed);
-            let sw_mmb = SWALLOW_MMB.load(Ordering::Relaxed);
-            let (mut buttons, left_trigger, right_trigger, lt_mouse) =
-                overlay_mouse_mapping(seat, cinematic, wheel_active, sw_lmb, sw_rmb, sw_mmb);
+            let pointer = PointerKeys::new(
+                physical,
+                if wheel_active { None } else { mnk::poll_wheel_key() },
+            ).after_capture(&SWALLOWED);
+            let mut buttons = 0;
             if *WHEEL_HOLD_ON && seat == VehicleSeat::Driver {
+                let lt_mouse = mnk::current().axes[0].iter().any(|&vk| pointer.down(vk));
                 let mut latch = WHEEL_HOLD_LATCH.load(Ordering::Relaxed);
                 if wheel_hold_step(&mut latch, lt_mouse, wheel_active) {
                     buttons |= LEFT_SHOULDER;
@@ -2150,8 +2120,7 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
                         keys,
                         seat,
                         cinematic,
-                        left_trigger,
-                        right_trigger,
+                        pointer,
                     );
                     let ctx = WheelStepCtx {
                         now_us: now(),
@@ -2172,14 +2141,7 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
                 (wheel.right_x, wheel.right_y)
             } else {
                 let b = mnk::current();
-                let manual_rs = b.right_stick_mouse.iter().copied().any(|vk| {
-                    if mnk::is_mouse_button(vk) {
-                        mnk::mouse_or_wheel_held(vk, None, sw_lmb, sw_rmb, sw_mmb)
-                    } else {
-                        keys.iter()
-                            .any(|k| binding_held(vk, k))
-                    }
-                });
+                let manual_rs = b.right_stick_mouse.iter().any(|&vk| pointer.held(keys, vk));
                 RIGHT_STICK_MOUSE_HELD.store(manual_rs, Ordering::Relaxed);
                 let now_us = now();
                 if manual_rs {
@@ -2219,10 +2181,9 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
             };
 
             PadOverlay {
+                pointer,
                 pad: PadState {
                     buttons,
-                    left_trigger,
-                    right_trigger,
                     right_x,
                     right_y,
                     ..Default::default()
@@ -2239,6 +2200,7 @@ pub(super) fn sample_overlay(pads: &[Option<PadState>; PADS], keys: &[KeyState])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Y;
 
     /// A look says the pause byte its cause's check read: cleared before a second read, a `sys_pause` cause still
     /// comes with its bits; the byte is read again only for a cause before that check.
@@ -2251,6 +2213,55 @@ mod tests {
         assert_eq!(look_pause(None, None, unread), None);
         assert_eq!(look_pause(Some("map"), None, || Some(0x02)), Some(0x02));
         assert_eq!(look_pause(Some("frontend"), None, || None), None);
+    }
+
+    #[test]
+    fn only_the_restored_foreground_game_window_accepts_input() {
+        assert!(!accepts_input(0, 0, false, false));
+        assert!(!accepts_input(5, 6, false, false));
+        assert!(!accepts_input(5, 5, true, false));
+        assert!(!accepts_input(5, 5, false, true));
+        assert!(accepts_input(5, 5, false, false));
+    }
+
+    #[test]
+    fn mouse_and_keyboard_join_a_real_pad_and_release_independently() {
+        let b = mnk::parse("MoveUp = W\nMoveRight = Mouse5\nDpadUp = WheelUp\nRT = Mouse1\nLT = Mouse2\nRS = Mouse3\nY = Mouse4").unwrap();
+        let key = KeyState { scan_code: 0x11, virtual_key: b'Z', ..Default::default() };
+        assert_eq!(binding_key(&key), b'W');
+        let pointer = PointerKeys::new([true; 5], Some(mnk::WHEEL_UP));
+        let map = |keys: &[KeyState], p, seat| fallback_with_bindings(&b, keys, seat, false, false, p);
+        let pad = PadState { buttons: B, right_trigger: 0.7, ..Default::default() };
+        let both = merged(pad, map(&[key], pointer, VehicleSeat::None));
+        assert_eq!((both.left_x, both.left_y), (1.0, 1.0));
+        assert_eq!((both.left_trigger, both.right_trigger), (1.0, 1.0));
+        assert_eq!(both.buttons, B | UP | RIGHT_STICK | LEFT_STICK | Y);
+        let car = map(&[], pointer, VehicleSeat::Driver);
+        assert_eq!(car.right_trigger, 0.0);
+        assert_ne!(car.buttons & RIGHT_SHOULDER, 0);
+        assert_eq!(merged(pad, map(&[], PointerKeys::default(), VehicleSeat::None)), pad);
+    }
+
+    #[test]
+    fn recapture_waits_for_each_mouse_button_to_be_released() {
+        let all = PointerKeys::new([true; 5], None);
+        let blocked = AtomicU32::new(all.0.into());
+        assert_eq!(all.after_capture(&blocked), PointerKeys::default());
+        let next = PointerKeys::new([true, true, true, false, false], Some(mnk::WHEEL_DOWN));
+        assert!(next.after_capture(&blocked).down(mnk::WHEEL_DOWN));
+        let pressed = all.after_capture(&blocked);
+        assert!(pressed.down(5) && pressed.down(6) && !pressed.down(1));
+        PointerKeys::default().after_capture(&blocked);
+        assert_eq!(all.after_capture(&blocked), all);
+    }
+
+    #[test]
+    fn modifiers_match_either_side_or_an_explicit_side() {
+        for (generic, left, right) in [(16, 160, 161), (17, 162, 163), (18, 164, 165)] {
+            assert!(same_key(generic, left) && same_key(generic, right));
+            assert!(!same_key(left, right));
+            assert!(!same_key(right, left));
+        }
     }
 
     #[test]
@@ -2302,29 +2313,29 @@ mod tests {
             dead_key: false,
         }];
         // On foot: Space sends A (the title's jump), not X.
-        let on_foot = fallback_with_bindings(&b, &space, VehicleSeat::None, false, false, None);
+        let on_foot = fallback_with_bindings(&b, &space, VehicleSeat::None, false, false, PointerKeys::default());
         assert_eq!(on_foot.buttons & (A | X), A);
         // Normal driving: Space sends A (Handbrake), not X; dedicated X key still sends X.
-        let driving = fallback_with_bindings(&b, &space, VehicleSeat::Driver, false, false, None);
+        let driving = fallback_with_bindings(&b, &space, VehicleSeat::Driver, false, false, PointerKeys::default());
         assert_eq!(driving.buttons & (A | X), A);
-        let driving_x = fallback_with_bindings(&b, &x_key, VehicleSeat::Driver, false, false, None);
+        let driving_x = fallback_with_bindings(&b, &x_key, VehicleSeat::Driver, false, false, PointerKeys::default());
         assert_eq!(driving_x.buttons & (A | X), X);
         // Cinematic camera in vehicle: Space sends X (Enable Auto Drive), not Handbrake A.
-        let cinematic = fallback_with_bindings(&b, &space, VehicleSeat::Driver, true, false, None);
+        let cinematic = fallback_with_bindings(&b, &space, VehicleSeat::Driver, true, false, PointerKeys::default());
         assert_eq!(cinematic.buttons & (A | X), X);
         // At an aircraft's controls Shift is the throttle and Ctrl the brake, W and S the nose, and neither clicks the stick.
         let key = |vk: u8| [KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false }];
-        let throttle = fallback_with_bindings(&b, &key(0x10), VehicleSeat::AircraftPilot, false, false, None);
+        let throttle = fallback_with_bindings(&b, &key(0x10), VehicleSeat::AircraftPilot, false, false, PointerKeys::default());
         assert_eq!((throttle.right_trigger, throttle.buttons & LEFT_STICK), (1.0, 0));
-        let brake = fallback_with_bindings(&b, &key(0x11), VehicleSeat::AircraftPilot, false, false, None);
+        let brake = fallback_with_bindings(&b, &key(0x11), VehicleSeat::AircraftPilot, false, false, PointerKeys::default());
         assert_eq!((brake.left_trigger, brake.buttons & LEFT_STICK), (1.0, 0));
-        let nose = fallback_with_bindings(&b, &key(b'W'), VehicleSeat::AircraftPilot, false, false, None);
+        let nose = fallback_with_bindings(&b, &key(b'W'), VehicleSeat::AircraftPilot, false, false, PointerKeys::default());
         assert_eq!((nose.left_y, nose.right_trigger), (1.0, 0.0));
         // Normal driving: Ctrl leans back on the left stick and does not press B.
-        let drive_ctrl = fallback_with_bindings(&b, &key(0x11), VehicleSeat::Driver, false, false, None);
+        let drive_ctrl = fallback_with_bindings(&b, &key(0x11), VehicleSeat::Driver, false, false, PointerKeys::default());
         assert_eq!((drive_ctrl.left_y, drive_ctrl.buttons & B), (-1.0, 0));
         // Cinematic camera in vehicle: Ctrl sends B (Hold CTRL to enable auto drive), not stick lean.
-        let cine_ctrl = fallback_with_bindings(&b, &key(0x11), VehicleSeat::Driver, true, false, None);
+        let cine_ctrl = fallback_with_bindings(&b, &key(0x11), VehicleSeat::Driver, true, false, PointerKeys::default());
         assert_eq!((cine_ctrl.left_y, cine_ctrl.buttons & B), (0.0, B));
     }
 
