@@ -3991,6 +3991,9 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
+    if let Some(rb) = &shadow.readback {
+        rb.upload_failed();
+    }
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {

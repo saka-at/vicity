@@ -654,3 +654,20 @@ fn upload_snapshot_under_a_landing_is_sent_again_at_the_next_close() {
     closing(&rb);
     assert!(!rb.resend.load(Relaxed));
 }
+
+#[test]
+fn failed_resend_survives_a_matching_landing() {
+    let title = vec![0x33u8; 4096];
+    let rb = test_readback(&title);
+    rb.upload_failed();
+    closing(&rb);
+    assert!(!rb.resend.load(Relaxed));
+    // The attempted resend ran out of staging memory.
+    rb.upload_failed();
+    rb.begin_land();
+    rb.finish_land(Some(*blake3::hash(&title).as_bytes()));
+    let resent = EVER[UPLOAD_RESENT].load(Relaxed);
+    closing(&rb);
+    assert!(EVER[UPLOAD_RESENT].load(Relaxed) > resent);
+    assert!(!rb.resend.load(Relaxed));
+}

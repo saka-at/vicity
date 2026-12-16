@@ -74,7 +74,7 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
-    /// An upload went up with no settled snapshot: the next close sends
+    /// An upload failed or had no settled snapshot: the next close sends
     /// the object again whatever it finds ([`closing`]).
     resend: AtomicBool,
     #[cfg(feature = "diagnostics")]
@@ -163,6 +163,12 @@ impl Readback {
         self.seq.fetch_add(2, Ordering::Release);
     }
 
+    /// Staging failed, possibly while retrying an unsettled upload.
+    /// A later landing can make the hashes match without repairing the card.
+    pub(crate) fn upload_failed(&self) {
+        self.resend.store(true, Ordering::Release);
+    }
+
     /// One try at the upload's snapshot: with `seq` even, `out` filled
     /// through `read` and its hash published under `self.hash` if `seq`
     /// has not moved since. False if a landing was writing or ran meanwhile.
@@ -212,6 +218,8 @@ impl Readback {
             return;
         }
         add(UPLOAD_UNSETTLED, 1);
+        // A close that claims this retry queues its upload after ours
+        // because the caller holds OWNED_SENDS through enqueue.
         self.resend.store(true, Ordering::Release);
         read(out);
         self.finish_upload(*blake3::hash(out).as_bytes());
@@ -339,6 +347,11 @@ const UPLOAD_EXHAUSTED: usize = 42;
 const UPLOAD_UNSETTLED: usize = 43;
 const UPLOAD_RESENT: usize = 44;
 const N: usize = 45;
+
+/// Cumulative retries, exhaustion, unsettled uploads and forced resends.
+pub(crate) fn upload_snapshots() -> [u64; 4] {
+    std::array::from_fn(|i| EVER[UPLOAD_RETRIED + i].load(Relaxed))
+}
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -738,14 +751,18 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
-    // An upload that went up unsettled: sent again whatever is found.
-    let resend = rb.resend.swap(false, Ordering::AcqRel);
+    // Claim a retry before sending. A second failure re-arms it.
+    if rb.resend.swap(false, Ordering::AcqRel) {
+        add(UPLOAD_RESENT, 1);
+        crate::shadow::readback_written(rb.start as u64);
+        return;
+    }
     match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged if !resend => {
+        Compared::NotJudged => {
             add(CLOSE_NOT_JUDGED, 1);
             return;
         }
-        Compared::Equal(_, _) if !resend => {
+        Compared::Equal(_, _) => {
             add(CLOSE_UNCHANGED, 1);
             return;
         }
@@ -758,9 +775,8 @@ pub(crate) fn closing(rb: &Readback) {
                 add(CPU_WRITES_IN_AIR, 1);
             }
         }
-        _ => add(UPLOAD_RESENT, 1),
     }
-    if !crate::shadow::readback_written(rb.start as u64) && !resend {
+    if !crate::shadow::readback_written(rb.start as u64) {
         add(CPU_WRITES_NO_COPY, 1);
     }
 }

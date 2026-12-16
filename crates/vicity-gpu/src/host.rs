@@ -15390,6 +15390,13 @@ impl Meter {
                     to_ms(dd[10]),
                 );
             }
+            let [retried, exhausted, unsettled, resent] = crate::copyback::readbacks::upload_snapshots();
+            if retried != 0 || resent != 0 {
+                tracing::info!(
+                    "readback uploads since the start: upload snapshot retried {retried}, exhausted {exhausted}, unsettled \
+                     {unsettled}, sent again at a close {resent}"
+                );
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
