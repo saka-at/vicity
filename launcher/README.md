@@ -25,7 +25,7 @@ detail 1.5 and a small-object threshold of 0. Field of view, exposure, HDR, the 
 resolution and upscaler selections are kept. Any selection still set to **Profile** follows the new profile.
 The preview uses the same tables as Play. Store a setup under **Profile slots** to switch back later.
 
-- Use the theme switch beside Search to change the launcher palette. **Cobalt** is the default for new
+- Use the theme switch beside Search to change the launcher palette. **Sunset** is the default for new
   installations. **Mono** renders the entire window in grayscale, including the artwork.
 - In an open settings dropdown, type the first letters of a choice to highlight it. Enter confirms it
   and Escape cancels.
