@@ -299,6 +299,7 @@
   "input.side": "Кнопка мыши {n}",
   "input.dpadUp": "Крестовина вверх",
   "input.dpadDown": "Крестовина вниз",
+  "input.dpadLeft": "Крестовина влево",
   "input.dpadRight": "Крестовина вправо",
   "input.Up": "Стрелка вверх",
   "input.Down": "Стрелка вниз",

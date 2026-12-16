@@ -691,7 +691,7 @@ button.metrics:hover, button.metrics:hover svg { color: var(--ink); }
 }
 .tip.closing { animation: unpop 0.12s ease-in both; }
 .tip .tt { font-size: 13px; font-weight: 650; color: var(--ink); margin-bottom: 6px; }
-.tip.page-tip { display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
+.tip.page-tip { transform-origin: left center; display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
 .page-tip .tt { margin: 0; }
 .tip p { margin: 0; }
 .tip p + p { margin-top: 7px; }

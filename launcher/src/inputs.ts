@@ -29,7 +29,7 @@ function mouseName(part: string) {
 }
 
 export function mouse(part: string) {
-  const left = "M6 11V9a7 7 0 0 1 6-7v9Z";
+  const left = "M6 11V9a7 7 0 0 1 7-7v9Z";
   const side = part.startsWith("side");
   const wheel = part === "wheel";
   return `<svg class="mouse-input" ${attributes(mouseName(part))} viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
@@ -54,7 +54,7 @@ export function mouseLegend() {
 const buttons = ["padA", "padB", "padX", "padY", "LB", "RB", "LT", "RT", "LS", "RS"];
 function gamepad(id: string) {
   if (id.startsWith("dpad")) {
-    const rotation = id === "dpadRight" ? 90 : id === "dpadDown" ? 180 : 0;
+    const rotation = id === "dpadRight" ? 90 : id === "dpadDown" ? 180 : id === "dpadLeft" ? 270 : 0;
     return `<svg class="pad-direction" ${attributes(t(`input.${id}`))} viewBox="0 0 24 24">
       <path d="M8 2h8v6h6v8h-6v6H8v-6H2V8h6Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
       <path class="pressed" transform="rotate(${rotation} 12 12)" d="M8 2h8v6l-4 3-4-3Z"/>
@@ -73,8 +73,12 @@ export function binding(text: string, plain = false) {
     const id = piece.slice(1, -1);
     if (id === "mouse" || mouseParts.includes(id)) return plain ? mouseName(id) : mouse(id);
     if (id.startsWith("dpad") || buttons.includes(id)) {
-      if (!plain) return gamepad(id);
-      return id.startsWith("dpad") ? t(`input.${id}`) : id.replace(/^pad/, "");
+      const name = id.startsWith("dpad") ? t(`input.${id}`) : id.replace(/^pad/, "");
+      if (plain) return name;
+      // A standalone direction is the whole action in the guide. Keep chords compact.
+      return id.startsWith("dpad") && piece === text
+        ? `${gamepad(id)} <span aria-hidden="true">${esc(name)}</span>`
+        : gamepad(id);
     }
     return plain ? keyName(id) : keycap(id);
   }).join("");
@@ -86,7 +90,7 @@ const mouseAliases: Record<string, string> = {
   LMB: "left", RMB: "right", MMB: "middle", Mouse4: "side4", Mouse5: "side5", MouseWheel: "wheel",
 };
 export function shortcuts(text: string) {
-  return esc(text).replace(/\b(F(?:1[0-2]|[1-9])|Alt|Tab|(?<=Alt\+)Enter|Ctrl|Strg|Backspace|Insert|Inser|Einfg|[LRM]MB|Mouse ?[45]|MouseWheel)\b/g,
+  return esc(text).replace(/\b(F(?:1[0-2]|[1-9])|Alt|Tab|(?<=(?:Alt|Ctrl|Strg)\s*\+\s*)Enter|Ctrl|Strg|Backspace|Insert|Inser|Einfg|[LRM]MB|Mouse ?[45]|MouseWheel)\b/g,
     key => {
       const part = mouseAliases[key.replace(" ", "")];
       return part ? mouse(part) : keycap(key);

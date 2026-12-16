@@ -299,6 +299,7 @@
   "input.side": "マウスボタン {n}",
   "input.dpadUp": "十字キー上",
   "input.dpadDown": "十字キー下",
+  "input.dpadLeft": "十字キー左",
   "input.dpadRight": "十字キー右",
   "input.Up": "Up Arrow",
   "input.Down": "Down Arrow",

@@ -299,6 +299,7 @@
   "input.side": "Botón {n} del ratón",
   "input.dpadUp": "Cruceta arriba",
   "input.dpadDown": "Cruceta abajo",
+  "input.dpadLeft": "Cruceta izquierda",
   "input.dpadRight": "Cruceta derecha",
   "input.Up": "Flecha arriba",
   "input.Down": "Flecha abajo",

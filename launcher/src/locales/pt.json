@@ -299,6 +299,7 @@
   "input.side": "Botão {n} do mouse",
   "input.dpadUp": "Direcional para cima",
   "input.dpadDown": "Direcional para baixo",
+  "input.dpadLeft": "Direcional para a esquerda",
   "input.dpadRight": "Direcional para a direita",
   "input.Up": "Seta para cima",
   "input.Down": "Seta para baixo",

@@ -23,7 +23,12 @@ test("guide glyphs keep localized names, search terms and surrounding words", as
       const html = binding(text) + settingHelp("Multiplayer", t("help.Multiplayer"));
       assert.doesNotMatch(html, /\{\w+\}|aria-label="(?:input\.|")/);
       assert.match(html, /class="pad-button face"/);
-      assert.match(html, /class="pad-direction"/);
+      for (const dir of ["dpadDown", "dpadRight", "dpadLeft"]) {
+        const glyph = binding(`{${dir}}`);
+        assert.match(glyph, /class="pad-direction"/);
+        assert.ok(glyph.includes(`<span aria-hidden="true">${t(`input.${dir}`)}</span>`));
+      }
+      assert.match(binding("{dpadLeft}"), /rotate\(270 /);
       assert.ok(html.includes(`aria-label="${t("input.left")}"`));
       const keywords = [binding(text, true), ...mouseNames()].join(" ");
       const find = searchIndex([{ key: "controls-guide", label: t("ui.tools.controls.title"), path: "", keywords }]);
@@ -36,6 +41,7 @@ test("guide glyphs keep localized names, search terms and surrounding words", as
 
 test("plain prose, adjacent CJK, shortcuts and untrusted release text", () => {
   assert.equal(shortcuts("LMB RMB MMB MouseWheel Mouse 4 Mouse5").match(/class="mouse-input"/g).length, 6);
+  assert.equal(shortcuts("Ctrl+Enter Alt + Enter").match(/<kbd /g).length, 4);
   assert.equal(shortcuts("Enter vehicle"), "Enter vehicle");
   assert.equal(shortcuts("Alt+Enter F8은").match(/<kbd /g).length, 3);
   assert.doesNotMatch(shortcuts('<script>alert("F3")</script>'), /<script/);

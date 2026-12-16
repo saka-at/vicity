@@ -299,6 +299,7 @@
   "input.side": "마우스 버튼 {n}",
   "input.dpadUp": "방향 패드 위",
   "input.dpadDown": "방향 패드 아래",
+  "input.dpadLeft": "방향 패드 왼쪽",
   "input.dpadRight": "방향 패드 오른쪽",
   "input.Up": "Up Arrow",
   "input.Down": "Down Arrow",

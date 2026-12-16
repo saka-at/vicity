@@ -299,6 +299,7 @@
   "input.side": "鼠标侧键 {n}",
   "input.dpadUp": "十字键上",
   "input.dpadDown": "十字键下",
+  "input.dpadLeft": "十字键左",
   "input.dpadRight": "十字键右",
   "input.Up": "上方向键",
   "input.Down": "下方向键",

@@ -299,6 +299,7 @@
   "input.side": "Maustaste {n}",
   "input.dpadUp": "Steuerkreuz hoch",
   "input.dpadDown": "Steuerkreuz runter",
+  "input.dpadLeft": "Steuerkreuz links",
   "input.dpadRight": "Steuerkreuz rechts",
   "input.Up": "Pfeil hoch",
   "input.Down": "Pfeil runter",

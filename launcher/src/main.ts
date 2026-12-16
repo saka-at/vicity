@@ -657,15 +657,18 @@ function showTip(t: HTMLElement) {
   const r = (t.querySelector(".info") ?? t).getBoundingClientRect();
   const w = el.offsetWidth;
   const h = el.offsetHeight;
-  const left = Math.max(12, Math.min(r.left - 12, innerWidth - w - 12));
+  const rail = t.closest(".rail");
+  const anchor = rail ? rail.getBoundingClientRect().right + 8 : r.left - 12;
+  const left = Math.max(12, Math.min(anchor, innerWidth - w - 12));
   const below = innerHeight - r.bottom - 16;
   const above = r.top - 16;
   let top: number;
-  if (h <= below || below >= above) top = Math.min(r.bottom + 8, innerHeight - h - 12);
+  if (rail) top = Math.min(r.top + (r.height - h) / 2, innerHeight - h - 12);
+  else if (h <= below || below >= above) top = Math.min(r.bottom + 8, innerHeight - h - 12);
   else { top = Math.max(12, r.top - 8 - h); el.style.setProperty("--oy", "100%"); }
   el.style.left = `${left}px`;
   el.style.top = `${Math.max(12, top)}px`;
-  el.style.setProperty("--ox", `${r.left + r.width / 2 - left}px`);
+  if (!rail) el.style.setProperty("--ox", `${r.left + r.width / 2 - left}px`);
   tip = { el, for: t };
 }
 
@@ -825,7 +828,7 @@ function launch(inScene = false): string {
     btn = `<button class="play quiet restart icon-line" id="play" title="${esc(t("ui.play.restart.title"))}"><span class="fill"></span><span class="in">${ICON_RESTART}<span>${esc(t("ui.play.btn.restart"))}</span></span></button>`;
   } else {
     [tone, line] = ["calm", `${profileName(profileNow())} · ${upscaleLine()}`];
-    btn = `<button class="play" id="play" aria-keyshortcuts="F5 Control+Enter" data-tip="@play"><span class="fill"></span><span class="in">${ICON_PLAY}<span>${esc(t("ui.play.btn.play"))}</span>${keycap("F5")}</span></button>`;
+    btn = `<button class="play" id="play" aria-keyshortcuts="F5 Control+Enter" data-tip="@play"><span class="fill"></span><span class="in">${ICON_PLAY}<span>${esc(t("ui.play.btn.play"))}</span><span aria-hidden="true">${keycap("F5")}</span></span></button>`;
   }
   if (inScene) return btn;
   const compact = page === "play" ? btn.replace('id="play"', 'id="play-compact"') : btn;
@@ -1428,13 +1431,15 @@ async function resetGameSettings() {
 
 function settingsCard(i: number): string {
   const lock = settingsWork;
+  const resetDisabled = lock || !ready() || running || starting();
+  const resetTip = esc(t("ui.settings.reset_game_tip"));
   return `<section class="card reveal" data-section="settings" style="--i:${i}">
     <div class="ch"><div><h2>${esc(t("ui.settings.title"))}</h2><p class="desc">${esc(t("ui.settings.desc"))}</p></div></div>
     <div class="btns wrap">
       <button class="btn" data-set="export" ${lock ? "disabled" : ""}>${svg(ICON_FILE_OUT)}${esc(t("ui.settings.export_btn"))}</button>
       <button class="btn" data-set="import" ${lock ? "disabled" : ""}>${svg(ICON_FILE_IN)}${esc(t("ui.settings.import_btn"))}</button>
       <button class="btn" data-set="resetall" ${lock ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.settings.reset_all_btn"))}</button>
-      <button class="btn" data-set="resetgame" ${lock || !ready() || running || starting() ? "disabled" : ""} data-tip="@reset-game" aria-description="${esc(t("ui.settings.reset_game_tip"))}">${ICON_RESTART}${esc(t("ui.settings.reset_game_btn"))}</button>
+      <button class="btn" data-set="resetgame" ${resetDisabled ? `disabled title="${resetTip}"` : 'data-tip="@reset-game"'} aria-description="${resetTip}">${ICON_RESTART}${esc(t("ui.settings.reset_game_btn"))}</button>
     </div>
   </section>`;
 }

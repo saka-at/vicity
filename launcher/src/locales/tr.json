@@ -299,6 +299,7 @@
   "input.side": "Fare düğmesi {n}",
   "input.dpadUp": "Yön tuşu yukarı",
   "input.dpadDown": "Yön tuşu aşağı",
+  "input.dpadLeft": "Yön tuşu sol",
   "input.dpadRight": "Yön tuşu sağ",
   "input.Up": "Yukarı Ok",
   "input.Down": "Aşağı Ok",

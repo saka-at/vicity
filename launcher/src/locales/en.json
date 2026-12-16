@@ -299,6 +299,7 @@
   "input.side": "Mouse button {n}",
   "input.dpadUp": "D-pad up",
   "input.dpadDown": "D-pad down",
+  "input.dpadLeft": "D-pad left",
   "input.dpadRight": "D-pad right",
   "input.Up": "Up Arrow",
   "input.Down": "Down Arrow",
