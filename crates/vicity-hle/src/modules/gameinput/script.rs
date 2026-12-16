@@ -26,8 +26,8 @@
 //! title runs from a file another program appends lines to (the bench
 //! driver); each whole new line happens at the next poll after it is seen
 //! (the file is looked at every 50 ms). A bad line is skipped (said in the
-//! log). Works with or without `VICITY_INPUT_SCRIPT`, and needs no focus:
-//! pads are read whatever window is in front.
+//! log). Works with or without `VICITY_INPUT_SCRIPT`. Both scripted and live
+//! steps run in the background. Physical controllers require foreground focus.
 //!
 //! `VICITY_INPUT_RECORD=<path>` writes what a person does on the pad into a
 //! script of this kind (`super::record`).

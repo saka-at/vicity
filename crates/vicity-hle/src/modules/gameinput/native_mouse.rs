@@ -1316,7 +1316,12 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
             "RegisterRawInputDevices(mouse) failed"
         );
     } else {
-        tracing::info!("registered raw mouse input on title window");
+        static REGISTERED_ONCE: AtomicBool = AtomicBool::new(false);
+        if REGISTERED_ONCE.swap(true, Ordering::Relaxed) {
+            tracing::debug!("registered raw mouse input on title window");
+        } else {
+            tracing::info!("registered raw mouse input on title window");
+        }
     }
 }
 
@@ -1718,17 +1723,45 @@ pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
     }
 }
 
-fn accepts_input(game: usize, foreground: usize, minimized: bool, lost_focus: bool) -> bool {
-    game != 0 && game == foreground && !minimized && !lost_focus
+fn accepts_input(
+    game: usize,
+    presenting: usize,
+    foreground: usize,
+    minimized: bool,
+    lost_focus: bool,
+    foreground_is_ours: impl FnOnce() -> bool,
+) -> bool {
+    if foreground == 0 || minimized {
+        return false;
+    }
+    // The host can present in its own window. Focus messages on the hooked
+    // title window say nothing about that window, so use process ownership.
+    if game == 0 || game != presenting {
+        return foreground_is_ours();
+    }
+    game == foreground && !lost_focus
 }
 
 pub(crate) fn focused_window() -> Option<windows_sys::Win32::Foundation::HWND> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
-    let game = GAME_HWND.load(Ordering::Acquire);
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    };
     // SAFETY: foreground and window-state queries only.
     let hwnd = unsafe { GetForegroundWindow() };
     let minimized = !hwnd.is_null() && unsafe { IsIconic(hwnd) } != 0;
-    accepts_input(game, hwnd as usize, minimized, LOST_FOCUS.load(Ordering::Acquire)).then_some(hwnd)
+    accepts_input(
+        GAME_HWND.load(Ordering::Acquire),
+        vicity_gpu::presentation_window(),
+        hwnd as usize,
+        minimized,
+        LOST_FOCUS.load(Ordering::Acquire),
+        || {
+            let mut pid = 0;
+            // SAFETY: valid output pointer. A vanished window leaves pid zero.
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            pid == std::process::id()
+        },
+    ).then_some(hwnd)
 }
 
 pub(super) fn binding_key(key: &KeyState) -> u8 {
@@ -2217,11 +2250,21 @@ mod tests {
 
     #[test]
     fn only_the_restored_foreground_game_window_accepts_input() {
-        assert!(!accepts_input(0, 0, false, false));
-        assert!(!accepts_input(5, 6, false, false));
-        assert!(!accepts_input(5, 5, true, false));
-        assert!(!accepts_input(5, 5, false, true));
-        assert!(accepts_input(5, 5, false, false));
+        let unused = || panic!("title window should not need a process query");
+        assert!(!accepts_input(5, 5, 6, false, false, unused));
+        assert!(!accepts_input(5, 5, 5, true, false, unused));
+        assert!(!accepts_input(5, 5, 5, false, true, unused));
+        assert!(accepts_input(5, 5, 5, false, false, unused));
+    }
+
+    #[test]
+    fn host_presentation_ignores_stale_title_focus_but_requires_our_foreground() {
+        for (game, shown) in [(0, 0), (0, 6), (5, 6), (5, 0)] {
+            assert!(accepts_input(game, shown, 6, false, true, || true));
+            assert!(!accepts_input(game, shown, 6, false, false, || false));
+            assert!(!accepts_input(game, shown, 6, true, false, || true));
+            assert!(!accepts_input(game, shown, 0, false, false, || true));
+        }
     }
 
     #[test]

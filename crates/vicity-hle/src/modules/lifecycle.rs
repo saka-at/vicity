@@ -443,7 +443,11 @@ extern "system" fn window_proc(
         },
         wm::WM_ACTIVATE => {
             let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
-            if !active {
+            // Some restores activate the window without a new WM_SETFOCUS.
+            let minimized = (wparam >> 16) & 0xffff != 0;
+            if active && !minimized {
+                super::gameinput::set_window_focus(true);
+            } else {
                 MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             }
         }
