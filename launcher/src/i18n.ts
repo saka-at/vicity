@@ -115,7 +115,7 @@ export function tn(key: string, n: number, params?: Record<string, string | numb
   return fill(text, p, (v) => v);
 }
 
-const escape = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+export const escape = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 /** As t(), as HTML: the text escaped, its placeholders put in as given (markup allowed: escape the values first). */
 export function th(key: string, params?: Record<string, string | number>): string {

@@ -11,6 +11,7 @@ const aliases: Record<string, string> = {
   D_texture_detail: "texture quality mip", Anisotropy: "af anisotropic filtering 16x",
   Resolution: "1080p 1440p 4k display screen", Window: "fullscreen borderless",
   Hdr: "hdr10", RayTracing: "rt raytracing dxr", AntiLag: "antilag latency",
+  "controls-guide": "bindings hotkeys keyboard wasd lmb rmb mmb mouse4 mouse5 xbox gamepad",
   Overlay: "f3 hud counter", Intro: "skip intro", cache: "shader shaders cache compile precompile pipelines",
   bench: "benchmark test", hags: "hags gpu scheduling", Extra: "arguments overrides flags",
 };

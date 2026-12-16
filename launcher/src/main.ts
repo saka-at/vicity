@@ -1,3 +1,4 @@
+import { binding, keycap, mouse, mouseLegend, mouseNames, settingHelp, shortcuts } from "./inputs";
 import { bindDepth, landscapes, ribbon } from "./depth";
 import { searchIndex, type SearchEntry } from "./search";
 import { options } from "./options";
@@ -16,7 +17,7 @@ import { logo } from "./logo";
 import guides from "./guides.json";
 import catalog from "./discover.json";
 import { DEFAULTS, PAGES, PROFILES, STAR, choiceLists, findSetting, helpOf, labelOf, unstar, type Ctx, type Setting } from "./schema";
-import { languageCode, setLanguage, t, th, tn } from "./i18n";
+import { escape as esc, languageCode, setLanguage, t, th, tn } from "./i18n";
 
 // ---- backend ----------------------------------------------------------------
 
@@ -288,7 +289,6 @@ const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 const ctx = (): Ctx => ({ vendor: boot.hardware.vendor, rtx: boot.hardware.rtx });
 const $ = <T extends HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel)!;
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 function set(key: string, value: string) {
   const lang = key === "Language" && value !== values.Language;
@@ -497,7 +497,7 @@ function row(s: Setting): string {
   const keys = (linkedSettings[s.key] ?? []).filter(k => active.has("VICITY_" + k));
   const override = keys.map(k => k + "=" + active.get("VICITY_" + k)).join("; ");
   return `<div class="row" data-setting="${s.key}">
-    <div class="rl" data-tip="${s.key === "Profile" ? "@profile" : s.key}"><span class="lbl">${esc(controlLabel(s.key))}</span><button class="info" aria-label="${esc(t("row.what", { name: controlLabel(s.key) }))}">${INFO}</button><span class="ch-dot ${changed ? "on" : ""}"></span></div>
+    <div class="rl" data-tip="${s.key === "Profile" ? "@profile" : s.key}"><span class="lbl">${shortcuts(controlLabel(s.key))}</span><button class="info" aria-label="${esc(t("row.what", { name: controlLabel(s.key) }))}">${INFO}</button><span class="ch-dot ${changed ? "on" : ""}"></span></div>
     ${override ? `<button type="button" class="override-flag" data-jump="Extra" title="${esc(override)}">${esc(labelOf("Extra"))} · ${esc(override)}</button>` : ""}
     <div class="rc">${control(s)}</div>
   </div>`;
@@ -621,7 +621,7 @@ function menuKey(e: KeyboardEvent): boolean {
 let tip: { el: HTMLElement; for: Element } | null = null;
 let tipTimer = 0;
 
-const para = (text: string) => text.split("\n").filter((l) => l.trim()).map((l) => `<p>${esc(l)}</p>`).join("");
+const para = (text: string, format = shortcuts) => text.split("\n").filter((l) => l.trim()).map((l) => `<p>${format(l)}</p>`).join("");
 
 /** Title and HTML body of an explanation: a setting key, or one of the launcher's own (@...). */
 function tipContent(id: string): [string, string] | null {
@@ -629,13 +629,18 @@ function tipContent(id: string): [string, string] | null {
     const gpu = boot.hardware.gpu, profile = profileName(boot.auto.profile);
     return [controlLabel("Profile"), para(gpu ? t("ui.play.profile.desc_gpu", { gpu, profile }) : t("ui.play.profile.desc", { profile }))];
   }
+  if (id.startsWith("@page-")) {
+    const index = Number(id.slice(6));
+    return [NAV[index].name(), keycap(String(index + 1))];
+  }
+  if (id === "@reset-game") return [t("ui.settings.reset_game_btn"), para(t("ui.settings.reset_game_tip"))];
   if (id === "@auto") return [t("profile.auto.name"), `<p>${esc(t("ui.tip.auto.text"))}</p><ul>${boot.auto.why.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`];
   if (id === "@play") return [t("ui.tip.play.title"), para(t("ui.tip.play.text"))];
   if (id === "@cache") return [t("ui.cache.title"), para(t("ui.tip.cache.text"))];
 
   if (id === "@fullcheck") return [t("ui.tip.fullcheck.title"), para(t("ui.tip.fullcheck.text", { build: gcheck?.build ?? "" }))];
   const s = findSetting(id);
-  return s ? [labelOf(s.key), para(helpOf(s.key))] : null;
+  return s ? [labelOf(s.key), para(helpOf(s.key), line => settingHelp(s.key, line))] : null;
 }
 
 function showTip(t: HTMLElement) {
@@ -643,24 +648,27 @@ function showTip(t: HTMLElement) {
   const c = tipContent(t.dataset.tip!);
   if (!c) return;
   const el = document.createElement("div");
-  el.className = "tip";
+  el.className = t.dataset.tip?.startsWith("@page-") ? "tip page-tip" : "tip";
   el.setAttribute("role", "tooltip");
-  el.innerHTML = `<div class="tt">${esc(c[0])}</div>${c[1]}`;
+  el.innerHTML = `<div class="tt">${shortcuts(c[0])}</div>${c[1]}`;
   // Long explanations get a wider box rather than a tall one.
   el.style.setProperty("--tw", (el.textContent ?? "").length > 380 ? "440px" : "340px");
   $("#layer").appendChild(el);
   const r = (t.querySelector(".info") ?? t).getBoundingClientRect();
   const w = el.offsetWidth;
   const h = el.offsetHeight;
-  const left = Math.max(12, Math.min(r.left - 12, innerWidth - w - 12));
+  const rail = t.closest(".rail");
+  const anchor = rail ? rail.getBoundingClientRect().right + 8 : r.left - 12;
+  const left = Math.max(12, Math.min(anchor, innerWidth - w - 12));
   const below = innerHeight - r.bottom - 16;
   const above = r.top - 16;
   let top: number;
-  if (h <= below || below >= above) top = Math.min(r.bottom + 8, innerHeight - h - 12);
+  if (rail) top = Math.min(r.top + (r.height - h) / 2, innerHeight - h - 12);
+  else if (h <= below || below >= above) top = Math.min(r.bottom + 8, innerHeight - h - 12);
   else { top = Math.max(12, r.top - 8 - h); el.style.setProperty("--oy", "100%"); }
   el.style.left = `${left}px`;
   el.style.top = `${Math.max(12, top)}px`;
-  el.style.setProperty("--ox", `${r.left + r.width / 2 - left}px`);
+  if (!rail) el.style.setProperty("--ox", `${r.left + r.width / 2 - left}px`);
   tip = { el, for: t };
 }
 
@@ -820,7 +828,7 @@ function launch(inScene = false): string {
     btn = `<button class="play quiet restart icon-line" id="play" title="${esc(t("ui.play.restart.title"))}"><span class="fill"></span><span class="in">${ICON_RESTART}<span>${esc(t("ui.play.btn.restart"))}</span></span></button>`;
   } else {
     [tone, line] = ["calm", `${profileName(profileNow())} · ${upscaleLine()}`];
-    btn = `<button class="play" id="play" data-tip="@play"><span class="fill"></span><span class="in">${ICON_PLAY}<span>${esc(t("ui.play.btn.play"))}</span><kbd>F5</kbd></span></button>`;
+    btn = `<button class="play" id="play" aria-keyshortcuts="F5 Control+Enter" data-tip="@play"><span class="fill"></span><span class="in">${ICON_PLAY}<span>${esc(t("ui.play.btn.play"))}</span><span aria-hidden="true">${keycap("F5")}</span></span></button>`;
   }
   if (inScene) return btn;
   const compact = page === "play" ? btn.replace('id="play"', 'id="play-compact"') : btn;
@@ -1048,7 +1056,7 @@ function settingsPage(id: string): string {
       ${lead}
       ${g.rows.length ? `<div class="card group">
         ${g.id !== "preset" ? `<div class="ch"><h2>${name(g.id)}</h2>${tools}${reset}</div>` : ""}
-        ${advanced ? `<p class="advisory">${esc(t("ui.detail.experimental"))}</p>` : ""}
+        ${advanced ? `<p class="advisory">${shortcuts(t("ui.detail.experimental"))}</p>` : ""}
         ${g.id === "arguments" ? argumentsPanel() : `<div class="rows">${g.rows.map(row).join("")}</div>`}
         ${g.id === "preset" ? `<div class="preset-foot">${detailBar()}${reset}</div>` : ""}
       </div>` : ""}
@@ -1355,7 +1363,7 @@ async function importSettings() {
   const all = Object.entries(got);
   const diff = all.filter(([k, v]) => unstar(values[k] ?? DEFAULTS[k] ?? "").toLowerCase() !== unstar(v).toLowerCase());
   if (!diff.length) { toast(tn("ui.settings.loaded_same", all.length)); return; }
-  const shown = diff.slice(0, 12).map(([k, v]) => `<li><b>${esc(labelOf(k))}</b>: ${esc(unstar(values[k] ?? DEFAULTS[k] ?? "") || "–")} → ${esc(v)}</li>`).join("");
+  const shown = diff.slice(0, 12).map(([k, v]) => `<li><b>${shortcuts(labelOf(k))}</b>: ${esc(unstar(values[k] ?? DEFAULTS[k] ?? "") || "–")} → ${esc(v)}</li>`).join("");
   const more = diff.length > 12 ? `<li>${esc(tn("ui.settings.and_more", diff.length - 12))}</li>` : "";
   const r = await modal({
     icon: svg(ICON_FILE_IN),
@@ -1385,7 +1393,7 @@ async function resetAllSettings() {
     icon: svg(ICON_RESTART.replace(/^<svg[^>]*>|<\/svg>$/g, "")),
     title: t("ui.settings.reset_all_title"),
     body: `<p>${esc(t("ui.settings.reset_all_body"))}</p>
-      <p class="fine">${esc(t("ui.settings.reset_all_fine"))}</p><div class="err" role="alert"></div>`,
+      <p class="fine">${shortcuts(t("ui.settings.reset_all_fine"))}</p><div class="err" role="alert"></div>`,
     buttons: [{ id: "cancel", label: t("ui.settings.cancel") }, { id: "reset", label: t("ui.settings.reset_all"), kind: "acc" }],
     onAction: async (id, box) => {
       if (id !== "reset") return;
@@ -1407,7 +1415,7 @@ async function resetGameSettings() {
   const r = await modal({
     icon: svg(ICON_RESTART.replace(/^<svg[^>]*>|<\/svg>$/g, "")),
     title: t("ui.settings.reset_game_title"),
-    body: `<p>${esc(t("ui.settings.reset_game_body", { id }))}</p>
+    body: `<p>${shortcuts(t("ui.settings.reset_game_body", { id }))}</p>
       <p class="fine">${esc(t("ui.settings.reset_game_fine"))}</p><div class="err" role="alert"></div>`,
     buttons: [{ id: "cancel", label: t("ui.settings.cancel") }, { id: "reset", label: t("ui.settings.reset_game"), kind: "acc" }],
     onAction: async (a, box) => {
@@ -1423,13 +1431,15 @@ async function resetGameSettings() {
 
 function settingsCard(i: number): string {
   const lock = settingsWork;
+  const resetDisabled = lock || !ready() || running || starting();
+  const resetTip = esc(t("ui.settings.reset_game_tip"));
   return `<section class="card reveal" data-section="settings" style="--i:${i}">
     <div class="ch"><div><h2>${esc(t("ui.settings.title"))}</h2><p class="desc">${esc(t("ui.settings.desc"))}</p></div></div>
     <div class="btns wrap">
       <button class="btn" data-set="export" ${lock ? "disabled" : ""}>${svg(ICON_FILE_OUT)}${esc(t("ui.settings.export_btn"))}</button>
       <button class="btn" data-set="import" ${lock ? "disabled" : ""}>${svg(ICON_FILE_IN)}${esc(t("ui.settings.import_btn"))}</button>
       <button class="btn" data-set="resetall" ${lock ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.settings.reset_all_btn"))}</button>
-      <button class="btn" data-set="resetgame" ${lock || !ready() || running || starting() ? "disabled" : ""} title="${esc(t("ui.settings.reset_game_tip"))}">${ICON_RESTART}${esc(t("ui.settings.reset_game_btn"))}</button>
+      <button class="btn" data-set="resetgame" ${resetDisabled ? `disabled title="${resetTip}"` : 'data-tip="@reset-game"'} aria-description="${resetTip}">${ICON_RESTART}${esc(t("ui.settings.reset_game_btn"))}</button>
     </div>
   </section>`;
 }
@@ -1759,7 +1769,7 @@ function argumentsPanel() {
       ${o.values.map(([v, text]) => `<option value="${esc(v)}" ${current === v ? "selected" : ""}>${esc(optionText(text))}</option>`).join("")}</select>`
       : `<input type="number" ${attrs} min="${o.min}" max="${o.max}" step="${o.step}" placeholder="${auto}" value="${esc(current ?? "")}">`;
     return `<div class="opt-row" data-k="${o.key}" data-setting="${o.key}" data-family="${esc(o.group)}">
-      <div><b>${esc(optionText(o.label))}</b><small>${esc(optionText(o.hint))}</small><code>${o.key}</code></div>
+      <div><b>${o.key === "VICITY_WHEEL_SCROLL_INVERT" ? mouse("wheel") : ""}${esc(optionText(o.label))}</b><small>${shortcuts(optionText(o.hint))}</small><code>${o.key}</code></div>
       ${input}<button type="button" class="link" data-clear-arg="${o.key}" ${current === undefined ? "disabled" : ""} title="${auto}" aria-label="${esc(optionText(o.label))} · ${auto}">${ICON_RESTART}</button>
     </div>`;
   };
@@ -1880,7 +1890,7 @@ async function switchesGuide() {
     const st = valOf(vals.stock, r.name);
     const ac = valOf(vals.active, r.name);
     return `<button class="swr ${hw.has(r.name) ? "hw" : ""} ${i === sel ? "on" : ""}" data-sw="${i}" role="option" aria-selected="${i === sel}">
-      <b>${esc(shortOf(r.name))}</b><span class="v" title="${esc(t("ui.switches.stock"))}">${esc(st)}</span><span class="v ${ac !== st ? "diff" : ""}" title="${esc(t("ui.switches.active"))}">${esc(ac)}</span><small>${esc(textOf(r))}</small></button>`;
+      <b>${esc(shortOf(r.name))}</b><span class="v" title="${esc(t("ui.switches.stock"))}">${esc(st)}</span><span class="v ${ac !== st ? "diff" : ""}" title="${esc(t("ui.switches.active"))}">${esc(ac)}</span><small>${shortcuts(textOf(r))}</small></button>`;
   };
   const g = boot.hardware;
   const vram = g.vramGb ? t("ui.switches.vram", { gb: g.vramGb }) : t("ui.switches.vram_unknown");
@@ -1934,11 +1944,18 @@ async function switchesGuide() {
 
 // -- the Controls guide --
 
+function guideRows(c: { id: string; rows: number }) {
+  return Array.from({ length: c.rows }, (_, i) => {
+    const row = `controls.${c.id}.${i + 1}`;
+    return [t(`${row}.key`), t(`${row}.does`)];
+  });
+}
+
 async function controlsGuide() {
   if (modalOpen) return;
   // A card's texts are controls.<card>.title and controls.<card>.<row>.key / .does (guides.json has how many rows).
   const card = (c: { id: string; rows: number }) => {
-    const rows = Array.from({ length: c.rows }, (_, i) => `<dt>${esc(t(`controls.${c.id}.${i + 1}.key`))}</dt><dd>${esc(t(`controls.${c.id}.${i + 1}.does`))}</dd>`);
+    const rows = guideRows(c).map(([keys, action]) => `<dt>${binding(keys)}</dt><dd>${binding(action)}</dd>`);
     return `<div class="gcard"><h3>${esc(t(`controls.${c.id}.title`))}</h3><dl>${rows.join("")}</dl></div>`;
   };
   const [foot, veh, every, keys, hot] = guides.controls;
@@ -1946,8 +1963,8 @@ async function controlsGuide() {
     wide: true,
     icon: svg(ICON_PAD),
     title: t("ui.controls.title"),
-    body: `<p class="fine">${esc(t("controls.note"))}</p>
-      <div class="gcols"><div class="gcol">${card(foot)}${card(veh)}</div><div class="gcol">${card(every)}${card(keys)}${card(hot)}</div></div><div class="err" role="alert"></div>`,
+    body: `<p class="fine">${shortcuts(t("controls.note"))}</p>
+      <div class="gcols"><div class="gcol">${card(foot)}${card(veh)}</div><div class="gcol">${card(every)}${card(keys)}${card(hot)}</div></div>${mouseLegend()}<div class="err" role="alert"></div>`,
     buttons: [{ id: "bindings", label: t("ui.controls.open_bindings"), kind: "lead" }, { id: "close", label: t("ui.controls.close"), kind: "acc" }],
     // The focus goes to Close, at the foot: the guide still opens at its top.
     onOpen: (box) => requestAnimationFrame(() => (box.scrollTop = 0)),
@@ -1983,7 +2000,7 @@ async function changelog() {
     const thumb = box.querySelector<HTMLElement>(".seg");
     if (thumb) thumb.style.setProperty("--i", view === "release" ? "0" : "1");
     const text = box.querySelector<HTMLElement>(".logtext")!;
-    text.textContent = view === "launcher" ? t("notes.launcher") : updChecking && !upd ? t("ui.changelog.loading") : releaseText();
+    text.innerHTML = shortcuts(view === "launcher" ? t("notes.launcher") : updChecking && !upd ? t("ui.changelog.loading") : releaseText());
     text.scrollTop = 0;
   };
   await modal({
@@ -2857,7 +2874,7 @@ function tuneLayer(): string {
   const r = tuneRep;
   const [head, why] = tuneHead(r);
   const diff = tuneDiff(r);
-  const rows = diff.map(([k, v]) => `<li><b>${esc(labelOf(k))}</b>: ${esc(shown(k, unstar(values[k] ?? DEFAULTS[k] ?? "")))} → ${esc(v)}</li>`).join("");
+  const rows = diff.map(([k, v]) => `<li><b>${shortcuts(labelOf(k))}</b>: ${esc(shown(k, unstar(values[k] ?? DEFAULTS[k] ?? "")))} → ${esc(v)}</li>`).join("");
   const notes = [
     r.stopped ? `<p>${esc(t("ui.tune.stopped_note", { done: r.runs.length, steps: r.steps }))}</p>` : "",
     r.failed ? `<p class="warnbox">${esc(t("ui.tune.failed_note", { error: r.failed }))}</p>` : "",
@@ -3508,6 +3525,10 @@ async function searchSettings() {
     const dest = key === "profiles" ? "graphics" : key === "game" ? "system" : "performance";
     items.push({ page: dest, key, label, path: t(`ui.nav.${dest}`) });
   }
+  items.push({ page: "system", key: "controls-guide", label: t("ui.tools.controls.title"),
+    path: t("group.window-and-controls"),
+    keywords: guides.controls.flatMap(guideRows).flat().map(text => binding(text, true)).concat(mouseNames()).join(" "),
+  });
   items.push({ page: "setup", key: "hags", label: t("pcsetup.hags.title"), path: t("ui.nav.setup") });
   if (boot.rootOk) for (const d of DOWNLOADS) {
     items.push({ page: "tools", key: "addon-" + d.id, label: d.title(), path: `${t("ui.nav.tools")} › ${t("ui.downloads.title")}` });
@@ -3551,7 +3572,7 @@ async function searchSettings() {
         `<button type="button" aria-pressed="${!scope.id}" data-scope="${scope.id}">${esc(scope.name())}</button>`
       ).join("")}</div>
       <div class="results" id="finder-list"></div>
-      <div class="find-help"><kbd>↑</kbd><kbd>↓</kbd><kbd>↵</kbd> ${esc(t("ui.common.open"))}<kbd>Esc</kbd> ${esc(t("ui.dlg.close"))}</div>`,
+      <div class="find-help">${keycap("Up")}${keycap("Down")}${keycap("Enter")} ${esc(t("ui.common.open"))}${keycap("Esc")} ${esc(t("ui.dlg.close"))}</div>`,
     onOpen: (box, close) => {
       const field = $<HTMLInputElement>("input", box);
       const list = $(".results", box);
@@ -3576,7 +3597,7 @@ async function searchSettings() {
           const item = items[i];
           const icon = NAV.find(n => n.id === item.page)!.icon;
           return `<div class="find-hit" id="find-${i}" style="--order:${Math.min(order, 5)}">
-            <button type="button" data-found="${i}">${svg(icon)}<span><b>${esc(item.label)}</b><small>${esc(item.path)}</small></span></button>
+            <button type="button" data-found="${i}">${svg(icon)}<span><b>${shortcuts(item.label)}</b><small>${esc(item.path)}</small></span></button>
             <div class="find-value">${inline(item, i)}</div></div>`;
         }).join("") || `<p role="status">${esc(t("ui.search.none"))}</p>`;
         list.scrollTop = 0;
@@ -3628,6 +3649,7 @@ async function searchSettings() {
   });
   if (result === null || result === "cancel") return;
   const target = items[Number(result)];
+  if (target.key === "controls-guide") return controlsGuide();
   go(target.page);
   if (target.key.startsWith("nav-")) return;
   if (target.key === "hags" && !checks) { pendingCheck = true; return; }
@@ -3672,7 +3694,7 @@ function shell() {
     <div class="brand" data-tauri-drag-region>${logo("bar")}ViCity</div>
     <span class="spacer" data-tauri-drag-region></span>
     <button class="theme-switch" id="theme-switch" title="${esc(t("ui.look.title"))}" aria-haspopup="dialog"><i aria-hidden="true"></i><span id="theme-name"></span>${CHEVRON}</button>
-    <button class="search" id="search" aria-keyshortcuts="Control+k Meta+k" aria-label="${esc(t("ui.search.title"))}" title="${esc(t("ui.search.title"))}">${ICON_SEARCH}<span>${esc(t("ui.search.title"))}</span><kbd>${navigator.platform.startsWith("Mac") ? "⌘ K" : "Ctrl K"}</kbd></button>
+    <button class="search" id="search" aria-keyshortcuts="Control+k Meta+k" aria-label="${esc(t("ui.search.title"))}" title="${esc(t("ui.search.title"))}">${ICON_SEARCH}<span>${esc(t("ui.search.title"))}</span><span class="search-keys">${keycap(navigator.platform.startsWith("Mac") ? "Command" : "Ctrl")} ${keycap("K")}</span></button>
     <div class="win">
       <button id="w-min" title="${esc(t("ui.win.minimize"))}"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
       <button id="w-max" title="${esc(t("ui.win.maximize"))}"><svg viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx="1"/></svg></button>
@@ -3680,7 +3702,7 @@ function shell() {
     </div>
   </header>
     <nav class="rail">
-      ${NAV.map((n, i) => `${i === 3 || i === 5 ? "<hr>" : ""}<button class="nav" data-page="${n.id}" title="${esc(n.name())}  ·  ${i+1}" aria-label="${esc(n.name())}" aria-keyshortcuts="${i+1}"><svg viewBox="0 0 24 24">${n.icon}</svg><span>${esc(n.name())}</span></button>`).join("")}
+      ${NAV.map((n, i) => `${i === 3 || i === 5 ? "<hr>" : ""}<button class="nav" data-page="${n.id}" data-tip="@page-${i}" aria-label="${esc(n.name())}" aria-keyshortcuts="${i+1}"><svg viewBox="0 0 24 24">${n.icon}</svg><span>${esc(n.name())}</span></button>`).join("")}
     </nav>
   ${ribbon()}
   <main id="main"></main>
@@ -4065,7 +4087,10 @@ function modal(o: ModalOpts): Promise<string | null> {
 /** Shows `text` as the dialog's error line (or clears it). */
 function modalError(box: HTMLElement, text: string) {
   const e = box.querySelector<HTMLElement>(".err");
-  if (e) { e.textContent = text; e.classList.toggle("on", !!text); }
+  if (!e) return;
+  if (text === t("tools.bindings_missing")) e.innerHTML = shortcuts(text);
+  else e.textContent = text;
+  e.classList.toggle("on", !!text);
 }
 
 async function feedback() {
