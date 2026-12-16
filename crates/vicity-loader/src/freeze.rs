@@ -58,25 +58,30 @@ use crate::crash::Aligned16;
 /// suspend. A table that runs out ([`Fail::Full`]) lets the threads go and
 /// starts again with a fresh deadline, up to [`ATTEMPTS`] attempts, so
 /// [`write_code`] can take that many times as long, the threads let go
-/// between attempts.
+/// between attempts. That bounds the waiting for threads to park, not the
+/// reads of each newly suspended thread's context, which have no timeout:
+/// a thread in the kernel where the read cannot reach it yet (special APCs
+/// held off) holds the writer, and the threads already stopped, as long as
+/// it stays there.
 const PARK_WAIT_MS: u64 = 1000;
 /// Rounds past [`PARK_WAIT_MS`] that may still find threads new to suspend.
 const PAST_DEADLINE_ROUNDS: u32 = 8;
 /// Attempts of [`write_code`], each after a table ran out ([`Fail::Full`]).
 const ATTEMPTS: usize = 16;
 /// Rounds that wait for threads to park (nothing new to suspend) with
-/// `Sleep(0)`, before the rest wait with `Sleep(1)`. Raised, the writer
-/// gives its CPU with `Sleep(0)` only to threads as high, yet measured with
-/// the loader's tests pinned to one CPU it is what lets the suspended
-/// threads park: a round that only takes another snapshot never saw them
-/// park, and two `Sleep(0)`s ended all but one of 32 such waits per run
-/// (why is not verified; a wait the suspension interrupts may boost a
-/// thread that high). Each `Sleep(1)` costs a timer tick, about 2 ms there
-/// and up to 15.6 ms at the system's default resolution: from the first
-/// wait, it made the longest freeze about 2 ms longer at the median, and
-/// 15 ms at worst. A thread still not parked after two is waiting on
-/// something else, and more `Sleep(0)` rounds would only take snapshots of
-/// the whole system.
+/// `Sleep(0)`, before the rest wait with `Sleep(1)`. `Sleep(0)` gives the
+/// CPU to a thread ready to run, if there is one (to any, Microsoft
+/// documents, since Server 2003), and measured with the loader's tests
+/// pinned to one CPU it lets the suspended threads park: a round that only
+/// takes another snapshot never saw them park, and two `Sleep(0)`s ended
+/// all but one of 32 such waits per run. `Sleep(1)` lets every ready thread
+/// run, but costs a timer tick, about 2 ms there and up to 15.6 ms at the
+/// system's default resolution. Two is a compromise between the up to seven
+/// `Sleep(0)` rounds of before, each a snapshot of the whole system when
+/// they do not help, and `Sleep(1)` from the first wait. Interleaved at one
+/// CPU, the longest freeze of a run had a median of 4.7 and 4.8 ms (two
+/// sets) with up to seven, 4.8 and 5.0 with two, 5.9 and 5.9 with `Sleep(1)`
+/// first; the worst of a set varied more than that on a shared machine.
 const YIELDS: u32 = 2;
 /// `KTHREAD_STATE`: `Terminated`, `Waiting`.
 const TERMINATED: u32 = 4;
@@ -116,8 +121,10 @@ pub(crate) struct Stopped {
     /// From the first suspend to the last resume, and a little more, of the
     /// attempt that wrote: a table that ran out ([`Fail::Full`]) let the
     /// threads go and started again, and that time is not in it.
-    /// [`PARK_WAIT_MS`] or more means that attempt's wait for the threads to
-    /// park ran out.
+    /// About [`PARK_WAIT_MS`] or more means that attempt's wait for the
+    /// threads to park ran out (its clock moves in steps of about 15.6 ms);
+    /// the sure sign is `unparked` above 0, which only a wait that ran out
+    /// gives.
     pub(crate) held: Duration,
 }
 
