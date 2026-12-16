@@ -302,6 +302,9 @@ impl Fence {
         gone: impl Fn() -> Option<&'static str>,
         settle: impl FnOnce(),
     ) -> HRESULT {
+        if ending.ended() {
+            return if self.value.load(Ordering::Acquire) >= value { S_OK } else { DEVICE_REMOVED };
+        }
         let (_, Some(wait)) = FenceWait::request(std::ptr::from_ref(self).cast(), value, false) else {
             return S_OK;
         };
@@ -343,8 +346,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     if event.is_null() {
         // The process is ending and no signal can come: answered with no
         // lock taken and nothing logged (a stopped thread may hold either).
-        if WAIT_END.get() == Some(&true) && process_ending() {
-            return if fence.value.load(Ordering::Acquire) >= value { S_OK } else { DEVICE_REMOVED };
+        if process_ending() {
+            if fence.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            if WAIT_END.get() == Some(&true) {
+                return DEVICE_REMOVED;
+            }
         }
         return fence.wait_null_event_with(value, &ENDING, run_ended, || {
             // With submissions sent to the card and not waited for
