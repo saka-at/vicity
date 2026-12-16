@@ -51,9 +51,38 @@ use crate::crash::Aligned16;
 /// ms each, three times that in the foreground process); 1 s is room for
 /// ten such. It is waited out only when a thread never parks, once, at
 /// start-up.
+///
+/// The longest hold, then: a thread that never parks holds the others for
+/// the whole wait, plus up to [`PAST_DEADLINE_ROUNDS`] rounds more (each a
+/// snapshot of the system's threads) while rounds still find threads new to
+/// suspend. A table that runs out ([`Fail::Full`]) lets the threads go and
+/// starts again with a fresh deadline, up to [`ATTEMPTS`] attempts, so
+/// [`write_code`] can take that many times as long, the threads let go
+/// between attempts. That bounds the waiting for threads to park, not the
+/// reads of each newly suspended thread's context, which have no timeout:
+/// a thread in the kernel where the read cannot reach it yet (special APCs
+/// held off) holds the writer, and the threads already stopped, as long as
+/// it stays there.
 const PARK_WAIT_MS: u64 = 1000;
 /// Rounds past [`PARK_WAIT_MS`] that may still find threads new to suspend.
 const PAST_DEADLINE_ROUNDS: u32 = 8;
+/// Attempts of [`write_code`], each after a table ran out ([`Fail::Full`]).
+const ATTEMPTS: usize = 16;
+/// Rounds that wait for threads to park (nothing new to suspend) with
+/// `Sleep(0)`, before the rest wait with `Sleep(1)`. `Sleep(0)` gives the
+/// CPU to a thread ready to run, if there is one (to any, Microsoft
+/// documents, since Server 2003), and measured with the loader's tests
+/// pinned to one CPU it lets the suspended threads park: a round that only
+/// takes another snapshot never saw them park, and two `Sleep(0)`s ended
+/// all but one of 32 such waits per run. `Sleep(1)` lets every ready thread
+/// run, but costs a timer tick, about 2 ms there and up to 15.6 ms at the
+/// system's default resolution. Two is a compromise between the up to seven
+/// `Sleep(0)` rounds of before, each a snapshot of the whole system when
+/// they do not help, and `Sleep(1)` from the first wait. Interleaved at one
+/// CPU, the longest freeze of a run had a median of 4.7 and 4.8 ms (two
+/// sets) with up to seven, 4.8 and 5.0 with two, 5.9 and 5.9 with `Sleep(1)`
+/// first; the worst of a set varied more than that on a shared machine.
+const YIELDS: u32 = 2;
 /// `KTHREAD_STATE`: `Terminated`, `Waiting`.
 const TERMINATED: u32 = 4;
 const WAITING: u32 = 5;
@@ -89,7 +118,13 @@ pub(crate) struct Stopped {
     pub(crate) regions: usize,
     /// Of those, the ones whose protection could not be put back.
     pub(crate) unrestored: usize,
-    /// From the first suspend to the last resume, and a little more.
+    /// From the first suspend to the last resume, and a little more, of the
+    /// attempt that wrote: a table that ran out ([`Fail::Full`]) let the
+    /// threads go and started again, and that time is not in it.
+    /// About [`PARK_WAIT_MS`] or more means that attempt's wait for the
+    /// threads to park ran out (its clock moves in steps of about 15.6 ms);
+    /// the sure sign is `unparked` above 0, which only a wait that ran out
+    /// gives.
     pub(crate) held: Duration,
 }
 
@@ -123,23 +158,28 @@ unsafe fn write_code_with_room<R>(
     regions: usize,
 ) -> Result<(R, Stopped)> {
     let _alone = alone();
-    // Put back on return, once the threads are resumed.
-    let _boost = Boost::raise();
     // Room reserved now: nothing grows while the threads are stopped. A
     // table that runs out lets them go, grows, and starts again.
     let mut threads = Vec::with_capacity(threads.max(1));
     let mut regions = Vec::with_capacity(regions.max(1));
     let mut snapshot = Snapshot::new();
-    for _ in 0..16 {
-        let started = Instant::now();
-        let fail = match open(&mut threads, &mut regions, ranges, &mut snapshot) {
+    for _ in 0..ATTEMPTS {
+        // Raised by `freeze` just before it suspends a thread; put back once
+        // the threads are resumed: on return after `close`, by the drop
+        // below once `open`'s window dropped, or, if `write` unwinds, after
+        // the window, which drops first.
+        let mut boost = Boost::new();
+        let fail = match open(&mut threads, &mut regions, ranges, &mut snapshot, &mut boost) {
             Ok((window, unparked)) => {
                 let out = write();
                 let stopped = window.close(&mut snapshot, unparked);
-                return Ok((out, Stopped { held: started.elapsed(), ..stopped }));
+                let held = boost.since.map_or(Duration::ZERO, |since| since.elapsed());
+                return Ok((out, Stopped { held, ..stopped }));
             }
             Err(fail) => fail,
         };
+        // Not raised while a table grows, nor on the way out.
+        drop(boost);
         match fail {
             Fail::Full => {
                 // Both empty now (the threads resumed): twice the room.
@@ -157,30 +197,48 @@ unsafe fn write_code_with_room<R>(
     bail!("threads or regions kept outgrowing their table")
 }
 
-/// The calling thread at `THREAD_PRIORITY_TIME_CRITICAL` until dropped, then
-/// at its own priority again. Stopping the others, writing and resuming them
-/// is a run of short system calls; at its own priority the thread shares
-/// busy CPUs with the threads not yet stopped or already resumed, waiting
-/// out a time slice of each in turn, and the others are held all that time.
-/// Raised, it runs as soon as it is ready; the threads it gets ahead of are
-/// to stop anyway. A priority that could not be read is left as it is, as
-/// it could not be put back.
+/// The calling thread at `THREAD_PRIORITY_TIME_CRITICAL` from [`Boost::raise`]
+/// until dropped, then at its own priority again. Stopping the others,
+/// writing and resuming them is a run of short system calls; at its own
+/// priority the thread shares busy CPUs with the threads not yet stopped or
+/// already resumed, waiting out a time slice of each in turn, and the others
+/// are held all that time. Raised, it runs as soon as it is ready; the
+/// threads it gets ahead of are to stop anyway. It is raised only once a
+/// thread is to be suspended, not while the tables and the snapshot's pages
+/// are got with nothing stopped. A priority that could not be read is left
+/// as it is, as it could not be put back.
 struct Boost {
+    /// When [`Boost::raise`] was called (whether or not it could raise the
+    /// thread): just before the first thread was suspended.
+    since: Option<Instant>,
     /// The priority to put back, if it was raised.
     old: Option<i32>,
 }
 
 impl Boost {
-    fn raise() -> Boost {
+    /// Not raised yet.
+    fn new() -> Boost {
+        Boost {
+            since: None,
+            old: None,
+        }
+    }
+
+    /// Raises the thread, if this is the first call.
+    fn raise(&mut self) {
+        if self.since.is_some() {
+            return;
+        }
+        self.since = Some(Instant::now());
         // SAFETY: a query of this thread through its pseudo-handle.
         let old = unsafe { GetThreadPriority(GetCurrentThread()) };
         if old == THREAD_PRIORITY_ERROR_RETURN as i32 || old >= THREAD_PRIORITY_TIME_CRITICAL {
-            return Boost { old: None };
+            return;
         }
         // SAFETY: as above; the pseudo-handle has every access.
         let raised =
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
-        Boost { old: raised.then_some(old) }
+        self.old = raised.then_some(old);
     }
 }
 
@@ -215,14 +273,15 @@ enum Fail {
     Nt(&'static str, i32),
 }
 
-/// Stops every other thread, records the regions of `ranges`, and makes
-/// `ranges` writable. Allocates nothing; on failure, what was done is undone
-/// (the window drops).
+/// Stops every other thread (raising `boost` first), records the regions of
+/// `ranges`, and makes `ranges` writable. Allocates nothing; on failure,
+/// what was done is undone (the window drops; `boost` is the caller's).
 fn open<'a>(
     threads: &'a mut Vec<Thread>,
     regions: &'a mut Vec<Region>,
     ranges: &'a [(usize, usize)],
     snapshot: &mut Snapshot,
+    boost: &mut Boost,
 ) -> Result<(Window<'a>, usize), Fail> {
     let mut window = Window {
         threads,
@@ -231,7 +290,7 @@ fn open<'a>(
         writable: false,
         unrestored: 0,
     };
-    let unparked = freeze(window.threads, snapshot)?;
+    let unparked = freeze(window.threads, snapshot, boost)?;
     record(ranges, window.regions)?;
     for &(start, len) in ranges {
         let mut old = 0;
@@ -259,18 +318,37 @@ fn open<'a>(
 /// another process's hand or the system's (a thread pool's worker), which
 /// no suspending prevents; [`Stopped::late`] counts it if it is still there
 /// after the writes. Past the deadline, threads not seen parked may run on.
-fn freeze(threads: &mut Vec<Thread>, snapshot: &mut Snapshot) -> Result<usize, Fail> {
+///
+/// Two assumptions hold this up. A thread its creator put in the process's
+/// thread list before it parked is in that snapshot: that is how we read
+/// the kernel's walk of the list for the snapshot, not something verified.
+/// And "parked" holds only while nothing outside resumes our threads: a tool
+/// that resumes a thread until its suspend count is zero (in a loop, say),
+/// or a debugger, lets it run, and start others, after the snapshot.
+///
+/// `boost` is raised, and the wait starts, after the first snapshot, just
+/// before the first thread is suspended.
+fn freeze(
+    threads: &mut Vec<Thread>,
+    snapshot: &mut Snapshot,
+    boost: &mut Boost,
+) -> Result<usize, Fail> {
     // SAFETY: plain queries of the calling thread and process.
     let (me, pid) = unsafe { (GetCurrentThreadId(), GetCurrentProcessId()) };
-    // SAFETY: as above.
-    let deadline = unsafe { GetTickCount64() } + PARK_WAIT_MS;
-    let (mut rounds, mut past) = (0u32, 0u32);
+    let (mut rounds, mut past, mut waits, mut deadline) = (0u32, 0u32, 0u32, 0u64);
     loop {
         rounds += 1;
         snapshot.take()?;
         let list = snapshot
             .threads_of(pid)
             .ok_or(Fail::Nt("NtQuerySystemInformation (this process)", 0))?;
+        if rounds == 1 {
+            // Only now: the first snapshot (the first may get its pages) is
+            // taken at the thread's own priority, nothing stopped yet.
+            boost.raise();
+            // SAFETY: a plain query.
+            deadline = unsafe { GetTickCount64() } + PARK_WAIT_MS;
+        }
         let (mut fresh, mut unparked) = (0, 0);
         for t in list {
             let id = t.ClientId.UniqueThread as usize as u32;
@@ -341,8 +419,11 @@ fn freeze(threads: &mut Vec<Thread>, snapshot: &mut Snapshot) -> Result<usize, F
             past += 1;
         }
         if fresh == 0 {
+            // Nothing new to suspend, and threads not yet seen parked: each
+            // needs a turn on a CPU to park. See [`YIELDS`].
+            waits += 1;
             // SAFETY: a plain wait.
-            unsafe { Sleep(u32::from(rounds > 8)) };
+            unsafe { Sleep(u32::from(waits > YIELDS)) };
         }
     }
 }
@@ -719,9 +800,10 @@ mod tests {
 
     /// The writing thread is at time-critical priority while the others are
     /// stopped, and at its own again once `write_code` returns, also when it
-    /// fails.
+    /// fails; one already that high is left as it is.
     #[test]
     fn the_writer_is_raised_only_meanwhile() {
+        use std::cell::Cell;
         use windows_sys::Win32::System::Threading::{
             THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
         };
@@ -736,18 +818,34 @@ mod tests {
         let reserved =
             unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(reserved, 0);
+        let ran = Cell::new(false);
         // Not below normal: the spinning threads of the other tests would
-        // starve this one for seconds.
-        for p in [THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL] {
+        // starve this one for seconds. Time-critical already: not raised,
+        // and not lowered after.
+        let priorities =
+            [THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL];
+        for p in priorities {
             set(p);
             // SAFETY: no range; the closure only queries this thread.
             let (during, _) = unsafe { write_code(&[], priority) }.unwrap();
             assert_eq!(during, THREAD_PRIORITY_TIME_CRITICAL);
             assert_eq!(priority(), p);
-            // SAFETY: the protection change fails before the closure could
-            // run; it would only query this thread.
-            let failed = unsafe { write_code(&[(reserved, PAGE)], priority) };
+            // SAFETY: `reserved` breaks write_code's contract (committed
+            // memory) only in a way the kernel rejects: the regions are
+            // recorded by VirtualQuery, which reads a reservation, and the
+            // VirtualProtect that would make it writable fails on
+            // uncommitted pages, before the closure runs. So nothing is
+            // written there, and no protection is put back there (it was
+            // never made writable). The closure would only note it ran and
+            // query this thread.
+            let failed = unsafe {
+                write_code(&[(reserved, PAGE)], || {
+                    ran.set(true);
+                    priority()
+                })
+            };
             assert!(failed.is_err());
+            assert!(!ran.get());
             assert_eq!(priority(), p);
         }
         set(own);

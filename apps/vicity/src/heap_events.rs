@@ -1183,10 +1183,17 @@ const RECORD_FREE_NONE: u64 = 0x1_FFFF;
 /// itself: an access violation at 0x10, title+0x4F3FC13. As upstream
 /// jaxe's PR #88 (8d70de4, in v2026.12.15.2) defers it.
 static RECORD_DEFERRED: AtomicU64 = AtomicU64::new(0);
-/// The first deferrals are each logged with their set; later ones only
-/// counted, the count on the line of [`SEEN`] (debug, while the heap is
-/// fed).
+/// The first deferrals are each logged with their set, then those whose
+/// count is a power of two (16, 32, 64, ...), with the count: a pool that
+/// keeps running out shows in the log without filling it. Every one is
+/// counted, the count also on the line of [`SEEN`] (debug, while the heap
+/// is fed).
 const RECORD_DEFERRED_LOGGED: u64 = 8;
+
+/// Whether the `n`th deferral since the start (from 1) is logged.
+fn record_deferral_logged(n: u64) -> bool {
+    n <= RECORD_DEFERRED_LOGGED || n.is_power_of_two()
+}
 
 /// What `gpupool_record48_rebuild_q` is answered with in its place when
 /// the set's word at entry is `word` and the pool's free-list head `head`:
@@ -1200,7 +1207,8 @@ fn record_deferred(word: u64, head: u64, index_mask: u64) -> Option<u64> {
 /// [`record_deferred`] for the set at `set` whose word is `word`, the
 /// pool's descriptor read from the title's global at `pool_at` and its head
 /// only when the word is negative and the descriptor not 0. Each deferral
-/// is counted ([`RECORD_DEFERRED`]), the first few logged.
+/// is counted ([`RECORD_DEFERRED`]), the first few and then the powers of
+/// two logged ([`record_deferral_logged`]).
 ///
 /// # Safety
 /// `pool_at` is the title's global of the pool's descriptor: 0, or a
@@ -1221,8 +1229,12 @@ unsafe fn record_rebuild_deferred(set: usize, word: u64, pool_at: usize, index_m
     };
     let index = record_deferred(word, head, index_mask)?;
     let n = RECORD_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= RECORD_DEFERRED_LOGGED {
-        let later = if n == RECORD_DEFERRED_LOGGED { "; later ones are only counted" } else { "" };
+    if record_deferral_logged(n) {
+        let later = if n == RECORD_DEFERRED_LOGGED {
+            "; from here on only the 16th, 32nd, 64th and so on are logged"
+        } else {
+            ""
+        };
         tracing::warn!(
             "record48: no free record in the pool; the set at {set:#x} keeps its record {index:#x} and its \
              rebuild waits for its next call ({n} since the start){later}"
@@ -1237,6 +1249,13 @@ mod record48 {
 
     const MASK: u64 = 0x3F_FFFF;
     const DIRTY: u64 = 1 << 63;
+
+    /// One test at a time counts deferrals ([`RECORD_DEFERRED`]), so each
+    /// sees only its own.
+    fn counting() -> std::sync::MutexGuard<'static, ()> {
+        static COUNTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        COUNTING.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Only where the allocator has no record to give: the set's word
     /// negative and the head's low 17 bits all ones, whatever is above.
@@ -1263,6 +1282,7 @@ mod record48 {
         // The records' base at +0x10, the head at +0x18, the stride at +0x20.
         let mut descriptor = [0u64, 0, 0x1000, 3 << 17 | RECORD_FREE_NONE, 48];
         let mut descriptor_ptr = descriptor.as_ptr() as usize;
+        let _counting = counting();
         let before = RECORD_DEFERRED.load(Ordering::Relaxed);
         // SAFETY: the descriptor and the global holding its address are this
         // test's, alive and aligned; the set's address is only logged.
@@ -1283,6 +1303,54 @@ mod record48 {
             assert_eq!(record_rebuild_deferred(0x5E7, word, (&raw const descriptor_ptr) as usize, MASK), None);
         }
         assert_eq!(RECORD_DEFERRED.load(Ordering::Relaxed), before + 1);
+    }
+
+    /// The set's word with bits 22 to 62 set, above its index, and the
+    /// head's generation (bits 17 up) anything: from memory as the hook reads
+    /// them, the index is the word's low 22 bits only, the pool empty only
+    /// when the head's low 17 bits are all ones, and a word whose bit 63 is
+    /// clear writes no record, however many bits below it are set.
+    #[test]
+    fn bits_above_the_fields_are_not_read_as_them() {
+        const ABOVE_INDEX: u64 = 0x7FFF_FFFF_FFC0_0000;
+        assert_eq!(ABOVE_INDEX, !DIRTY & !MASK);
+        // The hook's read for a set whose word is `word`, the descriptor's
+        // address in a global of its own.
+        let deferred = |descriptor: &[u64; 5], word: u64| {
+            let descriptor_ptr = descriptor.as_ptr() as usize;
+            // SAFETY: the descriptor and the global holding its address are
+            // alive and aligned for the call; the set's address is only
+            // logged.
+            unsafe { record_rebuild_deferred(0x5E7, word, (&raw const descriptor_ptr) as usize, MASK) }
+        };
+        let _counting = counting();
+        let before = RECORD_DEFERRED.load(Ordering::Relaxed);
+        let mut counted = 0;
+        for index in [0, 1, 0x77, 0x2A_AAAA, 0x15_5555, MASK] {
+            let word = DIRTY | ABOVE_INDEX | index;
+            for generation in [0, 1, 0x5555_5555_5555, u64::MAX >> 17] {
+                let mut descriptor = [0u64, 0, 0x1000, generation << 17 | RECORD_FREE_NONE, 48];
+                assert_eq!(deferred(&descriptor, word), Some(index), "{word:#x}, head {:#x}", descriptor[3]);
+                counted += 1;
+                assert_eq!(deferred(&descriptor, word & !DIRTY), None, "{word:#x}");
+                // A free record (0x1FFFE, 0xFFFF, 0) under the same
+                // generation: not deferred.
+                for free in [RECORD_FREE_NONE - 1, RECORD_FREE_NONE >> 1, 0] {
+                    descriptor[3] = generation << 17 | free;
+                    assert_eq!(deferred(&descriptor, word), None, "{word:#x}, head {:#x}", descriptor[3]);
+                }
+            }
+        }
+        assert_eq!(RECORD_DEFERRED.load(Ordering::Relaxed), before + counted);
+    }
+
+    /// Logged: each of the first eight, then each power of two.
+    #[test]
+    fn deferrals_logged_first_then_at_powers_of_two() {
+        let logged: Vec<u64> = (1..=1100).filter(|&n| record_deferral_logged(n)).collect();
+        assert_eq!(logged, [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512, 1024]);
+        assert!(record_deferral_logged(1 << 40));
+        assert!(!record_deferral_logged((1 << 40) + 1));
     }
 }
 
