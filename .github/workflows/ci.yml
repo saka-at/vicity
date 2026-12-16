@@ -43,6 +43,8 @@ jobs:
           "DXC=$dxc" >> $env:GITHUB_ENV
       - name: cargo check -p vicity
         run: cargo check -p vicity --locked
+      - name: Check engine with diagnostics
+        run: cargo check --locked -p vicity --features diagnostics
       # The engine is not clippy-clean: the count goes to the summary, the job does not fail on it.
       - name: cargo clippy -p vicity (informative)
         continue-on-error: true
@@ -75,6 +77,10 @@ jobs:
         run: |
           $dxc = ./tools/package/package.ps1 -FetchDxc
           "DXC=$dxc" >> $env:GITHUB_ENV
+          # loop_exit_tests otherwise skip validation on runners without an SDK validator.
+          $dxil = Join-Path (Split-Path -Parent $dxc) 'dxil.dll'
+          if (!(Test-Path -LiteralPath $dxil -PathType Leaf)) { throw "Missing pinned validator at $dxil" }
+          "VICITY_DXIL=$dxil" >> $env:GITHUB_ENV
       # Every test runs on the runner, the GPU ones included (WARP, or they find no card and say so), except two, by
       # name:
       # - vicity-loader minidump::tests::writer_child is a helper that a sibling test starts in a child copy of the test
