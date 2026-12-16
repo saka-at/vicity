@@ -1621,8 +1621,9 @@ fn answer(failed: &mut Failures, cleared: &mut bool) {
 /// stopped (`stopped`) before `making` is cleared in `queue` (where `body`
 /// had not yet cleared it, `cleared`), so a cut that sees it cleared asks
 /// no more, and the waiters on `made` are woken. Said after, once the state
-/// is right (a panic of the line ends the thread, whose asks then fail,
-/// [`make_ahead`]). The queue, its condition and the stop are arguments for
+/// is right. Neither a panic of the line nor of the caught panic's drop
+/// leaves here, so the thread goes on and answers an ask already on its way
+/// (with no arena). The queue, its condition and the stop are arguments for
 /// the tests.
 fn answer_ask(
     stopped: &AtomicBool,
@@ -1631,10 +1632,9 @@ fn answer_ask(
     body: impl FnOnce(&mut bool),
 ) {
     let mut cleared = false;
-    let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut cleared)));
-    if answered.is_ok() {
+    let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut cleared))) else {
         return;
-    }
+    };
     stopped.store(true, Relaxed);
     if !cleared {
         let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1643,10 +1643,20 @@ fn answer_ask(
         }
     }
     made.notify_all();
-    tracing::error!(
-        "texture events: an upload arena could not be made ahead: the arena thread panicked, none are from now on, \
-         each is made when one runs out"
-    );
+    quietly(|| {
+        tracing::error!(
+            "texture events: an upload arena could not be made ahead: the arena thread panicked, none are from now \
+             on, each is made when one runs out"
+        )
+    });
+    quietly(move || drop(payload));
+}
+
+/// `f` run with its panic caught, and that panic's payload let go of unheard.
+fn quietly(f: impl FnOnce()) {
+    if let Err(again) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        std::mem::forget(again);
+    }
 }
 
 /// Asks the arena thread (started at the first ask) to make the next arena,
@@ -5978,16 +5988,19 @@ mod tests {
 
         // Panicked before clearing: stopped, cleared, the waiter woken long
         // before its own 30 s.
-        let waiter = std::thread::spawn(|| {
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
             let began = Instant::now();
             let mut g = Q.lock().unwrap_or_else(|e| e.into_inner());
             while g.as_ref().is_some_and(|q| q.making) {
+                // Said under the lock: the answer takes it once this waits.
+                _ = ready.send(());
                 g = MADE.wait_timeout(g, Duration::from_secs(30)).unwrap_or_else(|e| e.into_inner()).0;
                 assert!(began.elapsed() < Duration::from_secs(20), "the waiter was not woken");
             }
             began.elapsed()
         });
-        std::thread::sleep(Duration::from_millis(50));
+        waiting.recv().expect("the waiter waits");
         answer_ask(&STOPPED, &Q, &MADE, |_| panic!("an arena answer that panics"));
         assert!(STOPPED.load(Relaxed));
         assert!(!making());
@@ -6001,6 +6014,17 @@ mod tests {
             panic!("an arena answer that panics after clearing");
         });
         assert!(STOPPED.load(Relaxed) && making());
+
+        // A payload whose drop panics: let go of, and answer_ask returns.
+        struct Loud;
+        impl Drop for Loud {
+            fn drop(&mut self) {
+                panic!("a panic payload whose drop panics");
+            }
+        }
+        STOPPED.store(false, Relaxed);
+        answer_ask(&STOPPED, &Q, &MADE, |_| std::panic::panic_any(Loud));
+        assert!(STOPPED.load(Relaxed) && !making());
     }
 
     #[test]

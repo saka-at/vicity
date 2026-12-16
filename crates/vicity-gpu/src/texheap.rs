@@ -481,8 +481,8 @@ mod tests {
             Flags: D3D12_RESOURCE_FLAG_NONE,
         };
         let refused = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_UNKNOWN, ..base };
-        let (info, before, _) = ask(&refused);
-        assert_eq!(info.SizeInBytes, u64::MAX);
+        let (info, before, hit) = ask(&refused);
+        assert_eq!((info.SizeInBytes, hit), (u64::MAX, false));
         let target = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..base };
         let mut descs = vec![
             base,
@@ -516,13 +516,18 @@ mod tests {
             let (info, count, hit) = ask(desc);
             assert_eq!((count, hit), (kept, info.SizeInBytes != u64::MAX), "{desc:?}");
         }
-        assert_eq!(ask(&refused).1, kept);
+        let (_, count, hit) = ask(&refused);
+        assert_eq!((count, hit), (kept, false), "a refusal kept");
 
         // Eight threads asking the same 64 new descriptions at once (inserts racing): each kept once.
         let fresh: Vec<_> = (0..64u64).map(|i| D3D12_RESOURCE_DESC { Width: 1000 + i, Height: 77, ..base }).collect();
+        let start = std::sync::Barrier::new(8);
         std::thread::scope(|s| {
             for _ in 0..8 {
-                s.spawn(|| fresh.iter().for_each(|desc| _ = ask(desc)));
+                s.spawn(|| {
+                    start.wait();
+                    fresh.iter().for_each(|desc| _ = ask(desc));
+                });
             }
         });
         kept += 64;
