@@ -137,23 +137,28 @@ unsafe fn write_code_with_room<R>(
     regions: usize,
 ) -> Result<(R, Stopped)> {
     let _alone = alone();
-    // Put back on return, once the threads are resumed.
-    let _boost = Boost::raise();
     // Room reserved now: nothing grows while the threads are stopped. A
     // table that runs out lets them go, grows, and starts again.
     let mut threads = Vec::with_capacity(threads.max(1));
     let mut regions = Vec::with_capacity(regions.max(1));
     let mut snapshot = Snapshot::new();
     for _ in 0..ATTEMPTS {
-        let started = Instant::now();
-        let fail = match open(&mut threads, &mut regions, ranges, &mut snapshot) {
+        // Raised by `freeze` just before it suspends a thread; put back once
+        // the threads are resumed: on return after `close`, by the drop
+        // below once `open`'s window dropped, or, if `write` unwinds, after
+        // the window, which drops first.
+        let mut boost = Boost::new();
+        let fail = match open(&mut threads, &mut regions, ranges, &mut snapshot, &mut boost) {
             Ok((window, unparked)) => {
                 let out = write();
                 let stopped = window.close(&mut snapshot, unparked);
-                return Ok((out, Stopped { held: started.elapsed(), ..stopped }));
+                let held = boost.since.map_or(Duration::ZERO, |since| since.elapsed());
+                return Ok((out, Stopped { held, ..stopped }));
             }
             Err(fail) => fail,
         };
+        // Not raised while a table grows, nor on the way out.
+        drop(boost);
         match fail {
             Fail::Full => {
                 // Both empty now (the threads resumed): twice the room.
@@ -171,30 +176,48 @@ unsafe fn write_code_with_room<R>(
     bail!("threads or regions kept outgrowing their table")
 }
 
-/// The calling thread at `THREAD_PRIORITY_TIME_CRITICAL` until dropped, then
-/// at its own priority again. Stopping the others, writing and resuming them
-/// is a run of short system calls; at its own priority the thread shares
-/// busy CPUs with the threads not yet stopped or already resumed, waiting
-/// out a time slice of each in turn, and the others are held all that time.
-/// Raised, it runs as soon as it is ready; the threads it gets ahead of are
-/// to stop anyway. A priority that could not be read is left as it is, as
-/// it could not be put back.
+/// The calling thread at `THREAD_PRIORITY_TIME_CRITICAL` from [`Boost::raise`]
+/// until dropped, then at its own priority again. Stopping the others,
+/// writing and resuming them is a run of short system calls; at its own
+/// priority the thread shares busy CPUs with the threads not yet stopped or
+/// already resumed, waiting out a time slice of each in turn, and the others
+/// are held all that time. Raised, it runs as soon as it is ready; the
+/// threads it gets ahead of are to stop anyway. It is raised only once a
+/// thread is to be suspended, not while the tables and the snapshot's pages
+/// are got with nothing stopped. A priority that could not be read is left
+/// as it is, as it could not be put back.
 struct Boost {
+    /// When [`Boost::raise`] was called (whether or not it could raise the
+    /// thread): just before the first thread was suspended.
+    since: Option<Instant>,
     /// The priority to put back, if it was raised.
     old: Option<i32>,
 }
 
 impl Boost {
-    fn raise() -> Boost {
+    /// Not raised yet.
+    fn new() -> Boost {
+        Boost {
+            since: None,
+            old: None,
+        }
+    }
+
+    /// Raises the thread, if this is the first call.
+    fn raise(&mut self) {
+        if self.since.is_some() {
+            return;
+        }
+        self.since = Some(Instant::now());
         // SAFETY: a query of this thread through its pseudo-handle.
         let old = unsafe { GetThreadPriority(GetCurrentThread()) };
         if old == THREAD_PRIORITY_ERROR_RETURN as i32 || old >= THREAD_PRIORITY_TIME_CRITICAL {
-            return Boost { old: None };
+            return;
         }
         // SAFETY: as above; the pseudo-handle has every access.
         let raised =
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
-        Boost { old: raised.then_some(old) }
+        self.old = raised.then_some(old);
     }
 }
 
@@ -229,14 +252,15 @@ enum Fail {
     Nt(&'static str, i32),
 }
 
-/// Stops every other thread, records the regions of `ranges`, and makes
-/// `ranges` writable. Allocates nothing; on failure, what was done is undone
-/// (the window drops).
+/// Stops every other thread (raising `boost` first), records the regions of
+/// `ranges`, and makes `ranges` writable. Allocates nothing; on failure,
+/// what was done is undone (the window drops; `boost` is the caller's).
 fn open<'a>(
     threads: &'a mut Vec<Thread>,
     regions: &'a mut Vec<Region>,
     ranges: &'a [(usize, usize)],
     snapshot: &mut Snapshot,
+    boost: &mut Boost,
 ) -> Result<(Window<'a>, usize), Fail> {
     let mut window = Window {
         threads,
@@ -245,7 +269,7 @@ fn open<'a>(
         writable: false,
         unrestored: 0,
     };
-    let unparked = freeze(window.threads, snapshot)?;
+    let unparked = freeze(window.threads, snapshot, boost)?;
     record(ranges, window.regions)?;
     for &(start, len) in ranges {
         let mut old = 0;
@@ -280,18 +304,30 @@ fn open<'a>(
 /// And "parked" holds only while nothing outside resumes our threads: a tool
 /// that resumes a thread until its suspend count is zero (in a loop, say),
 /// or a debugger, lets it run, and start others, after the snapshot.
-fn freeze(threads: &mut Vec<Thread>, snapshot: &mut Snapshot) -> Result<usize, Fail> {
+///
+/// `boost` is raised, and the wait starts, after the first snapshot, just
+/// before the first thread is suspended.
+fn freeze(
+    threads: &mut Vec<Thread>,
+    snapshot: &mut Snapshot,
+    boost: &mut Boost,
+) -> Result<usize, Fail> {
     // SAFETY: plain queries of the calling thread and process.
     let (me, pid) = unsafe { (GetCurrentThreadId(), GetCurrentProcessId()) };
-    // SAFETY: as above.
-    let deadline = unsafe { GetTickCount64() } + PARK_WAIT_MS;
-    let (mut rounds, mut past) = (0u32, 0u32);
+    let (mut rounds, mut past, mut deadline) = (0u32, 0u32, 0u64);
     loop {
         rounds += 1;
         snapshot.take()?;
         let list = snapshot
             .threads_of(pid)
             .ok_or(Fail::Nt("NtQuerySystemInformation (this process)", 0))?;
+        if rounds == 1 {
+            // Only now: the first snapshot (the first may get its pages) is
+            // taken at the thread's own priority, nothing stopped yet.
+            boost.raise();
+            // SAFETY: a plain query.
+            deadline = unsafe { GetTickCount64() } + PARK_WAIT_MS;
+        }
         let (mut fresh, mut unparked) = (0, 0);
         for t in list {
             let id = t.ClientId.UniqueThread as usize as u32;
