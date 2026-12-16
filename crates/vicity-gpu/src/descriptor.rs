@@ -1809,6 +1809,9 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        // Only feeds diagnostic counters, but object_at still takes up to
+        // two global locks even when the counters compile away.
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, view);
     }
