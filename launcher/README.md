@@ -7,7 +7,7 @@ Windows 10 and 11 already have). It replaces the PowerShell window step by step;
 ## Home and navigation
 
 Home lets you change the profile, resolution, upscaler, upscale quality, frame rate cap, frame
-generation, F3 overlay and intro videos. These controls share their values with the full settings pages.
+generation, <kbd>F3</kbd> overlay and intro videos. These controls share their values with the full settings pages.
 The render and output sizes appear above the controls. Open profile slots, compile shaders or start a
 benchmark here. The GPU and CPU at the bottom left open **PC setup**.
 
@@ -27,12 +27,12 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
 
 - Use the theme switch beside Search to change the launcher palette. **Cobalt** is the default for new
   installations. **Mono** renders the entire window in grayscale, including the artwork.
-- In an open settings dropdown, type the first letters of a choice to highlight it. Enter confirms it
-  and Escape cancels.
-- Press **Ctrl+K** or **⌘K** on macOS to search. Filter by page or search by label, choice, section, INI key, engine switch or
+- In an open settings dropdown, type the first letters of a choice to highlight it. <kbd>Enter</kbd> confirms it
+  and <kbd>Escape</kbd> cancels.
+- Press <kbd>Ctrl</kbd>+<kbd>K</kbd> or <kbd>⌘</kbd>+<kbd>K</kbd> on macOS to search. Filter by page or search by label, choice, section, INI key, engine switch or
   abbreviation such as **FG**, **AF** or **LOD**. Use the dropdown beside a result to change it in place.
-  Select its name to open the full section. The arrow keys move between results, Enter opens the selection
-  and Escape closes search.
+  Select its name to open the full section. <kbd>↑</kbd> and <kbd>↓</kbd> move between results, <kbd>Enter</kbd> opens the selection
+  and <kbd>Escape</kbd> closes search.
 - **Performance** contains shader preparation, benchmarks, automatic tuning, memory and stability.
 - **Settings → Game and controls** contains the game folder, verification, input and skip intro.
 - **Settings → Engine overrides** lets you search by a switch name or change a setting using a dropdown
@@ -52,10 +52,10 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
 
 ## What it does now
 
-- **Play** (or F5) prepares and starts the game itself, with no
+- **Play** (or <kbd>F5</kbd>) prepares and starts the game itself, with no
   PowerShell: the same steps, files and downloads as the classic launcher's Play (`src-tauri/src/start.rs`, a port of
   `vicity.ps1` Start-Game): the engine's environment and command line from the settings (`launch.rs`, Get-Launch), the
-  game's own settings file (a value changed in the game's F10 menu is kept and shown under Graphics), the mod
+  game's own settings file (a value changed in the game's <kbd>F10</kbd> menu is kept and shown under Graphics), the mod
   menu (VISE) and multiplayer (sixm), DLSS / XeSS / Apex ANR / the ultrawide mod fetched when a pick needs them
   (pinned and hash-checked; a failed download falls back as the classic launcher does and says so), OptiScaler, the
   shader cache, a bundled save, a save backup and the logs (`logs\run-*.log`, `logs\settings-*.txt`). The window
@@ -190,13 +190,21 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
 - `vicity.exe --tune <fps> [--apply] [--save <id>]`: Tune with no window (`vicity.ps1 -Tune <fps>`); how far it is
   on the error output, the report on the output. `--apply` saves the suggestion to `vicity.ini` (without it nothing
   is saved); `--save <id>` plays on `saves\presets\<id>.zip` instead of the player's own save.
-- Stopping either: the release's `vicity.exe` is a window program, so Ctrl+C in the console does not reach it (it
+- Stopping either: the release's `vicity.exe` is a window program, so <kbd>Ctrl</kbd>+<kbd>C</kbd> in the console does not reach it (it
   does in a debug build). End it instead: Task Manager, or `taskkill /im vicity.exe /f` (this ends a launcher
   window too). The game ends with it, and what was changed is put back when `vicity.exe` next starts (until then
   the classic launcher refuses to play). Closing the game's window ends only the run under way: the Benchmark
   goes on to its next pass (`--yours`) and Tune to its next step, then each puts everything back and reports.
 
-Keys: F5 or Ctrl+Enter plays, 1-8 switch pages, Esc closes a dialog or a list.
+Press <kbd>F5</kbd> or <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to play, <kbd>1</kbd> through <kbd>8</kbd>
+to switch pages and <kbd>Esc</kbd> to close a dialog or list.
+
+Search for a key, an action or a mouse abbreviation such as `LMB`, `RMB` or `MMB` to open the Controls guide.
+The mouse diagram highlights the active button. Arrows mark scrolling, and numbers distinguish the two side
+buttons. Rounded controller glyphs use Xbox labels. The launcher draws its own SVG and CSS glyphs in
+`src/inputs.ts` and `src/style.css` under the repository's GPL-3.0 license. No external artwork is bundled
+for these inputs. The guide uses named input placeholders in `src/locales/` so each translation can put
+the buttons in the correct order.
 
 ## Footer logos
 
