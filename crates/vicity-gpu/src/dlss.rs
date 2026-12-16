@@ -1300,21 +1300,21 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
     input_resource(list, resource).map(ID3D12Resource::as_raw)
 }
 
-/// As [`input`], the host copy itself (for [`crate::xess`]).
+/// As [`input`], the host copy itself.
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
-    prepare_input(list, resource);
+    prepare_input(list, resource, crate::resource::alias_of(resource));
     crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
     crate::resource::host_resource(resource)
 }
 
 /// Record any alias copy separately from the shader read. FSR can need
 /// a layout transition between these two operations.
-pub(crate) fn prepare_input(list: &crate::host::HostList, resource: This) {
+pub(crate) fn prepare_input(list: &crate::host::HostList, resource: This, source: Option<This>) {
     if resource.is_null() {
         return;
     }
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let aliased = source.is_some_and(|source| crate::texture::alias(list, resource, source));
     #[cfg(feature = "diagnostics")]
     if !aliased
         && let Some(t) = crate::resource::host_resource(resource)
@@ -1332,7 +1332,7 @@ fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
     output_resource(list, resource).map(ID3D12Resource::as_raw)
 }
 
-/// As [`output`], the host copy itself (for [`crate::xess`]).
+/// As [`output`], the host copy itself.
 pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
     const UNORDERED_ACCESS: u32 = 0x8;
     if resource.is_null() {
