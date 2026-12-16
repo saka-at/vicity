@@ -64,6 +64,20 @@ const PARK_WAIT_MS: u64 = 1000;
 const PAST_DEADLINE_ROUNDS: u32 = 8;
 /// Attempts of [`write_code`], each after a table ran out ([`Fail::Full`]).
 const ATTEMPTS: usize = 16;
+/// Rounds that wait for threads to park (nothing new to suspend) with
+/// `Sleep(0)`, before the rest wait with `Sleep(1)`. Raised, the writer
+/// gives its CPU with `Sleep(0)` only to threads as high, yet measured with
+/// the loader's tests pinned to one CPU it is what lets the suspended
+/// threads park: a round that only takes another snapshot never saw them
+/// park, and two `Sleep(0)`s ended all but one of 32 such waits per run
+/// (why is not verified; a wait the suspension interrupts may boost a
+/// thread that high). Each `Sleep(1)` costs a timer tick, about 2 ms there
+/// and up to 15.6 ms at the system's default resolution: from the first
+/// wait, it made the longest freeze about 2 ms longer at the median, and
+/// 15 ms at worst. A thread still not parked after two is waiting on
+/// something else, and more `Sleep(0)` rounds would only take snapshots of
+/// the whole system.
+const YIELDS: u32 = 2;
 /// `KTHREAD_STATE`: `Terminated`, `Waiting`.
 const TERMINATED: u32 = 4;
 const WAITING: u32 = 5;
@@ -314,7 +328,7 @@ fn freeze(
 ) -> Result<usize, Fail> {
     // SAFETY: plain queries of the calling thread and process.
     let (me, pid) = unsafe { (GetCurrentThreadId(), GetCurrentProcessId()) };
-    let (mut rounds, mut past, mut deadline) = (0u32, 0u32, 0u64);
+    let (mut rounds, mut past, mut waits, mut deadline) = (0u32, 0u32, 0u32, 0u64);
     loop {
         rounds += 1;
         snapshot.take()?;
@@ -398,8 +412,11 @@ fn freeze(
             past += 1;
         }
         if fresh == 0 {
+            // Nothing new to suspend, and threads not yet seen parked: each
+            // needs a turn on a CPU to park. See [`YIELDS`].
+            waits += 1;
             // SAFETY: a plain wait.
-            unsafe { Sleep(u32::from(rounds > 8)) };
+            unsafe { Sleep(u32::from(waits > YIELDS)) };
         }
     }
 }
