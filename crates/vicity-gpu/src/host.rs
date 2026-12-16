@@ -2668,6 +2668,7 @@ fn create() -> windows::core::Result<Host> {
         // The sizes of the heap pass's logs (`VICITY_VIEW_LOGS`), read and said here with no lock held: not first
         // at a change of host copies, which is told with the copies' table locked (`descriptor::stage::changed`).
         crate::descriptor::view_logs();
+        crate::descriptor::prepared::init(&device);
         Ok(Host {
             pipeline_roots: Default::default(),
             dynamic_depth_bias,
@@ -15215,6 +15216,7 @@ impl Meter {
             crate::allocators::log(frames);
             // At INFO, only where a pass looked at every slot or took over 20 ms.
             crate::draw::heap_pass_line(window);
+            crate::descriptor::prepared::line(window);
             // At INFO, only where a drop on the release thread took over 20 ms
             // or an object waited over 50 ms for it.
             crate::release::line(window);
