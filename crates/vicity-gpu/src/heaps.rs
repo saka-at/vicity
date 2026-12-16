@@ -304,9 +304,30 @@ pub(crate) fn trim_empty() -> (usize, u64) {
     }
     let count = released.len();
     for (kind, h) in released {
-        release(kind, h);
+        crate::release::release(Trimmed { kind, heap: Some(h) });
     }
     (count, count as u64 * HEAP)
+}
+
+/// A heap [`trim_empty`] took out of its pool, released when this is
+/// dropped: on the release thread (`crate::release`), as the sweep that
+/// trims runs before a submission. Its accounts ([`release`]: `crate::hostmem`'s
+/// heap bytes, the heaps released) change at the drop itself, so the memory
+/// line counts it until it is gone. Every piece was free when it was taken
+/// out and its number is free for the next heap: nothing reaches it after.
+struct Trimmed {
+    kind: usize,
+    heap: Option<Heap>,
+}
+// SAFETY: D3D12 heaps are free-threaded (as `Pool`).
+unsafe impl Send for Trimmed {}
+
+impl Drop for Trimmed {
+    fn drop(&mut self) {
+        if let Some(heap) = self.heap.take() {
+            release(self.kind, heap);
+        }
+    }
 }
 
 fn release(kind: usize, heap: Heap) {
@@ -601,4 +622,47 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    /// A trimmed heap is counted released when it is dropped, not when it
+    /// is given: on the release thread (tests run with it on), whose drops
+    /// the test waits for. Skipped where no D3D12 device can be made.
+    #[test]
+    fn a_trimmed_heap_is_counted_where_the_release_thread_drops_it() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .is_err()
+        {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: HEAP,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }.expect("a heap");
+        // Counted as `take` counts a heap it makes, for the drop to take back.
+        crate::hostmem::heap_of_pieces(crate::hostmem::Place::Card, HEAP);
+        let heap = Heap { heap: heap.expect("a heap"), free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP };
+        let before = COUNT[3].load(Ordering::Relaxed);
+        let trimmed = Trimmed { kind: Kind::Card as usize, heap: Some(heap) };
+        assert_eq!(COUNT[3].load(Ordering::Relaxed), before, "not counted before it is dropped");
+        crate::release::release(trimmed);
+        let mark = crate::release::progress()[0];
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::release::progress()[1] < mark && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(COUNT[3].load(Ordering::Relaxed), before + 1, "counted once, at its drop");
+    }
 }

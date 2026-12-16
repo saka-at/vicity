@@ -2376,15 +2376,41 @@ static HEAP_PICKS: std::sync::Mutex<Option<crate::host::FastMap<usize, Picks>>> 
 /// Drops the per-heap buffer-view cache of a title descriptor heap's host
 /// heap that goes (`crate::descriptor::Heap::drop`).
 pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
-    // Taken out under the lock and dropped after it: a large heap's picks
+    // Taken out under the lock and let go after it: a large heap's picks
     // hold tens of thousands of entries, and every recording thread passes
-    // through this lock.
-    let gone = HEAP_PICKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|kept| kept.remove(&(std::ptr::from_ref(host) as usize)));
-    drop(gone);
+    // through this lock. Dropped on the release thread (`crate::release`):
+    // the picks may hold the last counts of host copies, whose drop destroys
+    // their memory, and the heap's drop is on a recording or present thread.
+    // Nothing reads them once out of the map; host copies' accounts see the
+    // drop when it is done, as every other copy given there.
+    forget_heap_at(std::ptr::from_ref(host) as usize);
+}
+
+/// [`forget_heap`] of the heap at `key`.
+fn forget_heap_at(key: usize) {
+    let gone = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|kept| kept.remove(&key));
+    if let Some(picks) = gone {
+        crate::release::release(picks);
+    }
+}
+
+#[cfg(test)]
+mod forget_heap_tests {
+    use super::{HEAP_PICKS, Picks, forget_heap_at};
+
+    /// A heap's picks leave the map at once and are given to the release
+    /// thread (tests run with it on), not dropped under the map's lock.
+    #[test]
+    fn a_forgotten_heaps_picks_are_given_to_the_release_thread() {
+        let key = usize::MAX - 0x51;
+        HEAP_PICKS.lock().unwrap().get_or_insert_with(Default::default).insert(key, Picks::default());
+        let [given, _] = crate::release::progress();
+        forget_heap_at(key);
+        assert!(HEAP_PICKS.lock().unwrap().as_ref().is_some_and(|kept| !kept.contains_key(&key)));
+        assert!(crate::release::progress()[0] > given, "the picks were given to the release thread");
+        // A heap with no picks gives nothing and does not fail.
+        forget_heap_at(key);
+    }
 }
 
 impl Picks {
