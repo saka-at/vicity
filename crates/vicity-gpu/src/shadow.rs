@@ -3839,6 +3839,18 @@ pub(crate) fn readback_written(start: u64) -> bool {
     true
 }
 
+/// A frame retry must never follow a reused address to a new object.
+pub(crate) fn retry_readback(rb: &Arc<crate::copyback::readbacks::Readback>) {
+    let start = rb.start as u64;
+    let shadow = buffers().range((start, 0)..=(start, usize::MAX))
+        .filter_map(|(_, entry)| entry.shadow.as_ref())
+        .find(|s| s.readback.as_ref().is_some_and(|r| Arc::ptr_eq(r, rb)))
+        .cloned();
+    if let Some(shadow) = shadow {
+        owned_upload(&shadow, Upload::FrameRetry);
+    }
+}
+
 /// The taken buffer at `start` is released (`crate::wcheap`): out of the
 /// table with its copy, which the lists that hold it keep alive. Returns
 /// whether one was there.
@@ -3874,6 +3886,7 @@ pub(crate) enum Upload {
     /// A readback object's CPU write, found at a lock's close
     /// (`crate::copyback`, which counts it).
     Readback,
+    FrameRetry,
 }
 
 /// An upload of title memory to a copy in the card's memory, waiting for
@@ -4014,6 +4027,14 @@ fn owned_upload_held(
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
+    let _alive = if matches!(why, Upload::FrameRetry) {
+        let Some(alive) = shadow.readback.as_ref().unwrap().claim_frame_retry() else {
+            return;
+        };
+        Some(alive)
+    } else {
+        None
+    };
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
@@ -4022,7 +4043,7 @@ fn owned_upload_held(
         Some(object) => {
             let why = match why {
                 Upload::First => crate::bufobj::Sent::First,
-                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+                Upload::Written | Upload::Readback | Upload::FrameRetry => crate::bufobj::Sent::Close,
             };
             // Diagnostics builds' check hashes what goes up: read beside,
             // not from the upload memory (write-combined).
@@ -4054,7 +4075,7 @@ fn owned_upload_held(
                 // A page not readable reads as zeros.
                 into.fill(0);
             }
-            if !matches!(why, Upload::Readback) {
+            if !matches!(why, Upload::Readback | Upload::FrameRetry) {
                 let i = why as usize * 2;
                 OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
                 OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);

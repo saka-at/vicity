@@ -671,3 +671,21 @@ fn failed_resend_survives_a_matching_landing() {
     assert!(EVER[UPLOAD_RESENT].load(Relaxed) > resent);
     assert!(!rb.resend.load(Relaxed));
 }
+
+#[test]
+fn close_during_landing_leaves_one_frame_retry() {
+    let title = vec![0x44u8; 4096];
+    let rb = test_readback(&title);
+    rb.begin_land();
+    closing(&rb);
+    rb.finish_land(Some(*blake3::hash(&title).as_bytes()));
+    assert!(rb.resend.load(Relaxed));
+    rb.in_air.lock().unwrap().push_back(1);
+    assert!(rb.claim_frame_retry().is_none());
+    rb.in_air.lock().unwrap().pop_front();
+    assert!(rb.claim_frame_retry().is_some());
+    assert!(rb.claim_frame_retry().is_none());
+    rb.upload_failed();
+    *rb.lock_alive() = false;
+    assert!(rb.claim_frame_retry().is_none());
+}

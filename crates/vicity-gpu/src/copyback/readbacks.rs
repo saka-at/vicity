@@ -74,7 +74,7 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
-    /// An upload failed or had no settled snapshot: the next close sends
+    /// An upload failed or had no settled snapshot: the next close or frame end sends
     /// the object again whatever it finds ([`closing`]).
     resend: AtomicBool,
     #[cfg(feature = "diagnostics")]
@@ -166,7 +166,33 @@ impl Readback {
     /// Staging failed, possibly while retrying an unsettled upload.
     /// A later landing can make the hashes match without repairing the card.
     pub(crate) fn upload_failed(&self) {
+        self.request_resend();
+    }
+
+    fn request_resend(&self) {
         self.resend.store(true, Ordering::Release);
+        RETRIES_PENDING.store(true, Ordering::Release);
+    }
+
+    /// Called under OWNED_SENDS. Never wait here for a landing or release.
+    /// Keep the guest allocation live until the frame retry is queued.
+    pub(crate) fn claim_frame_retry(&self) -> Option<std::sync::MutexGuard<'_, bool>> {
+        let Ok(alive) = self.alive.try_lock() else {
+            RETRIES_PENDING.store(true, Ordering::Release);
+            return None;
+        };
+        if !*alive {
+            return None;
+        }
+        if !self.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            RETRIES_PENDING.store(true, Ordering::Release);
+            return None;
+        }
+        if !self.resend.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        add(UPLOAD_RESENT, 1);
+        Some(alive)
     }
 
     /// One try at the upload's snapshot: with `seq` even, `out` filled
@@ -195,7 +221,7 @@ impl Readback {
     /// their hash for the next close to take for a CPU write. A try that
     /// met a landing is made again (counted). After [`Self::TRIES`] of them
     /// (counted): one more once `seq` is even; failing that the last read
-    /// goes up as it is and the next close sends the object again
+    /// goes up as it is and the next close or frame end sends the object again
     /// (`resend`; counted).
     fn snapshot_upload(&self, out: &mut [u8], mut read: impl FnMut(&mut [u8])) {
         for _ in 0..Self::TRIES {
@@ -208,7 +234,8 @@ impl Readback {
         }
         add(UPLOAD_EXHAUSTED, 1);
         once!("a readback object's upload met a landing at every try (counted in the frame-rate lines)");
-        for _ in 0..Self::YIELDS {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(3) {
             if self.seq.load(Ordering::Acquire).is_multiple_of(2) {
                 break;
             }
@@ -220,13 +247,12 @@ impl Readback {
         add(UPLOAD_UNSETTLED, 1);
         // A close that claims this retry queues its upload after ours
         // because the caller holds OWNED_SENDS through enqueue.
-        self.resend.store(true, Ordering::Release);
+        self.request_resend();
         read(out);
         self.finish_upload(*blake3::hash(out).as_bytes());
     }
 
     const TRIES: usize = 8;
-    const YIELDS: usize = 1000;
 
     /// Evaluates `sample()` under the `seq` seqlock and compares it against
     /// `self.hash` only if `seq` remained unchanged and even across both the
@@ -364,6 +390,23 @@ fn add(i: usize, n: u64) {
 static VERIFY_WAITING: AtomicBool = AtomicBool::new(false);
 
 // ----- Naming -----
+
+static RETRIES_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Retry even objects the title never locks again. Drop the registry
+/// lock before accessing shadows or allocating upload memory.
+pub(crate) fn retry_at_frame_end() {
+    if !RETRIES_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let pending: Vec<_> = objects().values()
+        .filter(|rb| rb.resend.load(Ordering::Acquire))
+        .cloned()
+        .collect();
+    for rb in pending {
+        crate::shadow::retry_readback(&rb);
+    }
+}
 
 /// The title's creation of `[start, start + len)`, a readback object, was
 /// taken as the GPU's (`crate::wcheap::registering`). Another one still
@@ -645,11 +688,11 @@ pub(crate) fn land(backs: Vec<Back>) {
             verify(c, v);
             continue;
         }
+        let alive = rb.lock_alive();
         rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
-        let alive = rb.lock_alive();
         if !*alive {
             add(GONE, 1);
             continue;
@@ -757,8 +800,18 @@ pub(crate) fn closing(rb: &Readback) {
         crate::shadow::readback_written(rb.start as u64);
         return;
     }
+    let before = rb.seq.load(Ordering::Acquire);
+    if !before.is_multiple_of(2) {
+        rb.request_resend();
+        add(CLOSE_NOT_JUDGED, 1);
+        return;
+    }
     match rb.compare_seqlocked(|| title_hash(rb)) {
         Compared::NotJudged => {
+            // A landing may include the CPU write in its baseline hash.
+            if rb.seq.load(Ordering::Acquire) != before {
+                rb.request_resend();
+            }
             add(CLOSE_NOT_JUDGED, 1);
             return;
         }
@@ -944,7 +997,7 @@ pub(super) fn report(frames: f64) {
          layer left it {:.2}, a CPU write found and the object sent up whole {:.2} ({:.3} MB; of them with a copy in the \
          air {:.2}, before its card copy was made {:.2}), not judged {:.2}; the read waits for no copy (0 ms); since the \
          start {} read locks, {} with a copy in the air, {} CPU writes found; upload snapshot retried {} (a landing \
-         meanwhile), exhausted {}, unsettled {}, sent again at a close {}",
+         meanwhile), exhausted {}, unsettled {}, resends {}",
         per(READ_CURRENT)
             + per(READ_IN_AIR)
             + per(READ_IN_AIR + 1)
