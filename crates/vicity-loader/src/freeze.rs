@@ -776,9 +776,10 @@ mod tests {
 
     /// The writing thread is at time-critical priority while the others are
     /// stopped, and at its own again once `write_code` returns, also when it
-    /// fails.
+    /// fails; one already that high is left as it is.
     #[test]
     fn the_writer_is_raised_only_meanwhile() {
+        use std::cell::Cell;
         use windows_sys::Win32::System::Threading::{
             THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
         };
@@ -793,18 +794,34 @@ mod tests {
         let reserved =
             unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(reserved, 0);
+        let ran = Cell::new(false);
         // Not below normal: the spinning threads of the other tests would
-        // starve this one for seconds.
-        for p in [THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL] {
+        // starve this one for seconds. Time-critical already: not raised,
+        // and not lowered after.
+        let priorities =
+            [THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL];
+        for p in priorities {
             set(p);
             // SAFETY: no range; the closure only queries this thread.
             let (during, _) = unsafe { write_code(&[], priority) }.unwrap();
             assert_eq!(during, THREAD_PRIORITY_TIME_CRITICAL);
             assert_eq!(priority(), p);
-            // SAFETY: the protection change fails before the closure could
-            // run; it would only query this thread.
-            let failed = unsafe { write_code(&[(reserved, PAGE)], priority) };
+            // SAFETY: `reserved` breaks write_code's contract (committed
+            // memory) only in a way the kernel rejects: the regions are
+            // recorded by VirtualQuery, which reads a reservation, and the
+            // VirtualProtect that would make it writable fails on
+            // uncommitted pages, before the closure runs. So nothing is
+            // written there, and no protection is put back there (it was
+            // never made writable). The closure would only note it ran and
+            // query this thread.
+            let failed = unsafe {
+                write_code(&[(reserved, PAGE)], || {
+                    ran.set(true);
+                    priority()
+                })
+            };
             assert!(failed.is_err());
+            assert!(!ran.get());
             assert_eq!(priority(), p);
         }
         set(own);
