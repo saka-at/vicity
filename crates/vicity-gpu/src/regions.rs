@@ -510,6 +510,9 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 /// Decide both under one lock so a newly taken buffer cannot be mistaken
 /// for a pool and given a permanent, GPU-only window.
 pub(crate) fn clear_of_taken(lo: usize, hi: usize, at: usize, end: usize) -> Option<(usize, usize, bool)> {
+    if !ANY_TAKEN.load(Acquire) && !owned(lo, hi - lo) {
+        return Some((lo, hi, false));
+    }
     let map = owned_map();
     let (start, limit) = mirror_window(&map, lo, hi, at, end)?;
     let pool = map.range(..=start).next_back().is_some_and(|(_, v)| v.1 == Owner::Pool && limit <= v.0);
@@ -1244,7 +1247,7 @@ const REFUSED_WORDS: [&str; 9] = [
     "constants in it read from title memory (no room on the card for the list)",
     "title copies over it not made (no host copy)",
     "windows of title memory outside buffers made in it",
-    "loose mirror requests without a safe window clear of GPU-owned buffers",
+    "loose mirrors spanning GPU-owned bytes (protected on refresh)",
     "loose mirrors retired when the GPU took ownership",
     "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
 ];
@@ -1258,7 +1261,7 @@ pub(crate) enum Refused {
     Constants,
     Copy,
     Window,
-    /// A loose mirror request had no safe window clear of taken buffers.
+    /// A loose mirror spans a taken buffer.
     WindowPart,
     /// A window outside buffers that lay over a buffer when it was taken.
     WindowBefore,
@@ -1292,6 +1295,19 @@ fn mirror_refresh_skipped(from: usize, to: usize, first: usize, copied: usize) {
             gpu_owned = format_args!("{first:#x}"), copied, skipped, protected_total, nth,
             frame = crate::frame::current(),
             "mirror refresh skipped GPU-owned bytes"
+        );
+    }
+}
+
+#[cold]
+#[track_caller]
+pub(crate) fn window_over_taken(at: usize, len: usize) {
+    let nth = REFUSED[Refused::WindowPart as usize].fetch_add(1, Relaxed) + 1;
+    if nth <= SAID_EACH || nth.is_power_of_two() {
+        tracing::error!(
+            at = format_args!("{at:#x}"), len, nth, frame = crate::frame::current(),
+            asker = %std::panic::Location::caller(), buffers = %taken_met(at, len),
+            "loose view crosses GPU-owned memory, keeping the mirror but leaving those bytes untouched"
         );
     }
 }

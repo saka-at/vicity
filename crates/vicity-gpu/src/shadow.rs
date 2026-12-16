@@ -3010,7 +3010,7 @@ impl Shadow {
                 if is_stale {
                     run.get_or_insert(page);
                 } else if let Some(r) = run.take() {
-                    bytes += self.copy((r * PAGE).max(a), (page * PAGE).min(b));
+                    bytes += self.copy_watched(&mut copied, (r * PAGE).max(a), (page * PAGE).min(b));
                 }
             }
         }
@@ -3090,12 +3090,23 @@ impl Shadow {
                 }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                bytes += self.copy_watched(&mut copied, (first * PAGE).max(from), (page * PAGE).min(to));
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+            bytes += self.copy_watched(&mut copied, (first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        }
+        bytes
+    }
+
+    // A clipped run may include pages marked current above. Retry the
+    // run on the next refresh even if the CPU never writes it again.
+    fn copy_watched(&self, stamps: &mut [u64], from: usize, to: usize) -> usize {
+        let bytes = self.copy(from, to);
+        if bytes < to - from {
+            let base = self.start as usize / PAGE;
+            stamps[from / PAGE - base..=(to - 1) / PAGE - base].fill(0);
         }
         bytes
     }
@@ -3743,11 +3754,14 @@ fn retire_taken_windows(start: u64, end: u64) {
             .map(|(&key, _)| key)
             .collect();
         keys.into_iter()
-            .filter_map(|key| map.remove(&key))
+            .filter_map(|key| {
+                let shadow = map.remove(&key)?;
+                crate::descriptor::stage::changed(shadow.start, shadow.start + shadow.len);
+                Some(shadow)
+            })
             .collect()
     };
     for shadow in removed {
-        crate::descriptor::stage::changed(shadow.start, shadow.start + shadow.len);
         crate::regions::refused(
             crate::regions::Refused::WindowBefore,
             start as usize,
@@ -4927,20 +4941,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let grid = window_of(address, end, WINDOW);
     loop {
         // Check before reusing a cached window as well as before allocating one.
-        let Some((start, limit, pool)) = crate::regions::clear_of_taken(
+        let (start, len, pool, fallback) = match crate::regions::clear_of_taken(
             grid.0 as usize,
             (grid.0 + grid.1) as usize,
             address as usize,
             end as usize,
-        ) else {
-            crate::regions::refused(
-                crate::regions::Refused::WindowPart,
-                address as usize,
-                (end - address) as usize,
-            );
-            return None;
+        ) {
+            Some((start, limit, pool)) => (start as u64, (limit - start) as u64, pool, false),
+            None => {
+                // A rounded view can straddle two allocations. Preserve its
+                // original offsets and binding. Refresh guards every read.
+                crate::regions::window_over_taken(address as usize, (end - address) as usize);
+                (grid.0, grid.1, false, true)
+            }
         };
-        let (start, len) = (start as u64, (limit - start) as u64);
         // A window that would begin in the first 64 KiB, for an ask above it
         // ([`NULL_PAGE`]): none either. One run refused every ask below
         // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -5002,18 +5016,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             len,
             "host copy: of loose memory, made"
         );
-        #[cfg(feature = "diagnostics")]
-        if crate::bufobj::counts_miss(address as usize) {
-            padded::window_made();
-        }
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = is_mapped;
         let shadow = Arc::new(shadow);
         // Buffer registration can claim these bytes during D3D12 allocation.
         // Registration takes LOOSE to retire any later overlap.
-        if crate::regions::touches_taken(start as usize, len as usize) {
+        if !fallback && crate::regions::touches_taken(start as usize, len as usize) {
+            drop(map);
+            crate::host::retire(shadow);
+            map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
             continue;
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::bufobj::counts_miss(address as usize) {
+            padded::window_made();
         }
         LONGEST_WINDOW.fetch_max(len, Ordering::Relaxed);
         if (start, len) != grid {
@@ -5083,7 +5100,11 @@ mod tests {
         let actual = unsafe { std::slice::from_raw_parts(mirror.data.add(offset), 248) };
         assert_eq!(actual, &source[at - source.as_ptr() as usize..][..248]);
         assert!(Arc::ptr_eq(&mirror, &find(at as u64, 248).unwrap()));
-        assert!(find((after - 1) as u64, 2).is_none());
+        for (address, len) in [(after - 1, 2), (after + 7, 3)] {
+            let crossing = find(address as u64, len).expect("a crossing draw keeps its binding");
+            assert!(crossing.left(address as u64) >= len);
+            assert_eq!(crossing.copy(address, address + len as usize), len as usize - 1);
+        }
         let source_offset = at - source.as_ptr() as usize;
         source[source_offset..source_offset + 248].fill(0xbd);
         assert!(crate::regions::take(at + 64, 64));
@@ -5211,7 +5232,11 @@ mod tests {
             assert!(bytes[gpu - from + 344..].iter().all(|&b| b == value));
         }
         assert_eq!(mirror.copy(gpu, gpu + 344), 0);
+        let page = gpu / PAGE * PAGE;
+        assert_eq!(mirror.copy_stale(page, page + PAGE, 1, &[]), PAGE - 344);
         assert!(crate::regions::untake(gpu));
+        assert_eq!(mirror.copy_stale(page, page + PAGE, 2, &[]), PAGE);
+        assert_eq!(mirror.copy_stale(page, page + PAGE, 3, &[]), 0);
         assert_eq!(mirror.copy(gpu, gpu + 344), 344);
         LOOSE.lock().unwrap_or_else(|e| e.into_inner()).remove(&mirror.span());
     }
