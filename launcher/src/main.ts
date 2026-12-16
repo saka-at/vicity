@@ -339,9 +339,11 @@ const LOOKS = [
   { id: "mono", name: () => t("ui.look.mono"), a1: "#ffffff", a2: "#999999" },
 ];
 // Kept by the launcher's web view: vicity.ini is shared with the classic launcher, which drops keys it does not know.
-let look = (() => { try { return localStorage.getItem("vicity.look") ?? "cobalt"; } catch { return "cobalt"; } })();
+const DEFAULT_LOOK = "sunset";
+let look = DEFAULT_LOOK;
+try { look = localStorage.getItem("vicity.look") ?? DEFAULT_LOOK; } catch { /* Storage unavailable. */ }
 if (demo) look = new URLSearchParams(location.search).get("look") ?? look;
-if (!LOOKS.some((l) => l.id === look)) look = "cobalt";
+if (!LOOKS.some((l) => l.id === look)) look = DEFAULT_LOOK;
 
 function lookPicker() {
   return `<div class="looks">${LOOKS.map((l) => `<button class="look ${l.id === look ? "on" : ""}" data-look="${l.id}" aria-pressed="${l.id === look}" style="--s1:${l.a1};--s2:${l.a2}"><i></i>${esc(l.name())}</button>`).join("")}</div>`;
@@ -366,7 +368,7 @@ function setLook(id: string, x: number, y: number) {
   if (id === look) return;
   const swap = () => {
     look = id;
-    try { localStorage.setItem("vicity.look", id); } catch { /* not kept: the next start is Cobalt */ }
+    try { localStorage.setItem("vicity.look", id); } catch { /* Keep this choice for the current session. */ }
     paintLook();
   };
   if (reduced || !("startViewTransition" in document)) return swap();

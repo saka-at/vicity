@@ -25,7 +25,7 @@ detail 1.5 and a small-object threshold of 0. Field of view, exposure, HDR, the 
 resolution and upscaler selections are kept. Any selection still set to **Profile** follows the new profile.
 The preview uses the same tables as Play. Store a setup under **Profile slots** to switch back later.
 
-- Use the theme switch beside Search to change the launcher palette. **Cobalt** is the default for new
+- Use the theme switch beside Search to change the launcher palette. **Sunset** is the default for new
   installations. **Mono** renders the entire window in grayscale, including the artwork.
 - In an open settings dropdown, type the first letters of a choice to highlight it. <kbd>Enter</kbd> confirms it
   and <kbd>Escape</kbd> cancels.
@@ -43,9 +43,9 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
   or diagnostics builds. Regenerate the search list with `node tools/argument-names.mjs` from `launcher`.
 - **PC setup** checks live hardware scheduling on the preferred hardware GPU. It reports an unknown
   state if Windows cannot answer and does not change Windows settings.
-- **Tools → Look** also chooses launcher colours. Previously chosen colours stay in place.
-  Ember and Sunset use the sunset bay scene. The other palettes use the bridge scene.
-  Both backgrounds and the fonts are bundled for offline use.
+- **Tools → Look** also lets you change launcher colours. The launcher remembers your choice.
+  Every theme uses the same GT4 RS bridge scene (`src/ice.webp`). Ice keeps the original colours,
+  Mono uses grayscale and the other themes tint the scene. The image and fonts are bundled for offline use.
 - **Graphics → Textures and distance** includes per-preset or manual anisotropic filtering. The section list also opens
   independent controls for texture distances, geometry, foliage, shadows, lighting and water.
   See [Ultra detail and pipeline readiness](../docs/ultra-performance.md).
