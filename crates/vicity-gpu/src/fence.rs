@@ -118,26 +118,46 @@ enum Completion {
 pub(crate) struct FenceWait {
     pub(crate) fence: FenceRef,
     pub(crate) target: u64,
-    reached: Arc<AtomicBool>,
+    reached: Option<Arc<AtomicBool>>,
 }
 
 impl FenceWait {
     /// Check and arm under the signal lock. A queue behind earlier work
     /// must still check at the head, since that work can rewind the fence.
     pub(crate) fn request(this: This, target: u64, behind: bool) -> (u64, Option<Self>) {
-        let mut waiters = fence(this).waiters.lock().unwrap_or_else(|e| e.into_inner());
-        let now = value(this);
-        if !behind && now >= target {
-            return (now, None);
+        let mut wait = Self { fence: FenceRef::retain(this), target, reached: None };
+        if behind {
+            // Earlier work may consume this frame's signal and reset it.
+            return (value(this), Some(wait));
         }
-        let reached = Arc::new(AtomicBool::new(false));
-        waiters.push((target, Completion::Threshold(reached.clone())));
-        (now, Some(Self { fence: FenceRef::retain(this), target, reached }))
+        let now = wait.arm();
+        (now, (now < target).then_some(wait))
     }
 
-    pub(crate) fn met(&self) -> bool {
-        // Lists can also write directly to the exposed value.
-        value(self.fence.this()) >= self.target || self.reached.load(Ordering::Acquire)
+    fn arm(&mut self) -> u64 {
+        let this = self.fence.this();
+        let mut waiters = fence(this).waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let now = value(this);
+        if now < self.target {
+            let reached = Arc::new(AtomicBool::new(false));
+            waiters.push((self.target, Completion::Threshold(reached.clone())));
+            self.reached = Some(reached);
+        }
+        now
+    }
+
+    pub(crate) fn at_head(&mut self) -> bool {
+        if self.reached.is_none() {
+            return self.arm() >= self.target;
+        }
+        self.met()
+    }
+
+    fn met(&self) -> bool {
+        // Direct list writes bypass set. A direct crossing rewound before
+        // release_held observes it is still missed.
+        value(self.fence.this()) >= self.target
+            || self.reached.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 }
 
@@ -145,10 +165,10 @@ impl Drop for FenceWait {
     fn drop(&mut self) {
         // set removes reached waits. Unlink cancelled waits and those
         // satisfied by a direct write before releasing the fence.
-        if !self.reached.load(Ordering::Acquire) {
+        if let Some(flag) = &self.reached && !flag.load(Ordering::Acquire) {
             let mut waiters = fence(self.fence.this()).waiters.lock().unwrap_or_else(|e| e.into_inner());
             waiters.retain(|(_, w)| {
-                !matches!(w, Completion::Threshold(flag) if Arc::ptr_eq(flag, &self.reached))
+                !matches!(w, Completion::Threshold(other) if Arc::ptr_eq(other, flag))
             });
         }
     }

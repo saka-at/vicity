@@ -358,10 +358,13 @@ pub(crate) fn release_held(by: Releaser) {
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                let met = match held.first() {
+                let met = match held.first_mut() {
                     None => break,
-                    Some(Held::Wait(wait)) if !wait.met() => {
-                        break;
+                    Some(Held::Wait(wait)) => {
+                        if !wait.at_head() {
+                            break;
+                        }
+                        None
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None => {
@@ -1150,6 +1153,36 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_reset_separates_two_frames_waiting_for_one() {
+        let desc = QueueDesc { kind: 2, priority: 0, flags: 0, nodes: 1 };
+        let mut q = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut f = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
+
+        // FIFO markers stand in for the two compute submissions.
+        let first = std::sync::Arc::new(AtomicBool::new(false));
+        let next = std::sync::Arc::new(AtomicBool::new(false));
+        assert_eq!(wait(q, f, 1), S_OK);
+        assert!(hold(q, || Held::Present(first.clone())));
+        assert_eq!(signal(q, f, 0), S_OK);
+        assert_eq!(wait(q, f, 1), S_OK);
+        assert!(hold(q, || Held::Present(next.clone())));
+
+        crate::fence::set(f, 1);
+        release_held(Releaser::Fence);
+        assert!(first.load(Ordering::Acquire));
+        assert_eq!(crate::fence::value(f), 0);
+        assert!(!next.load(Ordering::Acquire));
+        crate::fence::set(f, 1);
+        crate::fence::set(f, 0);
+        release_held(Releaser::Fence);
+        assert!(next.load(Ordering::Acquire));
+        assert_eq!(release(q), 0);
+        assert_eq!(crate::fence::release(f), 0);
+    }
 
     /// A wait the queue holds keeps its fence: the title's release of the
     /// fence then leaves it alive until the wait is passed.
