@@ -51,9 +51,19 @@ use crate::crash::Aligned16;
 /// ms each, three times that in the foreground process); 1 s is room for
 /// ten such. It is waited out only when a thread never parks, once, at
 /// start-up.
+///
+/// The longest hold, then: a thread that never parks holds the others for
+/// the whole wait, plus up to [`PAST_DEADLINE_ROUNDS`] rounds more (each a
+/// snapshot of the system's threads) while rounds still find threads new to
+/// suspend. A table that runs out ([`Fail::Full`]) lets the threads go and
+/// starts again with a fresh deadline, up to [`ATTEMPTS`] attempts, so
+/// [`write_code`] can take that many times as long, the threads let go
+/// between attempts.
 const PARK_WAIT_MS: u64 = 1000;
 /// Rounds past [`PARK_WAIT_MS`] that may still find threads new to suspend.
 const PAST_DEADLINE_ROUNDS: u32 = 8;
+/// Attempts of [`write_code`], each after a table ran out ([`Fail::Full`]).
+const ATTEMPTS: usize = 16;
 /// `KTHREAD_STATE`: `Terminated`, `Waiting`.
 const TERMINATED: u32 = 4;
 const WAITING: u32 = 5;
@@ -89,7 +99,11 @@ pub(crate) struct Stopped {
     pub(crate) regions: usize,
     /// Of those, the ones whose protection could not be put back.
     pub(crate) unrestored: usize,
-    /// From the first suspend to the last resume, and a little more.
+    /// From the first suspend to the last resume, and a little more, of the
+    /// attempt that wrote: a table that ran out ([`Fail::Full`]) let the
+    /// threads go and started again, and that time is not in it.
+    /// [`PARK_WAIT_MS`] or more means that attempt's wait for the threads to
+    /// park ran out.
     pub(crate) held: Duration,
 }
 
@@ -130,7 +144,7 @@ unsafe fn write_code_with_room<R>(
     let mut threads = Vec::with_capacity(threads.max(1));
     let mut regions = Vec::with_capacity(regions.max(1));
     let mut snapshot = Snapshot::new();
-    for _ in 0..16 {
+    for _ in 0..ATTEMPTS {
         let started = Instant::now();
         let fail = match open(&mut threads, &mut regions, ranges, &mut snapshot) {
             Ok((window, unparked)) => {
@@ -259,6 +273,13 @@ fn open<'a>(
 /// another process's hand or the system's (a thread pool's worker), which
 /// no suspending prevents; [`Stopped::late`] counts it if it is still there
 /// after the writes. Past the deadline, threads not seen parked may run on.
+///
+/// Two assumptions hold this up. A thread its creator put in the process's
+/// thread list before it parked is in that snapshot: that is how we read
+/// the kernel's walk of the list for the snapshot, not something verified.
+/// And "parked" holds only while nothing outside resumes our threads: a tool
+/// that resumes a thread until its suspend count is zero (in a loop, say),
+/// or a debugger, lets it run, and start others, after the snapshot.
 fn freeze(threads: &mut Vec<Thread>, snapshot: &mut Snapshot) -> Result<usize, Fail> {
     // SAFETY: plain queries of the calling thread and process.
     let (me, pid) = unsafe { (GetCurrentThreadId(), GetCurrentProcessId()) };

@@ -94,6 +94,9 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<(usize, S
     let held_ms = held.as_millis() as u64;
     tracing::debug!(index, patched, threads, regions, held_ms, "static TLS: redirected");
     if unparked + late + unrestored != 0 {
+        // `held_ms` is of the attempt that wrote, not of the attempts before
+        // it that a full table cut short (`Stopped::held`): 1000 or more
+        // means that attempt's wait for the threads to park ran out.
         tracing::warn!(
             unparked,
             late,
