@@ -367,7 +367,7 @@ const VERIFY_DIFFERENT: usize = 39;
 const VERIFY_SKIPPED: usize = 40;
 /// Uploads' snapshots: tries made again (a landing meanwhile); uploads
 /// whose every try met one; of them sent with no settled snapshot (the
-/// next close sends again); closes that sent again for it.
+/// next close or frame end retries them), and forced retries.
 const UPLOAD_RETRIED: usize = 41;
 const UPLOAD_EXHAUSTED: usize = 42;
 const UPLOAD_UNSETTLED: usize = 43;
@@ -815,7 +815,14 @@ pub(crate) fn closing(rb: &Readback) {
             add(CLOSE_NOT_JUDGED, 1);
             return;
         }
-        Compared::Equal(_, _) => {
+        Compared::Equal(_, seq) => {
+            // A whole landing can fit between the first look and the
+            // comparison, absorbing a CPU write into its new baseline.
+            if seq != before {
+                rb.request_resend();
+                add(CLOSE_NOT_JUDGED, 1);
+                return;
+            }
             add(CLOSE_UNCHANGED, 1);
             return;
         }
