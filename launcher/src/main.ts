@@ -702,8 +702,6 @@ const ICON_CRASH = '<svg viewBox="0 0 24 24"><path d="M10.3 4.2L2.6 17.5A2 2 0 0
 const ICON_BOLT = '<svg viewBox="0 0 24 24"><path d="M13 3L5 13.5h6L10 21l8-10.5h-6z"/></svg>';
 const ICON_STOP = '<svg viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></svg>';
 const ICON_OPEN = '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>';
-const ICON_PEOPLE = '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.2a6.5 6.5 0 0 1 3 5.8"/></svg>';
-const ICON_HEART = '<svg viewBox="0 0 24 24"><path d="M12 20s-7.5-4.6-9.2-9.4C1.6 7.2 3.8 4 7.2 4c2 0 3.6 1.1 4.8 2.9C13.2 5.1 14.8 4 16.8 4c3.4 0 5.6 3.2 4.4 6.6C19.5 15.4 12 20 12 20z"/></svg>';
 
 /** The upscaler as it will run, in a few words. */
 function upscaleLine(): string {
@@ -768,11 +766,11 @@ function minutes(secs: number): string {
 
 /** Community, version and update actions share a single footer with the hardware summary. */
 function side(): string {
-  const link = (id: string, icon: string, head: string, line: string, where: string) =>
-    `<button class="clink ${id}" data-link="${id}" title="${esc(where)}" aria-label="${esc(t("ui.rail.link_aria", { head, line }))}"><span class="ico">${icon}</span><span class="t"><b>${esc(head)}</b><small>${esc(line)}</small></span></button>`;
+  const link = (id: string, head: string, line: string, where: string) =>
+    `<button class="clink ${id}" data-link="${id}" title="${esc(where)}" aria-label="${esc(t("ui.rail.link_aria", { head, line }))}"><span class="t">${esc(head)}</span></button>`;
   const v = boot.version || t("ui.common.unknown");
   return `<div class="side">
-    <div class="clinks">${link("fluxer", ICON_PEOPLE, t("ui.rail.fluxer.head"), t("ui.rail.fluxer.line"), t("ui.common.opens_fluxer"))}${boot.support ? link("support", ICON_HEART, t("ui.rail.support.head"), t("ui.rail.support.line"), t("ui.rail.support.where")) : ""}</div>
+    <div class="clinks">${link("fluxer", t("ui.rail.fluxer.head"), t("ui.rail.fluxer.line"), t("ui.common.opens_fluxer"))}${boot.support ? link("support", t("ui.rail.support.head"), t("ui.rail.support.line"), t("ui.rail.support.where")) : ""}</div>
     <div class="ver"><span title="${esc(t("ui.rail.build", { version: v }))}">${esc(v)}</span><button data-rail-upd title="${esc(t("ui.rail.check.title"))}" aria-label="${esc(t("ui.rail.check"))}" ${updChecking || updStep ? "disabled" : ""}>${ICON_RESTART}<span>${esc(t("ui.rail.check"))}</span></button></div>
   </div>`;
 }

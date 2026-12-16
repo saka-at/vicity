@@ -199,6 +199,20 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
 
 Keys: F5 or Ctrl+Enter plays, 1-8 switch pages, Esc closes a dialog or a list.
 
+## Footer logos
+
+The launcher bundles both SVGs unchanged and sizes them in CSS. The marks belong to their respective owners.
+
+- [PayPal monotone mark](https://www.paypalobjects.com/paypal-ui/logos/svg/paypal-mark-monotone.svg)
+  from PayPal's UI logo library. The [PayPal user agreement](https://www.paypal.com/us/legalhub/paypal/useragreement-full)
+  allows PayPal-provided HTML logos to direct visitors to PayPal services. Keep the logo intact, represent the
+  service accurately and avoid implying sponsorship or endorsement. Other trademark uses require permission.
+- [Fluxer white symbol](https://fluxer.com/press/download/fluxer-symbol-white.svg) from
+  [Fluxer Press](https://fluxer.com/press), © Fluxer Platform AB. Fluxer lists its artwork under
+  [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Its separate
+  [trademark policy](https://fluxer.com/trademark) permits linking and resizing the logo. Do not imply
+  official status, sponsorship or endorsement.
+
 ## macOS design preview
 
 Install Xcode Command Line Tools, Rust via rustup, Node.js (22.12+ or 24 LTS) and pnpm.
