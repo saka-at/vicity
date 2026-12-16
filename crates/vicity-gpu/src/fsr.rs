@@ -354,6 +354,29 @@ fn legacy_state(state: u32) -> u32 {
     MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
 
+fn needs(i: usize) -> u32 {
+    if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ }
+}
+
+/// The same texture transitions are reversed after the runtime returns,
+/// including on error. Unresolved slots have no texture to transition.
+fn transitions(states: &mut [u32; 7], hosts: [Option<usize>; 7]) -> Vec<(usize, u32, u32)> {
+    let mut moved = Vec::new();
+    for (i, state) in states.iter_mut().enumerate() {
+        if hosts[i].is_none() || *state & needs(i) != 0 {
+            continue;
+        }
+        let (from, to) = (legacy_state(*state), legacy_state(needs(i)));
+        // A mask bound twice needs one transition, but both slots must
+        // describe the new state to the runtime.
+        *state = needs(i);
+        if !moved.iter().any(|&(j, a, b)| hosts[j] == hosts[i] && (a, b) == (from, to)) {
+            moved.push((i, from, to));
+        }
+    }
+    moved
+}
+
 fn once_failed(what: &str, result: u32) {
     FAILED.fetch_add(1, Relaxed);
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -385,23 +408,20 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
+        // Input lookup can record texture::alias. Finish every copy in
+        // the title's layouts before moving even the first mask: a
+        // later slot can read from an earlier resource.
+        let host = std::array::from_fn(|i| {
+            if i != OUTPUT {
+                crate::dlss::prepare_input(list, named[i]);
+            }
+            crate::resource::host_resource(named[i])
+        });
+        let mut states = title.resources.map(|r| r.state);
+        let moved = transitions(&mut states, host.map(|h| h.map(|r| r.as_raw() as usize)));
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
@@ -409,9 +429,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
+                    Some(h) => {
+                        crate::list::uses(list, named[i], legacy_state(needs(i)));
+                        ffx::resource(h, states[i])
+                    }
                     None => ffx::Resource::NONE,
                 };
             }
@@ -488,4 +510,42 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_resolved_slots_needing_a_change_get_a_transition_pair() {
+        // Compare with the old plan for all combinations of host copies
+        // and readable inputs / writable output, including missing masks.
+        for ready in 0u32..128 {
+            let states = std::array::from_fn(|i| {
+                if ready & (1 << i) == 0 { 1 << 8 } else { needs(i) }
+            });
+            for hosts in 0u32..128 {
+                let mut stated = states;
+                let slots = std::array::from_fn(|i| (hosts & (1 << i) != 0).then_some(i));
+                let moved = transitions(&mut stated, slots);
+                let before = 2 * (hosts & !ready).count_ones() as usize;
+                assert_eq!(2 * moved.len(), before);
+                for (i, from, to) in moved {
+                    assert_ne!(hosts & (1 << i), 0);
+                    assert_eq!((from, to), (4, if i == OUTPUT { 8 } else { 0x40 }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_masks_share_one_transition_but_distinct_textures_do_not() {
+        for (second, count) in [(1, 1), (2, 2)] {
+            let mut states = [1 << 8; 7];
+            let hosts = [None, None, None, None, Some(1), Some(second), None];
+            let moved = transitions(&mut states, hosts);
+            assert_eq!(moved.len(), count);
+            assert_eq!(states[4..6], [ffx::STATE_COMPUTE_READ; 2]);
+        }
+    }
 }
