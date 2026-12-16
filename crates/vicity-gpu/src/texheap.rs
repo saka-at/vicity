@@ -316,6 +316,7 @@ mod tests {
             device: *mut c_void,
             desc: *const D3D12_RESOURCE_DESC,
             info: *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            hit: *mut i32,
         ) -> u64;
     }
 
@@ -442,7 +443,9 @@ mod tests {
     /// `allocation_info`) are the device's, on the software adapter: descriptions that differ in a
     /// field each, small ones at the default alignment and at 4 KiB as `on_4k` asks, each kept once
     /// (no two share a key) and answered as the device does, the first time and again. One the
-    /// device refuses is not kept, and past 16,384 descriptions the cache starts again.
+    /// device refuses is not kept. Eight threads asking the same new descriptions at once keep each
+    /// once. Past 16,384 descriptions the cache stays full, a description asked between every insert
+    /// stays kept, and one not asked since is given up (and kept again when next asked).
     #[test]
     fn kept_allocation_info_is_the_devices() {
         // SAFETY: plain factory and device creation.
@@ -454,13 +457,13 @@ mod tests {
             device.expect("device")
         };
         let ask = |desc: &D3D12_RESOURCE_DESC| {
-            let mut kept = D3D12_RESOURCE_ALLOCATION_INFO::default();
-            // SAFETY: the device is live; the description and the answer are ours.
-            let count = unsafe { vicity_d3d12ma_allocation_info(device.as_raw(), desc, &mut kept) };
+            let (mut kept, mut hit) = (D3D12_RESOURCE_ALLOCATION_INFO::default(), 0);
+            // SAFETY: the device is live; the description and the answers are ours.
+            let count = unsafe { vicity_d3d12ma_allocation_info(device.as_raw(), desc, &mut kept, &mut hit) };
             // SAFETY: a plain query on a live device.
             let devices = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
             assert_eq!((kept.SizeInBytes, kept.Alignment), (devices.SizeInBytes, devices.Alignment), "{desc:?}");
-            (kept, count)
+            (kept, count, hit != 0)
         };
         // SAFETY: a store to the shim's switch.
         unsafe { vicity_d3d12ma_info_cache(1) };
@@ -478,7 +481,7 @@ mod tests {
             Flags: D3D12_RESOURCE_FLAG_NONE,
         };
         let refused = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_UNKNOWN, ..base };
-        let (info, before) = ask(&refused);
+        let (info, before, _) = ask(&refused);
         assert_eq!(info.SizeInBytes, u64::MAX);
         let target = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..base };
         let mut descs = vec![
@@ -500,7 +503,8 @@ mod tests {
         }
         let mut kept = before;
         for desc in &descs {
-            let (info, count) = ask(desc);
+            let (info, count, hit) = ask(desc);
+            assert!(!hit, "{desc:?}");
             // A host may refuse 4 KiB; the default alignment it answers.
             assert!(desc.Alignment != 0 || info.SizeInBytes != u64::MAX, "{desc:?}");
             if info.SizeInBytes != u64::MAX {
@@ -509,23 +513,45 @@ mod tests {
             assert_eq!(count, kept, "{desc:?}");
         }
         for desc in &descs {
-            assert_eq!(ask(desc).1, kept, "{desc:?}");
+            let (info, count, hit) = ask(desc);
+            assert_eq!((count, hit), (kept, info.SizeInBytes != u64::MAX), "{desc:?}");
         }
         assert_eq!(ask(&refused).1, kept);
 
-        // 16,400 descriptions more: kept up to 16,384, where it starts again once.
-        let (mut last, mut started_again) = (kept, 0);
-        for i in 0..16_400u64 {
-            let desc = D3D12_RESOURCE_DESC { Width: 1 + i % 16_384, Height: 3 + 2 * (i / 16_384) as u32, ..base };
-            let (_, count) = ask(&desc);
-            assert!(count <= 16_384, "{desc:?}");
-            if count == 1 {
-                started_again += 1;
-            } else {
-                assert_eq!(count, last + 1, "{desc:?}");
+        // Eight threads asking the same 64 new descriptions at once (inserts racing): each kept once.
+        let fresh: Vec<_> = (0..64u64).map(|i| D3D12_RESOURCE_DESC { Width: 1000 + i, Height: 77, ..base }).collect();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| fresh.iter().for_each(|desc| _ = ask(desc)));
             }
+        });
+        kept += 64;
+        for desc in &fresh {
+            let (_, count, hit) = ask(desc);
+            assert_eq!((count, hit), (kept, true), "{desc:?}");
+        }
+
+        // Four times the capacity of new descriptions, a hot one asked after each: the count grows
+        // by one or holds (a full set gives up a slot), never past the capacity, and is full at the
+        // end; the hot one is kept throughout; the first of them, not asked since, is given up.
+        const KEPT: u64 = 16_384;
+        let hot = D3D12_RESOURCE_DESC { Width: 2048, Height: 2048, ..base };
+        let (_, count, hit) = ask(&hot);
+        assert_eq!((count, hit), (kept + 1, false));
+        let new = |i: u64| D3D12_RESOURCE_DESC { Width: 1 + i % KEPT, Height: 3 + 2 * (i / KEPT) as u32, ..base };
+        let mut last = count;
+        for i in 0..4 * KEPT {
+            let desc = new(i);
+            let (_, count, hit) = ask(&desc);
+            assert!(!hit, "{desc:?}");
+            assert!(count == last || count == last + 1, "{last} then {count}: {desc:?}");
+            assert!(count <= KEPT, "{desc:?}");
+            assert!(ask(&hot).2, "the hot description given up after {desc:?}");
             last = count;
         }
-        assert_eq!((started_again, last), (1, kept + 16_400 - 16_384));
+        assert_eq!(last, KEPT);
+        assert!(!ask(&new(0)).2, "the first, not asked since, still kept");
+        let (_, count, hit) = ask(&new(0));
+        assert_eq!((count, hit), (KEPT, true));
     }
 }
