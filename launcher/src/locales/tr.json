@@ -442,7 +442,7 @@
   "ui.rail.link_aria": "{head}: {line}",
   "ui.rail.build": "Sürüm {version}",
   "ui.rail.check": "Güncelleme denetle",
-  "ui.rail.check.title": "Güncelleme denetle (Araçlar)",
+  "ui.rail.check.title": "Güncelleme denetle",
   "ui.play.no_install": "Kurulum bulunamadı",
   "ui.play.pick_first": "Önce oyun klasörünü seç",
   "ui.play.shaders_pct": "Shader'lar %{pct} · {left}",

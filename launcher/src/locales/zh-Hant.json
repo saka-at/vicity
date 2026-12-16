@@ -442,7 +442,7 @@
   "ui.rail.link_aria": "{head}：{line}",
   "ui.rail.build": "版本 {version}",
   "ui.rail.check": "檢查更新",
-  "ui.rail.check.title": "檢查更新（工具）",
+  "ui.rail.check.title": "檢查更新",
   "ui.play.no_install": "找不到安裝",
   "ui.play.pick_first": "請先選擇遊戲資料夾",
   "ui.play.shaders_pct": "著色器 {pct}% · {left}",

@@ -52,9 +52,9 @@ interface VerifyProgress { done: number; total: number; filesDone: number; files
 
 // The browser and macOS preview share mock data. Both Tauri shells have native window controls.
 // ?demo=running, ?demo=preparing, ?demo=compiling, ?demo=crash and ?demo=nofolder show those states; ?demo=update a
-// newer release, ?demo=kept an update's previous version kept and ?demo=nomods an empty mods folder; ?demo=files game files that
-// differ, ?demo=fullcheck the full check running. ?support=0: no PayPal
-// link set (no Support button).
+// newer release, ?demo=update-error a failed check, ?demo=kept an update's previous version kept and ?demo=nomods
+// an empty mods folder; ?demo=files game files that differ, ?demo=fullcheck the full check running.
+// ?support=0: no PayPal link set (no Support button).
 const nativeWindow = isTauri();
 const demo = !nativeWindow || "__VICITY_PREVIEW__" in window;
 const demoState = demo ? (new URLSearchParams(location.search).get("demo") ?? "") : "";
@@ -173,6 +173,11 @@ function demoCheck(): GameCheck {
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!demo) return invoke<T>(cmd, args);
+  if (cmd === "update_check") {
+    await new Promise(resolve => setTimeout(resolve, 900));
+    if (demoState === "update-error") throw t("update.server_answered", { url: "api.github.com", status: 503 });
+    return demoUpdate as T;
+  }
   if (demoState === "downloads" && (cmd === "get_download" || cmd === "play")) {
     const id = (args?.what ?? "xess") as Addon;
     if (!args?.remove && (cmd !== "play" || !demoDownloads.xess)) {
@@ -195,7 +200,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     check_game_dir: { exe: "game.exe", titleId: "1A2B3C4D" },
     list_saves: demoSaves(), backup_saves: "20261210-101500", restore_backup: null, delete_backup: null, import_saves: 3,
     export_saves: "C:\\Users\\you\\Desktop\\ViCity-saves-20261210-101500.zip",
-    update_check: demoUpdate, update_kept: demoState === "kept" ? { from: "2026.12.09.2", to: "2026.12.09.3", state: "started" } : null,
+    update_kept: demoState === "kept" ? { from: "2026.12.09.2", to: "2026.12.09.3", state: "started" } : null,
     update_page: null, update_install: null, update_go_back: null,
     setup_checks: demoChecks(), setup_open: null, setup_fix: t("pcsetup.fix.done", { file: "pagefile-before-20261210-101500.txt" }),
     mods_versions: Object.fromEntries(catalog.map((mod) => [mod.id, mod.version])),
@@ -263,9 +268,9 @@ let saveTimer = 0;
 /** The newest release, once checked. */
 let upd: UpdateInfo | null = null;
 let updErr = "";
-let updChecking = false;
-/** The check running is the quiet one at start (an offline PC says nothing). */
-let updQuiet = false;
+/** Where to show the result of the single check in flight. */
+type UpdateSource = "quiet" | "tools" | "footer";
+let updChecking: UpdateSource | null = null;
 /** An update being installed: how far. */
 let updStep: UpdateStep | null = null;
 /** The previous version an update keeps. */
@@ -702,8 +707,6 @@ const ICON_CRASH = '<svg viewBox="0 0 24 24"><path d="M10.3 4.2L2.6 17.5A2 2 0 0
 const ICON_BOLT = '<svg viewBox="0 0 24 24"><path d="M13 3L5 13.5h6L10 21l8-10.5h-6z"/></svg>';
 const ICON_STOP = '<svg viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></svg>';
 const ICON_OPEN = '<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>';
-const ICON_PEOPLE = '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18.5 14.2a6.5 6.5 0 0 1 3 5.8"/></svg>';
-const ICON_HEART = '<svg viewBox="0 0 24 24"><path d="M12 20s-7.5-4.6-9.2-9.4C1.6 7.2 3.8 4 7.2 4c2 0 3.6 1.1 4.8 2.9C13.2 5.1 14.8 4 16.8 4c3.4 0 5.6 3.2 4.4 6.6C19.5 15.4 12 20 12 20z"/></svg>';
 
 /** The upscaler as it will run, in a few words. */
 function upscaleLine(): string {
@@ -768,20 +771,28 @@ function minutes(secs: number): string {
 
 /** Community, version and update actions share a single footer with the hardware summary. */
 function side(): string {
-  const link = (id: string, icon: string, head: string, line: string, where: string) =>
-    `<button class="clink ${id}" data-link="${id}" title="${esc(where)}" aria-label="${esc(t("ui.rail.link_aria", { head, line }))}"><span class="ico">${icon}</span><span class="t"><b>${esc(head)}</b><small>${esc(line)}</small></span></button>`;
+  const link = (id: string, head: string, line: string, where: string) =>
+    `<button class="clink ${id}" data-link="${id}" title="${esc(where)}" aria-label="${esc(t("ui.rail.link_aria", { head, line }))}"><span class="t">${esc(head)}</span></button>`;
   const v = boot.version || t("ui.common.unknown");
+  const checking = updChecking && updChecking !== "quiet";
+  const title = checking ? t("ui.upd.looking") : t("ui.rail.check.title");
+  const releaseLabel = esc(t("ui.upd.page"));
+  const release = upd?.newer && !checking && !updErr
+    ? `<button data-upd="page" title="${releaseLabel}" aria-label="${releaseLabel}">${ICON_OPEN}<span>${releaseLabel}</span></button>`
+    : "";
   return `<div class="side">
-    <div class="clinks">${link("fluxer", ICON_PEOPLE, t("ui.rail.fluxer.head"), t("ui.rail.fluxer.line"), t("ui.common.opens_fluxer"))}${boot.support ? link("support", ICON_HEART, t("ui.rail.support.head"), t("ui.rail.support.line"), t("ui.rail.support.where")) : ""}</div>
-    <div class="ver"><span title="${esc(t("ui.rail.build", { version: v }))}">${esc(v)}</span><button data-rail-upd title="${esc(t("ui.rail.check.title"))}" aria-label="${esc(t("ui.rail.check"))}" ${updChecking || updStep ? "disabled" : ""}>${ICON_RESTART}<span>${esc(t("ui.rail.check"))}</span></button></div>
+    <div class="clinks">${link("fluxer", t("ui.rail.fluxer.head"), t("ui.rail.fluxer.line"), t("ui.common.opens_fluxer"))}${boot.support ? link("support", t("ui.rail.support.head"), t("ui.rail.support.line"), t("ui.rail.support.where")) : ""}</div>
+    <div class="ver">
+      <span title="${esc(t("ui.rail.build", { version: v }))}">${esc(v)}</span>
+      ${release}
+      <button data-rail-upd title="${esc(title)}" aria-label="${esc(title)}" ${checking || updStep ? "disabled" : ""}>${checking ? '<i class="spinner"></i>' : ICON_RESTART}<span>${esc(checking ? title : t("ui.rail.check"))}</span></button>
+    </div>
   </div>`;
 }
 
-/** The footer's Check updates: the update check of Tools › Updates, shown there. */
-function railCheck() {
-  go("tools");
-  $("#main").scrollTo({ top: 0, behavior: "smooth" });
-  checkUpdates();
+function updateResult(info: UpdateInfo): string {
+  const current = boot.version || t("ui.common.unknown");
+  return info.newer ? t("ui.upd.newer", { latest: info.latest, current }) : t("ui.upd.newest", { current });
 }
 
 /** The main and compact launch controls always use the same action and state. */
@@ -837,7 +848,7 @@ function hero(): string {
   // Only what is known now and needs the player: a newer release, PC setup checks that failed (once they have run).
   const failed = checks?.filter((c) => c.status === "bad" || c.status === "warn").length ?? 0;
   const notices = [
-    upd?.newer ? `<button class="notice" data-act="go:tools">${ICON_DOWN}<span>${esc(t("ui.upd.newer", { latest: upd.latest, current: boot.version || t("ui.common.unknown") }))}</span>${ARROW}</button>` : "",
+    upd?.newer ? `<button class="notice" data-act="go:tools">${ICON_DOWN}<span>${esc(updateResult(upd))}</span>${ARROW}</button>` : "",
     failed ? `<button class="notice warn" data-act="go:setup">${svg(NAV[6].icon)}<span>${esc(t("ui.nav.setup"))}</span><small>${num(failed)}</small>${ARROW}</button>` : "",
   ].join("");
   return `
@@ -1145,11 +1156,9 @@ function updatesCard(i: number): string {
       ? `<span class="spinner"></span>${esc(t("ui.upd.looking"))}`
       : updErr
         ? `<span class="dot warn calm"></span>${esc(updErr)}`
-        : upd?.newer
-          ? `<span class="dot"></span>${esc(t("ui.upd.newer", { latest: upd.latest, current: have }))}`
-          : upd
-            ? `<span class="dot calm"></span>${esc(t("ui.upd.newest", { current: have }))}`
-            : esc(t("ui.upd.installed", { current: have }));
+        : upd
+          ? `<span class="dot${upd.newer ? "" : " calm"}"></span>${esc(updateResult(upd))}`
+          : esc(t("ui.upd.installed", { current: have }));
   const pct = updStep && updStep.total ? Math.min(100, (updStep.done / updStep.total) * 100) : 0;
   const news = upd?.newer
     ? `<div class="bg-h"><b>${esc(upd.name || upd.latest)}</b><span>${esc([upd.published, mb(upd.size)].filter(Boolean).join(" · "))}</span></div>
@@ -1988,7 +1997,7 @@ async function changelog() {
       box.querySelectorAll<HTMLButtonElement>("[data-log]").forEach((b) => (b.onclick = () => { view = b.dataset.log as typeof view; paint(box); }));
       paint(box);
       // The newest release, once (offline: the notes shipped with this build).
-      if (!upd && !updChecking && boot.rootOk) checkUpdates(true).finally(() => { if (box.isConnected) paint(box); });
+      if (!upd && !updChecking && boot.rootOk) checkUpdates("quiet").finally(() => { if (box.isConnected) paint(box); });
     },
   });
 }
@@ -2076,24 +2085,34 @@ async function setupFix(id: string) {
 
 // ---- updates ------------------------------------------------------------------------
 
-/** Looks for a newer release (`quiet`: at start, where an offline PC says nothing). */
-async function checkUpdates(quiet = false) {
-  // A check asked for while the quiet one at start runs: that one says how it went.
-  if (updChecking || updStep) { if (!quiet) updQuiet = false; return; }
-  updChecking = true;
-  updQuiet = quiet;
+async function checkUpdates(source: UpdateSource) {
+  if (updStep) return;
+  if (updChecking) {
+    // Let a manual check take over the startup request without making another one.
+    if (updChecking === "quiet" && source !== "quiet") {
+      updChecking = source;
+      render();
+    }
+    return;
+  }
+  updChecking = source;
   updErr = "";
-  // The rail's Check updates shows on every page: drawn as busy now.
   render();
   try {
     upd = await call<UpdateInfo>("update_check");
-    if (updQuiet && upd.newer) toast(t("ui.upd.out", { version: upd.latest }));
+    if (updChecking === "footer") toast(updateResult(upd), false, upd.newer ? ICON_DOWN : undefined);
+    if (updChecking === "quiet" && upd.newer) toast(t("ui.upd.out", { version: upd.latest }));
   } catch (e) {
-    if (!updQuiet) updErr = t("ui.upd.check_failed", { error: String(e) });
+    if (updChecking !== "quiet") updErr = t("ui.upd.check_failed", { error: String(e) });
+    if (updChecking === "footer") toast(updErr, true);
   } finally {
-    updChecking = false;
+    updChecking = null;
     render();
   }
+}
+
+function openRelease() {
+  call("update_page").catch((e) => toast(String(e), true));
 }
 
 async function installUpdate() {
@@ -3708,10 +3727,11 @@ function shell() {
 
   // The footer's community buttons and Check updates (Play has its own handler).
   $("#launch").addEventListener("click", (e) => {
-    const b = (e.target as Element).closest<HTMLButtonElement>("[data-link], [data-rail-upd]");
+    const b = (e.target as Element).closest<HTMLButtonElement>("[data-link], [data-rail-upd], [data-upd]");
     if (!b || b.disabled) return;
     if (b.dataset.link) setupLink(b.dataset.link);
-    else railCheck();
+    else if (b.dataset.upd === "page") openRelease();
+    else checkUpdates("footer");
   });
   bindDepth($("#main"));
   $("#main").addEventListener("scrollend", () => {
@@ -3896,10 +3916,10 @@ function wire(m: HTMLElement) {
   }));
   m.querySelectorAll<HTMLButtonElement>("[data-upd]").forEach((b) => (b.onclick = () => {
     const a = b.dataset.upd;
-    if (a === "check") checkUpdates();
+    if (a === "check") checkUpdates("tools");
     else if (a === "install") installUpdate();
     else if (a === "back") goBack();
-    else if (a === "page") call("update_page").catch((e) => toast(String(e), true));
+    else if (a === "page") openRelease();
   }));
   m.querySelectorAll<HTMLButtonElement>("[data-setup-link]").forEach((b) => (b.onclick = () => setupLink(b.dataset.setupLink!)));
   m.querySelectorAll<HTMLButtonElement>("[data-setup-fix]").forEach((b) => (b.onclick = () => setupFix(b.dataset.setupFix!)));
@@ -4649,7 +4669,7 @@ async function start() {
   setTimeout(crashCheck, 900);
   // An update's previous version kept, and whether a newer release is out (once per start; nothing is downloaded).
   call<Kept | null>("update_kept").then((k) => { kept = k; render(); }).catch(() => {});
-  if (boot.rootOk) setTimeout(() => checkUpdates(true), 2500);
+  if (boot.rootOk) setTimeout(() => { if (!upd && !updErr) checkUpdates("quiet"); }, 2500);
   // Headless Edge (screenshots of the dev preview) focuses a button at load and scrolls to it.
   if (demo && !want) $("#main").scrollTop = 0;
   // ?open=feedback (or tester, or mods:add; play with ?demo=files: the game files' warning): a dialog opened, to work

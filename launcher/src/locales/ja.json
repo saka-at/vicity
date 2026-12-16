@@ -442,7 +442,7 @@
   "ui.rail.link_aria": "{head}: {line}",
   "ui.rail.build": "ビルド {version}",
   "ui.rail.check": "アップデート確認",
-  "ui.rail.check.title": "アップデート確認（ツール）",
+  "ui.rail.check.title": "アップデート確認",
   "ui.play.no_install": "インストールが見つかりません",
   "ui.play.pick_first": "先にゲームフォルダを選んでください",
   "ui.play.shaders_pct": "シェーダー {pct}% · {left}",

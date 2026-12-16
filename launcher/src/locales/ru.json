@@ -442,7 +442,7 @@
   "ui.rail.link_aria": "{head}: {line}",
   "ui.rail.build": "Сборка {version}",
   "ui.rail.check": "Обновления",
-  "ui.rail.check.title": "Проверить обновления (Инструменты)",
+  "ui.rail.check.title": "Проверить обновления",
   "ui.play.no_install": "Установка не найдена",
   "ui.play.pick_first": "Сначала выберите папку игры",
   "ui.play.shaders_pct": "Шейдеры {pct}% · {left}",
