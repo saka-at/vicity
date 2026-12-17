@@ -4,8 +4,8 @@
 //!
 //! - `shader_cache.rs`: its text as of 73b4b90, the last version before the rename (`key-sources/shader_cache.rs.txt`,
 //!   bytes as they are), while the file is, byte for byte, the version checked here ([`OURS`], FNV-1a 64 of its
-//!   text): the rename and stage-specific key selection keep the original encoding. The full key
-//!   is still identical, and non-mesh stages use the existing key with mesh switches absent.
+//!   text): the rename, stage-specific selection and best-effort publication keep the original encoding.
+//!   The full key is still identical, and non-mesh stages use the existing key with mesh switches absent.
 //!   See `shader_cache::stage_keys` for compatibility tests. Any other change
 //!   to the file keys by its own text again, and `the_entry_matches_its_file` fails to say this can go.
 //! - The switches' names (`vicity_shader::SWITCHES`): as they were before the rename, `JAXE_<NAME>` for
@@ -14,7 +14,7 @@
 //! The shader crate's own sources are taken with their old names by `vicity_shader`'s `key_sources`.
 
 /// FNV-1a 64 of `shader_cache.rs` as checked.
-const OURS: u64 = 0x4cdc_eb86_a770_f6f4;
+const OURS: u64 = 0xe944_3e66_fb9a_6a53;
 /// `shader_cache.rs` before the rename.
 const BEFORE: &str = include_str!("../key-sources/shader_cache.rs.txt");
 /// FNV-1a 64 of [`BEFORE`] (checked by the tests).
