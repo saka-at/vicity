@@ -29,6 +29,7 @@ macro_rules! assert_layout {
 }
 
 pub mod coopui;
+pub mod drillhook;
 pub mod firstperson;
 pub mod fov;
 mod host;

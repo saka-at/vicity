@@ -209,6 +209,19 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    // Only subclass the picture window. A child or owned utility window must
+    // neither replace the process-wide raw-input target nor end the title on close.
+    // SAFETY: queries on the window this thread just created.
+    unsafe {
+        if !wm::GetParent(hwnd).is_null() || wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CHILD != 0 {
+            return;
+        }
+        let mut class = [0u8; 128];
+        let len = wm::GetClassNameA(hwnd, class.as_mut_ptr(), class.len() as i32);
+        if !super::gameinput::select_window(hwnd, &class[..len as usize]) {
+            return;
+        }
+    }
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -218,9 +231,7 @@ fn hook(hwnd: HWND) {
         // The title's top-level window is where the picture is shown (even though the title leaves it hidden): our
         // procedure in front of it is the one that sees the mouse on the map and in menus (the wheel's zoom, drags,
         // hover, clicks), which a window of the layer's never passed on.
-        if wm::GetParent(hwnd).is_null() && (wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32) & wm::WS_CHILD == 0 {
-            vicity_gpu::note_title_window(hwnd);
-        }
+        vicity_gpu::note_title_window(hwnd);
     }
     super::theme::apply(hwnd);
     super::gameinput::register_raw_mouse(hwnd);
@@ -232,6 +243,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if !super::gameinput::is_game_window(hwnd) {
+        return forward(hwnd, message, wparam, lparam);
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize) || message == wm::WM_CLOSE || message == wm::WM_DESTROY {
@@ -264,12 +278,20 @@ extern "system" fn window_proc(
     // captured gameplay: skip all non-raw-input checks and Win32 queries.
     if message == wm::WM_INPUT && super::gameinput::mouse_captured() {
         super::gameinput::on_raw_input(hwnd, lparam);
-        return 0;
+        // Foreground WM_INPUT requires default processing for packet cleanup.
+        return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    // Windows can send wheel messages to an inactive window under the cursor.
+    if matches!(message, wm::WM_MOUSEWHEEL | wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN
+        | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN)
+        && super::gameinput::focused_window() != Some(hwnd)
+    {
+        return forward(hwnd, message, wparam, lparam);
     }
     if message == wm::WM_MOUSEWHEEL {
         super::gameinput::mnk::wheel_scroll(hwnd, ((wparam >> 16) as u16 as i16).into());
     }
-    let _ = super::gameinput::mnk::note_button(message, wparam);
+    super::gameinput::mnk::note_button(message, wparam);
     if super::gameinput::mnk::capturing_rebind()
         && matches!(
             message,
@@ -306,21 +328,18 @@ extern "system" fn window_proc(
                 return 1;
             }
         }
-        wm::WM_INPUT => {
-            if super::gameinput::mouse_captured() {
-                super::gameinput::on_raw_input(hwnd, lparam);
-                return 0;
-            }
+        wm::WM_SETFOCUS => {
+            super::gameinput::set_window_focus(true);
+            super::gameinput::register_raw_mouse(hwnd);
         }
         wm::WM_KILLFOCUS => {
+            super::gameinput::set_window_focus(false);
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
-            super::gameinput::mnk::forget_buttons();
             release_drag_capture(hwnd);
             super::gameinput::on_window_unfocused(std::ptr::null_mut());
         }
         wm::WM_NCDESTROY => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
-            super::gameinput::mnk::forget_buttons();
             release_drag_capture(hwnd);
             super::gameinput::on_window_unfocused(hwnd);
         }
@@ -424,11 +443,23 @@ extern "system" fn window_proc(
         },
         wm::WM_ACTIVATE => {
             let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
-            if !active {
+            // Some restores activate the window without a new WM_SETFOCUS.
+            let minimized = (wparam >> 16) & 0xffff != 0;
+            if active && !minimized {
+                super::gameinput::set_window_focus(true);
+            } else {
                 MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             }
         }
         wm::WM_ACTIVATEAPP if wparam == 0 => {
+            MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            super::gameinput::mouse::set_capture(hwnd, false);
+            release_drag_capture(hwnd);
+            super::gameinput::on_window_unfocused(std::ptr::null_mut());
+        }
+        wm::WM_SIZE if wparam == wm::SIZE_MINIMIZED as usize => {
+            MOUSE_DRAGGING.store(false, Ordering::Relaxed);
+            super::gameinput::mouse::set_capture(hwnd, false);
             release_drag_capture(hwnd);
             super::gameinput::on_window_unfocused(std::ptr::null_mut());
         }
@@ -437,6 +468,10 @@ extern "system" fn window_proc(
         }
         _ => {}
     }
+    forward(hwnd, message, wparam, lparam)
+}
+
+fn forward(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);

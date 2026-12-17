@@ -96,7 +96,7 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
-pub use host::{note_title_window, set_cursor_wanted, set_on_close};
+pub use host::{note_title_window, presentation_window, set_cursor_wanted, set_on_close};
 mod indirect;
 pub mod list;
 pub mod longframe;

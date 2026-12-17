@@ -298,6 +298,9 @@ pub fn run(
     // hooks (active when `VICITY_MNK != 0` and `VICITY_NATIVE_MOUSE != 0`).
     // SAFETY: `image` is mapped and no title thread runs yet.
     unsafe { vicity_hle::mousehook::install(image.base()) };
+    // Safe-drill detection, for gradual mouse and keyboard triggers while drilling.
+    // SAFETY: as above.
+    unsafe { vicity_hle::drillhook::install(&hash, image.base()) };
     // Waking the title's job workers at its main thread's joins (`VICITY_JOIN_WAKE`, off by default).
     // SAFETY: as above.
     unsafe { vicity_hle::joinwake::install(&hash, image.base()) };

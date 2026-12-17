@@ -159,6 +159,10 @@ More about the launcher, its command line and its tests: [launcher/README.md](la
 | **F10** | The game's settings menu, with the key bindings; what you change there is kept |
 | **Alt+Enter** | Switches between borderless and a window |
 
+**Controller only** disables keyboard and mouse gameplay bindings, even with no controller connected.
+Use **Auto** to play with either device. Physical controllers are ignored while the game is in the background.
+Scripted input continues to run.
+
 The window title says what is really running:
 
 ```

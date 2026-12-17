@@ -164,7 +164,7 @@ By default a run leaves the PC to its user:
   front, and does so again whenever the game takes the front while it starts and in the 20 seconds after its
   window opened. The game's window stays open behind it. (Clicking the game in that time gives the front back
   to the other window too.)
-- A controller that is switched on still reaches the game: leave it alone.
+- Physical controllers reach the game only while it has foreground focus. Leave them alone during startup.
 
 `-Foreground` leaves the game in front and its controls as the install has them, as when played. Which of the two
 a run was is recorded (`gate.window`), and `compare` refuses to compare one with the other. Work on the PC takes

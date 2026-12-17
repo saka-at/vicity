@@ -8678,7 +8678,10 @@ function Show-ControlsGuide {
     $open.FlatAppearance.MouseOverBackColor = $Red; Set-HoverBorder $open
     $open.Add_Click({
         $bp = Join-Path $Bin 'bindings.ini'
-        if (Test-Path -LiteralPath $bp) { Start-Process -FilePath 'notepad.exe' -ArgumentList "`"$bp`"" }
+        if (-not (Test-Path -LiteralPath $bp -PathType Leaf)) {
+            $bp = if ($env:LOCALAPPDATA) { Get-UserItem 'bindings.ini' } else { Join-Path $Root 'bindings.ini' }
+        }
+        if (Test-Path -LiteralPath $bp -PathType Leaf) { Start-Process -FilePath 'notepad.exe' -ArgumentList "`"$bp`"" }
         else { Show-Msg (TL 'ctl.noBindings' "bindings.ini has not been made yet. It appears in the bin folder once you change a key in the game (F10 > Controls) or after the game's first start with this version.") | Out-Null }
     })
     $d.Controls.AddRange(@($open, $close))

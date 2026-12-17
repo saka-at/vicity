@@ -201,6 +201,48 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Push/hold the Right Stick right from keyboard (carjacking, fishing, minigames).",
         default_text: "L",
     },
+    ControlMeta {
+        key: "LightLT",
+        label: "Light LT (hold)",
+        about: "Hold for a half pull of the left trigger, for drilling safes and similar.",
+        default_text: "U",
+    },
+    ControlMeta {
+        key: "LightRT",
+        label: "Light RT (hold)",
+        about: "Hold for a half pull of the right trigger, for drilling safes and similar.",
+        default_text: "O",
+    },
+    ControlMeta {
+        key: "LTLess",
+        label: "Light LT: softer",
+        about: "While Light LT is held, eases the left trigger off.",
+        default_text: "7",
+    },
+    ControlMeta {
+        key: "LTMore",
+        label: "Light LT: harder",
+        about: "While Light LT is held, pulls the left trigger further.",
+        default_text: "8",
+    },
+    ControlMeta {
+        key: "RTLess",
+        label: "Light RT: softer",
+        about: "While Light RT is held, eases the right trigger off.",
+        default_text: "9",
+    },
+    ControlMeta {
+        key: "RTMore",
+        label: "Light RT: harder",
+        about: "While Light RT is held, pulls the right trigger further.",
+        default_text: "0",
+    },
+    ControlMeta {
+        key: "FullRT",
+        label: "Safe: hook (full RT)",
+        about: "An instant full pull of the right trigger while cracking a safe, for hooking the cable.",
+        default_text: "G",
+    },
 ];
 
 /// Default PC-style `bindings.ini` contents.
@@ -245,6 +287,13 @@ LookUp = I
 LookDown = K
 LookLeft = J
 LookRight = L
+LightLT = U
+LightRT = O
+LTLess = 7
+LTMore = 8
+RTLess = 9
+RTMore = 0
+FullRT = G
 ";
 
 /// US-QWERTY scan codes of the letters used for layout-independent controls
@@ -292,7 +341,7 @@ pub(super) fn letter_in_layout(vk: u8, map_scan_to_vk: impl FnOnce(u32) -> u32) 
 
 /// Whether `vk` names a mouse button (`Mouse1`..`Mouse5` are Windows VK 1, 2, 4, 5, 6).
 pub(super) fn is_mouse_button(vk: u8) -> bool {
-    matches!(vk, 1..=6)
+    matches!(vk, 1 | 2 | 4..=6)
 }
 
 /// Normalizes left/right modifier keys captured during rebinding to generic
@@ -319,9 +368,9 @@ pub(crate) fn vk_name(vk: u8) -> String {
         8 => "Backspace".to_owned(),
         9 => "Tab".to_owned(),
         13 => "Enter".to_owned(),
-        16 | 0xA0 | 0xA1 => "Shift".to_owned(),
-        17 | 0xA2 | 0xA3 => "Ctrl".to_owned(),
-        18 | 0xA4 | 0xA5 => "Alt".to_owned(),
+        16 => "Shift".to_owned(),
+        17 => "Ctrl".to_owned(),
+        18 => "Alt".to_owned(),
         20 => "CapsLock".to_owned(),
         27 => "Esc".to_owned(),
         32 => "Space".to_owned(),
@@ -341,8 +390,6 @@ pub(crate) fn vk_name(vk: u8) -> String {
     }
 }
 
-/// Mouse buttons the window's message loop has seen down, one bit per VK.
-static LATCHED: AtomicU32 = AtomicU32::new(0);
 /// Set while `F10 -> Controls` is listening for the next key/mouse/wheel press.
 static CAPTURING_REBIND: AtomicBool = AtomicBool::new(false);
 /// Pending mouse button or scroll wheel VK captured for `F10 -> Controls` rebinding.
@@ -375,37 +422,25 @@ pub(crate) fn take_rebind_mouse_vk() -> Option<u8> {
     }
 }
 
-fn latched(vk: u8) -> bool {
-    LATCHED.load(Ordering::Relaxed) & (1 << vk) != 0
-}
-
 pub(crate) fn forget_buttons() {
-    LATCHED.store(0, Ordering::Relaxed);
+    REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
 }
 
-pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
-    let (vk, held) = match message {
-        wm::WM_LBUTTONDOWN => (1u8, true),
-        wm::WM_LBUTTONUP => (1u8, false),
-        wm::WM_RBUTTONDOWN => (2, true),
-        wm::WM_RBUTTONUP => (2, false),
-        wm::WM_MBUTTONDOWN => (4, true),
-        wm::WM_MBUTTONUP => (4, false),
-        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
-            let which = ((wparam >> 16) & 0xffff) as u16;
-            (if which == 2 { 6 } else { 5 }, message == wm::WM_XBUTTONDOWN)
-        }
-        _ => return false,
-    };
-    if held {
-        LATCHED.fetch_or(1 << vk, Ordering::Relaxed);
-        if CAPTURING_REBIND.load(Ordering::Relaxed) {
-            REBIND_MOUSE_VK.store(vk, Ordering::Relaxed);
-        }
-    } else {
-        LATCHED.fetch_and(!(1 << vk), Ordering::Relaxed);
+// Messages only capture rebind edges. Gameplay reads physical levels so
+// a missing button-up outside the client cannot leave a permanent press.
+pub(crate) fn note_button(message: u32, wparam: usize) {
+    if !capturing_rebind() {
+        return;
     }
-    true
+    let vk = match message {
+        wm::WM_LBUTTONDOWN => 1,
+        wm::WM_RBUTTONDOWN => 2,
+        wm::WM_MBUTTONDOWN => 4,
+        wm::WM_XBUTTONDOWN if wparam >> 16 == 1 => 5,
+        wm::WM_XBUTTONDOWN if wparam >> 16 == 2 => 6,
+        _ => return,
+    };
+    REBIND_MOUSE_VK.store(vk, Ordering::Relaxed);
 }
 
 const BUTTONS: &[(&str, u32)] = &[
@@ -437,6 +472,18 @@ const AXES: [&str; 10] = [
     "LookRight",
     "LookDown",
     "LookUp",
+];
+
+/// The partial-trigger controls ([`super::analog`]) and their default keys, in the
+/// order of [`Bindings::analog`].
+const ANALOG: [(&str, u8); 7] = [
+    ("LightLT", b'U'),
+    ("LightRT", b'O'),
+    ("LTLess", b'7'),
+    ("LTMore", b'8'),
+    ("RTLess", b'9'),
+    ("RTMore", b'0'),
+    ("FullRT", b'G'),
 ];
 
 pub(super) const WHEEL_UP: u8 = 0x0E;
@@ -504,10 +551,10 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
         );
         return;
     }
-    // SAFETY: plain foreground window query.
     if enabled()
         && !crate::settings::menu_open()
-        && unsafe { wm::GetForegroundWindow() } == hwnd
+        && super::native_mouse::is_game_window(hwnd)
+        && (!super::native_mouse_enabled() || (super::mouse_captured() && !super::cached_radial_wheel_active()))
     {
         wheel().scroll(delta);
     }
@@ -522,23 +569,6 @@ pub(super) fn poll_wheel_key() -> Option<u8> {
 
 pub(super) fn clear_wheel() {
     *wheel() = Wheel::default();
-}
-
-pub(super) fn mouse_or_wheel_held(
-    vk: u8,
-    wheel_key: Option<u8>,
-    swallow_lmb: bool,
-    swallow_rmb: bool,
-    swallow_mmb: bool,
-) -> bool {
-    match vk {
-        WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
-        1 => !swallow_lmb && ((unsafe { GetAsyncKeyState(1) }) < 0 || latched(1)),
-        2 => !swallow_rmb && ((unsafe { GetAsyncKeyState(2) }) < 0 || latched(2)),
-        4 => !swallow_mmb && ((unsafe { GetAsyncKeyState(4) }) < 0 || latched(4)),
-        5 | 6 => (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0 || latched(vk),
-        _ => false,
-    }
 }
 
 /// Vehicle camera auto-center behavior while driving.
@@ -663,6 +693,8 @@ pub(crate) struct Bindings {
     pub(crate) right_stick_mouse: Vec<u8>,
     /// Keys that cycle the camera distances and first person (`crate::firstperson::camera`).
     pub(crate) camera: Vec<u8>,
+    /// Keys of the partial-trigger controls, in [`ANALOG`]'s order.
+    pub(crate) analog: [Vec<u8>; 7],
 }
 
 impl Default for Bindings {
@@ -697,6 +729,9 @@ impl Bindings {
         if let Some(i) = AXES.iter().position(|n| n.eq_ignore_ascii_case(name)) {
             return self.axes[i].clone();
         }
+        if let Some(i) = ANALOG.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return self.analog[i].clone();
+        }
         Vec::new()
     }
 
@@ -727,6 +762,10 @@ impl Bindings {
         }
         if let Some(i) = AXES.iter().position(|n| n.eq_ignore_ascii_case(name)) {
             self.axes[i] = keys;
+            return true;
+        }
+        if let Some(i) = ANALOG.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            self.analog[i] = keys;
             return true;
         }
         false
@@ -835,13 +874,15 @@ pub(crate) fn parse(file: &str) -> Result<Bindings, String> {
         focus: Vec::new(),
         right_stick_mouse: Vec::new(),
         camera: Vec::new(),
+        analog: Default::default(),
     };
+    let mut seen_analog = [false; 7];
     let mut seen_handbrake = false;
     let mut seen_focus = false;
     let mut seen_right_stick_mouse = false;
     let mut seen_camera = false;
     let mut seen_look = [false; 4]; // LookLeft, LookRight, LookDown, LookUp
-    for (i, line) in file.lines().enumerate() {
+    for (i, line) in file.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -914,6 +955,11 @@ pub(crate) fn parse(file: &str) -> Result<Bindings, String> {
             b.right_stick_mouse.extend(keys);
             continue;
         }
+        if let Some(i) = ANALOG.iter().position(|(n, _)| n.eq_ignore_ascii_case(out)) {
+            seen_analog[i] = true;
+            b.analog[i].extend(keys);
+            continue;
+        }
         if let Some((_, bit)) = BUTTONS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
@@ -971,6 +1017,19 @@ pub(crate) fn parse(file: &str) -> Result<Bindings, String> {
     for (i, &default_vk) in DEFAULT_LOOK.iter().enumerate() {
         if !seen_look[i] {
             b.axes[6 + i].push(default_vk);
+        }
+    }
+    // Files from before the partial-trigger controls get their keys, except one the
+    // player already uses for something else.
+    for (i, &(_, default_vk)) in ANALOG.iter().enumerate() {
+        let taken = b.buttons.iter().any(|&(vk, _)| vk == default_vk)
+            || b.axes.iter().chain(&b.analog).flatten().any(|&vk| vk == default_vk)
+            || [&b.handbrake, &b.focus, &b.right_stick_mouse, &b.camera]
+                .into_iter()
+                .flatten()
+                .any(|&vk| vk == default_vk);
+        if !seen_analog[i] && !taken {
+            b.analog[i].push(default_vk);
         }
     }
     Ok(b)
@@ -1167,7 +1226,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
 #[inline]
 pub(crate) fn enabled() -> bool {
     ensure_fast_init();
-    FAST_ENABLED.load(Ordering::Relaxed)
+    super::mouse::mnk_enabled() && FAST_ENABLED.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -1261,7 +1320,7 @@ pub fn prompt_keys() -> Vec<(vicity_game::prompts::PadControl, Vec<u8>)> {
 }
 
 /// [`prompt_keys`] as they act in a land or water vehicle's driver seat (`fallback_with_bindings` and
-/// `overlay_mouse_mapping` with `VehicleSeat::Driver`, not in cinematic mode): Shift and Ctrl press none of their
+/// `fallback_with_bindings` with `VehicleSeat::Driver`, not in cinematic mode): Shift and Ctrl press none of their
 /// buttons and are the left stick's up and down; the handbrake keys are A (not X); the move up and down keys are the
 /// triggers; the mouse's trigger buttons are the bumpers. Aircraft pilots keep W A S D as the stick, with Shift as the
 /// throttle and Ctrl as the brake (`native_mouse::fallback_with_bindings`).
@@ -1308,8 +1367,12 @@ pub fn printed_letters() -> [u8; 26] {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyboardLayout, MAPVK_VSC_TO_VK, MapVirtualKeyExW,
     };
-    // SAFETY: plain query of the calling thread's keyboard layout.
-    let layout = unsafe { GetKeyboardLayout(0) };
+    // When the title is already focused use its layout, just as host::keys does.
+    let thread = super::native_mouse::focused_window().map_or(0, |hwnd| {
+        // SAFETY: window query only.
+        unsafe { wm::GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) }
+    });
+    let layout = unsafe { GetKeyboardLayout(thread) };
     std::array::from_fn(|i| {
         letter_in_layout(b'A' + i as u8, |scan| unsafe {
             MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout)
@@ -1412,7 +1475,7 @@ impl Mouse {
 }
 
 /// Legacy right-stick mouse sampler used only when `VICITY_NATIVE_MOUSE=0`.
-pub(super) fn sample() -> Option<PadState> {
+pub(super) fn sample(keys: &[super::KeyState]) -> Option<PadState> {
     let b = current();
     if !b.enabled {
         return None;
@@ -1423,16 +1486,11 @@ pub(super) fn sample() -> Option<PadState> {
         *wheel() = Wheel::default();
         return Some(PadState::default());
     }
-    // SAFETY: plain foreground window queries.
-    let hwnd = unsafe { wm::GetForegroundWindow() };
-    let mut pid = 0;
-    // SAFETY: valid pid out pointer.
-    unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
-    if hwnd.is_null() || pid != std::process::id() {
+    let Some(hwnd) = super::native_mouse::focused_window() else {
         *m = Mouse::default();
         *wheel() = Wheel::default();
         return Some(PadState::default());
-    }
+    };
     if m.window != hwnd as usize {
         *m = Mouse {
             window: hwnd as usize,
@@ -1455,28 +1513,11 @@ pub(super) fn sample() -> Option<PadState> {
         m.last = Some(now);
     }
     let wheel_key = poll_wheel_key();
-    let layout = {
-        // SAFETY: plain queries on the foreground window thread.
-        let thread = unsafe { wm::GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
-        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout(thread) }
-    };
     let held = |vk: u8| match vk {
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
-        _ => {
-            let vk = letter_in_layout(vk, |scan| unsafe {
-                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                    MAPVK_VSC_TO_VK, MapVirtualKeyExW,
-                };
-                MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout)
-            });
-            // SAFETY: plain virtual-key query.
-            let down = (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0;
-            if is_mouse_button(vk) {
-                down || latched(vk)
-            } else {
-                down
-            }
-        }
+        // SAFETY: plain virtual-key query.
+        _ if is_mouse_button(vk) => (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0,
+        _ => keys.iter().any(|key| super::native_mouse::binding_held(vk, key)),
     };
     let axes = b
         .axes
@@ -1508,6 +1549,42 @@ fn look(keys: f32, mouse: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_file_gets_the_partial_trigger_keys() {
+        let b = parse("A = Space").unwrap();
+        for (i, (_, vk)) in ANALOG.iter().enumerate() {
+            assert_eq!(b.analog[i], [*vk]);
+        }
+    }
+
+    #[test]
+    fn a_partial_trigger_default_already_in_use_stays_unbound() {
+        let b = parse("RB = O\nLTLess = none").unwrap();
+        assert!(b.keys_for("LightRT").is_empty());
+        assert!(b.keys_for("LTLess").is_empty());
+        assert_eq!(b.keys_for("LightLT"), [b'U']);
+        assert_eq!(b.keys_for("RB"), [b'O']);
+    }
+
+    #[test]
+    fn partial_trigger_keys_survive_saving() {
+        let mut b = Bindings::default();
+        assert!(b.set_keys_for("LightRT", vec![b'P']));
+        assert!(b.set_keys_for("RTMore", Vec::new()));
+        let back = parse(&b.to_ini()).unwrap();
+        assert_eq!(back.analog, b.analog);
+    }
+
+    #[test]
+    fn windows_ini_keeps_sided_modifiers_when_another_control_is_saved() {
+        let mut b = parse("\u{feff}LS = 0xA1\r\nB = 0xA2\r\nRightStickMouse = 0xA5").unwrap();
+        assert!(b.set_keys_for("View", vec![6]));
+        let saved = parse(&b.to_ini()).unwrap();
+        for (name, vk) in [("LS", 0xA1), ("B", 0xA2), ("RightStickMouse", 0xA5), ("View", 6)] {
+            assert_eq!(saved.keys_for(name), [vk]);
+        }
+    }
 
     #[test]
     fn default_profile_round_trips_cleanly() {
