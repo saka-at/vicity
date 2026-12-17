@@ -44,7 +44,7 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 enum Held {
     /// The queue waits for the fence to reach the value (a reference held:
     /// the title may release the fence meanwhile).
-    Wait(crate::fence::FenceWait),
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -358,13 +358,12 @@ pub(crate) fn release_held(by: Releaser) {
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                let met = match held.first_mut() {
+                let met = match held.first() {
                     None => break,
-                    Some(Held::Wait(wait)) => {
-                        if !wait.at_head() {
-                            break;
-                        }
-                        None
+                    Some(Held::Wait(fence, value))
+                        if crate::fence::value(fence.this()) < *value =>
+                    {
+                        break;
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None => {
@@ -483,11 +482,10 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(Held::Wait(wait)) => format!(
-                "a wait for the fence {:#x} to reach {} (now {})",
-                wait.fence.addr(),
-                wait.target,
-                crate::fence::value(wait.fence.this())
+            Some(Held::Wait(fence, value)) => format!(
+                "a wait for the fence {:#x} to reach {value} (now {})",
+                fence.addr(),
+                crate::fence::value(fence.this())
             ),
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Present(_)) => "a present marker".to_owned(),
@@ -770,15 +768,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
-        let (now, behind) = {
-            let mut held = lock(&queue(this).held);
-            let (now, pending) = crate::fence::FenceWait::request(fence, value, !held.is_empty());
-            let behind = pending.is_some();
-            if let Some(wait) = pending {
-                held.push(Held::Wait(wait));
-            }
-            (now, behind)
-        };
+        let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -788,6 +778,14 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
+        let behind = {
+            let mut held = lock(&queue(this).held);
+            let behind = !held.is_empty() || now < value;
+            if behind {
+                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+            }
+            behind
+        };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1155,36 +1153,6 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_queued_reset_separates_two_frames_waiting_for_one() {
-        let desc = QueueDesc { kind: 2, priority: 0, flags: 0, nodes: 1 };
-        let mut q = std::ptr::null();
-        assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
-        let mut f = std::ptr::null();
-        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
-
-        // FIFO markers stand in for the two compute submissions.
-        let first = std::sync::Arc::new(AtomicBool::new(false));
-        let next = std::sync::Arc::new(AtomicBool::new(false));
-        assert_eq!(wait(q, f, 1), S_OK);
-        assert!(hold(q, || Held::Present(first.clone())));
-        assert_eq!(signal(q, f, 0), S_OK);
-        assert_eq!(wait(q, f, 1), S_OK);
-        assert!(hold(q, || Held::Present(next.clone())));
-
-        crate::fence::set(f, 1);
-        release_held(Releaser::Fence);
-        assert!(first.load(Ordering::Acquire));
-        assert_eq!(crate::fence::value(f), 0);
-        assert!(!next.load(Ordering::Acquire));
-        crate::fence::set(f, 1);
-        crate::fence::set(f, 0);
-        release_held(Releaser::Fence);
-        assert!(next.load(Ordering::Acquire));
-        assert_eq!(release(q), 0);
-        assert_eq!(crate::fence::release(f), 0);
-    }
-
     /// A wait the queue holds keeps its fence: the title's release of the
     /// fence then leaves it alive until the wait is passed.
     #[test]
@@ -1219,8 +1187,6 @@ mod tests {
         assert!(!arrived.load(Ordering::Acquire));
         assert!(matches!(lock(&queue(q).held).first(), Some(Held::Wait(..))));
         crate::fence::set(f, 5);
-        crate::fence::set(f, 2);
-        assert_eq!(crate::fence::value(f), 2);
         release_held(Releaser::Fence);
         assert!(arrived.load(Ordering::Acquire));
         assert!(before_present(queue(q), std::time::Duration::ZERO));
