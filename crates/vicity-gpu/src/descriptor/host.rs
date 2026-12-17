@@ -102,6 +102,10 @@ pub(crate) struct HostHeap {
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
 
+/// Another impossible key (generation zero). Unlike a null, a slot in
+/// progress must be checked under the lock by the ended-view sweep.
+const KEY_IN_PROGRESS: u64 = REMADE_AWAY - 1;
+
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum By {
@@ -1177,7 +1181,8 @@ impl HostHeap {
         };
         let mut reclaimed = 0;
         for (index, fast) in self.made_fast.iter().enumerate() {
-            if !candidate(fast.load(Relaxed)) {
+            let observed = fast.load(Relaxed);
+            if observed != KEY_IN_PROGRESS && !candidate(observed) {
                 continue;
             }
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -1191,7 +1196,6 @@ impl HostHeap {
                     .is_some_and(|generation| generation < before);
             if superseded && view_at(key as u32, (key >> 32) as u32).is_none() {
                 self.unmake(&mut made, index as u32);
-                self.made_fast[index].store(0, Relaxed);
                 reclaimed += 1;
             }
         }
@@ -1207,6 +1211,7 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => null_for(&view, self.cpu(index)),
             None => null_view(self.cpu(index)),
@@ -1648,7 +1653,7 @@ impl HostHeap {
             let [tag, i, generation] = super::read_record::<3>(handle);
             let key = u64::from(generation) << 32 | u64::from(i);
             if tag == VIEW_TAG
-                && key != 0
+                && generation != 0
                 && self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
             {
                 return;
@@ -1703,7 +1708,7 @@ impl HostHeap {
             let [tag, i, generation] = super::read_record::<3>(handle);
             let key = u64::from(generation) << 32 | u64::from(i);
             if tag == VIEW_TAG
-                && key != 0
+                && generation != 0
                 && self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
                 && let Some(view) = view_at(i, generation)
             {
@@ -1727,6 +1732,20 @@ impl HostHeap {
                 self.made.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
+        // Mark before view_at: a release after that lookup can already
+        // be in the sweep's ended log. It must recheck under made before
+        // advancing its cursor, even when this slot started out null.
+        let published = &self.made_fast[index as usize];
+        published.store(KEY_IN_PROGRESS, std::sync::atomic::Ordering::Release);
+        let view = self.make_locked(&mut made, index, handle, by, again);
+        // A draw can bypass this lock only after the descriptor, shift and
+        // resource hold are complete, even on a remake with the same key.
+        published.store(made[index as usize], std::sync::atomic::Ordering::Release);
+        view
+    }
+
+    fn make_locked(&self, made: &mut [u64], index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+        let for_draw = by == By::Draw;
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -1819,7 +1838,6 @@ impl HostHeap {
                     }
                 }
                 made[index as usize] = 0;
-                self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 if crate::blackbox::on() {
                     self.note_null(index, false);
                 }
@@ -1861,7 +1879,6 @@ impl HostHeap {
                         // it ([`REMADE_AWAY`]).
                         if again && made[index as usize] == key {
                             made[index as usize] = REMADE_AWAY;
-                            self.made_fast[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Release);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1921,9 +1938,7 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            let next_made = if later { 0 } else { key };
-            made[index as usize] = next_made;
-            self.made_fast[index as usize].store(next_made, std::sync::atomic::Ordering::Release);
+            made[index as usize] = if later { 0 } else { key };
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1961,7 +1976,6 @@ impl HostHeap {
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
                         made[index as usize] = 0;
-                        self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
                         crate::texevents::unshown(handle);
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
@@ -3119,7 +3133,7 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+pub(super) fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -3549,16 +3563,13 @@ fn make_event_found(
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
-    let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    if !super::prepared::write(&host.device, &hosted, texture, words, at) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
-    // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }

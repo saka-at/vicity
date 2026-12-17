@@ -435,6 +435,8 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Optional immutable CPU view of this particular texture.
+    pub(crate) srv: OnceLock<crate::descriptor::prepared::Prepared<'static>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -515,6 +517,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            srv: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -813,6 +816,7 @@ struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
+    view: Option<[u32; 10]>,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
@@ -837,8 +841,8 @@ enum Bytes {
 }
 
 impl Late {
-    fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+    fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, view: Option<[u32; 10]>) -> Arc<Late> {
+        Arc::new(Late { hosted, shape, address, view, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -941,6 +945,14 @@ fn read_late(late: &Late, by_drain: bool) {
         .read_for_copy(late.address, &late.shape, _missing);
     if filled_on() {
         filled_read(late, before);
+    }
+    // After settle: a drain never waits for the optional SRV. Only the
+    // worker's own texture and copied words, never the title's slot. A
+    // later change of residency is checked again by find at publication.
+    if !by_drain && let Some(mut words) = late.view
+        && view_levels(&mut words, &late.shape, &late.hosted)
+    {
+        crate::descriptor::prepared::ahead(&late.hosted, words);
     }
     // (Bytes not there are counted in diagnostics builds, and with
     // `VICITY_FILLED_LEVELS`, only.)
@@ -1906,7 +1918,7 @@ fn filled_watch() {
             FILLED[2].fetch_add(1, Relaxed);
             // Under the registry's lock, as an event's ([`placed`]).
             hosted.queued.fetch_add(1, Relaxed);
-            let late = Late::new(hosted.clone(), shape.clone(), address);
+            let late = Late::new(hosted.clone(), shape.clone(), address, None);
             with_queue(|q| {
                 q.uploads.push(Pending {
                     late: late.clone(),
@@ -2118,7 +2130,7 @@ pub(crate) fn placed(view: &View) {
         }
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
-        let late = Late::new(hosted, shape, address);
+        let late = Late::new(hosted, shape, address, desc[..10].try_into().ok());
         with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
         let _zone = vicity_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
@@ -2148,6 +2160,7 @@ pub(crate) fn slot_written(handle: u64) {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn left(view: &View) {
     if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
@@ -2318,17 +2331,17 @@ fn find(r: &Registry, view: &View) -> Found {
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
         return Found { texture: Err(Miss::Other), miss: None, clamped };
     };
-    let held = shown_from(
-        e.shape.held,
-        e.hosted.present.load(Relaxed),
-        e.shape.base + e.shape.levels,
-    );
-    // (A view of no texture is left as it was where the texture holds all
-    // its levels.)
-    if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && e.shape.held > 0 {
+    if !view_levels(&mut words, &e.shape, &e.hosted) {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
     }
     Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
+}
+
+fn view_levels(words: &mut [u32; 10], shape: &Shape, hosted: &Hosted) -> bool {
+    let held = shown_from(shape.held, hosted.present.load(Relaxed), shape.base + shape.levels);
+    // A view of no texture is left as it was where the texture holds all
+    // its levels.
+    held == 0 || from_level(words, shape.base, held, shape.levels) || shape.held == 0
 }
 
 /// Moves a texture view's levels (description words) to a host texture
@@ -3425,7 +3438,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
                     q.uploads.push(Pending {
-                        late: Late::new(e.hosted.clone(), e.shape.clone(), a),
+                        late: Late::new(e.hosted.clone(), e.shape.clone(), a, None),
                         frame: crate::frame::current(),
                     });
                 }
