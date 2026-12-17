@@ -2,6 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -36,9 +37,39 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: Mutex<Vec<Held>>,
+    /// Last unpublished relay signal per fence. Accessed with held locked.
+    deferred: Mutex<Vec<(usize, Arc<AtomicBool>)>>,
+    #[cfg(test)]
+    flight: Mutex<Option<Vec<crate::fence::DeferredSignal>>>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+
+impl Queue {
+    fn predecessor(&self, fence: This) -> Option<Arc<AtomicBool>> {
+        lock(&self.deferred).iter()
+            .find(|(addr, done)| *addr == fence as usize && !done.load(Ordering::Acquire))
+            .map(|(_, done)| done.clone())
+    }
+
+    /// The relay applies signals in FIFO order, so only the last preceding
+    /// signal on this queue and fence can determine the initial wait value.
+    fn defer(&self, fence: This, value: u64) -> bool {
+        let make = || {
+            let signal = crate::fence::DeferredSignal::new(fence, value);
+            let mut pending = lock(&self.deferred);
+            pending.retain(|(addr, done)| *addr != fence as usize && !done.load(Ordering::Acquire));
+            pending.push((fence as usize, signal.published.clone()));
+            signal
+        };
+        #[cfg(test)]
+        if let Some(batch) = lock(&self.flight).as_mut() {
+            batch.push(make());
+            return true;
+        }
+        crate::host::late_signal(make)
+    }
+}
 
 /// One thing a waiting queue holds back.
 enum Held {
@@ -355,13 +386,14 @@ pub(crate) fn release_held(by: Releaser) {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let owner = unsafe { &*(q as *const Queue) };
+            let mut held = lock(&owner.held);
             loop {
                 let met = match held.first_mut() {
                     None => break,
                     Some(Held::Wait(wait)) => {
-                        if !wait.at_head() {
+                        let fence = wait.fence.this();
+                        if !wait.at_head(|| owner.predecessor(fence)) {
                             break;
                         }
                         None
@@ -445,7 +477,7 @@ pub(crate) fn release_held(by: Releaser) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.this(), value) {
+                        if !owner.defer(fence.this(), value) {
                             crate::fence::set(fence.this(), value);
                         }
                     }
@@ -559,6 +591,9 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        deferred: Default::default(),
+        #[cfg(test)]
+        flight: Default::default(),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -742,18 +777,19 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
-    // A queue that waits signals after what it holds.
-    if hold(this, || {
-        Held::Signal(crate::fence::FenceRef::retain(fence), value)
-    }) {
+    if !this.is_null() {
+        let q = queue(this);
+        let mut held = lock(&q.held);
+        if !held.is_empty() {
+            held.push(Held::Signal(crate::fence::FenceRef::retain(fence), value));
+            return S_OK;
+        }
+        if q.defer(fence, value) {
+            return S_OK;
+        }
+    } else if crate::host::late_signal(|| crate::fence::DeferredSignal::new(fence, value)) {
         return S_OK;
     }
-    // Behind the submissions sent to the card and not waited for: the
-    // fence is set when they are settled.
-    if crate::host::late_signal(fence, value) {
-        return S_OK;
-    }
-    let _ = this;
     crate::fence::signal(fence, value)
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
@@ -772,7 +808,8 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if !this.is_null() {
         let (now, behind) = {
             let mut held = lock(&queue(this).held);
-            let (now, pending) = crate::fence::FenceWait::request(fence, value, !held.is_empty());
+            let after = if held.is_empty() { queue(this).predecessor(fence) } else { None };
+            let (now, pending) = crate::fence::FenceWait::request(fence, value, !held.is_empty(), after);
             let behind = pending.is_some();
             if let Some(wait) = pending {
                 held.push(Held::Wait(wait));
@@ -1153,6 +1190,47 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_reset_orders_a_wait_after_both_relay_signals() {
+        for transfer in [false, true] {
+            let desc = QueueDesc { kind: 2, priority: 0, flags: 0, nodes: 1 };
+            let mut q = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            let mut f = std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
+            // Model a flight still in progress without touching the process-wide
+            // relay. Use the same signal creation and publication as LINE.
+            *lock(&queue(q).flight) = Some(Vec::new());
+            if transfer {
+                assert_eq!(wait(q, f, 2), S_OK);
+            }
+            assert_eq!(signal(q, f, 1), S_OK);
+            assert_eq!(signal(q, f, 0), S_OK);
+            assert_eq!(wait(q, f, 1), S_OK);
+            let ran = Arc::new(AtomicBool::new(false));
+            assert!(hold(q, || Held::Present(ran.clone())));
+            if transfer {
+                crate::fence::set(f, 2);
+                release_held(Releaser::Fence);
+            }
+            let batch = lock(&queue(q).flight).take().unwrap();
+            assert_eq!(batch.len(), 2);
+            assert!(!ran.load(Ordering::Acquire));
+            for signal in batch {
+                signal.publish();
+            }
+            release_held(Releaser::Fence);
+            assert_eq!(crate::fence::value(f), 0);
+            assert!(!ran.load(Ordering::Acquire), "consumed the pre-reset 1, transfer={transfer}");
+            crate::fence::set(f, 1);
+            crate::fence::set(f, 0);
+            release_held(Releaser::Fence);
+            assert!(ran.load(Ordering::Acquire));
+            assert_eq!(release(q), 0);
+            assert_eq!(crate::fence::release(f), 0);
+        }
+    }
 
     #[test]
     fn a_queued_reset_separates_two_frames_waiting_for_one() {
