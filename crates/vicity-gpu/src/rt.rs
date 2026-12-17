@@ -638,7 +638,9 @@ const X_WITH: usize = 7;
 const X_WITHOUT: usize = 8;
 /// Instance arrays made anew at another place for a top level that had one ([`instance_array`]).
 const X_ARRAYS_MOVED: usize = 9;
-static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+const X_OVERLAPS: usize = 10;
+const X_BARRIERS: usize = 11;
+static POS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 /// The empty top level, built on a list of ours and run now.
 fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
@@ -3588,7 +3590,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
-    let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
+    let mut writes: Vec<(usize, Arc<Range>, u64)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
     // (one taken by a structure skipped below stays unused).
     let post = {
@@ -3744,7 +3746,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     allocate(len, triangles, false)
                 };
                 if let Some(r) = &range {
-                    writes.push((k, r.clone()));
+                    writes.push((k, r.clone(), len));
                 }
                 range
             };
@@ -4138,6 +4140,8 @@ fn say_summary(when: &str) {
         copies = c(C_COPIES),
         most_in_a_call = MOST_BUILDS.load(Ordering::Relaxed),
         barriers = %hazards_said(),
+        position_overlaps = POS[X_OVERLAPS].load(Ordering::Relaxed),
+        position_barriers = POS[X_BARRIERS].load(Ordering::Relaxed),
         serial = build_barriers(),
         refused,
         scratch_short = c(C_SCRATCH_SHORT),
@@ -4309,15 +4313,49 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     made
 }
 
+/// Pending writes for one position pool. They are disjoint, so only the last start
+/// below the new end can overlap. A resource barrier retires the whole set.
+#[derive(Default)]
+struct CopyWrites(BTreeMap<u64, u64>);
+
+impl CopyWrites {
+    fn before(&mut self, at: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let overlap = self.0.range(..at.saturating_add(len)).next_back()
+            .is_some_and(|(&start, &bytes)| meets((start, bytes), (at, len)));
+        if overlap {
+            self.0.clear();
+        }
+        self.0.insert(at, len);
+        overlap
+    }
+}
+
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
-fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
+fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>, u64)]) {
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
-    for (k, range) in writes {
+    // One pool per pass, bounded by the existing batch UAV barriers. Track the
+    // actual header and positions, not the capacity of a reused allocation.
+    let mut pending = CopyWrites::default();
+    for (k, range, len) in writes {
+        if writes.len() > 1 && pending.before(range.at, *len) {
+            POS[X_OVERLAPS].fetch_add(1, Ordering::Relaxed);
+            let mut barrier = uav_barrier();
+            barrier.Anonymous.UAV = std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed as in host::transition, never released by the barrier.
+                pResource: unsafe { std::mem::transmute_copy(&copies._pool) },
+            });
+            // SAFETY: an open list and the live position pool in unordered access.
+            unsafe { l.list.ResourceBarrier(&[barrier]) };
+            POS[X_BARRIERS].fetch_add(1, Ordering::Relaxed);
+        }
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
         let mut first = 0u32;
@@ -5421,6 +5459,8 @@ fn positions_report(frames: f64, delta: &[u32]) {
         })
         .collect();
     tracing::debug!(
+        position_overlaps = x[X_OVERLAPS],
+        position_barriers = x[X_BARRIERS],
         "  host ray tracing, vertex positions: pool {:.0} MB, {:.1} MB in use, at most {:.1} \
          MB; copies alive {copies} ({:.1} MB, {triangles} triangles), instance arrays alive {arrays} ({:.2} MB); per \
          frame: copies written {:.2} (in their own range again {:.2}) with {:.0} triangles, copies of a copy {:.2}, \
@@ -5895,6 +5935,37 @@ mod live_parts_tests {
 #[cfg(test)]
 mod hazard_tests {
     use super::{Hazard, Shape, hazard, meets};
+
+    #[test]
+    fn copy_barriers_only_before_overlapping_jobs() {
+        let barriers = |writes: &[(u64, u64)]| {
+            let mut pending = super::CopyWrites::default();
+            writes.iter().enumerate().filter_map(|(i, &(at, len))| pending.before(at, len).then_some(i))
+                .collect::<Vec<_>>()
+        };
+        let a = (64, super::copy_bytes(1, 2));
+        let b = (256, 64);
+        let smaller = (64, super::copy_bytes(1, 1));
+        assert_eq!(barriers(&[a, a]), [1]);
+        assert_eq!(barriers(&[a, b, smaller]), [2]);
+        assert_eq!(barriers(&[a, b, a, b, a, a]), [2, 4, 5]);
+        assert!(barriers(&[a, b, (320, 256)]).is_empty()); // growth elsewhere
+        assert!(barriers(&[b, (192, 64), (200, 0), (320, 4)]).is_empty());
+        assert_eq!(barriers(&[b, (192, 65)]), [1]);
+        assert_eq!(barriers(&[a, (a.0 + a.1 - 1, 4)]), [1]);
+    }
+
+    #[test]
+    fn copy_barriers_are_local_to_pool_and_batch() {
+        let mut pools = [super::CopyWrites::default(), super::CopyWrites::default()];
+        for pool in &mut pools {
+            assert!(!pool.before(0, 64));
+        }
+        assert!(pools[0].before(0, 64));
+        assert!(pools[1].before(0, 64));
+        assert_eq!(super::batch_end([false, false, false, true].into_iter()), 3);
+        assert!(!super::CopyWrites::default().before(0, 64));
+    }
 
     #[test]
     fn hazard_sees_dependent_builds_of_one_call() {
