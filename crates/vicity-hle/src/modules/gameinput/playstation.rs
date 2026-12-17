@@ -75,7 +75,7 @@ impl Sony {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     fn name(self) -> &'static str {
         match self {
             Sony::DualShock4 => "DualShock 4",
@@ -953,7 +953,9 @@ mod output {
     use super::{Sony, Triggers, effect_off, resolve_trigger_transition, rumble_report_with_lightbar};
 
     const WRITE_MS: u32 = 100;
+    const RETRY_WRITE_MS: u32 = 20;
     const RETRY_MS: [u32; 4] = [20, 40, 80, 160];
+    const SLOW_RETRY_MS: u32 = 1_000;
     const SAMPLE_MS: u32 = 20;
 
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -969,14 +971,11 @@ mod output {
             (self.motors.0 | self.motors.1) >> 8 != 0
         }
 
-        fn releases(self, previous: Self) -> bool {
-            let stopped = |old: u16, new: u16| old >> 8 != 0 && new >> 8 == 0;
-            let active = |mode| !matches!(mode, 0 | 0x05);
-            let released = |old, new| active(old) && !active(new);
-            stopped(previous.motors.0, self.motors.0)
-                || stopped(previous.motors.1, self.motors.1)
-                || released(previous.triggers.left[0], self.triggers.left[0])
-                || released(previous.triggers.right[0], self.triggers.right[0])
+        fn active_channels(self) -> u8 {
+            u8::from(self.motors.0 >> 8 != 0)
+                + u8::from(self.motors.1 >> 8 != 0)
+                + u8::from(!matches!(self.triggers.left[0], 0 | 0x05))
+                + u8::from(!matches!(self.triggers.right[0], 0 | 0x05))
         }
     }
 
@@ -1023,7 +1022,7 @@ mod output {
     enum State {
         Fresh,
         Acknowledged(Effects),
-        Uncertain { retry_at: Instant, motors_may_run: bool },
+        Uncertain { retry_at: Instant, motors_may_run: bool, attempted_channels: u8 },
         Disconnected,
     }
 
@@ -1052,12 +1051,10 @@ mod output {
             }
         }
 
-        /// Sample even after exhausting retries, so a quiet pad can still
+        /// Sample even during slow retries, so a quiet pad can still
         /// receive a new request. Keep the input liveness deadline separate.
         pub(super) fn wait_ms(&self, now: Instant) -> u32 {
-            if let State::Uncertain { retry_at, .. } = self.state
-                && self.failures <= RETRY_MS.len()
-            {
+            if let State::Uncertain { retry_at, .. } = self.state {
                 let ms = retry_at.saturating_duration_since(now).as_millis() as u32;
                 return ms.clamp(1, SAMPLE_MS);
             }
@@ -1117,9 +1114,8 @@ mod output {
             match sink(&report, timeout_ms) {
                 Completion::Bytes(n) if n == report.len() => {
                     if matches!(self.state, State::Uncertain { .. })
-                        && ((!wanted.motors_active() && !wanted.haptics)
-                            || triggers.left == effect_off()
-                            || triggers.right == effect_off())
+                        && wanted.active_channels() == 0
+                        && !wanted.haptics
                     {
                         self.counters.uncertain_off_sent += 1;
                     }
@@ -1132,12 +1128,22 @@ mod output {
                 Completion::Failed | Completion::Timeout => {}
             }
             if !matches!(self.state, State::Disconnected) {
-                let delay = RETRY_MS[self.failures.min(RETRY_MS.len() - 1)];
+                // Even a mixed report can be releasing one motor or trigger.
+                // Keep sampling and retrying the latest state until confirmed.
+                let delay = RETRY_MS.get(self.failures).copied().unwrap_or(SLOW_RETRY_MS);
                 self.state = State::Uncertain {
                     retry_at: now() + Duration::from_millis(delay.into()),
                     motors_may_run: motors_may_run || wanted.motors_active(),
+                    attempted_channels: wanted.active_channels(),
                 };
-                self.failures += 1;
+                self.failures = (self.failures + 1).min(RETRY_MS.len());
+            }
+            if self.counters.failures == 0 {
+                tracing::info!(
+                    pad = self.pad.name(),
+                    bluetooth = self.bluetooth,
+                    "a PlayStation pad rumble report did not go out"
+                );
             }
             self.counters.failures += 1;
             false
@@ -1152,31 +1158,35 @@ mod output {
             now: impl Fn() -> Instant,
             sink: impl FnOnce(&[u8], u32) -> Completion,
         ) -> bool {
-            let release = wanted.releases(self.desired);
             if wanted != self.desired {
                 if matches!(self.state, State::Uncertain { .. }) {
                     self.counters.superseded += 1;
                 }
                 self.desired = wanted;
-                self.failures = 0;
             }
             // A new connection starts with still motors. With trigger
             // hooks, clear any effects left by an earlier run at startup.
-            match self.state {
+            let timeout = match self.state {
                 State::Disconnected => return false,
                 State::Fresh if !self.manage_triggers && wanted == Effects::default() => return true,
                 State::Acknowledged(sent) if sent == wanted => return true,
-                State::Uncertain { retry_at, .. }
-                    if self.failures > RETRY_MS.len() || (!release && now() < retry_at) =>
-                {
-                    return true;
+                State::Uncertain { retry_at, attempted_channels, .. } => {
+                    // Only a drop from the last attempted report can bypass
+                    // backoff. Swapping motors or sampling an unsent ON then
+                    // OFF must not block input on every frame.
+                    let active = wanted.active_channels();
+                    if active >= attempted_channels && now() < retry_at {
+                        return true;
+                    }
+                    if active == 0 && attempted_channels != 0 {
+                        self.failures = 0;
+                    }
+                    self.counters.retries += 1;
+                    RETRY_WRITE_MS
                 }
-                _ => {}
-            }
-            if self.failures != 0 {
-                self.counters.retries += 1;
-            }
-            self.attempt(false, WRITE_MS, &now, sink);
+                _ => WRITE_MS,
+            };
+            self.attempt(false, timeout, &now, sink);
             self.counters.log(now());
             !matches!(self.state, State::Disconnected)
         }
@@ -1338,7 +1348,7 @@ mod output {
         }
 
         #[test]
-        fn retries_back_off_from_completion_and_stop() {
+        fn retries_back_off_from_completion_and_release_bypasses_slow_wait() {
             let mut out = connection();
             let start = Instant::now();
             let clock = Cell::new(start);
@@ -1353,13 +1363,124 @@ mod output {
                 assert!(wait > 0);
                 clock.set(clock.get() + Duration::from_millis(wait.into()));
             }
-            assert_eq!(writes, [0, 120, 260, 440, 700]);
-            assert_eq!(out.counters.retries, 4);
-            out.service(Effects::default(), || clock.get(), |report, _| {
+            assert_eq!(writes, [0, 120, 180, 280, 460, 1480]);
+            assert_eq!(out.counters.retries, 5);
+            out.service(Effects::default(), || clock.get(), |report, timeout| {
+                assert_off(report);
+                assert_eq!(timeout, 20);
+                Completion::Timeout
+            });
+            let due = clock.get() + Duration::from_millis(20);
+            out.service(Effects::default(), || due, |report, timeout| {
+                assert_off(report);
+                assert_eq!(timeout, 20);
+                Completion::Bytes(report.len())
+            });
+            assert_eq!(out.counters.attempts, 8);
+            assert_eq!(out.counters.uncertain_off_sent, 1);
+        }
+
+        #[test]
+        fn uncertain_off_retries_slowly_until_full_write_or_disconnect() {
+            for disconnect in [false, true] {
+                let mut out = connection();
+                let start = Instant::now();
+                let at = |ms| start + Duration::from_millis(ms);
+                let off = Effects::default();
+                out.service(on(0x8000), || start, |_, _| Completion::Timeout);
+                for ms in [0, 20, 60, 140, 300, 1300, 2300] {
+                    if ms > 0 {
+                        assert_eq!(out.wait_ms(at(ms - 1)), 1);
+                        out.service(off, || at(ms - 1), |_, _| panic!("early retry"));
+                    }
+                    let connected = out.service(off, || at(ms), |report, timeout| {
+                        assert_off(report);
+                        assert_eq!(timeout, 20);
+                        match ms {
+                            1300 => Completion::Bytes(report.len() - 1),
+                            2300 if disconnect => Completion::Disconnected,
+                            2300 => Completion::Bytes(report.len()),
+                            _ => Completion::Failed,
+                        }
+                    });
+                    assert_eq!(connected, ms != 2300 || !disconnect);
+                }
+                assert_eq!(out.counters.attempts, 8);
+                assert_eq!(out.counters.uncertain_off_sent, u64::from(!disconnect));
+                assert_eq!(out.service(off, || at(4300), |_, _| panic!("finished")), !disconnect);
+            }
+        }
+
+        #[test]
+        fn changing_on_keeps_backoff_and_uses_short_retries() {
+            let mut out = connection();
+            let start = Instant::now();
+            let mut writes = Vec::new();
+            for frame in 0..=130 {
+                let ms = frame * 10;
+                let wanted = on((frame as u16 + 1) << 8);
+                out.service(wanted, || start + Duration::from_millis(ms), |report, timeout| {
+                    writes.push((ms, timeout));
+                    assert_eq!(report[4], frame as u8 + 1);
+                    if ms == 1300 {
+                        Completion::Bytes(report.len())
+                    } else {
+                        Completion::Failed
+                    }
+                });
+            }
+            assert_eq!(writes, [(0, 100), (20, 20), (60, 20), (140, 20), (300, 20), (1300, 20)]);
+            out.service(on(0x9000), || start + Duration::from_secs(2), |report, timeout| {
+                assert_eq!(timeout, 100);
+                Completion::Bytes(report.len())
+            });
+            assert_eq!(out.counters.attempts, 7);
+        }
+
+        #[test]
+        fn swapping_motors_and_unsent_on_do_not_rearm_release_bypass() {
+            let mut out = connection();
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let low = Effects { motors: (0x8000, 0), ..Effects::default() };
+            let high = Effects { motors: (0, 0x8000), ..Effects::default() };
+            let off = Effects::default();
+            out.service(low, || start, |_, _| Completion::Failed);
+            for ms in 1..20 {
+                let wanted = if ms % 2 == 0 { low } else { high };
+                out.service(wanted, || at(ms), |_, _| panic!("motor swap"));
+            }
+            out.service(high, || at(20), |report, _| {
+                assert_eq!(&report[3..5], &[0x80, 0]);
+                Completion::Failed
+            });
+            out.service(off, || at(21), |report, _| {
+                assert_off(report);
+                Completion::Failed
+            });
+            out.service(low, || at(22), |_, _| panic!("backoff"));
+            out.service(off, || at(23), |_, _| panic!("unsent ON"));
+            out.service(off, || at(41), |report, _| {
                 assert_off(report);
                 Completion::Bytes(report.len())
             });
-            assert_eq!(out.counters.uncertain_off_sent, 1);
+            assert_eq!(out.counters.attempts, 4);
+        }
+
+        #[test]
+        fn releasing_one_trigger_bypasses_backoff_but_is_not_all_off() {
+            let mut out = connection();
+            let now = Instant::now();
+            let mut wanted = on(0x8000);
+            out.service(wanted, || now, |_, _| Completion::Timeout);
+            wanted.triggers.left = [0; 11];
+            out.service(wanted, || now, |report, timeout| {
+                assert_eq!((report[4], report[11], report[22]), (0x80, 0x26, 0x05));
+                assert_eq!(timeout, 20);
+                Completion::Bytes(report.len())
+            });
+            assert_eq!(out.counters.attempts, 2);
+            assert_eq!(out.counters.uncertain_off_sent, 0);
         }
 
         #[test]
@@ -1749,7 +1870,7 @@ mod host {
             // Bluetooth, and the DualShock 4 adapter without a pad: it does
             // not answer.
             if !full_reports(handle, pad, &mut reports.feature) {
-                tracing::debug!(pad = name, "PlayStation pad listed but not answering");
+                tracing::debug!(path = %lower, pad = name, "PlayStation pad listed but not answering");
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
                 continue;
@@ -1780,7 +1901,7 @@ mod host {
                     unsafe { CloseHandle(handle) };
                     return;
                 }
-                tracing::info!(pad = name, bluetooth, "PlayStation pad already open over the other transport");
+                tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport");
                 if let Some(mac) = mac {
                     TWINS
                         .lock()
@@ -1791,7 +1912,7 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             };
-            tracing::info!(pad = name, bluetooth, triggers = enabled(), "PlayStation pad connected");
+            tracing::info!(path = %lower, pad = name, bluetooth, triggers = enabled(), "PlayStation pad connected");
             sync_active_hooks();
             if pad == Sony::DualSense {
                 super::super::haptics::on_playstation_connected();
