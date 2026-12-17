@@ -12,6 +12,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { detailState, type Presets } from "./detail";
+import { noPickReason, tuneRow, type TuneReport, type TuneRun } from "./tune";
 import { displayPlan, outputModes, outputPatch } from "./display";
 import { logo } from "./logo";
 import guides from "./guides.json";
@@ -224,7 +225,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     tune_state: demoState.startsWith("tune-") ? {
       running: demoState === "tune-running",
       progress: demoState === "tune-running" ? { target: 60, step: 2, steps: 6, phase: "measuring", secs: 64, runs: [
-        { step: 0, fps: 44.8, lines: 22, world: true, endedEarly: false, secs: 214 }, { step: 1, fps: 53.1, lines: 22, world: true, endedEarly: false, secs: 198 }] } : null,
+        { step: 0, fps: 44.8, world: true, end: "completed", close: "clean", secs: 214 }, { step: 1, fps: 53.1, world: true, end: "completed", close: "failed", secs: 198 }] } : null,
       last: demoState === "tune-running" ? null : demoTune(demoState.slice(5)),
       recovered: null,
     } : { running: false, progress: null, last: null, recovered: null },
@@ -2774,15 +2775,7 @@ function modsDrop(paths: string[]) {
 
 // ---- Tune (see src-tauri/src/tune.rs) --------------------------------------------------------------------------
 
-interface TuneRun { step: number; fps: number | null; lines: number; world: boolean; endedEarly: boolean; secs: number }
 interface TuneProgress { target: number; step: number; steps: number; phase: string; secs: number; runs: TuneRun[] }
-interface TuneOutcome { kept: number | null; fps: number | null; reached: boolean }
-interface TuneReport {
-  target: number; steps: number; runs: TuneRun[]; outcome: TuneOutcome; picks: [string, string][];
-  stopped: boolean; failed: string | null; restoreProblems: string[]; file: string;
-  /** The save preset the runs played on (null: the player's own save). */
-  save: string | null;
-}
 interface TuneState { running: boolean; progress: TuneProgress | null; last: TuneReport | null; recovered: string[] | null }
 
 /** The steps' names: tune.rs STEPS, in the same order. */
@@ -2811,20 +2804,15 @@ const stepName = (i: number) => TUNE_STEPS[i]?.() ?? `#${i + 1}`;
 const fps1 = (f: number) => f.toFixed(1);
 const mmss = (secs: number) => `${Math.floor(secs / 60)}:${String(Math.floor(secs % 60)).padStart(2, "0")}`;
 
-function runLine(r: TuneRun, target: number): string {
-  if (r.fps !== null) return r.fps >= target ? t("ui.tune.run_reached", { fps: fps1(r.fps), target }) : t("ui.tune.run_fps", { fps: fps1(r.fps) });
-  if (r.endedEarly) return t("ui.tune.run_ended", { time: mmss(r.secs) });
-  return r.world ? t("ui.tune.run_few") : t("ui.tune.run_no_world");
-}
-
 /** The runs as bars against the target (the target's line drawn across). */
 function runBars(runs: TuneRun[], target: number, kept: number | null, live: number | null): string {
-  const top = Math.max(target * 1.25, ...runs.map((r) => r.fps ?? 0)) || 1;
-  const rows = runs.map((r) => {
-    const w = r.fps ? Math.min(100, (r.fps / top) * 100) : 0;
-    const tone = r.fps === null ? "none" : r.fps >= target ? "ok" : "low";
-    return `<div class="trun ${r.step === kept ? "tkept" : ""}"><span class="tn">${r.step + 1}</span><div class="tb"><b>${esc(stepName(r.step))}</b>
-      <div class="tbar ${tone}"><i style="--w:${w.toFixed(1)}%"></i><s style="--t:${((target / top) * 100).toFixed(1)}%"></s></div><small>${esc(runLine(r, target))}</small></div></div>`;
+  const results = runs.map((run) => ({ run, ...tuneRow(run, target) }));
+  const top = Math.max(target * 1.25, ...results.map(({ fps }) => fps ?? 0)) || 1;
+  const rows = results.map(({ run, fps, label, warning }) => {
+    const line = t(label, { time: mmss(run.secs), fps: fps === null ? "" : fps1(fps), target });
+    const bar = fps === null ? "" : `<div class="tbar ${fps >= target ? "ok" : "low"}" aria-hidden="true"><i style="--w:${((fps / top) * 100).toFixed(1)}%"></i><s style="--t:${((target / top) * 100).toFixed(1)}%"></s></div>`;
+    return `<div class="trun ${run.step === kept ? "tkept" : ""}"><span class="tn">${run.step + 1}</span><div class="tb"><b>${esc(stepName(run.step))}</b>
+      ${bar}<small>${esc(line)}${warning ? ` · <span class="twarn">${esc(t(warning))}</span>` : ""}</small></div></div>`;
   });
   if (live !== null) rows.push(`<div class="trun live"><span class="tn">${live + 1}</span><div class="tb"><b>${esc(stepName(live))}</b><div class="tbar"><i class="run"></i><s style="--t:${((target / top) * 100).toFixed(1)}%"></s></div></div></div>`);
   return `<div class="truns">${rows.join("")}</div>`;
@@ -2850,7 +2838,10 @@ function tuneDiff(r: TuneReport): [string, string][] {
 
 function tuneHead(r: TuneReport): [string, string] {
   const o = r.outcome;
-  if (o.kept === null) return [r.failed ? t("ui.tune.head_failed") : r.stopped ? t("ui.tune.head_stopped") : t("ui.tune.head_none"), t("ui.tune.why_none")];
+  if (o.kept === null) {
+    const head = r.failed ? "ui.tune.head_failed" : r.stopped ? "ui.tune.head_stopped" : "ui.tune.head_none";
+    return [t(head), t(noPickReason(r)!, { target: r.target })];
+  }
   if (o.reached) return [t("ui.tune.head_reached", { step: stepName(o.kept) }), t("ui.tune.why_reached", { target: r.target, fps: fps1(o.fps ?? 0) })];
   return [t("ui.tune.head_closest", { target: r.target }), t("ui.tune.why_closest", { step: stepName(o.kept), fps: fps1(o.fps ?? 0) })];
 }
@@ -2883,14 +2874,14 @@ function tuneLayer(): string {
   ].join("");
   const put = r.restoreProblems.length
     ? `<div class="warnbox"><p>${esc(t("ui.tune.not_put_back"))}</p><ul class="changes">${r.restoreProblems.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`
-    : `<p class="fine">${esc(t("ui.tune.put_back"))}</p>`;
+    : r.outcome.restoreFailed ? "" : `<p class="fine">${esc(t("ui.tune.put_back"))}</p>`;
   const take = r.picks.length
     ? `${diff.length ? `<p>${esc(t("ui.tune.changes"))}</p><ul class="changes">${rows}</ul>` : `<p>${esc(t("ui.tune.same"))}</p>`}<p class="fine">${esc(t("ui.tune.not_applied"))}</p>`
     : "";
-  return `<div class="modal-wrap tune-wrap" data-tune-bg><div class="modal wide tune" role="dialog" aria-modal="true" aria-labelledby="t-title">
-    <div class="mi">${ICON_GAUGE}</div><h2 id="t-title">${esc(head)}</h2>
-    <p>${esc(why)}</p>${notes}
-    <p class="fine">${esc(r.save ? t("ui.tune.on_preset", { name: r.save }) : t("ui.tune.on_own"))}</p>
+  return `<div class="modal-wrap tune-wrap" data-tune-bg><div class="modal wide tune" role="dialog" aria-modal="true" aria-labelledby="t-title" aria-describedby="t-why">
+    <div class="mi">${ICON_GAUGE}</div><h2 id="t-title" tabindex="-1">${esc(head)}</h2>
+    <p id="t-why">${esc(why)}</p>${notes}
+    ${r.save && r.outcome.restoreFailed ? "" : `<p class="fine">${esc(r.save ? t("ui.tune.on_preset", { name: r.save }) : t("ui.tune.on_own"))}</p>`}
     ${r.runs.length ? runBars(r.runs, r.target, r.outcome.kept, null) : ""}
     ${take}${put}
     ${r.file ? `<p class="fine">${esc(t("ui.tune.report", { file: r.file }))}</p>` : ""}
@@ -2905,7 +2896,7 @@ function tuneCard(i: number): string {
   let last = "";
   if (tuneRep && !tuneView) {
     const o = tuneRep.outcome;
-    const text = o.kept === null ? t("ui.tune.last_none") : o.reached ? t("ui.tune.last_reached", { step: stepName(o.kept), fps: tuneRep.target }) : t("ui.tune.last_closest", { fps: tuneRep.target, step: stepName(o.kept) });
+    const text = o.kept === null ? tuneHead(tuneRep)[1] : o.reached ? t("ui.tune.last_reached", { step: stepName(o.kept), fps: tuneRep.target }) : t("ui.tune.last_closest", { fps: tuneRep.target, step: stepName(o.kept) });
     last = `<div class="tlast"><span class="dot ${o.reached ? "calm" : "warn calm"}"></span><span>${esc(text)}</span><button class="btn sm" data-tune="show">${esc(t("ui.tune.show"))}</button></div>`;
   }
   return `<section class="card reveal" data-section="tune" style="--i:${i}">
@@ -3036,11 +3027,13 @@ function renderTune() {
     return;
   }
   const fresh = !host.firstElementChild;
+  const openingResult = !tuneProg && !host.querySelector("[data-tune-bg]");
   patch(host, html);
   host.querySelectorAll<HTMLButtonElement>("[data-tune]").forEach((b) => (b.onclick = () => tuneAct(b.dataset.tune!)));
   const bg = host.querySelector<HTMLElement>("[data-tune-bg]");
   if (bg) bg.onpointerdown = (e) => { if (e.target === bg) tuneAct("close"); };
-  if (fresh) (host.querySelector<HTMLElement>(".btn.acc") ?? host.querySelector<HTMLElement>(".actions .btn:last-child"))?.focus();
+  if (openingResult) host.querySelector<HTMLElement>("#t-title")?.focus();
+  else if (fresh) host.querySelector<HTMLElement>("[data-tune=stop]")?.focus();
 }
 
 /** Where Tune is (a window opened again while it runs), and a Tune cut short that was undone at this start. */
@@ -3071,7 +3064,7 @@ async function tuneSync(first: boolean) {
 
 /** Made-up answers for the dev preview (`?demo=tune-running`, tune-stopped, tune-done, tune-none, tune-failed). */
 function demoTune(kind: string): TuneReport {
-  const run = (step: number, fps: number | null, more: Partial<TuneRun> = {}): TuneRun => ({ step, fps, lines: fps ? 22 : 3, world: true, endedEarly: false, secs: 214, ...more });
+  const run = (step: number, fps: number | null, more: Partial<TuneRun> = {}): TuneRun => ({ step, fps, world: true, end: "completed", close: "clean", secs: 214, ...more });
   const picks = (step: number): [string, string][] => {
     const p: [string, string][] = [["DetailPreset", "Profile"], ["D_texture_detail", "Profile"], ["Resolution", "1080p"], ["Upscaler", "DLSS"], ["UpscaleQuality", "Native"]];
     if (step >= 1) p.push(["D_lod_scale", step >= 3 ? "0.5" : "0.75"], ["D_grass_lod", step >= 2 ? "0.25" : "0.5"]);
@@ -3081,10 +3074,16 @@ function demoTune(kind: string): TuneReport {
   };
   const file = "D:\\Games\\ViCity\\logs\\tune-20261210-221500.txt";
   const base = { target: 60, steps: 6, restoreProblems: [] as string[], file, failed: null as string | null, stopped: false, save: null as string | null };
-  if (kind === "stopped") return { ...base, runs: [run(0, 41.2), run(1, 47.9)], outcome: { kept: 1, fps: 47.9, reached: false }, picks: picks(1), stopped: true };
-  if (kind === "none") return { ...base, runs: [run(0, null, { endedEarly: true, secs: 131 }), run(1, null, { world: false, secs: 420 })], outcome: { kept: null, fps: null, reached: false }, picks: [] };
-  if (kind === "failed") return { ...base, runs: [run(0, 52.4)], outcome: { kept: 0, fps: 52.4, reached: false }, picks: picks(0), failed: "Windows did not let vicity-engine.exe start (Access is denied.). If a security prompt or your antivirus asked about vicity-engine.exe, allow it, then press Play again.", restoreProblems: ["D:\\Games\\ViCity\\bin\\winmm.dll: The process cannot access the file because it is being used by another process."] }; // i18n-ignore: made-up data of the dev preview
-  return { ...base, runs: [run(0, 44.8), run(1, 53.1), run(2, 61.7)], outcome: { kept: 2, fps: 61.7, reached: true }, picks: picks(2) };
+  const empty = { kept: null, fps: null, reached: false, restoreFailed: false };
+  if (kind === "stopped") return { ...base, runs: [run(0, 41.2), run(1, 47.9, { end: "stopped" })], outcome: empty, picks: [], stopped: true };
+  if (kind === "none") return { ...base, runs: [
+    run(0, 62, { end: "endedEarly", close: "notRunning", secs: 131 }),
+    run(1, null, { end: "endedEarly", world: false, close: "notRunning" }),
+    run(2, null, { end: "worldTimedOut", world: false, secs: 420 }),
+    run(3, 73, { end: "samplingTimedOut", secs: 420 }),
+  ], outcome: empty, picks: [] };
+  if (kind === "failed") return { ...base, runs: [run(0, 52.4)], outcome: { ...empty, restoreFailed: true }, picks: [], failed: "Windows did not let vicity-engine.exe start (Access is denied.). If a security prompt or your antivirus asked about vicity-engine.exe, allow it, then press Play again.", restoreProblems: ["D:\\Games\\ViCity\\bin\\winmm.dll: The process cannot access the file because it is being used by another process."] }; // i18n-ignore: made-up data of the dev preview
+  return { ...base, runs: [run(0, 44.8), run(1, 53.1, { close: "failed" }), run(2, 61.7, { close: "timedOut" })], outcome: { kept: 2, fps: 61.7, reached: true, restoreFailed: false }, picks: picks(2) };
 }
 
 // ---- the Benchmark (see src-tauri/src/bench.rs) ----------------------------------------------------------------
