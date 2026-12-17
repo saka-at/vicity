@@ -4010,9 +4010,20 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    // Claim once, before cutting a piece or asking for upload memory. Keep
+    // the object alive across a make and through queueing. If the make
+    // fails, no_upload re-arms the resend.
+    let _alive = if matches!(why, Upload::FrameRetry) {
+        let Some(alive) = shadow.readback.as_ref().unwrap().claim_frame_retry() else {
+            return;
+        };
+        Some(alive)
+    } else {
+        None
+    };
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
@@ -4030,6 +4041,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                         return;
                     }
                 }
+                sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
             }
         }
     }
@@ -4061,14 +4073,6 @@ fn owned_upload_held(
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
-    let _alive = if matches!(why, Upload::FrameRetry) {
-        let Some(alive) = shadow.readback.as_ref().unwrap().claim_frame_retry() else {
-            return;
-        };
-        Some(alive)
-    } else {
-        None
-    };
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
@@ -4124,6 +4128,11 @@ fn owned_upload_held(
 /// submission ([`owned_sends`]).
 pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn staging_counts() -> (u32, usize) {
+    OWNED_SENDS.lock().unwrap().staging.counts()
 }
 
 /// The uploads waiting, in the order they were made, taken by submission
