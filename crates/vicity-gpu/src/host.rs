@@ -13834,6 +13834,48 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if title_dst {
         crate::regions::into(dst as usize, len);
     }
+    copy_mapped_bytes(dst, src, len, title_dst);
+}
+
+/// Refresh only the CPU-owned slices of a mirror. The range walker holds
+/// the ownership read lock, so do not call copy_mapped's lookup again.
+pub(super) fn refresh_mirror(
+    dst: *mut u8,
+    from: usize,
+    to: usize,
+    mut changed: impl FnMut(usize, usize),
+) -> usize {
+    let _zone = vicity_tracy::zone_fine!("refresh of title memory");
+    // Reservation diagnostics can take REGIONS before OWNED. Report
+    // reads after dropping OWNED, saving the ranges only on a split.
+    #[cfg(feature = "diagnostics")]
+    let mut parts = Vec::new();
+    let copied = crate::regions::refresh_mirror(from, to, |a, b| {
+        copy_mapped_bytes(dst.wrapping_add(a - from), a as *const u8, b - a, false);
+        changed(a, b);
+        #[cfg(feature = "diagnostics")]
+        if (a, b) != (from, to) {
+            parts.push((a, b));
+        }
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        let report = |a, b| {
+            crate::regions::read(a, b);
+            crate::regions::read_any(a, b - a);
+        };
+        if copied == to - from {
+            report(from, to);
+        } else {
+            for (a, b) in parts {
+                report(a, b);
+            }
+        }
+    }
+    copied
+}
+
+fn copy_mapped_bytes(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is
