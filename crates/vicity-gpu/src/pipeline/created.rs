@@ -270,6 +270,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     // after all appends succeeded and both DISK and NOTED were released.
     if matches!(result, Some(Ok(_))) {
         super::resident::save();
+    } else if matches!(result, Some(Err(_))) && super::resident::waiting() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("pipelines: graphics first uses deferred because the creation list could not be saved");
+        });
     }
     result
 }

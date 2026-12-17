@@ -29,17 +29,15 @@ pub(super) enum Order {
 }
 
 impl Plan {
-    fn order(&self, key: &str, compute: bool, may_defer: bool, replayed: bool) -> Order {
+    fn order(&self, key: &str, compute: bool, may_defer: bool) -> Order {
         let known = if compute {
             self.compute.contains(key) || self.opening.is_some_and(|keys| keys.contains(key))
         } else {
-            // Racing title creations alone cannot validate stale hints.
-            // listed can promote a queued job once fully resolved.
-            replayed && self.graphics.contains(key)
+            self.graphics.contains(key)
         };
         if known {
             Order::Preferred
-        } else if compute && self.defer && may_defer && replayed {
+        } else if compute && self.defer && may_defer {
             Order::Defer
         } else {
             Order::Ordinary
@@ -82,9 +80,9 @@ pub(super) fn begin(quads: &HashSet<String>) {
     });
 }
 
-pub(super) fn order(key: &str, compute: bool, may_defer: bool, replayed: bool) -> Order {
+pub(super) fn order(key: &str, compute: bool, may_defer: bool) -> Order {
     PLAN.get()
-        .map_or(Order::Ordinary, |plan| plan.order(key, compute, may_defer, replayed))
+        .map_or(Order::Ordinary, |plan| plan.order(key, compute, may_defer))
 }
 
 /// Only on first compute use. No allocations or locking for known keys.
@@ -143,15 +141,13 @@ mod tests {
             defer: false,
             rewarm: false,
         };
-        assert_eq!(plan.order("drawn", false, true, false), Order::Ordinary);
-        assert_eq!(plan.order("drawn", false, true, true), Order::Preferred);
-        assert_eq!(plan.order("new", true, true, true), Order::Ordinary);
+        assert_eq!(plan.order("drawn", false, true), Order::Preferred);
+        assert_eq!(plan.order("new", true, true), Order::Ordinary);
         plan.defer = true;
-        assert_eq!(plan.order("new", false, true, true), Order::Ordinary);
-        assert_eq!(plan.order("seen", true, true, true), Order::Preferred);
-        assert_eq!(plan.order("slow", true, true, true), Order::Preferred);
-        assert_eq!(plan.order("new", true, false, true), Order::Ordinary);
-        assert_eq!(plan.order("new", true, true, false), Order::Ordinary);
-        assert_eq!(plan.order("new", true, true, true), Order::Defer);
+        assert_eq!(plan.order("new", false, true), Order::Ordinary);
+        assert_eq!(plan.order("seen", true, true), Order::Preferred);
+        assert_eq!(plan.order("slow", true, true), Order::Preferred);
+        assert_eq!(plan.order("new", true, false), Order::Ordinary);
+        assert_eq!(plan.order("new", true, true), Order::Defer);
     }
 }

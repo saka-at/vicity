@@ -420,6 +420,7 @@ pub(super) enum Reject {
 struct Ranked {
     keys: Vec<String>,
     sampled: usize,
+    late_overflow: usize,
     duplicates: usize,
     rejected: [usize; 5],
     promoted: usize,
@@ -447,11 +448,12 @@ impl Learning {
     fn ranked(&self, mut check: impl FnMut(&str) -> Result<(), Reject>) -> Ranked {
         let mut result = Ranked::default();
         let mut unique = HashSet::new();
-        let mut rejected = HashSet::new();
+        let mut invalid = HashSet::new();
         let mut opening = Vec::new();
         let mut costly = Vec::new();
         let total = self.total.load(Relaxed);
         let late = if total >= MAX { self.late.load(Relaxed) } else { 0 };
+        result.late_overflow = late.saturating_sub(TAIL);
         let slots = self.slots.iter().take(total.min(MAX) + late.min(TAIL));
         for (i, slot) in slots.enumerate() {
             let Some(sample) = slot.get() else { continue };
@@ -466,7 +468,11 @@ impl Learning {
             }
             if let Err(why) = check(key) {
                 result.rejected[why as usize] += 1;
-                rejected.insert(key);
+                // A failed build or a run's exclusions say nothing about
+                // the stored recipe. Keep its old position without promotion.
+                if why != Reject::Excluded {
+                    invalid.insert(key);
+                }
                 continue;
             }
             if i < MAX {
@@ -481,9 +487,8 @@ impl Learning {
         result.promoted = self.budget.min(costly.len());
         result.over_budget = costly.len() - result.promoted;
         let promote = costly.into_iter().take(self.budget).map(|(_, _, key)| key);
-        // Preserve unobserved history even during a partial replay. A
-        // rejected observation must not sneak back through that history.
-        let older = self.previous.iter().map(String::as_str).filter(|key| !rejected.contains(key));
+        // Drop only invalid or quarantined records from previous runs.
+        let older = self.previous.iter().map(String::as_str).filter(|key| !invalid.contains(key));
         result.keys = merge(promote.chain(opening).chain(older), MAX);
         result
     }
@@ -534,6 +539,7 @@ pub(crate) fn save() {
         pending,
         sampled = next.sampled,
         omitted,
+        late_overflow = next.late_overflow,
         saturated = total >= MAX,
         promoted = if saved.is_ok() { next.promoted } else { 0 },
         over_budget = next.over_budget,
@@ -543,7 +549,8 @@ pub(crate) fn save() {
         rejected_variant = variant,
         rejected_quarantine = quarantine,
         rejected_excluded = excluded,
-        learned = next.keys.len(),
+        saved = saved.is_ok(),
+        learned = if saved.is_ok() { next.keys.len() } else { 0 },
         bundled = count(|p| &p.seeded),
         predicted_fades = count(|p| &p.predicted),
         free_slots = count(|p| &p.spare),
@@ -674,16 +681,32 @@ mod tests {
         assert_eq!(&ranked.keys[..2], &[pending, slow]);
         assert_eq!(&ranked.keys[2..], &keys[..MAX - 2]);
         assert_eq!(ranked.sampled, MAX + 2);
+        assert_eq!(ranked.late_overflow, 0);
         assert_eq!(seen.omitted.load(Relaxed), 1);
         for i in MAX..MAX + 2 * TAIL {
             seen.note(&format!("{i:032x}"), Some(Duration::ZERO), true, Miss::Listed);
         }
         assert_eq!(seen.slots.len(), MAX + TAIL);
         assert!(std::mem::size_of_val(&*seen.slots) <= (MAX + TAIL) * 64);
-        assert_eq!(seen.ranked(|_| Ok(())).sampled, MAX + TAIL);
+        let ranked = seen.ranked(|_| Ok(()));
+        assert_eq!(ranked.sampled, MAX + TAIL);
+        assert_eq!(ranked.late_overflow, 2 + TAIL);
         assert_eq!(seen.omitted.load(Relaxed), 3 + TAIL);
         assert_eq!(seen.pending.load(Relaxed), 1 + 2 * TAIL);
         assert_eq!(seen.total.load(Relaxed), MAX + 3 + 2 * TAIL);
+    }
+
+    #[test]
+    fn failed_build_keeps_history_in_order_but_quarantine_removes_it() {
+        let [before, failed, quarantined, after] = ["a", "b", "c", "d"].map(|s| s.repeat(32));
+        let seen = Learning::new(vec![before.clone(), failed.clone(), quarantined.clone(), after.clone()], 16);
+        seen.note(&failed, Some(Duration::from_millis(8)), true, Miss::Listed);
+        seen.note(&quarantined, Some(Duration::ZERO), true, Miss::Listed);
+        let ranked = seen.ranked(|key| {
+            if key == failed { Err(Reject::Excluded) } else { Err(Reject::Quarantine) }
+        });
+        assert_eq!(ranked.promoted, 0);
+        assert_eq!(ranked.keys, [before, failed, after]);
     }
 
     #[test]

@@ -1292,8 +1292,8 @@ fn queue(p: &Arc<Pending>) -> used::Order {
     // be observed. Always make those, and keep offline precompile complete.
     let compute = p.computes();
     let can_wait = compute && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
-    let replayed = p.replayed.load(Ordering::Relaxed);
-    let order = used::order(p.key(), compute, can_wait, replayed);
+    let may_defer = can_wait && p.replayed.load(Ordering::Relaxed);
+    let order = used::order(p.key(), compute, may_defer);
     if order == used::Order::Defer {
         // Only speculative work is deferred. ready() still submits the
         // real dispatch at REQUESTED priority and waits for completion.
