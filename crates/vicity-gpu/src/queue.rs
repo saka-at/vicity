@@ -1194,6 +1194,15 @@ mod tests {
 
     #[test]
     fn deferred_reset_orders_a_wait_after_both_relay_signals() {
+        check_deferred_reset(false);
+    }
+
+    #[test]
+    fn a_poll_between_relay_signals_cannot_release_the_next_wait() {
+        check_deferred_reset(true);
+    }
+
+    fn check_deferred_reset(poll_between: bool) {
         for transfer in [false, true] {
             let desc = QueueDesc { kind: 2, priority: 0, flags: 0, nodes: 1 };
             let mut q = std::ptr::null();
@@ -1218,9 +1227,14 @@ mod tests {
             let batch = lock(&queue(q).flight).take().unwrap();
             assert_eq!(batch.len(), 2);
             assert!(!ran.load(Ordering::Acquire));
-            for signal in batch {
-                signal.publish();
+            let mut signals = batch.into_iter();
+            signals.next().unwrap().publish();
+            if poll_between {
+                assert_eq!(crate::fence::value(f), 1);
+                release_held(Releaser::Fence);
+                assert!(!ran.load(Ordering::Acquire), "released before reset, transfer={transfer}");
             }
+            signals.next().unwrap().publish();
             release_held(Releaser::Fence);
             assert_eq!(crate::fence::value(f), 0);
             assert!(!ran.load(Ordering::Acquire), "consumed the pre-reset 1, transfer={transfer}");
