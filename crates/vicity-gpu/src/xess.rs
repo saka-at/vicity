@@ -357,41 +357,22 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
     }
     let mut code = FFX_ERROR;
     crate::list::with_state(title_list, |list, state| {
-        // Inputs read by compute shaders, the output written: one stated otherwise is moved for the call and back.
-        const COMPUTE_READ: u32 = 1 << 2;
-        const UNORDERED: u32 = 1 << 1;
         const OUTPUT: usize = 6;
         let used = [0, 1, 2, OUTPUT];
-        let needs = |i: usize| if i == OUTPUT { UNORDERED } else { COMPUTE_READ };
-        let legacy = |s: u32| -> u32 {
-            [(UNORDERED, 0x8), (COMPUTE_READ, 0x40), (1 << 3, 0x80), (1 << 4, 0x800), (1 << 5, 0x400), (1 << 8, 0x4), (1 << 9, 0x10)]
-                .iter()
-                .filter(|(b, _)| s & b != 0)
-                .fold(0, |a, (_, l)| a | l)
-        };
-        let moved: Vec<(usize, u32, u32)> = used
-            .into_iter()
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some() && states[i] & needs(i) == 0)
-            .map(|i| (i, legacy(states[i]), legacy(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
-        let host: [Option<&ID3D12Resource>; 4] = [
-            crate::dlss::input_resource(list, named[0]),
-            crate::dlss::input_resource(list, named[1]),
-            crate::dlss::input_resource(list, named[2]),
-            crate::dlss::output_resource(list, named[OUTPUT]),
-        ];
+        let mut states = states;
+        let (host, moved) = crate::fsr::prepare_dispatch(list, named, &mut states, 3);
         let mut result = None;
-        if host.iter().all(Option::is_some) {
+        if used.iter().all(|&i| host[i].is_some()) {
+            for i in used {
+                crate::list::uses(list, named[i], if i == OUTPUT { 0x8 } else { 0x40 });
+            }
             let params = ExecuteParams {
                 color: raw(host[0]),
                 velocity: raw(host[2]),
                 depth: raw(host[1]),
                 exposure: std::ptr::null_mut(),
                 responsive: std::ptr::null_mut(),
-                output: raw(host[3]),
+                output: raw(host[OUTPUT]),
                 jitter,
                 exposure_scale: 1.0,
                 reset: u32::from(reset),
@@ -409,7 +390,7 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
                 tracing::warn!("XeSS: a dispatch recorded nothing; a resource the title named has no host copy (said once)");
             }
         }
-        for &(i, from, to) in &moved {
+        for &(i, from, to) in moved.iter().rev() {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some(result) = result else { return };

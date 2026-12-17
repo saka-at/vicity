@@ -2668,6 +2668,7 @@ fn create() -> windows::core::Result<Host> {
         // The sizes of the heap pass's logs (`VICITY_VIEW_LOGS`), read and said here with no lock held: not first
         // at a change of host copies, which is told with the copies' table locked (`descriptor::stage::changed`).
         crate::descriptor::view_logs();
+        crate::descriptor::prepared::init(&device);
         Ok(Host {
             pipeline_roots: Default::default(),
             dynamic_depth_bias,
@@ -13834,6 +13835,48 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if title_dst {
         crate::regions::into(dst as usize, len);
     }
+    copy_mapped_bytes(dst, src, len, title_dst);
+}
+
+/// Refresh only the CPU-owned slices of a mirror. The range walker holds
+/// the ownership read lock, so do not call copy_mapped's lookup again.
+pub(super) fn refresh_mirror(
+    dst: *mut u8,
+    from: usize,
+    to: usize,
+    mut changed: impl FnMut(usize, usize),
+) -> usize {
+    let _zone = vicity_tracy::zone_fine!("refresh of title memory");
+    // Reservation diagnostics can take REGIONS before OWNED. Report
+    // reads after dropping OWNED, saving the ranges only on a split.
+    #[cfg(feature = "diagnostics")]
+    let mut parts = Vec::new();
+    let copied = crate::regions::refresh_mirror(from, to, |a, b| {
+        copy_mapped_bytes(dst.wrapping_add(a - from), a as *const u8, b - a, false);
+        changed(a, b);
+        #[cfg(feature = "diagnostics")]
+        if (a, b) != (from, to) {
+            parts.push((a, b));
+        }
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        let report = |a, b| {
+            crate::regions::read(a, b);
+            crate::regions::read_any(a, b - a);
+        };
+        if copied == to - from {
+            report(from, to);
+        } else {
+            for (a, b) in parts {
+                report(a, b);
+            }
+        }
+    }
+    copied
+}
+
+fn copy_mapped_bytes(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is
@@ -14834,6 +14877,7 @@ fn pipeline_waits_line() {
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
+    readback_counts: [u64; 4],
     since: std::time::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
@@ -14863,6 +14907,7 @@ impl Meter {
         crate::dropwhy::restart();
         PRESENTED.store(0, Ordering::Relaxed);
         Meter {
+            readback_counts: [0; 4],
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -15215,6 +15260,7 @@ impl Meter {
             crate::allocators::log(frames);
             // At INFO, only where a pass looked at every slot or took over 20 ms.
             crate::draw::heap_pass_line(window);
+            crate::descriptor::prepared::line(window);
             // At INFO, only where a drop on the release thread took over 20 ms
             // or an object waited over 50 ms for it.
             crate::release::line(window);
@@ -15388,6 +15434,15 @@ impl Meter {
                     to_ms(dd[8]),
                     to_ms(dd[9]),
                     to_ms(dd[10]),
+                );
+            }
+            let counts = crate::copyback::readbacks::upload_snapshots();
+            if counts != self.readback_counts {
+                self.readback_counts = counts;
+                let [retried, exhausted, unsettled, resent] = counts;
+                tracing::info!(
+                    "readback uploads since the start: upload snapshot retried {retried}, exhausted {exhausted}, unsettled \
+                     {unsettled}, resends {resent}"
                 );
             }
             crate::cardzones::report();
