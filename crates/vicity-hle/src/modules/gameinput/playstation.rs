@@ -1034,6 +1034,7 @@ mod output {
         desired: Effects,
         state: State,
         failures: usize,
+        tried_release: bool,
         counters: Counters,
     }
 
@@ -1047,6 +1048,7 @@ mod output {
                 desired: Effects::default(),
                 state: State::Fresh,
                 failures: 0,
+                tried_release: false,
                 counters: Counters::default(),
             }
         }
@@ -1121,6 +1123,7 @@ mod output {
                     }
                     self.state = State::Acknowledged(wanted);
                     self.failures = 0;
+                    self.tried_release = false;
                     return true;
                 }
                 Completion::Bytes(_) => self.counters.short += 1,
@@ -1136,9 +1139,12 @@ mod output {
                     motors_may_run: motors_may_run || wanted.motors_active(),
                     attempted_channels: wanted.active_channels(),
                 };
-                self.failures = (self.failures + 1).min(RETRY_MS.len());
+                // Distinguish the last fast retry from the first slow one.
+                self.failures = (self.failures + 1).min(RETRY_MS.len() + 1);
             }
-            if self.counters.failures == 0 {
+            if self.counters.failures == 0
+                && !super::RELEASING.load(std::sync::atomic::Ordering::Acquire)
+            {
                 tracing::info!(
                     pad = self.pad.name(),
                     bluetooth = self.bluetooth,
@@ -1171,18 +1177,22 @@ mod output {
                 State::Fresh if !self.manage_triggers && wanted == Effects::default() => return true,
                 State::Acknowledged(sent) if sent == wanted => return true,
                 State::Uncertain { retry_at, attempted_channels, .. } => {
-                    // Only a drop from the last attempted report can bypass
-                    // backoff. Swapping motors or sampling an unsent ON then
-                    // OFF must not block input on every frame.
+                    // Spend a fast retry early on a release, never restart
+                    // the sequence. In the slow phase allow just the first
+                    // all-off transition through early, even if it follows
+                    // a failed write immediately. Only success rearms it.
+                    let fast = self.failures <= RETRY_MS.len();
                     let active = wanted.active_channels();
-                    if active >= attempted_channels && now() < retry_at {
+                    let release = active == 0 && attempted_channels != 0;
+                    let urgent = (fast && active < attempted_channels)
+                        || (release && !self.tried_release);
+                    if !urgent && now() < retry_at {
                         return true;
                     }
-                    if active == 0 && attempted_channels != 0 {
-                        self.failures = 0;
-                    }
+                    self.tried_release |= release;
                     self.counters.retries += 1;
-                    RETRY_WRITE_MS
+                    // A slow Bluetooth link may never finish in 20 ms.
+                    if fast { RETRY_WRITE_MS } else { WRITE_MS }
                 }
                 _ => WRITE_MS,
             };
@@ -1315,7 +1325,7 @@ mod output {
                 assert_off(report);
                 Completion::Bytes(0)
             });
-            let due = now + Duration::from_millis(20);
+            let due = now + Duration::from_millis(40);
             out.service(off, || due, |report, _| {
                 assert_off(report);
                 Completion::Bytes(report.len())
@@ -1367,13 +1377,13 @@ mod output {
             assert_eq!(out.counters.retries, 5);
             out.service(Effects::default(), || clock.get(), |report, timeout| {
                 assert_off(report);
-                assert_eq!(timeout, 20);
+                assert_eq!(timeout, 100);
                 Completion::Timeout
             });
-            let due = clock.get() + Duration::from_millis(20);
+            let due = clock.get() + Duration::from_millis(1000);
             out.service(Effects::default(), || due, |report, timeout| {
                 assert_off(report);
-                assert_eq!(timeout, 20);
+                assert_eq!(timeout, 100);
                 Completion::Bytes(report.len())
             });
             assert_eq!(out.counters.attempts, 8);
@@ -1388,31 +1398,31 @@ mod output {
                 let at = |ms| start + Duration::from_millis(ms);
                 let off = Effects::default();
                 out.service(on(0x8000), || start, |_, _| Completion::Timeout);
-                for ms in [0, 20, 60, 140, 300, 1300, 2300] {
+                for ms in [0, 40, 120, 280, 1280, 2280] {
                     if ms > 0 {
                         assert_eq!(out.wait_ms(at(ms - 1)), 1);
                         out.service(off, || at(ms - 1), |_, _| panic!("early retry"));
                     }
                     let connected = out.service(off, || at(ms), |report, timeout| {
                         assert_off(report);
-                        assert_eq!(timeout, 20);
+                        assert_eq!(timeout, if ms < 1000 { 20 } else { 100 });
                         match ms {
-                            1300 => Completion::Bytes(report.len() - 1),
-                            2300 if disconnect => Completion::Disconnected,
-                            2300 => Completion::Bytes(report.len()),
+                            1280 => Completion::Bytes(report.len() - 1),
+                            2280 if disconnect => Completion::Disconnected,
+                            2280 => Completion::Bytes(report.len()),
                             _ => Completion::Failed,
                         }
                     });
-                    assert_eq!(connected, ms != 2300 || !disconnect);
+                    assert_eq!(connected, ms != 2280 || !disconnect);
                 }
-                assert_eq!(out.counters.attempts, 8);
+                assert_eq!(out.counters.attempts, 7);
                 assert_eq!(out.counters.uncertain_off_sent, u64::from(!disconnect));
                 assert_eq!(out.service(off, || at(4300), |_, _| panic!("finished")), !disconnect);
             }
         }
 
         #[test]
-        fn changing_on_keeps_backoff_and_uses_short_retries() {
+        fn changing_on_keeps_backoff_and_gets_a_full_slow_attempt() {
             let mut out = connection();
             let start = Instant::now();
             let mut writes = Vec::new();
@@ -1429,12 +1439,159 @@ mod output {
                     }
                 });
             }
-            assert_eq!(writes, [(0, 100), (20, 20), (60, 20), (140, 20), (300, 20), (1300, 20)]);
+            assert_eq!(writes, [(0, 100), (20, 20), (60, 20), (140, 20), (300, 20), (1300, 100)]);
             out.service(on(0x9000), || start + Duration::from_secs(2), |report, timeout| {
                 assert_eq!(timeout, 100);
                 Completion::Bytes(report.len())
             });
             assert_eq!(out.counters.attempts, 7);
+        }
+
+        #[test]
+        fn late_off_bypasses_slow_cooldown_once_per_failure_streak() {
+            let mut out = connection();
+            let start = Instant::now();
+            let off = Effects::default();
+            for base in [0_u64, 5000] {
+                let at = |ms: u64| start + Duration::from_millis(base + ms);
+                for ms in [0, 20, 60, 140, 300] {
+                    out.service(on(0x8000), || at(ms), |_, _| Completion::Failed);
+                }
+                // A first OFF immediately after a slow timeout can cost
+                // two full writes in one second. Repeated flips cannot.
+                let clock = Cell::new(at(1300));
+                for wanted in [on(0x8000), off] {
+                    out.service(wanted, || clock.get(), |_, timeout| {
+                        assert_eq!(timeout, 100);
+                        clock.set(clock.get() + Duration::from_millis(timeout.into()));
+                        Completion::Timeout
+                    });
+                }
+                assert_eq!(clock.get(), at(1500));
+                out.service(on(0x8000), || at(2500), |_, timeout| {
+                    assert_eq!(timeout, 100);
+                    Completion::Failed
+                });
+                out.service(off, || at(2501), |_, _| panic!("second bypass"));
+                out.service(off, || at(3500), |report, timeout| {
+                    assert_off(report);
+                    assert_eq!(timeout, 100);
+                    Completion::Bytes(report.len())
+                });
+                assert!(matches!(out.state, State::Acknowledged(sent) if sent == off));
+            }
+            assert_eq!(out.counters.attempts, 18);
+        }
+
+        #[test]
+        fn pulsing_every_frame_cannot_restart_fast_retries() {
+            let mut out = connection();
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let mut writes = Vec::new();
+            for frame in 0..500 {
+                let ms = frame * 16;
+                let wanted = if frame % 2 == 0 { on(0x8000) } else { Effects::default() };
+                let tick = start + Duration::from_millis(ms);
+                if tick < clock.get() {
+                    continue; // reader still blocked, sample the latest frame on return
+                }
+                clock.set(tick);
+                out.service(wanted, || clock.get(), |report, timeout| {
+                    if writes.len() == 1 {
+                        assert_off(report);
+                    }
+                    writes.push((ms, timeout));
+                    clock.set(tick + Duration::from_millis(timeout.into()));
+                    Completion::Timeout
+                });
+            }
+            assert_eq!(&writes[..2], &[(0, 100), (112, 20)]);
+            assert!(writes.len() >= 11);
+            // Count the entire timeout at its start, in rolling one-second windows.
+            for &(from, _) in &writes {
+                let blocked: u32 = writes.iter()
+                    .filter(|&&(ms, _)| (from..from + 1000).contains(&ms))
+                    .map(|&(_, timeout)| timeout)
+                    .sum();
+                assert!(blocked <= if from < 1000 { 180 } else { 100 }, "{from}: {blocked}");
+            }
+        }
+
+        #[test]
+        fn dead_sink_keeps_getting_off_for_ten_seconds() {
+            let mut out = connection();
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            out.service(on(0x8000), || start, |_, ms| {
+                clock.set(start + Duration::from_millis(ms.into()));
+                Completion::Timeout
+            });
+            let mut slow = Vec::new();
+            while clock.get() < start + Duration::from_secs(10) {
+                out.service(Effects::default(), || clock.get(), |report, timeout| {
+                    assert_off(report);
+                    if timeout == 100 {
+                        slow.push(clock.get().duration_since(start).as_millis());
+                    }
+                    clock.set(clock.get() + Duration::from_millis(timeout.into()));
+                    Completion::Timeout
+                });
+                clock.set(clock.get() + Duration::from_millis(out.wait_ms(clock.get()).into()));
+            }
+            assert_eq!(slow, [1460, 2560, 3660, 4760, 5860, 6960, 8060, 9160]);
+        }
+
+        #[test]
+        fn slow_bluetooth_recovers_after_one_long_write() {
+            let mut out = Output::new(Sony::DualSense, true, 547, true);
+            let clock = Cell::new(Instant::now());
+            let mut delivered = Vec::new();
+            let mut budgets = Vec::new();
+            let mut sink = |report: &[u8], timeout: u32| {
+                let latency = if budgets.len() == 1 { 120 } else { 60 };
+                budgets.push(timeout);
+                clock.set(clock.get() + Duration::from_millis(timeout.min(latency).into()));
+                if latency > timeout {
+                    return Completion::Timeout;
+                }
+                assert_eq!(report.len(), 547);
+                delivered.push(report[6]);
+                Completion::Bytes(report.len())
+            };
+            out.service(on(0x1000), || clock.get(), &mut sink);
+            out.service(on(0x2000), || clock.get(), &mut sink);
+            for _ in 0..5 {
+                let State::Uncertain { retry_at, .. } = out.state else { panic!("expected retry") };
+                clock.set(retry_at);
+                out.service(on(0x2000), || clock.get(), &mut sink);
+            }
+            assert!(matches!(out.state, State::Acknowledged(sent) if sent == on(0x2000)));
+            out.service(on(0x3000), || clock.get(), &mut sink);
+            assert_eq!(budgets, [100, 100, 20, 20, 20, 20, 100, 100]);
+            assert_eq!(delivered, [0x10, 0x20, 0x30]);
+        }
+
+        #[test]
+        fn healthy_connection_writes_only_changes_and_initial_trigger_clear() {
+            let off = Effects::default();
+            let low = Effects { motors: (0x1000, 0), ..off };
+            let high = Effects { motors: (0x8000, 0), ..off };
+            for hooks in [false, true] {
+                let mut out = Output::new(Sony::DualSense, false, 48, hooks);
+                let mut writes = Vec::new();
+                for wanted in [off, off, low, low, high, high, off, off] {
+                    out.service(wanted, Instant::now, |report, timeout| {
+                        assert_eq!(timeout, 100);
+                        if hooks && writes.is_empty() {
+                            assert_off(report);
+                        }
+                        writes.push(report[4]);
+                        Completion::Bytes(report.len())
+                    });
+                }
+                assert_eq!(writes, &[0, 0x10, 0x80, 0][usize::from(!hooks)..]);
+            }
         }
 
         #[test]
@@ -1460,7 +1617,7 @@ mod output {
             });
             out.service(low, || at(22), |_, _| panic!("backoff"));
             out.service(off, || at(23), |_, _| panic!("unsent ON"));
-            out.service(off, || at(41), |report, _| {
+            out.service(off, || at(101), |report, _| {
                 assert_off(report);
                 Completion::Bytes(report.len())
             });
