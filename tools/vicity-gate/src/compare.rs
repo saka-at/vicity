@@ -20,7 +20,7 @@ pub struct Options {
     pub intended: Option<String>,
     /// Compare FAIL runs too (an ERROR run never is).
     pub allow_fail: bool,
-    /// Compare even what is refused (the reasons become warnings).
+    /// Display diagnostic numbers only, without declaring a winner.
     pub force: bool,
     /// Compare runs that rendered on different adapters.
     pub allow_other_adapters: bool,
@@ -34,24 +34,176 @@ pub struct Options {
 /// of its run.
 pub const BENCH_SCHEMA: &str = "vicity-benchmark/1";
 
-/// A file's summary: the file itself, or of a Benchmark report the summary of its pass `pass` (`standard` when
-/// none is named).
-pub fn summary_of(file: &str, j: Json, pass: Option<&str>) -> Result<Json, String> {
-    if j.get("schema").and_then(Json::str) != Some(BENCH_SCHEMA) {
-        return Ok(j);
+/// Keep provenance outside the summary. No key in the input can impersonate it.
+#[derive(Debug)]
+pub struct Selection {
+    summary: Json,
+    benchmark: Option<Benchmark>,
+}
+
+impl std::ops::Deref for Selection {
+    type Target = Json;
+    fn deref(&self) -> &Json {
+        &self.summary
     }
+}
+
+#[derive(Debug)]
+struct Benchmark {
+    pass: String,
+    comparable: Option<bool>,
+    issues: Option<Vec<String>>,
+    stopped: Option<bool>,
+    restore_problems: Option<u64>,
+}
+
+impl Selection {
+    fn check(&self, file: &str, refusals: &mut Vec<String>) {
+        let Some(b) = &self.benchmark else {
+            // bench.rs hashes the preset archive. gate.ps1 hashes the save tree or writes "none".
+            if self.at(&["identity", "build", "save"]).and_then(Json::str).is_some_and(|s| s.starts_with("preset:")) {
+                refusals.push(format!("{file}: launcher summary without its Benchmark report"));
+            }
+            return;
+        };
+        let pass = &b.pass;
+        if b.comparable != Some(true) || b.issues.as_ref().is_none_or(|v| !v.is_empty()) {
+            let codes = b.issues.as_ref().map_or_else(|| "issues missing".into(), |v| v.join(", "));
+            refusals.push(format!("{file}: Benchmark pass {pass} rejected or unverified ({codes})"));
+        }
+        if b.stopped != Some(false) {
+            refusals.push(format!("{file}: Benchmark stopped or completion unverified"));
+        }
+        if b.restore_problems != Some(0) {
+            refusals.push(format!("{file}: Benchmark restore_problems nonzero or missing"));
+        }
+    }
+}
+
+// Json preserves duplicate keys and get() reads the first. Check before any selection.
+fn unique_keys(j: &Json, names: &[&str]) -> Result<(), String> {
+    let Json::Obj(fields) = j else { return Ok(()) };
+    let mut keys = BTreeSet::new();
+    for (key, _) in fields {
+        if names.iter().any(|name| key.eq_ignore_ascii_case(name)) && !keys.insert(key.to_ascii_lowercase()) {
+            return Err(format!("duplicate or ambiguous key {key}"));
+        }
+    }
+    Ok(())
+}
+
+// Settings are iterated by their original names. Only the cap is looked up directly.
+fn summary_keys(j: &Json) -> Result<(), String> {
+    unique_keys(j, &["schema", "verdict", "identity", "adapter", "settings", "segments", "gameplay",
+        "thresholds", "fps", "frame_ms", "board"])?;
+    let check = |path: &[&str], names: &[&str]| match j.at(path) {
+        Some(obj) => unique_keys(obj, names),
+        None => Ok(()),
+    };
+    check(&["identity"], &["nominal_seconds", "build"])?;
+    check(&["identity", "build"], &["vicity_sha256", "jaxe_sha256", "title_sha256", "launcher_sha256", "input", "save"])?;
+    check(&["adapter"], &["name"])?;
+    check(&["settings"], &[FRAME_CAP_SETTING])?;
+    if let Some(Json::Obj(fields)) = j.get("settings") {
+        // Run::read collects these by exact name. An exact duplicate
+        // would silently replace the first value in the map.
+        let mut settings = BTreeSet::new();
+        for (key, _) in fields {
+            if !PER_RUN_SETTINGS.contains(&key.as_str()) && !settings.insert(key) {
+                return Err(format!("duplicate setting {key}"));
+            }
+        }
+    }
+    check(&["gameplay"], &["seconds", "source"])?;
+    check(&["thresholds"], &["skip_s"])?;
+    check(&["fps"], &["median"])?;
+    check(&["frame_ms"], &["median"])?;
+    if let Some(Json::Arr(segments)) = j.get("segments") {
+        for seg in segments {
+            unique_keys(seg, &["name", "fps"])?;
+            if let Some(fps) = seg.get("fps") {
+                unique_keys(fps, &["median"])?;
+            }
+        }
+    }
+    check(&["board"], &["measured", "min_draws", "figures"])?;
+    check(&["board", "figures"], &["frame_times"])?;
+    for (path, _, _) in BOARD {
+        check(&["board", "figures"], &[path[0]])?;
+        if path.len() == 2 {
+            check(&["board", "figures", path[0]], &[path[1]])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn summary_of(file: &str, j: Json, pass: Option<&str>) -> Result<Selection, String> {
+    let context = |e| format!("{file}: {e}");
+    unique_keys(&j, &["schema"]).map_err(context)?;
+    if j.get("schema").and_then(Json::str) != Some(BENCH_SCHEMA) {
+        if ["passes", "stopped", "restore_problems", "comparable", "issues", "summary", "pass"].iter().any(|k| j.get(k).is_some()) {
+            return Err(format!("{file}: misplaced Benchmark fields"));
+        }
+        summary_keys(&j).map_err(context)?;
+        return Ok(Selection { summary: j, benchmark: None });
+    }
+    unique_keys(&j, &["passes", "stopped", "restore_problems"]).map_err(context)?;
+    let flag = |obj: &Json, key: &str| match obj.get(key) {
+        Some(Json::Bool(v)) => Ok(Some(*v)),
+        None => Ok(None),
+        _ => Err(format!("{file}: expected boolean {key}")),
+    };
+    if ["pass", "summary", "issues", "comparable", "benchmark_rejection"].iter().any(|k| j.get(k).is_some()) {
+        return Err(format!("{file}: misplaced Benchmark pass fields"));
+    }
+    let stopped = flag(&j, "stopped")?;
+    let restore_problems = match j.get("restore_problems") {
+        Some(Json::Num(n)) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+        None => None,
+        _ => return Err(format!("{file}: invalid restore_problems count")),
+    };
     let want = pass.unwrap_or("standard");
     let Some(Json::Arr(passes)) = j.get("passes") else {
         return Err(format!("{file}: a Benchmark report without passes"));
     };
-    let found = passes.iter().find(|p| p.get("pass").and_then(Json::str) == Some(want));
-    match found.and_then(|p| p.get("summary")) {
-        Some(sm) if !matches!(sm, Json::Null) => Ok(sm.clone()),
-        _ => {
-            let have: Vec<&str> = passes.iter().filter_map(|p| p.get("pass").and_then(Json::str)).collect();
-            Err(format!("{file}: no pass {want} with a summary in this Benchmark report (it has: {}; --pass names one)", have.join(", ")))
+    let mut have = Vec::new();
+    let mut selected = None;
+    for p in passes {
+        unique_keys(p, &["pass", "summary", "issues", "comparable"]).map_err(context)?;
+        let name = p.get("pass").and_then(Json::str).filter(|s| !s.is_empty() && s.trim() == *s)
+            .ok_or_else(|| format!("{file}: invalid Benchmark pass name"))?;
+        if have.iter().any(|other: &&str| name.eq_ignore_ascii_case(other)) {
+            return Err(format!("{file}: ambiguous Benchmark pass {name}"));
+        }
+        have.push(name);
+        if ["stopped", "restore_problems", "passes", "benchmark_rejection"].iter().any(|k| p.get(k).is_some()) {
+            return Err(format!("{file}: ambiguous Benchmark pass fields"));
+        }
+        let comparable = flag(p, "comparable")?;
+        let issues = match p.get("issues") {
+            Some(Json::Arr(items)) => {
+                let mut codes = Vec::new();
+                for issue in items {
+                    unique_keys(issue, &["code"]).map_err(context)?;
+                    let code = issue.get("code").and_then(Json::str)
+                        .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                        .ok_or_else(|| format!("{file}: invalid Benchmark issue code"))?;
+                    codes.push(code.to_owned());
+                }
+                Some(codes)
+            }
+            None => None,
+            _ => return Err(format!("{file}: invalid Benchmark issues")),
+        };
+        if name == want && let Some(summary @ Json::Obj(_)) = p.get("summary") {
+            summary_keys(summary).map_err(context)?;
+            selected = Some(Selection {
+                summary: summary.clone(),
+                benchmark: Some(Benchmark { pass: name.into(), comparable, issues, stopped, restore_problems }),
+            });
         }
     }
+    selected.ok_or_else(|| format!("{file}: no pass {want} with a summary in this Benchmark report (it has: {}; --pass names one)", have.join(", ")))
 }
 
 /// A setting's value that names a place on the PC: a drive's path, a share's, or a place the Benchmark's report
@@ -250,13 +402,16 @@ fn mean_se(d: &[f64]) -> (f64, f64, f64, f64) {
     (mean, se, mean - half, mean + half)
 }
 
-pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, String> {
+pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome, String> {
     if summaries.len() < 2 || !summaries.len().is_multiple_of(2) {
         return Err(format!("give A/B pairs: a1 b1 [a2 b2 ...] ({} files given)", summaries.len()));
     }
     let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
     let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = (runs.iter().step_by(2).collect(), runs.iter().skip(1).step_by(2).collect());
     let mut refusals = Vec::new();
+    for (file, selected) in summaries {
+        selected.check(file, &mut refusals);
+    }
     for r in &runs {
         match r.verdict.as_str() {
             "PASS" => {}
@@ -360,20 +515,35 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
     }
 
     let mut text = String::new();
-    let refused = !refusals.is_empty() && !o.force;
+    let comparable = refusals.is_empty();
+    let refused = !comparable || o.force;
+    if o.force {
+        notes.push("warning (--force): diagnostic only, no winner".into());
+    }
+    let base = Json::obj()
+        .with("schema", "vicity-gate-compare/1")
+        .with("refused", refused)
+        .with("comparable", comparable)
+        .with("warnings", notes.iter().map(|n| Json::from(n.as_str())).collect::<Vec<_>>());
     if refused {
-        let _ = writeln!(text, "REFUSED: these runs are not comparable");
-        for r in &refusals {
+        if !comparable {
+            let _ = writeln!(text, "REFUSED: these runs are not comparable");
+        }
+        for r in refusals.iter().chain(&notes) {
             let _ = writeln!(text, "  {r}");
         }
-        let json = Json::obj()
-            .with("schema", "vicity-gate-compare/1")
-            .with("refused", true)
-            .with("reasons", refusals.iter().map(|r| Json::from(r.as_str())).collect::<Vec<_>>());
+        let mut json = base.with("reasons", refusals.iter().map(|r| Json::from(r.as_str())).collect::<Vec<_>>());
+        if o.force {
+            let mut diagnostics = Vec::new();
+            for r in &runs {
+                if let (Some(fps), Some(ms)) = (r.fps, r.ms) {
+                    let _ = writeln!(text, "diagnostic {}: median fps {fps:.1}, median frame ms {ms:.1}", r.file);
+                    diagnostics.push(Json::obj().with("file", r.file.as_str()).with("median_fps", fps).with("median_frame_ms", ms));
+                }
+            }
+            json = json.with("diagnostics", diagnostics);
+        }
         return Ok(Outcome { refused, text, json });
-    }
-    for r in &refusals {
-        let _ = writeln!(text, "warning (--force): {r}");
     }
     for n in &notes {
         let _ = writeln!(text, "note: {n}");
@@ -396,10 +566,7 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
             dms[i]
         );
     }
-    let mut json = Json::obj()
-        .with("schema", "vicity-gate-compare/1")
-        .with("refused", false)
-        .with("warnings", refusals.iter().map(|r| Json::from(r.as_str())).collect::<Vec<_>>())
+    let mut json = base
         .with("difference", diff_text.as_str())
         .with("pairs", pairs);
     let mut winners = Vec::new();
@@ -532,8 +699,18 @@ mod tests {
             )
     }
 
-    fn named(v: Vec<Json>) -> Vec<(String, Json)> {
-        v.into_iter().enumerate().map(|(i, j)| (format!("{}{}.json", if i % 2 == 0 { "a" } else { "b" }, i / 2 + 1), j)).collect()
+    fn admitted(summary: Json) -> Selection {
+        Selection {
+            summary,
+            benchmark: Some(Benchmark {
+                pass: "standard".into(), comparable: Some(true), issues: Some(vec![]),
+                stopped: Some(false), restore_problems: Some(0),
+            }),
+        }
+    }
+
+    fn named(v: Vec<Json>) -> Vec<(String, Selection)> {
+        v.into_iter().enumerate().map(|(i, j)| (format!("{}{}.json", if i % 2 == 0 { "a" } else { "b" }, i / 2 + 1), admitted(j))).collect()
     }
 
     #[test]
@@ -580,7 +757,7 @@ mod tests {
         let out = compare(&runs, &Options::default()).unwrap();
         assert!(out.refused && out.text.contains("in gameplay"), "{}", out.text);
         let out = compare(&runs, &Options { force: true, ..Options::default() }).unwrap();
-        assert!(!out.refused && out.text.contains("warning (--force)"));
+        assert!(out.refused && out.text.contains("warning (--force)"));
         // Not a gate run; an ERROR run; a FAIL run.
         let mut bare = summary("x", "1", 25.0, 330.0);
         if let Json::Obj(f) = &mut bare {
@@ -717,17 +894,17 @@ mod tests {
             "<game>\\x.exe --res 1080",
         );
         let ours = set(set(ours, &["settings", "VICITY_GAME_DIR"], "E:\\Games\\Title"), &["settings", "command"], "E:\\Games\\x.exe --res 1080");
-        let report = Json::obj().with("schema", BENCH_SCHEMA).with(
+        let report = Json::obj().with("schema", BENCH_SCHEMA).with("stopped", false).with("restore_problems", 0.0).with(
             "passes",
             Json::Arr(vec![
                 Json::obj().with("pass", "yours").with("summary", summary("x", "0", 30.0, 330.0)),
-                Json::obj().with("pass", "standard").with("summary", theirs),
+                Json::obj().with("pass", "standard").with("comparable", true).with("issues", vec![]).with("summary", theirs),
             ]),
         );
         let standard = summary_of("r.json", report.clone(), None).unwrap();
         assert!(summary_of("r.json", report.clone(), Some("none")).unwrap_err().contains("yours, standard"));
         assert_eq!(summary_of("r.json", report, Some("yours")).unwrap().at(&["fps", "median"]).and_then(Json::num), Some(30.0));
-        let runs = named(vec![ours, standard]);
+        let runs = vec![("ours".into(), admitted(ours)), ("theirs".into(), standard)];
         let out = compare(&runs, &Options::default()).unwrap();
         assert!(out.refused, "{}", out.text);
         let out = compare(&runs, &Options { other_pc: true, ..Options::default() }).unwrap();
@@ -801,6 +978,65 @@ mod tests {
         let old = named(vec![summary("x", "1", 25.0, 330.0), summary("y", "1", 26.0, 330.0)]);
         let out = compare(&old, &Options::default()).unwrap();
         assert!(!out.refused && out.text.contains("not compared (the runs' frame times: none"), "{}", out.text);
+    }
+
+    #[test]
+    fn benchmark_admission_cannot_be_shadowed_or_forced() {
+        let inner = summary("y", "1", 60.0, 330.0).with("benchmark_rejection", Json::Null);
+        let pass = |ok, codes: Vec<Json>| Json::obj().with("pass", "standard").with("summary", inner.clone())
+            .with("comparable", ok).with("issues", codes);
+        let report = |p: Json, stopped: bool, problems: usize| Json::obj().with("schema", BENCH_SCHEMA)
+            .with("passes", vec![p]).with("stopped", stopped).with("restore_problems", problems);
+        let clean = pass(true, vec![]);
+        for (input, reason) in [
+            (report(pass(false, vec![Json::obj().with("code", "short")]), false, 0), "short"),
+            (report(pass(true, vec![Json::obj().with("code", "touched")]), false, 0), "touched"),
+            (report(clean.clone(), true, 0), "stopped"),
+            (report(clean.clone(), false, 1), "restore_problems"),
+
+        ] {
+            for force in [true, false] {
+                let options = Options { force, other_pc: true, allow_fail: true, ..Options::default() };
+                let mut runs = Vec::new();
+                for _ in 0..3 {
+                    runs.push(("a".into(), admitted(summary("x", "1", 40.0, 330.0))));
+                    let b = summary_of("b", input.clone(), None).unwrap();
+                    assert_eq!(*b, inner);
+                    runs.push(("b".into(), b));
+                }
+                let out = compare(&runs, &options).unwrap();
+                assert!(out.refused && out.text.contains(reason) && !out.text.contains("is better"));
+                assert_eq!(out.json.get("refused"), Some(&Json::Bool(true)));
+                assert!(out.json.get("fps").is_none());
+            }
+        }
+        for bad in [clean.clone().with("comparable", false), clean.with("Pass", "yours")] {
+            assert!(summary_of("bad", report(bad, false, 0), None).is_err());
+        }
+    }
+
+    #[test]
+    fn standalone_and_forced_diagnostics() {
+        let s = summary("x", "1", 40.0, 330.0);
+        let gate = set(set(s.clone(), &["settings", "foo"], "a"), &["settings", "FOO"], "b");
+        let pair = |j| vec![("a".into(), summary_of("a", j, None).unwrap()), ("b".into(), admitted(gate.clone()))];
+        assert!(!compare(&pair(gate.clone()), &Options::default()).unwrap().refused);
+        let force = Options { force: true, ..Options::default() };
+        let out = compare(&pair(gate.clone()), &force).unwrap();
+        assert!(out.refused && !out.text.contains("not comparable"));
+        assert_eq!(out.json.get("comparable"), Some(&Json::Bool(true)));
+        assert!(matches!(out.json.get("warnings"), Some(Json::Arr(v)) if !v.is_empty()));
+        assert!(matches!(out.json.get("diagnostics"), Some(Json::Arr(v)) if v.len() == 2));
+        let inner = set(gate.clone(), &["identity", "build", "save"], "preset:abc");
+        let out = compare(&pair(inner), &Options { other_pc: true, ..Options::default() }).unwrap();
+        assert!(out.refused && out.text.contains("without its Benchmark report"));
+        let mut duplicate = gate.clone();
+        let Json::Obj(fields) = &mut duplicate else { unreachable!() };
+        let Some((_, Json::Obj(settings))) = fields.iter_mut().find(|(k, _)| k == "settings") else { unreachable!() };
+        settings.push(("foo".into(), Json::from("shadow")));
+        assert!(summary_of("bad", duplicate, None).is_err());
+        let bad = set(s, &["fps", "MEDIAN"], "shadow");
+        assert!(summary_of("bad", bad, None).is_err());
     }
 
     #[test]
