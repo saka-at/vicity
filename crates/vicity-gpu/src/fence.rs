@@ -219,7 +219,7 @@ impl<'a> Blocked<'a> {
     fn enter(ending: &'a Ending, fence: &Fence) -> Self {
         let at = fence as *const Fence as usize;
         let mut blocked = ending.blocked.lock().unwrap_or_else(|e| e.into_inner());
-        crate::phonetail::stage(10, crate::phonetail::Kind::RegistryLock);
+        crate::phonetail::stage(crate::host::WHY_FENCE, crate::phonetail::Kind::RegistryLock);
         blocked.push(at);
         drop(blocked);
         Self(ending, at)
@@ -229,7 +229,7 @@ impl<'a> Blocked<'a> {
 impl Drop for Blocked<'_> {
     fn drop(&mut self) {
         let mut blocked = self.0.blocked.lock().unwrap_or_else(|e| e.into_inner());
-        crate::phonetail::stage(10, crate::phonetail::Kind::UnregisterLock);
+        crate::phonetail::stage(crate::host::WHY_FENCE, crate::phonetail::Kind::UnregisterLock);
         if let Some(i) = blocked.iter().position(|&f| f == self.1) {
             blocked.swap_remove(i);
         }
@@ -266,13 +266,13 @@ impl Fence {
         if ending.ended() {
             return DEVICE_REMOVED;
         }
-        crate::phonetail::entry(self as *const Fence as usize, value, completed);
+        crate::phonetail::entry(self as *const Fence as usize, value, completed, || (&raw const self.value) as u64);
         settle();
         let _blocked = Blocked::enter(ending, self);
         let mut gone_since = None;
         let reached = loop {
             let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            crate::phonetail::stage(10, crate::phonetail::Kind::WaitersLock);
+            crate::phonetail::stage(crate::host::WHY_FENCE, crate::phonetail::Kind::WaitersLock);
             let (waiters, _) = self
                 .changed
                 .wait_timeout_while(waiters, LOOK_EVERY, |_| {
@@ -319,14 +319,18 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             }
         });
     }
+    crate::phonetail::register(this as usize, value, event as usize);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    if fence.value.load(Ordering::Acquire) >= value {
+    let completed = fence.value.load(Ordering::Acquire);
+    if completed >= value {
         set_event(event as usize);
+        crate::phonetail::registered(completed, true);
         return S_OK;
     }
     waiters.push((value, event as usize));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
+    crate::phonetail::registered(completed, false);
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -378,10 +382,13 @@ pub fn wake_title_waits() {
 ///
 /// `at` is a live, aligned 64-bit value for the length of the call.
 pub unsafe fn wait_on_value(at: *const AtomicU64, seen: u64, ms: u32) -> bool {
+    crate::phonetail::value_wait(at as usize, seen, ms);
     // SAFETY: by contract; `seen` is ours.
-    unsafe {
+    let woke = unsafe {
         windows_sys::Win32::System::Threading::WaitOnAddress(at.cast(), (&raw const seen).cast(), size_of::<u64>(), ms) != 0
-    }
+    };
+    crate::phonetail::value_end(woke);
+    woke
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {

@@ -144,6 +144,7 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// (five runs, the first frame of the world at a cap of
 /// 60).
 fn watch_values() {
+    crate::phonetail::mark(crate::phonetail::Kind::ValueThread);
     crate::host::frame_thread();
     loop {
         {
@@ -974,7 +975,10 @@ extern "system" fn present(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    if !before_present(queue(this), std::time::Duration::from_secs(10)) {
+    crate::phonetail::mark(crate::phonetail::Kind::BeforePresent);
+    let ready = before_present(queue(this), std::time::Duration::from_secs(10));
+    crate::phonetail::before_end(ready);
+    if !ready {
         tracing::error!("present refused: unresolved queue dependencies after 10 seconds");
         return 0x8000_4004_u32 as HRESULT; // E_ABORT
     }

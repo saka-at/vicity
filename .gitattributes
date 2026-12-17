@@ -8,3 +8,5 @@ crates/vicity-shader/key-sources/** -text
 crates/vicity-gpu/key-sources/** -text
 # bcpack.rs and bcpack/avx2.rs as the DirectStorage store's identity took them before the rename (crates/vicity-formats/src/bcpack_key.rs).
 crates/vicity-formats/key-sources/** -text
+# Match the lab reader SHA-256 on Windows checkouts.
+tools/phonetail.py text eol=lf

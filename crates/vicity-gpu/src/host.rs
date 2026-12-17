@@ -5453,7 +5453,7 @@ const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
-const WHY_FENCE: usize = 10;
+pub(crate) const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
 /// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
@@ -6543,6 +6543,7 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
+    crate::phonetail::stage(why, crate::phonetail::Kind::SubmissionWait);
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     crate::phonetail::stage(why, crate::phonetail::Kind::SubmittedLock);
@@ -6573,6 +6574,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
+    crate::phonetail::mark(crate::phonetail::Kind::LanderThread);
     frame_thread();
     loop {
         let landed = {
@@ -6610,6 +6612,7 @@ fn lander() {
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
+    crate::phonetail::mark(crate::phonetail::Kind::HelperThread);
     frame_thread();
     loop {
         {
@@ -6650,9 +6653,11 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    crate::phonetail::stage(why, crate::phonetail::Kind::Settle);
     let mut line = line();
     crate::phonetail::stage(why, crate::phonetail::Kind::LineLock);
     if done(&line) {
+        crate::phonetail::stage(why, crate::phonetail::Kind::Settled);
         return;
     }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -6676,8 +6681,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
-    LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    LATE_WAITED[why.min(WHY_FENCE)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    crate::phonetail::stage(why, crate::phonetail::Kind::Settled);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -6701,6 +6707,7 @@ struct RelayFetch {
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
 fn relay_worker() {
+    crate::phonetail::mark(crate::phonetail::Kind::RelayThread);
     frame_thread();
     let Some(host) = host() else {
         return;
@@ -6753,9 +6760,14 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                crate::phonetail::mark(crate::phonetail::Kind::LandBegin);
+                host.relay_land(items, &mut fetch);
+                crate::phonetail::mark(crate::phonetail::Kind::LandEnd);
+            }
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
+                crate::phonetail::card_begin(queue, target);
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
@@ -6764,6 +6776,7 @@ fn relay_worker() {
                         let _ = wait_card(event, "the relay", &[]);
                     })
                 };
+                crate::phonetail::card_end(queue, target, || waited.is_ok());
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -9924,7 +9937,10 @@ impl Host {
                     }
                     landed.push((flight.lists, flight.order));
                 }
-                Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
+                Late::Write(at, what, bytes, _) => {
+                    what.write(at as *mut u8, bytes);
+                    crate::phonetail::landed_write(at, bytes);
+                }
                 Late::Signal(fence, value) => {
                     crate::phonetail::relay_signal(fence.addr(), value);
                     crate::fence::set(fence.this(), value);
@@ -14972,8 +14988,9 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, frame: u64) {
         let now = std::time::Instant::now();
+        crate::phonetail::present(frame);
         let interval = self.presented.replace(now)
             .map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         if let Some(us) = interval {
@@ -15799,8 +15816,7 @@ impl Host {
             format,
             plain,
         ) {
-            crate::phonetail::present(frame);
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, frame);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -16067,14 +16083,13 @@ impl Host {
                 crate::xefg::before_present();
                 crate::replay::record::present(&back, D3D12_RESOURCE_STATE_PRESENT);
                 let result = p.swap_chain.Present(0, present_flags());
-                crate::phonetail::present(frame);
                 presented(result);
                 crate::xefg::after_present(result.0 == 0);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, frame);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]

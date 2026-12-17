@@ -293,6 +293,7 @@ fn main() -> Result<()> {
                 &title_args,
             );
             vicity_gpu::overlay::finish_sampling();
+            vicity_gpu::finish_phone_tail();
             result
         }
         Command::Config => show_config(),

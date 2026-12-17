@@ -1,6 +1,7 @@
 //! Lab-only phone timeline. All timestamps, including the ones read under
 //! LINE and the guest fence lock, use raw QPC. The writer never calls into
-//! the engine. A process kill can lose the last batch. See issue #114.
+//! the engine. Normal exit attempts a final drain. A busy writer, open wait,
+//! unpublished reservation or forced exit may still lose the tail. See #114.
 
 use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -14,7 +15,7 @@ use windows_sys::Win32::System::Threading::*;
 
 const CAPACITY: usize = 65536;
 const MAX_ROWS: u64 = 1 << 22;
-const WHY: u8 = 10;
+const WHY: u8 = crate::host::WHY_FENCE as u8;
 const UNKNOWN: i8 = -1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,6 +24,18 @@ pub(crate) enum Kind {
     #[default]
     Entry,
     PresentWait,
+    BeforePresent,
+    BeforeReady,
+    BeforeTimeout,
+    EventRegister,
+    EventArmed,
+    EventReady,
+    ValueWait,
+    ValueWoke,
+    ValueFailed,
+    SubmissionWait,
+    Settle,
+    Settled,
     SubmittedLock,
     LineLock,
     RelayWait,
@@ -39,6 +52,17 @@ pub(crate) enum Kind {
     Issue,
     Defer,
     Observed,
+    CardBegin,
+    CardEnd,
+    CardFailed,
+    LandBegin,
+    LandEnd,
+    LandWrite,
+    RelayThread,
+    LanderThread,
+    HelperThread,
+    ValueThread,
+    Anchor,
     RelaySignal,
     Publish,
     Present,
@@ -103,11 +127,9 @@ impl<const N: usize> Ring<N> {
         let mut pos = self.head.load(Relaxed);
         loop {
             let tail = self.tail.load(Acquire);
-            if pos < tail {
-                pos = self.head.load(Relaxed);
-                continue;
-            }
-            if pos - tail >= N as u64 {
+            // A stale local head can lag a concurrent drain. In that case
+            // the CAS below must fail and refresh it.
+            if pos.saturating_sub(tail) >= N as u64 {
                 self.dropped.fetch_add(1, Relaxed);
                 return;
             }
@@ -155,8 +177,8 @@ fn now() -> u64 {
 }
 
 #[inline(always)]
-fn record<const N: usize>(enabled: &AtomicBool, ring: &Ring<N>, why: usize, make: impl FnOnce() -> Event) {
-    if enabled.load(Relaxed) && why == WHY as usize {
+fn record<const N: usize>(enabled: &AtomicBool, ring: &Ring<N>, make: impl FnOnce() -> Event) {
+    if enabled.load(Relaxed) {
         let qpc = now();
         let mut event = make();
         event.qpc = qpc;
@@ -173,7 +195,7 @@ fn record<const N: usize>(enabled: &AtomicBool, ring: &Ring<N>, why: usize, make
 
 #[inline(always)]
 fn emit(make: impl FnOnce() -> Event) {
-    record(&ON, &RING, WHY as usize, make);
+    record(&ON, &RING, make);
 }
 
 fn wait(kind: Kind) -> Event {
@@ -181,18 +203,69 @@ fn wait(kind: Kind) -> Event {
 }
 
 #[inline]
-pub(crate) fn entry(fence: usize, target: u64, completed: u64) {
-    emit(|| Event { fence: fence as u64, target, completed, ..wait(Kind::Entry) });
+pub(crate) fn entry(fence: usize, target: u64, completed: u64, address: impl FnOnce() -> u64) {
+    emit(|| Event { fence: fence as u64, target, completed, graphics: address(), ..wait(Kind::Entry) });
 }
 
 #[inline]
 pub(crate) fn present_wait() {
-    emit(|| Event { queue: 0, ..wait(Kind::PresentWait) });
+    emit(|| wait(Kind::PresentWait));
 }
 
 #[inline]
 pub(crate) fn stage(why: usize, kind: Kind) {
-    record(&ON, &RING, why, || wait(kind));
+    emit(|| Event { why: why as u8, ..wait(kind) });
+}
+
+#[inline]
+pub(crate) fn mark(kind: Kind) {
+    emit(|| Event { kind, queue: UNKNOWN, ..Event::default() });
+}
+
+#[inline]
+pub(crate) fn before_end(ready: bool) {
+    emit(|| Event {
+        kind: if ready { Kind::BeforeReady } else { Kind::BeforeTimeout },
+        queue: UNKNOWN, ..Event::default()
+    });
+}
+
+#[inline]
+pub(crate) fn register(fence: usize, target: u64, handle: usize) {
+    emit(|| Event { fence: fence as u64, target, graphics: handle as u64, ..wait(Kind::EventRegister) });
+}
+
+#[inline]
+pub(crate) fn registered(completed: u64, ready: bool) {
+    emit(|| Event { completed, ..wait(if ready { Kind::EventReady } else { Kind::EventArmed }) });
+}
+
+#[inline]
+pub(crate) fn value_wait(address: usize, seen: u64, ms: u32) {
+    emit(|| Event { fence: address as u64, completed: seen, lists: ms, ..wait(Kind::ValueWait) });
+}
+
+#[inline]
+pub(crate) fn value_end(woke: bool) {
+    emit(|| wait(if woke { Kind::ValueWoke } else { Kind::ValueFailed }));
+}
+
+#[inline]
+pub(crate) fn card_begin(queue: usize, target: u64) {
+    emit(|| Event { kind: Kind::CardBegin, queue: queue as i8, target, ..Event::default() });
+}
+
+#[inline]
+pub(crate) fn card_end(queue: usize, target: u64, armed: impl FnOnce() -> bool) {
+    emit(|| Event {
+        kind: if armed() { Kind::CardEnd } else { Kind::CardFailed },
+        queue: queue as i8, target, ..Event::default()
+    });
+}
+
+#[inline]
+pub(crate) fn landed_write(at: usize, bytes: usize) {
+    emit(|| Event { kind: Kind::LandWrite, queue: UNKNOWN, fence: at as u64, lists: bytes as u32, ..Event::default() });
 }
 
 #[inline]
@@ -250,10 +323,12 @@ pub(crate) fn publish(fence: usize, target: u64) {
 
 #[inline]
 pub(crate) fn present(frame: u64) {
-    emit(|| Event { kind: Kind::Present, present: frame as u32, ..Event::default() });
+    emit(|| Event { kind: Kind::Present, queue: UNKNOWN, present: frame as u32, ..Event::default() });
 }
 
 const HEADER: &str = "seq,qpc,hz,event,tid,present,why,queue,fence,target,completed,graphics,compute,lists,threshold_ms,dropped\n";
+
+type Bracket = Vec<(u64, Event)>;
 
 struct Writer<W> {
     out: W,
@@ -261,7 +336,7 @@ struct Writer<W> {
     ms: u64,
     rows: u64,
     dropped: u64,
-    pending: BTreeMap<u32, Vec<(u64, Event)>>,
+    pending: BTreeMap<u32, Vec<Bracket>>,
     buffered: usize,
     flights: [u64; 2],
     issuing: BTreeMap<u32, Event>,
@@ -271,11 +346,18 @@ struct Writer<W> {
 impl<W: Write> Writer<W> {
     fn new(mut out: W, hz: u64, ms: u64) -> io::Result<Self> {
         out.write_all(HEADER.as_bytes())?;
-        out.flush()?;
-        Ok(Self {
+        let mut writer = Self {
             out, hz, ms, rows: 0, dropped: 0, pending: BTreeMap::new(), buffered: 0,
             flights: [0; 2], issuing: BTreeMap::new(), deferred: VecDeque::new(),
-        })
+        };
+        // One clock pair before enabling producers. Anchor is outside ring sequence space.
+        let qpc = now();
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        writer.row(u64::MAX, Event {
+            kind: Kind::Anchor, queue: UNKNOWN, qpc, target: unix.as_millis() as u64, ..Event::default()
+        })?;
+        writer.out.flush()?;
+        Ok(writer)
     }
 
     fn row(&mut self, seq: u64, mut e: Event) -> io::Result<()> {
@@ -294,6 +376,11 @@ impl<W: Write> Writer<W> {
     // Only the writer filters waits. The relay can publish on a different
     // thread between any two stages. Preserve original sequence numbers.
     fn event(&mut self, seq: u64, mut e: Event) -> io::Result<()> {
+        // Once the FIFO history has a hole, even identical future targets
+        // can refer to different signals. Preserve raw rows only.
+        if self.dropped != 0 {
+            return self.row(seq, e);
+        }
         // Flight, Defer and LineLock are recorded under LINE. The latest
         // flight on *each* FIFO is a prerequisite, even when the relay
         // has already taken that flight out of the line for landing.
@@ -312,15 +399,18 @@ impl<W: Write> Writer<W> {
                 self.deferred.push_back(e);
             }
             Kind::RelaySignal => {
-                if let Some(signal) = self.deferred.pop_front().filter(matches) {
-                    self.issuing.insert(e.tid, signal);
+                if self.deferred.front().is_some_and(matches) {
+                    self.issuing.insert(e.tid, self.deferred.pop_front().unwrap());
+                } else {
+                    self.deferred.clear();
+                    self.issuing.remove(&e.tid);
                 }
             }
             Kind::Publish => {
                 if let Some(signal) = self.issuing.remove(&e.tid).filter(matches) {
                     (e.queue, e.graphics, e.compute) = (signal.queue, signal.graphics, signal.compute);
                 }
-                for stages in self.pending.values_mut() {
+                for stages in self.pending.values_mut().flatten() {
                     let entry = &mut stages[0].1;
                     if entry.kind == Kind::Entry && entry.fence == e.fence && entry.queue == UNKNOWN && e.target >= entry.target {
                         entry.queue = e.queue;
@@ -330,22 +420,35 @@ impl<W: Write> Writer<W> {
             Kind::LineLock => [e.graphics, e.compute] = self.flights,
             _ => {}
         }
-        if e.why != WHY {
+        // A before_present poll can itself settle. For WHY_FENCE the
+        // submission and LINE stages already belong to Entry/PresentWait.
+        use Kind::*;
+        let separate = e.why != WHY;
+        let opens = matches!(e.kind, Entry | PresentWait | BeforePresent | EventRegister | ValueWait)
+            || separate && matches!(e.kind, SubmissionWait | Settle);
+        let closes = matches!(e.kind, Wake | Failed | BeforeReady | BeforeTimeout | EventReady | EventArmed | ValueWoke | ValueFailed)
+            || separate && matches!(e.kind, SubmittedLock | Settled);
+        if opens {
+            self.pending.entry(e.tid).or_default().push(vec![(seq, e)]);
+            self.buffered += 1;
+            return Ok(());
+        }
+        if !closes && !matches!(e.kind, SubmittedLock | SubmissionWait | Settle | Settled | LineLock |
+            RelayWait | LineAgain | RelayReturn | RegistryLock | WaitersLock | Checked | UnregisterLock)
+        {
             return self.row(seq, e);
         }
-        if matches!(e.kind, Kind::Entry | Kind::PresentWait) {
-            if let Some(old) = self.pending.remove(&e.tid) {
-                self.buffered -= old.len();
-            }
-            self.pending.insert(e.tid, Vec::new());
-        }
-        let Some(events) = self.pending.get_mut(&e.tid) else { return Ok(()) };
+        let Some(stack) = self.pending.get_mut(&e.tid) else { return self.row(seq, e) };
+        let events = stack.last_mut().unwrap();
         events.push((seq, e));
         self.buffered += 1;
-        if matches!(e.kind, Kind::Wake | Kind::Failed) {
-            let ticks = e.qpc.saturating_sub(events[0].1.qpc);
-            let events = self.pending.remove(&e.tid).unwrap();
+        if closes {
+            let events = stack.pop().unwrap();
+            if stack.is_empty() {
+                self.pending.remove(&e.tid);
+            }
             self.buffered -= events.len();
+            let ticks = e.qpc.saturating_sub(events[0].1.qpc);
             if u128::from(ticks) * 1000 >= u128::from(self.ms) * u128::from(self.hz) {
                 for (id, stage) in events {
                     self.row(id, stage)?;
@@ -355,26 +458,38 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
+    fn check_loss<const N: usize>(&mut self, ring: &Ring<N>, seq: u64) -> io::Result<()> {
+        let lost = ring.dropped.load(Relaxed);
+        if lost != self.dropped {
+            self.dropped = lost;
+            self.pending.clear();
+            self.issuing.clear();
+            self.deferred.clear();
+            self.buffered = 0;
+            // Detection time, not the instant of overflow. seq..target
+            // bounds the queued reservations at detection.
+            self.row(seq, Event {
+                kind: Kind::Loss, qpc: now(), queue: UNKNOWN, target: ring.head.load(Relaxed), ..Event::default()
+            })?;
+        }
+        Ok(())
+    }
+
     fn drain<const N: usize>(&mut self, ring: &Ring<N>) -> io::Result<()> {
         for _ in 0..N {
             let Some((seq, e)) = ring.pop() else { break };
+            // Check after acquiring each slot, before a possible stale join.
+            self.check_loss(ring, seq)?;
             self.event(seq, e)?;
-            if self.buffered + self.issuing.len() + self.deferred.len() >= CAPACITY {
-                ring.dropped.fetch_add((self.buffered + self.issuing.len() + self.deferred.len()) as u64, Relaxed);
-                self.pending.clear();
-                self.issuing.clear();
-                self.deferred.clear();
-                self.buffered = 0;
+            let held = self.buffered + self.issuing.len() + self.deferred.len();
+            if held >= CAPACITY {
+                ring.dropped.fetch_add(held as u64, Relaxed);
             }
             if self.rows == MAX_ROWS {
                 break;
             }
         }
-        let lost = ring.dropped.load(Relaxed);
-        if lost != self.dropped {
-            self.dropped = lost;
-            self.row(ring.head.load(Relaxed), Event { kind: Kind::Loss, qpc: now(), queue: UNKNOWN, ..Event::default() })?;
-        }
+        self.check_loss(ring, ring.tail.load(Relaxed))?;
         self.out.flush()
     }
 }
@@ -399,6 +514,22 @@ unsafe extern "system" fn flush(_: PTP_CALLBACK_INSTANCE, _: *mut std::ffi::c_vo
     }
 }
 
+/// Only on ordinary return or orderly title shutdown before process exit.
+/// Never wait for a busy callback or an unpublished reservation. No crash,
+/// loader, thread-freeze or process-detach hooks.
+pub fn finish_phone_tail() {
+    if !ON.load(Relaxed) {
+        return;
+    }
+    ON.store(false, Relaxed);
+    let Ok(mut output) = OUTPUT.try_lock() else { return };
+    if let Some(mut writer) = output.take() {
+        if let Err(error) = writer.drain(&RING) {
+            tracing::warn!(%error, "phone tail final drain failed");
+        }
+    }
+}
+
 fn path() -> PathBuf {
     // gate.ps1 passes <run>/input-live.txt even with pictures disabled.
     if let Some(file) = std::env::var_os("VICITY_INPUT_LIVE").filter(|v| !v.is_empty()) {
@@ -413,7 +544,7 @@ pub(crate) fn start() {
     if !std::env::var_os("VICITY_PHONE_TAIL").is_some_and(|s| s == "1") {
         return;
     }
-    let ms = std::env::var("VICITY_PHONE_TAIL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    let ms = std::env::var("VICITY_PHONE_TAIL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut hz = 0;
     // SAFETY: writable frequency and a zeroed callback environment with
     // the default pool and no cleanup group. The timer lives for the run.
@@ -471,7 +602,7 @@ mod tests {
     fn disabled_sites_do_not_even_read_arguments() {
         let ring = Ring::<2>::new();
         let off = AtomicBool::new(false);
-        record(&off, &ring, 10, || panic!("disabled"));
+        record(&off, &ring, || panic!("disabled"));
         assert_eq!(ring.head.load(Relaxed), 0);
         assert_eq!(ring.pop(), None);
     }
@@ -490,6 +621,7 @@ mod tests {
         let csv = String::from_utf8(writer.out).unwrap();
         let mut lines = csv.lines();
         let fields = lines.next().unwrap().split(',');
+        assert!(lines.next().unwrap().contains(",Anchor,"));
         let row: BTreeMap<_, _> = fields.zip(lines.next().unwrap().split(',')).collect();
         assert_eq!(row.len(), 16);
         assert_eq!(row["seq"], "2");
@@ -535,9 +667,60 @@ mod tests {
         writer.row(2, sample(3)).unwrap();
         writer.row(3, sample(4)).unwrap();
         let csv = String::from_utf8(writer.out).unwrap();
-        assert_eq!(csv.lines().count(), 4);
+        assert_eq!(csv.lines().count(), 5);
         assert!(csv.lines().nth(2).unwrap().contains(",Loss,"));
         assert!(csv.lines().last().unwrap().contains(",Limit,"));
+    }
+
+    #[test]
+    fn anchor_includes_both_clocks_and_threshold() {
+        let before = now();
+        let writer = Writer::new(Vec::new(), 1000, 7).unwrap();
+        let csv = String::from_utf8(writer.out).unwrap();
+        let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!(csv.lines().count(), 2);
+        assert!((before..=now()).contains(&row[1].parse().unwrap()));
+        assert_eq!((row[2], row[3], row[14]), ("1000", "Anchor", "7"));
+        assert!(row[9].parse::<u64>().unwrap() > 1_600_000_000_000);
+    }
+
+    #[test]
+    fn nested_poll_settles_and_relay_events_survive_filtering() {
+        use Kind::*;
+        let mut writer = Writer::new(Vec::new(), 1000, 1).unwrap();
+        let kinds = [BeforePresent, SubmissionWait, SubmittedLock, Settle, LineLock, RelayWait,
+            CardBegin, CardEnd, Observed, LandBegin, LandWrite, LandEnd, LineAgain, Settled,
+            BeforeReady, EventRegister, EventArmed, ValueWait, ValueFailed];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            writer.event(i as u64, Event { kind, why: 4, qpc: i as u64, ..Event::default() }).unwrap();
+        }
+        assert_eq!(writer.buffered, 0);
+        let csv = String::from_utf8(writer.out).unwrap();
+        for kind in kinds {
+            assert!(csv.contains(&format!(",{kind:?},")));
+        }
+    }
+
+    #[test]
+    fn overflow_poisons_pending_brackets_and_even_matching_signals() {
+        use Kind::*;
+        let ring = Ring::<3>::new();
+        let mut writer = Writer::new(Vec::new(), 1000, 0).unwrap();
+        let signal = Event { fence: 7, target: 12, queue: UNKNOWN, ..Event::default() };
+        ring.push(Event { kind: Issue, queue: 1, ..signal });
+        ring.push(Event { kind: Defer, ..signal });
+        ring.push(Event { tid: 2, ..wait(Entry) });
+        writer.drain(&ring).unwrap();
+        ring.push(Event { kind: RelaySignal, ..signal });
+        ring.push(Event { kind: Publish, ..signal });
+        ring.push(Event { tid: 2, ..wait(Wake) });
+        ring.push(sample(99));
+        writer.drain(&ring).unwrap();
+        assert!(writer.pending.is_empty() && writer.deferred.is_empty());
+        let csv = String::from_utf8(writer.out).unwrap();
+        assert!(!csv.contains(",Entry,"));
+        assert!(csv.contains(",Publish,0,0,0,-1,"));
+        assert!(csv.find(",Loss,").unwrap() < csv.find(",Wake,").unwrap());
     }
 
     #[test]
