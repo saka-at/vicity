@@ -1,8 +1,10 @@
 //! The game window's caption: ViCity, the facts of the session as they are in effect, then the
 //! frame rate and picture sizes, updated once a second (`host`'s meter), for example
 //! `ViCity | Series X | High end | RT on | FSR 4.1 Quality | 30 fps | 2560x1440 (render 1712x960)`.
-//! Output is the presentation window's client area, which can differ from the upscaler's
-//! destination when Windows stretches the picture. Render is the dispatch input or world viewport.
+//! Output matches F3's Output row: the swap-chain picture size last recorded while an overlay
+//! panel was visible. Resizing the window or scaling the desktop can change how it is displayed.
+//! Both sizes are omitted until output is known. Render is the dispatch input or world viewport
+//! and is omitted if unknown.
 //!
 //! Each fact is what the layer found in effect, not what was asked for: the console the title
 //! runs as (`--console`), host ray tracing as set up ([`crate::rt::state`]: said only once it is
@@ -70,19 +72,18 @@ pub(crate) struct Upscaler {
 /// Width and height in pixels. A zero dimension means the size is still unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Resolution {
-    output: [u32; 2],
-    render: [u32; 2],
+    pub output: [u32; 2],
+    pub render: [u32; 2],
 }
 
 impl Resolution {
     fn append(self, text: &mut String) {
         let [ow, oh] = self.output;
-        let [rw, rh] = self.render;
-        if ow > 0 && oh > 0 {
-            let _ = write!(text, " | {ow}x{oh}");
-        } else if rw > 0 && rh > 0 {
-            text.push_str(" | -");
+        if ow == 0 || oh == 0 {
+            return;
         }
+        let _ = write!(text, " | {ow}x{oh}");
+        let [rw, rh] = self.render;
         if rw > 0 && rh > 0 {
             let _ = write!(text, " (render {rw}x{rh})");
         }
@@ -117,7 +118,6 @@ pub(crate) fn text(form: Form, own: &str, facts: &Facts) -> Option<String> {
         return Some(format!("{own} | ViCity {rate} {tail}"));
     }
     let note = note(&facts.note);
-    // Include room for both sizes in the caption itself, even with ten-digit dimensions.
     let mut text = String::with_capacity(128 + note.len() + rate.len() + tail.len());
     text.push_str("ViCity | ");
     text.push_str(console_name(facts.console));
@@ -226,11 +226,11 @@ pub(crate) fn mode_words(name: &str) -> String {
 }
 
 /// Sample the mode and render size from one successful dispatch, falling back to
-/// the world viewport as F3 does. The window can resize independently of either.
+/// the world viewport as F3 does. Read F3's output once per caption refresh.
 pub(crate) fn picture_now() -> (Option<Upscaler>, Resolution) {
     let answer = crate::dlss::answering();
     let render = answer.as_ref().map_or_else(crate::draw::world_size, |a| [a.widths[0], a.heights[0]]);
-    let output = crate::host::shown_client_size().unwrap_or_default();
+    let output = crate::overlay::output_size().map_or([0, 0], |(w, h)| [w, h]);
     (answer.as_ref().and_then(upscaler), Resolution { output, render })
 }
 
@@ -329,17 +329,22 @@ mod tests {
     }
 
     #[test]
-    fn native_and_resized() {
+    fn native_picture_keeps_both_sizes() {
         let mut f = facts(Console::SeriesX, None, None, "", fg(0.0, 1, None, false));
         f.resolution = Resolution { output: [2560, 1440], render: [2560, 1440] };
         assert_eq!(
             text(Form::Facts, "", &f).unwrap(),
             "ViCity | Series X | 30 fps | 2560x1440 (render 2560x1440)"
         );
-        f.resolution.output = [1600, 900];
+    }
+
+    #[test]
+    fn render_larger_than_output_keeps_picture_first() {
+        let mut f = facts(Console::SeriesX, None, None, "", fg(0.0, 1, None, false));
+        f.resolution = Resolution { output: [2560, 1440], render: [3840, 2160] };
         assert_eq!(
             text(Form::Facts, "", &f).unwrap(),
-            "ViCity | Series X | 30 fps | 1600x900 (render 2560x1440)"
+            "ViCity | Series X | 30 fps | 2560x1440 (render 3840x2160)"
         );
     }
 
@@ -396,7 +401,9 @@ mod tests {
         for (output, render, suffix) in [
             ([0, 0], [0, 0], ""),
             ([2560, 1440], [0, 960], " | 2560x1440"),
-            ([2560, 0], [1712, 960], " | - (render 1712x960)"),
+            ([0, 0], [1712, 960], ""),
+            ([0, 1440], [1712, 960], ""),
+            ([2560, 0], [1712, 960], ""),
         ] {
             f.resolution = Resolution { output, render };
             assert_eq!(text(Form::Facts, "", &f).unwrap(), format!("ViCity | Series X | 30 fps{suffix}"));
