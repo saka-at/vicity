@@ -15420,10 +15420,12 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
+        let (upscaler, resolution) = crate::caption::picture_now();
         let facts = crate::caption::Facts {
             console: crate::console::current(),
             rt: crate::rt::state(),
-            upscaler: crate::caption::upscaler_now(),
+            upscaler,
+            resolution,
             note: crate::caption::note_of_run().to_owned(),
             fps,
             ms,
