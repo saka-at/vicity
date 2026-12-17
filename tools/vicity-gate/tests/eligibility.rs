@@ -66,8 +66,16 @@ impl Lab {
             _ if fixture => 0.2,
             _ => variant.parse::<f64>().unwrap_or_default() / 1000.,
         };
-        gate(100. + shift, "segment spin starts");
-        gate(if fixture { 115. + shift } else { 160. + shift }, "segment spin ends");
+        if variant.starts_with("churn") {
+            let edge = if variant == "churn-long" { 106.070 } else { 106. };
+            gate(100., "segment c01 starts");
+            gate(edge, "segment c01 ends");
+            gate(edge, "segment c02 starts");
+            gate(edge + 8.060, "segment c02 ends");
+        } else {
+            gate(100. + shift, "segment spin starts");
+            gate(if fixture { 115. + shift } else { 160. + shift }, "segment spin ends");
+        }
         if variant == "repeat" {
             gate(170., "segment spin starts");
             gate(175., "segment spin ends");
@@ -122,12 +130,18 @@ impl Lab {
                 let (n, ms) = if slow { (25, 40) } else if variant == "pin" { (100, 10) } else { (50, 20) };
                 let shift: usize = variant.strip_prefix("move").and_then(|v| v.parse().ok()).unwrap_or_default();
                 let offset = |end: usize| match end {
+                    _ if variant.starts_with("churn") => if end < 106 { 10 } else { 15 },
+                    120.. if matches!(variant, "stall" | "stall-short" | "stall-empty") => 600,
+                    160.. if variant == "stall-end" => 600,
                     109..=111 => shift,
                     112 if shift == 1000 => 500, // keep both following spans positive
                     _ => 0,
                 };
                 let span = 1000 + offset(t) - offset(t - 1);
                 let times = match (variant, t) {
+                    ("stall-empty", 120) => String::new(),
+                    ("stall-short", 120) => "1597999".to_owned(),
+                    ("stall", 120) => "998000 600000".to_owned(),
                     _ if span != 1000 => (span * 1000).to_string(),
                     ("estimated", _) => String::new(),
                     ("slow", 121) | ("cross", 101) => "2000000".to_owned(),
@@ -245,7 +259,7 @@ fn relocated_exclusions_hide_identical_hitches() {
 fn complete_rows_and_consistent_ordinals_required() {
     let lab = Lab::new();
     let a = clean(&lab.report("a", 110, ""));
-    for variant in ["1", "999", "1000", "frame-hole", "slow", "estimated", "empty", "hole", "missing", "cross", "reset", "restart", "dropped", "unknown", "repeat"] {
+    for variant in ["1", "999", "1000", "frame-hole", "estimated", "empty", "hole", "missing", "cross", "reset", "restart", "dropped", "unknown", "repeat"] {
         let b = lab.report("b", 110, variant);
         lab.compare(&a, &clean(&b), &[], true);
         if !matches!(variant, "1" | "999" | "1000" | "repeat") {
@@ -260,6 +274,46 @@ fn complete_rows_and_consistent_ordinals_required() {
             assert_eq!(segments.len(), 2);
             assert_eq!(segments[1].get("id").and_then(Json::num), Some(1.));
         }
+    }
+}
+
+#[test]
+fn adjacent_churn_segments_can_fit_an_extra_trailing_row() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "churn");
+    let b = lab.report("b", 0, "churn-long");
+    for (run, length, last) in [(&a, 6000., 5010.), (&b, 6070., 6015.)] {
+        let Some(Json::Arr(segments)) = run.at(&["board", "eligibility", "segments"]) else { panic!() };
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].get("duration_ms").and_then(Json::num), Some(length));
+        let Some(Json::Arr(rows)) = segments[0].get("intervals") else { panic!() };
+        let Some(Json::Arr(row)) = rows.last() else { panic!() };
+        assert_eq!(row[1].num(), Some(last));
+    }
+    lab.compare(&a, &b, &[], false);
+    lab.compare(&lab.report("a", 102, "churn"), &lab.report("b", 103, "churn-long"), &[], true);
+}
+
+#[test]
+fn verified_stall_is_scored_but_lost_second_and_edge_stalls_refuse() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let stall = lab.report("b", 0, "stall");
+    // The full 1598 ms of presents count, including the 998 ms hitch.
+    assert_eq!(stall.at(&["board", "figures", "frame_ms", "longest"]).and_then(Json::num), Some(998.));
+    assert_eq!(stall.at(&["board", "figures", "seconds"]).and_then(Json::num), Some(59.6));
+    lab.compare(&a, &stall, &[], false);
+    // Same 2 s between timestamps, but only one has 2 s of presents.
+    lab.compare(&a, &lab.report("b", 0, "slow"), &[], false);
+    for variant in ["hole", "stall-empty", "stall-short"] {
+        let (text, _) = lab.compare(&a, &lab.report("b", 0, variant), &[], true);
+        assert!(text.contains("interval evidence failed") && text.contains("stall in segment"), "{text}");
+    }
+    for (variant, end, ms) in [("cross", "1900000101000", 2000), ("stall-end", "1900000160600", 1600)] {
+        let (text, json) = lab.compare(&a, &lab.report("b", 0, variant), &[], true);
+        let message = format!("stall in segment 0 (spin), row ending at unix_ms {end}, {ms} ms");
+        assert!(text.contains("stall across segment boundary") && text.contains(&message), "{text}");
+        assert!(json.pretty().contains(&message));
     }
 }
 
@@ -281,7 +335,9 @@ fn legacy_and_malformed_evidence_cannot_win() {
     if let Json::Obj(fields) = &mut legacy {
         fields.retain(|(k, _)| k != "board");
     }
-    lab.compare(&left, &clean(&legacy), &[], true);
+    assert!(lab.compare(&left, &clean(&legacy), &[], true).0.contains("missing interval evidence"));
+    let old_board = Json::parse(&b.pretty().replace("\"eligibility\":", "\"old\":")).unwrap();
+    assert!(lab.compare(&left, &clean(&old_board), &[], true).0.contains("legacy summary without interval evidence"));
     let malformed = |stopped: Json, problems: Json| Json::obj().with("schema", "vicity-benchmark/1")
         .with("stopped", stopped).with("restore_problems", problems).with("passes", vec![valid.clone()]);
     for (bad, reason) in [

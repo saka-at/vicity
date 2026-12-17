@@ -1258,6 +1258,7 @@ impl Summary {
         }).collect();
 
         let mut segments = Vec::new();
+        let mut stalls = Vec::new();
         let mut previous_end = origin;
         let mut names = self.gate.segments.iter().filter(|g| g.end.is_some());
         for (id, (start, end)) in self.measured().0.into_iter().enumerate() {
@@ -1269,10 +1270,11 @@ impl Summary {
             previous_end = b;
             let mut cursor = None;
             let mut intervals = Vec::new();
+            let mut scored_us = 0_i64;
             let mut any = false;
             for (row, keep) in eligibility(inside(&self.perf, &[(start, end)]), self.thresholds.min_draws) {
                 let (from, to) = (ms(row.t - row.span), ms(row.t));
-                if cursor.is_some_and(|last| from != last) || !crate::perf::valid_row_span(to - from) {
+                if cursor.is_some_and(|last| from != last) || to - from < crate::perf::MIN_ROW_MS {
                     problems.insert("gap or overlap");
                 }
                 if row.dropped != Some(0.0) {
@@ -1281,11 +1283,15 @@ impl Summary {
                 if row.draws.is_none() || row.draws_before.is_none() {
                     problems.insert("missing current or previous draws");
                 }
+                let present_ms = row.presents.iter().sum::<f64>();
                 if row.presents.is_empty() {
                     problems.insert("estimated frame times");
-                } else if (row.presents.iter().sum::<f64>() - (to - from) as f64).abs() > 2.0 + 1e-6 {
+                } else if (present_ms - (to - from) as f64).abs() > 2.0 + 1e-6 {
                     // unix_ms has one millisecond of uncertainty at each edge.
                     problems.insert("incomplete present evidence");
+                }
+                if keep {
+                    scored_us += (present_ms * 1000.0).round() as i64;
                 }
                 any |= keep;
                 intervals.push(Json::from(vec![
@@ -1304,8 +1310,14 @@ impl Summary {
             // boundary. Preserve its full extent for diagnosis.
             let crossings: Vec<_> = self.perf.iter().filter_map(|row| {
                 let (from, to) = (ms(row.t - row.span), ms(row.t));
+                let span = to - from;
+                if span > crate::perf::STALL_MS && row.t > start && row.t - row.span < end {
+                    stalls.push(Json::from(format!("stall in segment {id} ({name}), row ending at unix_ms {to}, {span} ms")));
+                }
                 [start, end].iter().any(|&edge| row.t - row.span < edge && edge < row.t).then(|| {
-                    if !crate::perf::valid_row_span(to - from) {
+                    if span > crate::perf::STALL_MS {
+                        problems.insert("stall across segment boundary");
+                    } else if span < crate::perf::MIN_ROW_MS {
                         problems.insert("gap at segment boundary");
                     }
                     Json::from(vec![Json::from((from - a) as f64), Json::from((to - a) as f64)])
@@ -1314,6 +1326,7 @@ impl Summary {
             segments.push(Json::obj()
                 .with("id", id).with("name", name)
                 .with("origin_ms", (a - origin) as f64).with("duration_ms", (b - a) as f64)
+                .with("scored_us", scored_us as f64)
                 .with("intervals", intervals).with("crossings", crossings));
         }
         Json::obj()
@@ -1321,6 +1334,7 @@ impl Summary {
             .with("clock", self.play_source)
             .with("source", "unix_ms+presents_us")
             .with("confidence", if problems.is_empty() { "row" } else { "unverified" })
+            .with("stalls", stalls)
             .with("problems", problems.into_iter().map(Json::from).collect::<Vec<_>>())
             .with("frame_windows_ms", frames)
             .with("segments", segments)

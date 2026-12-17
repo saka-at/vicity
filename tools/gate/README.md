@@ -403,22 +403,44 @@ ending from start + 1 second through the end. Low draws exclude that row and the
 including when the low row precedes the segment. No rows are trimmed to make a match.
 
 The layer samples about once a second on a timer independent of the markers. Across every
-pair of runs, each segment must have the same keep/exclude flags by ordinal. At most one
-additional trailing kept row is allowed. Durations, actual first and last row edges and
-both edges of every exclusion must each differ by less than a second. A one-row shift of
-an exclusion fails even if the total measured time agrees. Play-clock origins and the
-wall-clock phase of frame lines may differ. The reporter still checks each run's own
-windows, including the half-second start allowance and millisecond timestamp rounding.
+pair of runs, compare checks each segment separately.
 
-Spans above 1.5 periods suggest a missing sample (1500 ms per row, 7500 ms for frame
-lines). Spans below 998 ms are shorter than the one-second timer even after allowing
-for timestamp precision. A row needs both draw counts and per-frame presents summing to its span within
-2 ms, one millisecond per recorded edge. Discarded CSV rows, clock discontinuities,
-missing or nonzero drop counts in measured rows or frame lines, estimated timings,
-empty boards and missing or obsolete evidence block scoring, including median FPS.
-Existing report figures remain available for diagnosis. Older summaries alone cannot
-establish alignment. A fresh report needs complete logs and cannot certify launcher
-admission or successful cleanup.
+- Durations must differ by less than 500 ms. This allows marker scheduling jitter
+  with room above the largest spread observed in archived coast, phone and churn
+  segments (176 ms across churn c01 at 6.072, 5.968 and 5.896 s).
+- Measure the first row's start from the start marker and the last row's end from
+  the end marker. Each offset must differ by less than 1000 ms. This allows a
+  slightly longer segment to fit one extra trailing **kept** row. All common rows
+  must match by ordinal on keep/exclude. Both edges of every exclusion must agree
+  to less than 1000 ms from the start marker. Moving one exclusion one row fails.
+- The sum of kept present times (`scored_us`) may differ by at most 1.998 s per
+  segment, the previous two 999 ms edge allowances combined. This cap includes
+  any duration difference and present timing slack. For earlier eligibility maps
+  with only short rows, compare reserves 5 ms for rounding each board total.
+
+Rows must span at least 998 ms and have both draw counts. Per-frame presents must
+sum to the row span within 2 ms, one millisecond per timestamp edge. Frame lines
+have a separate 7500 ms gap limit (1.5 five-second periods) to detect lost windows.
+The reporter allows the first window to start half a second early and accounts for
+millisecond rounding. Discarded CSV rows, clock discontinuities, missing or nonzero
+drop counts in measured rows or frame lines, estimated timings and empty boards
+block comparison. Legacy summaries without interval evidence need regeneration
+from complete logs. Regeneration alone cannot certify launcher admission or cleanup.
+
+#### Known limits
+
+- Headline median FPS and frame ms use all gameplay frame-line windows after
+  the skip, including time before and between segments. Their positions are not
+  matched across runs. Only the play-length rule (within 20% of the median) guards
+  against different coverage of those windows.
+- Rows longer than 1500 ms inside a segment count as usual with complete present
+  evidence. Without it they fail. A stall across a segment edge can put the whole
+  row on just one side of the comparison. Compare reports **refused with stall**
+  and gives the segment, row end time and length. Show this refusal with the results.
+  Do not rerun until the stall disappears. Other checks, including the frame-line
+  gap limit, still apply to runs with stalls.
+- Standalone admissions are unlabelled. The launcher wrapper and preset checks
+  guard against accidental use of a detached pass. They cannot detect tampering.
 
 ## The launcher's Benchmark
 

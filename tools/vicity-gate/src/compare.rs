@@ -128,14 +128,14 @@ fn summary_keys(j: &Json) -> Result<(), String> {
     }
     check(&["board"], &["measured", "min_draws", "figures", "segments", "eligibility"])?;
     check(&["board", "figures"], &["frame_times", "frames", "seconds", "rows", "rows_left_out"])?;
-    check(&["board", "eligibility"], &["schema", "clock", "source", "confidence", "problems", "frame_windows_ms", "segments"])?;
+    check(&["board", "eligibility"], &["schema", "clock", "source", "confidence", "problems", "stalls", "frame_windows_ms", "segments"])?;
     if let Some(board) = j.get("board") {
         for seg in list(board, "segments").unwrap_or_default() {
-            unique_keys(seg, &["name", "frame_times", "rows", "rows_left_out"])?;
+            unique_keys(seg, &["name", "frame_times", "seconds", "rows", "rows_left_out"])?;
         }
         if let Some(proof) = board.get("eligibility") {
             for seg in list(proof, "segments").unwrap_or_default() {
-                unique_keys(seg, &["id", "name", "origin_ms", "duration_ms", "intervals", "crossings"])?;
+                unique_keys(seg, &["id", "name", "origin_ms", "duration_ms", "scored_us", "intervals", "crossings"])?;
             }
         }
     }
@@ -254,17 +254,26 @@ const BOARD: &[(&[&str], &str, bool)] = &[
 struct Stretch {
     name: String,
     duration: i64,
+    scored_us: i64,
+    rounding_us: u64,
     intervals: Vec<(i64, i64, bool)>,
 }
+
+// Two independent edges used to allow at most 999 ms each. Bound the
+// actual kept time too, even with multiple exclusions and present slack.
+const MAX_SCORED_DIFF_US: u64 = 2 * 999_000;
 
 fn aligned(left: &[Stretch], right: &[Stretch]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| {
         let (x, y) = (&a.intervals, &b.intervals);
-        a.name == b.name && a.duration.abs_diff(b.duration) < 1000
+        let trailing = |s: &Stretch| s.duration - s.intervals.last().unwrap().1;
+        a.name == b.name && a.duration.abs_diff(b.duration) < 500
             && x.len().abs_diff(y.len()) <= 1
-            // Do not add phase error to duration error at either edge.
+            // Measure phase from the respective marker. A slightly later
+            // end can fit one more full row at the very same start phase.
             && x[0].0.abs_diff(y[0].0) < 1000
-            && x[x.len() - 1].1.abs_diff(y[y.len() - 1].1) < 1000
+            && trailing(a).abs_diff(trailing(b)) < 1000
+            && a.scored_us.abs_diff(b.scored_us) + a.rounding_us + b.rounding_us <= MAX_SCORED_DIFF_US
             && x.iter().zip(y).all(|(&(start, end, keep), &(s, e, k))| {
                 keep == k && (keep || (start.abs_diff(s) < 1000 && end.abs_diff(e) < 1000))
             })
@@ -282,6 +291,28 @@ fn list<'a>(obj: &'a Json, key: &str) -> Option<&'a [Json]> {
         Json::Arr(items) => Some(items),
         _ => None,
     }
+}
+
+fn interval_failure(summary: &Json) -> String {
+    let Some(board @ Json::Obj(_)) = summary.get("board") else {
+        return "missing interval evidence (no board)".into();
+    };
+    let Some(proof) = board.get("eligibility") else {
+        return "legacy summary without interval evidence (regenerate from complete logs)".into();
+    };
+    if let Some(problems) = list(proof, "problems") && !problems.is_empty() {
+        let details = problems.iter().filter_map(Json::str).collect::<Vec<_>>().join(", ");
+        return format!("interval evidence failed ({details})");
+    }
+    if proof.get("schema").and_then(Json::str).is_some_and(|s| s != "vicity-eligibility/2") {
+        return "legacy interval evidence (regenerate from complete logs)".into();
+    }
+    if list(proof, "segments").is_none_or(<[_]>::is_empty)
+        || list(proof, "frame_windows_ms").is_none_or(<[_]>::is_empty)
+    {
+        return "missing interval evidence (need segment rows and frame windows)".into();
+    }
+    "interval evidence failed (inconsistent board, clock or row map)".into()
 }
 
 /// Validate each record independently before comparing it. Two equally
@@ -364,7 +395,7 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
             let (a, b) = (integer(a)?, integer(b)?);
             // inside() includes ends from start + 1 s. The previous row
             // ends before that cut, even if this row straddles the marker.
-            if !crate::perf::valid_row_span(b - a) || b > length
+            if b - a < crate::perf::MIN_ROW_MS || b > length
                 || if intervals.is_empty() { a > 1000 || b < 1000 } else { a != cursor }
             {
                 return None;
@@ -373,7 +404,7 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
             intervals.push((a, b, *keep));
             cursor = b;
         }
-        if measured == before || length - cursor >= 1500 {
+        if measured == before || length - cursor >= crate::perf::STALL_MS {
             return None;
         }
         let first = intervals[0];
@@ -383,7 +414,7 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
             let Json::Arr(edges) = crossing else { return None };
             let [a, b] = edges.as_slice() else { return None };
             let (a, b) = (integer(a)?, integer(b)?);
-            if !crate::perf::valid_row_span(b - a) {
+            if !(crate::perf::MIN_ROW_MS..=crate::perf::STALL_MS).contains(&(b - a)) {
                 return None;
             }
             if a <= 0 && b >= 0 && !start_crossing && (b == first.0 || (a, b) == (first.0, first.1)) {
@@ -418,7 +449,23 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
                 return None;
             }
         }
-        segments.push(Stretch { name: name.into(), duration: length, intervals });
+        let stats = if recorded.is_empty() { figures } else { &boards[id] };
+        let rounded_us = (stats.get("seconds")?.num()? * 1e6).round() as i64;
+        let (scored_us, rounding_us) = match seg.get("scored_us") {
+            Some(value) => (integer(value)?, 0),
+            // Earlier /2 reporters certified short rows only. Board
+            // seconds are rounded to the nearest hundredth.
+            None if intervals.iter().all(|&(a, b, _)| b - a <= crate::perf::STALL_MS) => (rounded_us, 5000),
+            None => return None,
+        };
+        let kept_ms: i64 = intervals.iter().filter(|row| row.2).map(|row| row.1 - row.0).sum();
+        let slack_us = (measured - before) as u64 * 2000;
+        if scored_us <= 0 || scored_us.abs_diff(rounded_us) > 5000
+            || scored_us.abs_diff(kept_ms.checked_mul(1000)?) > slack_us + rounding_us
+        {
+            return None;
+        }
+        segments.push(Stretch { name: name.into(), duration: length, scored_us, rounding_us, intervals });
     }
     if segments.is_empty() || measured != integer(figures.get("rows")?)?
         || excluded != integer(figures.get("rows_left_out")?)?
@@ -604,7 +651,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     for (file, selected) in summaries {
         selected.check(file, &mut refusals);
         match windows(selected) {
-            None => refusals.push(format!("{file}: unverified scored intervals (need complete per-frame board and exact play clock)")),
+            None => refusals.push(format!("{file}: {}", interval_failure(selected))),
             Some(w) if verified.iter().any(|other| !aligned(other, &w)) => {
                 refusals.push(format!("{file}: different scored intervals by segment row"));
             }
@@ -730,6 +777,13 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         .with("comparable", comparable)
         .with("warnings", notes.iter().map(|n| Json::from(n.as_str())).collect::<Vec<_>>());
     if refused {
+        for (file, selected) in summaries {
+            if let Some(proof) = selected.at(&["board", "eligibility"]) {
+                for stall in list(proof, "stalls").unwrap_or_default().iter().filter_map(Json::str) {
+                    refusals.push(format!("{file}: {stall}"));
+                }
+            }
+        }
         if !comparable {
             let _ = writeln!(text, "REFUSED: these runs are not comparable");
         }
@@ -883,7 +937,7 @@ mod tests {
         fields.retain(|(k, _)| k != "board");
         j.with("board", Json::obj().with("measured", "segments spin").with("min_draws", 1000.0)
             .with("segments", vec![Json::obj().with("name", "spin").with("frame_times", "per frame")
-                .with("rows", 1usize).with("rows_left_out", 0usize)])
+                .with("rows", 1usize).with("rows_left_out", 0usize).with("seconds", 1.0)])
             .with("eligibility", map).with("figures", figures.with("rows", 1usize)
             .with("rows_left_out", 0usize).with("frames", 50usize).with("seconds", 1.0)))
     }
@@ -1253,6 +1307,7 @@ mod tests {
     fn phase_and_duration_allowances_do_not_stack() {
         let run = |phase: i64, duration: i64| [Stretch {
             name: "spin".into(), duration,
+            scored_us: (duration - phase) / 1000 * 1_000_000, rounding_us: 0,
             intervals: (phase..duration).step_by(1000)
                 .take_while(|start| start + 1000 <= duration)
                 .map(|start| (start, start + 1000, true)).collect(),
@@ -1261,6 +1316,20 @@ mod tests {
         assert!(aligned(&a, &run(502, 60800)));
         assert!(!aligned(&a, &run(2, 60001)));
         assert!(aligned(&run(0, 60000), &run(500, 60000)));
+        assert!(aligned(&run(0, 60000), &run(0, 60499)));
+        assert!(!aligned(&run(0, 60000), &run(0, 60500)));
+
+        // Opposite phases can spend both 999 ms allowances. Even a
+        // microsecond of present slack cannot increase that bound.
+        let short = run(999, 5998);
+        let mut long = [Stretch {
+            name: "spin".into(), duration: 5998, scored_us: 5_998_000, rounding_us: 0,
+            intervals: vec![(0, 1200, true), (1200, 2400, true), (2400, 3600, true),
+                            (3600, 4800, true), (4800, 5998, true)],
+        }];
+        assert!(aligned(&short, &long));
+        long[0].scored_us += 1;
+        assert!(!aligned(&short, &long));
     }
 
     #[test]
