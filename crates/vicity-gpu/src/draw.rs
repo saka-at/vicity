@@ -2383,14 +2383,15 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
     // their memory, and the heap's drop is on a recording or present thread.
     // Nothing reads them once out of the map; host copies' accounts see the
     // drop when it is done, as every other copy given there.
-    forget_heap_at(std::ptr::from_ref(host) as usize);
+    forget_heap_at(std::ptr::from_ref(host) as usize, crate::release::release);
 }
 
-/// [`forget_heap`] of the heap at `key`.
-fn forget_heap_at(key: usize) {
+/// [`forget_heap`] of the heap at `key`: its picks, taken out under the
+/// map's lock, are given to `give` after it.
+fn forget_heap_at(key: usize, give: impl FnOnce(Picks)) {
     let gone = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|kept| kept.remove(&key));
     if let Some(picks) = gone {
-        crate::release::release(picks);
+        give(picks);
     }
 }
 
@@ -2398,18 +2399,30 @@ fn forget_heap_at(key: usize) {
 mod forget_heap_tests {
     use super::{HEAP_PICKS, Picks, forget_heap_at};
 
-    /// A heap's picks leave the map at once and are given to the release
-    /// thread (tests run with it on), not dropped under the map's lock.
+    /// A heap's picks leave the map and are given, these very picks and
+    /// once, with the map's lock let go (`forget_heap` gives them to the
+    /// release thread); a heap with no picks gives nothing.
     #[test]
-    fn a_forgotten_heaps_picks_are_given_to_the_release_thread() {
+    fn a_forgotten_heaps_picks_are_given_once_outside_the_lock() {
         let key = usize::MAX - 0x51;
-        HEAP_PICKS.lock().unwrap().get_or_insert_with(Default::default).insert(key, Picks::default());
-        let [given, _] = crate::release::progress();
-        forget_heap_at(key);
-        assert!(HEAP_PICKS.lock().unwrap().as_ref().is_some_and(|kept| !kept.contains_key(&key)));
-        assert!(crate::release::progress()[0] > given, "the picks were given to the release thread");
-        // A heap with no picks gives nothing and does not fail.
-        forget_heap_at(key);
+        let marked = Picks { passes: 0x5eed_51, ..Picks::default() };
+        HEAP_PICKS.lock().unwrap().get_or_insert_with(Default::default).insert(key, marked);
+        let mut given = Vec::new();
+        forget_heap_at(key, |picks| {
+            // Not held here: another test's hold of it is let go soon.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let kept = loop {
+                match HEAP_PICKS.try_lock() {
+                    Ok(kept) => break kept,
+                    Err(_) if std::time::Instant::now() < until => std::thread::yield_now(),
+                    Err(_) => panic!("given with the map's lock still held"),
+                }
+            };
+            assert!(kept.as_ref().is_some_and(|kept| !kept.contains_key(&key)), "out of the map first");
+            given.push(picks.passes);
+        });
+        assert_eq!(given, [0x5eed_51], "the heap's own picks, given once");
+        forget_heap_at(key, |_| panic!("a heap with no picks gives nothing"));
     }
 }
 

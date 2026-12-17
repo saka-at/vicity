@@ -109,15 +109,19 @@ struct Pool {
     refused: bool,
     /// The one empty spare heap and the timestamp (`now_ms`) when its final piece was returned.
     spare: Option<(usize, u64)>,
+    /// Empty heaps [`trim_empty`] took out of the table and gave to the
+    /// release thread, each with when (`now_ms`), not yet released: taken
+    /// back by [`take`] before it makes a heap ([`Trimmed`]).
+    pending: Vec<(Heap, u64)>,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false, spare: None },
-    Pool { heaps: Vec::new(), refused: false, spare: None },
-    Pool { heaps: Vec::new(), refused: false, spare: None },
-    Pool { heaps: Vec::new(), refused: false, spare: None },
+    Pool { heaps: Vec::new(), refused: false, spare: None, pending: Vec::new() },
+    Pool { heaps: Vec::new(), refused: false, spare: None, pending: Vec::new() },
+    Pool { heaps: Vec::new(), refused: false, spare: None, pending: Vec::new() },
+    Pool { heaps: Vec::new(), refused: false, spare: None, pending: Vec::new() },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -149,6 +153,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let reclaimed: Vec<(usize, Heap, u64)>;
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -176,9 +181,34 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             }
             return Some((heap, i, at));
         }
+        // An empty heap trimmed and not yet released is this kind's again
+        // (module comment, "Trimmed heaps"): no heap is made for it.
+        if let Some((mut h, since)) = pool.pending.pop() {
+            pending_ended(since);
+            TRIMS[1].fetch_add(1, Ordering::Relaxed);
+            let heap = h.heap.clone();
+            h.free.clear();
+            if HEAP > len {
+                h.free.insert(len, HEAP - len);
+            }
+            h.free_bytes = HEAP - len;
+            let number = install(pool, h);
+            return Some((heap, number, 0));
+        }
         if pool.refused {
             return None;
         }
+        // Every other trimmed heap still waiting goes now, here, before a
+        // heap is made: as it went before the sweep returned.
+        reclaimed = pools.iter_mut().enumerate().flat_map(|(k, p)| p.pending.drain(..).map(move |(h, since)| (k, h, since))).collect();
+    }
+    // A trimmed heap the release thread took out is released before this
+    // goes on ([`DROPPING`]), and those still waiting are released here.
+    drop(DROPPING.lock().unwrap_or_else(|e| e.into_inner()));
+    for (k, h, since) in reclaimed {
+        pending_ended(since);
+        TRIMS[2].fetch_add(1, Ordering::Relaxed);
+        release(k, h);
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
@@ -197,6 +227,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    #[cfg(test)]
+    let made = if REFUSE_FOR_TEST.load(Ordering::Relaxed) {
+        Err(windows::Win32::Foundation::E_OUTOFMEMORY.into())
+    } else {
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }
+    };
+    #[cfg(not(test))]
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
@@ -224,8 +262,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
     let mut pools = pools();
-    let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
+    let number = install(&mut pools[kind as usize], made);
+    Some((heap, number, 0))
+}
+
+/// Puts `made` in `pool`'s table, in the first free number: its number.
+fn install(pool: &mut Pool, made: Heap) -> usize {
+    match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             RECREATED.fetch_add(1, Ordering::Relaxed);
             pool.heaps[i] = Some(made);
@@ -235,8 +278,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.push(Some(made));
             pool.heaps.len() - 1
         }
-    };
-    Some((heap, number, 0))
+    }
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -286,8 +328,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
 /// spare per kind (`VICITY_OVERBUDGET_RECLAIM`, the card over its budget).
 /// Ported from a fork of this layer, GPL-3.0-or-later.
 pub(crate) fn trim_empty() -> (usize, u64) {
-    let mut released = Vec::new();
+    let mut trimmed = Vec::new();
     {
+        let now = crate::host::now_ms();
         let mut pools = pools();
         for (kind, pool) in pools.iter_mut().enumerate() {
             for (i, slot) in pool.heaps.iter_mut().enumerate() {
@@ -297,44 +340,97 @@ pub(crate) fn trim_empty() -> (usize, u64) {
                     if pool.spare.is_some_and(|(s, _)| s == i) {
                         pool.spare = None;
                     }
-                    released.push((kind, h));
+                    pool.pending.push((h, now));
+                    trimmed.push(kind);
                 }
             }
         }
     }
-    let count = released.len();
-    for (kind, h) in released {
-        crate::release::release(Trimmed { kind, heap: Some(h) });
+    let count = trimmed.len();
+    TRIMS[0].fetch_add(count as u64, Ordering::Relaxed);
+    // Given with the lock let go: a give may drop here (the thread off).
+    for kind in trimmed {
+        crate::release::release(Trimmed { kind });
     }
     (count, count as u64 * HEAP)
 }
 
-/// A heap [`trim_empty`] took out of its pool, released when this is
-/// dropped: on the release thread (`crate::release`), as the sweep that
-/// trims runs before a submission. Its accounts ([`release`]: `crate::hostmem`'s
-/// heap bytes, the heaps released) change at the drop itself, so the memory
-/// line counts it until it is gone. Every piece was free when it was taken
-/// out and its number is free for the next heap: nothing reaches it after.
+/// **Trimmed heaps.** A heap [`trim_empty`] takes out waits in its pool's
+/// `pending` and the release thread (`crate::release`) is given one of
+/// these for it: its drop releases a heap of `kind` still waiting there, if
+/// one is (the sweep that trims runs before a submission, and a heap's
+/// release waits behind the card's paging). Until then the heap is not
+/// gone, so [`take`] does not make a heap while one waits: one of its kind
+/// is taken back into the table, empty, and the others are released on the
+/// taking thread first, as they were before the sweep returned. A heap the
+/// thread took out is released under [`DROPPING`], which `take` waits for
+/// before it makes a heap. So a take never finds less memory than where the
+/// sweep released them itself. Every piece of a waiting heap is free and
+/// its number is free for the next heap: nothing reaches it but these two.
 struct Trimmed {
     kind: usize,
-    heap: Option<Heap>,
 }
-// SAFETY: D3D12 heaps are free-threaded (as `Pool`).
-unsafe impl Send for Trimmed {}
 
 impl Drop for Trimmed {
     fn drop(&mut self) {
-        if let Some(heap) = self.heap.take() {
+        // DROPPING, then POOLS (let go before the release).
+        let _dropping = DROPPING.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = {
+            let mut pools = pools();
+            let pending = &mut pools[self.kind].pending;
+            (!pending.is_empty()).then(|| pending.remove(0))
+        };
+        if let Some((heap, since)) = waiting {
+            pending_ended(since);
             release(self.kind, heap);
         }
     }
 }
 
+/// Held by a [`Trimmed`]'s drop from the moment it takes its heap out of
+/// `pending` until the heap is released: [`take`] locks it, holding no lock
+/// of this file's, before it makes a heap (a caller may hold its own, as
+/// `crate::sparse`'s registry: nothing done under this one takes those).
+/// Under it only `POOLS` is taken, and let go before the release of one
+/// empty heap, which takes no lock of the layer's.
+static DROPPING: Mutex<()> = Mutex::new(());
+
+/// Trimmed heaps: given to the release thread, taken back into the table by
+/// a take, released on a taking thread before it made a heap; and the
+/// longest a heap waited (ms) since [`trimmed`] was last read.
+static TRIMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LONGEST_PENDING_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A trimmed heap given at `since` (`now_ms`) has stopped waiting.
+fn pending_ended(since: u64) {
+    LONGEST_PENDING_MS.fetch_max(crate::host::now_ms().saturating_sub(since), Ordering::Relaxed);
+}
+
+/// Trimmed heaps since the start: given to the release thread, taken back
+/// for a take, released by a take before it made a heap; and the longest
+/// one waited (ms) since the last call. No line of this file says them yet.
+#[allow(dead_code)]
+pub(crate) fn trimmed() -> [u64; 4] {
+    [
+        TRIMS[0].load(Ordering::Relaxed),
+        TRIMS[1].load(Ordering::Relaxed),
+        TRIMS[2].load(Ordering::Relaxed),
+        LONGEST_PENDING_MS.swap(0, Ordering::Relaxed),
+    ]
+}
+
+/// Makes the next heaps fail to be made (tests: a heap the card has no room
+/// for).
+#[cfg(test)]
+static REFUSE_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Releases `heap`, then counts it gone: the accounts never say it is gone
+/// while its release is still under way.
 fn release(kind: usize, heap: Heap) {
     let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+    drop(heap);
     crate::hostmem::heap_of_pieces_gone(place, HEAP);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
-    drop(heap);
 }
 
 static IDLE_RELEASES: AtomicU64 = AtomicU64::new(0);
@@ -627,42 +723,158 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod trim_tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
 
-    /// A trimmed heap is counted released when it is dropped, not when it
-    /// is given: on the release thread (tests run with it on), whose drops
-    /// the test waits for. Skipped where no D3D12 device can be made.
-    #[test]
-    fn a_trimmed_heap_is_counted_where_the_release_thread_drops_it() {
+    /// The tests here share the pools and hold the release thread: one at
+    /// a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    /// Held by the release thread's drop of a [`Hold`] until [`OPEN`].
+    static OPEN: AtomicBool = AtomicBool::new(false);
+
+    /// Given to the release thread: its drop holds it (as a slow
+    /// destruction would) until the test opens it, 30 s at most.
+    struct Hold;
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let until = Instant::now() + Duration::from_secs(30);
+            while !OPEN.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Opens the held thread and the made heaps again where it goes, a
+    /// failed assertion too.
+    struct Opens;
+    impl Drop for Opens {
+        fn drop(&mut self) {
+            REFUSE_FOR_TEST.store(false, Ordering::Relaxed);
+            OPEN.store(true, Ordering::Release);
+        }
+    }
+
+    /// A device and the release thread held behind a [`Hold`]; `None`
+    /// where no D3D12 device can be made or the thread does not run.
+    fn held() -> Option<(ID3D12Device, Opens)> {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
         if unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }
             .is_err()
         {
             eprintln!("no D3D12 device: skipped");
-            return;
+            return None;
         }
-        let device = device.expect("a device");
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: HEAP,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        unsafe { device.CreateHeap(&desc, &mut heap) }.expect("a heap");
-        // Counted as `take` counts a heap it makes, for the drop to take back.
-        crate::hostmem::heap_of_pieces(crate::hostmem::Place::Card, HEAP);
-        let heap = Heap { heap: heap.expect("a heap"), free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP };
-        let before = COUNT[3].load(Ordering::Relaxed);
-        let trimmed = Trimmed { kind: Kind::Card as usize, heap: Some(heap) };
-        assert_eq!(COUNT[3].load(Ordering::Relaxed), before, "not counted before it is dropped");
-        crate::release::release(trimmed);
+        let device = device?;
+        if !crate::release::running() {
+            eprintln!("no release thread: skipped");
+            return None;
+        }
+        OPEN.store(false, Ordering::Release);
+        let opens = Opens;
+        crate::release::release(Hold);
+        Some((device, opens))
+    }
+
+    /// Waits until the release thread has dropped all that was given so far.
+    fn drained() {
         let mark = crate::release::progress()[0];
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while crate::release::progress()[1] < mark && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        let until = Instant::now() + Duration::from_secs(20);
+        while crate::release::progress()[1] < mark && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(COUNT[3].load(Ordering::Relaxed), before + 1, "counted once, at its drop");
+    }
+
+    fn waiting(kind: Kind) -> usize {
+        pools()[kind as usize].pending.len()
+    }
+
+    fn table(kind: Kind) -> usize {
+        pools()[kind as usize].heaps.iter().flatten().count()
+    }
+
+    /// Makes an empty heap of `kind` in the pool (a piece taken and given
+    /// back), and trims every empty heap through the sweep's call.
+    fn trim_one(device: &ID3D12Device, kind: Kind) -> usize {
+        let tiles = tiles(device, kind, crate::hostmem::Pool::RayTracing, STEP).expect("a piece");
+        drop(tiles);
+        let (trimmed, bytes) = trim_empty();
+        assert!(trimmed >= 1, "the emptied heap is trimmed");
+        assert_eq!(bytes, trimmed as u64 * HEAP);
+        trimmed
+    }
+
+    /// The sweep's trim with the release thread held behind a slow drop:
+    /// the trimmed Card heap is not released yet (its release is the
+    /// thread's), and a take that finds no room while no heap can be made
+    /// (the card's memory short: the trimmed heap not yet gone) takes it
+    /// back; a sparse chunk's tiles (`crate::sparse`'s call) then have room
+    /// too, and the kind is never refused a heap.
+    #[test]
+    fn a_take_takes_back_a_trimmed_heap_the_release_thread_has_not_released() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((device, opens)) = held() else { return };
+        let released = COUNT[3].load(Ordering::Relaxed);
+        let [_, back, ..] = trimmed();
+        trim_one(&device, Kind::Card);
+        assert_eq!(table(Kind::Card), 0, "no Card heap is left in the table");
+        assert!(waiting(Kind::Card) >= 1, "the trimmed heap waits for the held thread");
+        assert_eq!(COUNT[3].load(Ordering::Relaxed), released, "not released on the sweep's thread");
+        REFUSE_FOR_TEST.store(true, Ordering::Relaxed);
+        let replacement = tiles(&device, Kind::Card, crate::hostmem::Pool::RayTracing, STEP);
+        assert!(replacement.is_some(), "the take is not refused");
+        assert_eq!(trimmed()[1], back + 1, "the trimmed heap was taken back");
+        let sparse = tiles(&device, Kind::Card, crate::hostmem::Pool::RayTracing, MOST);
+        assert!(sparse.is_some(), "a sparse chunk's tiles are not refused");
+        assert!(!pools()[Kind::Card as usize].refused, "Card heaps can still be made");
+        assert_eq!(REFUSED.load(Ordering::Relaxed) & 1 << Kind::Card as u32, 0);
+        REFUSE_FOR_TEST.store(false, Ordering::Relaxed);
+        drop((replacement, sparse));
+        drop(opens);
+        drained();
+    }
+
+    /// With a Card heap trimmed and waiting behind the held thread, a take
+    /// of another kind that must make a heap releases the waiting heap
+    /// first, on its own thread, as the sweep did; the heap is made.
+    #[test]
+    fn a_take_that_makes_a_heap_first_releases_the_trimmed_heaps_still_waiting() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        // An empty Upload heap left by an earlier run of this test is
+        // released first, the thread not held: the take below must make one.
+        trim_empty();
+        drained();
+        let Some((device, opens)) = held() else { return };
+        trim_one(&device, Kind::Card);
+        assert_eq!((table(Kind::Upload), waiting(Kind::Upload)), (0, 0), "no Upload heap to take");
+        let released = COUNT[3].load(Ordering::Relaxed);
+        let [_, _, by_take, _] = trimmed();
+        let waited = (0..4).map(|k| pools()[k].pending.len()).sum::<usize>();
+        assert!(waited >= 1);
+        let upload = tiles(&device, Kind::Upload, crate::hostmem::Pool::RayTracing, STEP);
+        assert!(upload.is_some(), "the Upload heap is made");
+        assert_eq!((0..4).map(|k| pools()[k].pending.len()).sum::<usize>(), 0, "none waits any more");
+        assert_eq!(trimmed()[2], by_take + waited as u64, "released by the take");
+        assert_eq!(COUNT[3].load(Ordering::Relaxed), released + waited as u64, "released before the take returned");
+        drop(upload);
+        drop(opens);
+        drained();
+    }
+
+    /// The sweep's trim gives the heap's release to the release thread: not
+    /// counted released while the thread is held, released (once) when it
+    /// goes on, with nothing left waiting.
+    #[test]
+    fn a_trimmed_heap_is_released_by_the_release_thread() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((device, opens)) = held() else { return };
+        let released = COUNT[3].load(Ordering::Relaxed);
+        let trimmed = trim_one(&device, Kind::Card) as u64;
+        assert_eq!(COUNT[3].load(Ordering::Relaxed), released, "not released before the thread drops it");
+        drop(opens);
+        drained();
+        assert_eq!(COUNT[3].load(Ordering::Relaxed), released + trimmed, "released on the thread, once each");
+        assert_eq!(waiting(Kind::Card), 0, "nothing left waiting");
     }
 }
