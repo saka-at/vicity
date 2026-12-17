@@ -1,6 +1,10 @@
 //! The game window's caption: ViCity, the facts of the session as they are in effect, then the
-//! frame rate, updated once a second (`host`'s meter), for example
-//! `ViCity | Series X | High end | RT on | FSR 4.1 Quality | 30 fps (60 with frame generation)`.
+//! frame rate and picture sizes, updated once a second (`host`'s meter), for example
+//! `ViCity | Series X | High end | RT on | FSR 4.1 Quality | 30 fps | 2560x1440 (render 1712x960)`.
+//! Each present supplies the swap-chain picture size used by F3's Output row, even when
+//! the overlay is hidden. The next caption refresh reflects any change in that size.
+//! Both sizes are omitted until the first present. Render is the dispatch input or world
+//! viewport and is omitted if unknown.
 //!
 //! Each fact is what the layer found in effect, not what was asked for: the console the title
 //! runs as (`--console`), host ray tracing as set up ([`crate::rt::state`]: said only once it is
@@ -16,6 +20,8 @@
 //! bar with every fact present); `short`, the window's own text followed by
 //! ` | ViCity 30 fps 33.3 ms/frame 4000 draws/frame` as it was; `off`, the window's own text left
 //! alone. [`text`] makes the caption from [`Facts`] and nothing else.
+
+use std::fmt::Write;
 
 use crate::console::Console;
 use crate::fgrate::Second;
@@ -63,6 +69,27 @@ pub(crate) struct Upscaler {
     pub mode: Option<String>,
 }
 
+/// Width and height in pixels. A zero dimension means the size is still unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Resolution {
+    pub output: [u32; 2],
+    pub render: [u32; 2],
+}
+
+impl Resolution {
+    fn append(self, text: &mut String) {
+        let [ow, oh] = self.output;
+        if ow == 0 || oh == 0 {
+            return;
+        }
+        let _ = write!(text, " | {ow}x{oh}");
+        let [rw, rh] = self.render;
+        if rw > 0 && rh > 0 {
+            let _ = write!(text, " (render {rw}x{rh})");
+        }
+    }
+}
+
 /// What the caption is made from.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Facts {
@@ -70,6 +97,7 @@ pub(crate) struct Facts {
     /// Host ray tracing on or off; `None` while not known.
     pub rt: Option<bool>,
     pub upscaler: Option<Upscaler>,
+    pub resolution: Resolution,
     /// The launcher's note as given (cleaned by [`text`]).
     pub note: String,
     /// The title's frames a second, the milliseconds and draws a frame.
@@ -89,29 +117,35 @@ pub(crate) fn text(form: Form, own: &str, facts: &Facts) -> Option<String> {
     if form == Form::Short {
         return Some(format!("{own} | ViCity {rate} {tail}"));
     }
-    let mut parts = vec!["ViCity".to_owned(), console_name(facts.console).to_owned()];
     let note = note(&facts.note);
+    let mut text = String::with_capacity(128 + note.len() + rate.len() + tail.len());
+    text.push_str("ViCity | ");
+    text.push_str(console_name(facts.console));
     if !note.is_empty() {
-        parts.push(note);
+        text.push_str(" | ");
+        text.push_str(&note);
     }
     match facts.rt {
-        Some(true) => parts.push("RT on".to_owned()),
-        Some(false) => parts.push("RT off".to_owned()),
+        Some(true) => text.push_str(" | RT on"),
+        Some(false) => text.push_str(" | RT off"),
         None => {}
     }
     if let Some(up) = &facts.upscaler {
-        let mut s = up.name.to_owned();
+        text.push_str(" | ");
+        text.push_str(up.name);
         for word in [&up.version, &up.mode].into_iter().flatten() {
-            s.push(' ');
-            s.push_str(word);
+            text.push(' ');
+            text.push_str(word);
         }
-        parts.push(s);
     }
-    parts.push(rate);
+    text.push_str(" | ");
+    text.push_str(&rate);
     if form == Form::Detail {
-        parts.push(tail);
+        text.push_str(" | ");
+        text.push_str(&tail);
     }
-    Some(parts.join(" | "))
+    facts.resolution.append(&mut text);
+    Some(text)
 }
 
 /// The console as the caption names it.
@@ -191,9 +225,15 @@ pub(crate) fn mode_words(name: &str) -> String {
         .join(" ")
 }
 
-/// The upscaler answering now, from the layer's state; `None` while none answers.
-pub(crate) fn upscaler_now() -> Option<Upscaler> {
-    let answer = crate::dlss::answering()?;
+/// Sample the mode and render size from one successful dispatch, falling back to
+/// the world viewport as F3 does. Output comes from the current present.
+pub(crate) fn picture_now(output: [u32; 2]) -> (Option<Upscaler>, Resolution) {
+    let answer = crate::dlss::answering();
+    let render = answer.as_ref().map_or_else(crate::draw::world_size, |a| [a.widths[0], a.heights[0]]);
+    (answer.as_ref().and_then(upscaler), Resolution { output, render })
+}
+
+fn upscaler(answer: &crate::dlss::Answer) -> Option<Upscaler> {
     let [rw, ow] = answer.widths;
     let by_ratio =
         (rw > 0 && ow > 0).then(|| mode_by_ratio(f64::from(ow) / f64::from(rw)).to_owned());
@@ -250,6 +290,7 @@ mod tests {
             console,
             rt,
             upscaler,
+            resolution: Resolution::default(),
             note: note.to_owned(),
             fps: 30.0,
             ms: 33.3,
@@ -284,6 +325,111 @@ mod tests {
              draws/frame"
         );
         assert_eq!(text(Form::Off, "Americas", &f), None);
+    }
+
+    #[test]
+    fn present_supplies_output_without_an_overlay_even_after_resize() {
+        let mut f = facts(Console::SeriesX, None, None, "", fg(0.0, 1, None, false));
+        for (output, expected) in [([1920, 1080], "1920x1080"), ([2560, 1440], "2560x1440")] {
+            f.resolution = picture_now(output).1;
+            f.resolution.render = [1280, 720];
+            assert_eq!(
+                text(Form::Facts, "", &f).unwrap(),
+                format!("ViCity | Series X | 30 fps | {expected} (render 1280x720)")
+            );
+        }
+    }
+
+    #[test]
+    fn native_picture_keeps_both_sizes() {
+        let mut f = facts(Console::SeriesX, None, None, "", fg(0.0, 1, None, false));
+        f.resolution = Resolution { output: [2560, 1440], render: [2560, 1440] };
+        assert_eq!(
+            text(Form::Facts, "", &f).unwrap(),
+            "ViCity | Series X | 30 fps | 2560x1440 (render 2560x1440)"
+        );
+    }
+
+    #[test]
+    fn render_larger_than_output_keeps_picture_first() {
+        let mut f = facts(Console::SeriesX, None, None, "", fg(0.0, 1, None, false));
+        f.resolution = Resolution { output: [2560, 1440], render: [3840, 2160] };
+        assert_eq!(
+            text(Form::Facts, "", &f).unwrap(),
+            "ViCity | Series X | 30 fps | 2560x1440 (render 3840x2160)"
+        );
+    }
+
+    #[test]
+    fn upscaled_preserves_rate_detail_and_switches() {
+        let mut f = facts(
+            Console::SeriesX,
+            Some(true),
+            Some(up("FSR", Some("4.1"), Some("Quality"))),
+            "High end",
+            fg(30.0, 2, None, false),
+        );
+        f.resolution = Resolution { output: [2560, 1440], render: [1707, 960] };
+        let base = "ViCity | Series X | High end | RT on | FSR 4.1 Quality | 30 fps (60 with frame generation)";
+        let sizes = " | 2560x1440 (render 1707x960)";
+        assert_eq!(text(Form::Facts, "", &f).unwrap(), format!("{base}{sizes}"));
+        assert_eq!(
+            text(Form::Detail, "", &f).unwrap(),
+            format!("{base} | 33.3 ms/frame 4000 draws/frame{sizes}")
+        );
+        assert_eq!(
+            text(Form::Short, "Americas", &f).unwrap(),
+            "Americas | ViCity 30 fps (60 with frame generation) 33.3 ms/frame 4000 draws/frame"
+        );
+        assert_eq!(text(Form::Off, "Americas", &f), None);
+        f.resolution.output = [1920, 1080];
+        assert_eq!(
+            text(Form::Facts, "", &f).unwrap(),
+            format!("{base} | 1920x1080 (render 1707x960)")
+        );
+    }
+
+    #[test]
+    fn native_aa_keeps_equal_sizes() {
+        for name in ["FSR", "XeSS", "DLSS"] {
+            let mut f = facts(
+                Console::SeriesS,
+                None,
+                Some(up(name, None, Some("Native AA"))),
+                "",
+                fg(0.0, 1, None, false),
+            );
+            f.resolution = Resolution { output: [1920, 1080], render: [1920, 1080] };
+            assert_eq!(
+                text(Form::Facts, "", &f).unwrap(),
+                format!("ViCity | Series S | {name} Native AA | 30 fps | 1920x1080 (render 1920x1080)")
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_sizes() {
+        let mut f = facts(Console::SeriesX, None, None, "", fg(0.0, 1, None, false));
+        for (output, render, suffix) in [
+            ([0, 0], [0, 0], ""),
+            ([2560, 1440], [0, 960], " | 2560x1440"),
+            ([0, 0], [1712, 960], ""),
+            ([0, 1440], [1712, 960], ""),
+            ([2560, 0], [1712, 960], ""),
+        ] {
+            f.resolution = Resolution { output, render };
+            assert_eq!(text(Form::Facts, "", &f).unwrap(), format!("ViCity | Series X | 30 fps{suffix}"));
+        }
+    }
+
+    #[test]
+    fn very_large_sizes() {
+        let mut f = facts(Console::SeriesX, None, None, "", fg(0.0, 1, None, false));
+        f.resolution = Resolution { output: [u32::MAX, 65536], render: [131072, 65535] };
+        assert_eq!(
+            text(Form::Facts, "", &f).unwrap(),
+            "ViCity | Series X | 30 fps | 4294967295x65536 (render 131072x65535)"
+        );
     }
 
     #[test]
