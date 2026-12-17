@@ -356,22 +356,32 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
 }
 
 #[cfg(windows)]
-pub fn detect() -> Hardware {
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-
-    let mut hw = Hardware::default();
-    if let Some(card) = adapter::detect() {
-        hw.gpu = card.name;
-        hw.vram_gb = ((card.memory as f64) / (1u64 << 30) as f64).round() as u32;
-        hw.vendor = match card.vendor {
+fn gpu_facts(gpu: String, memory: usize, vendor: u32) -> Hardware {
+    Hardware {
+        family: generation(&gpu).to_owned(),
+        rtx: is_rtx(&gpu),
+        gpu,
+        vram_gb: ((memory as f64) / (1u64 << 30) as f64).round() as u32,
+        vendor: match vendor {
             0x1002 => "AMD",
             0x10DE => "NVIDIA",
             0x8086 => "Intel",
             _ => "Other",
         }
-        .to_owned();
+        .to_owned(),
+        ..Hardware::default()
     }
+}
+
+#[cfg(windows)]
+pub fn detect() -> Hardware {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    let mut hw = adapter::detect().unwrap_or_else(|| Hardware {
+        family: generation("").to_owned(),
+        ..Hardware::default()
+    });
     // SAFETY: the memory status structure has the required size.
     unsafe {
         let mut mem = MEMORYSTATUSEX {
@@ -385,8 +395,6 @@ pub fn detect() -> Hardware {
         hw.monitor_height = GetSystemMetrics(SM_CYSCREEN).max(0) as u32;
         (hw.monitor_hz, hw.mode_height) = current_mode();
     }
-    hw.family = generation(&hw.gpu).to_owned();
-    hw.rtx = is_rtx(&hw.gpu);
     hw.threads = std::thread::available_parallelism().map_or(0, |n| n.get() as u32);
     hw.cpu = cpu_name().unwrap_or_default();
     hw
@@ -454,7 +462,7 @@ pub fn detect() -> Hardware {
 /// The detected card's Windows driver version, empty when unknown.
 #[cfg(windows)]
 pub fn gpu_driver() -> String {
-    adapter::current().and_then(|c| c.driver).unwrap_or_default()
+    adapter::driver().unwrap_or_default()
 }
 
 #[cfg(not(windows))]

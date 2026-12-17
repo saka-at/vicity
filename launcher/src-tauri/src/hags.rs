@@ -73,8 +73,7 @@ fn scheduling(luid: windows::Win32::Foundation::LUID) -> Option<State> {
 
 #[cfg(windows)]
 pub(super) fn read() -> Option<(String, State)> {
-    let card = crate::hardware::adapter::current()?;
-    Some((card.name, scheduling(card.luid)?))
+    crate::hardware::adapter::scheduling(scheduling)
 }
 
 #[cfg(test)]
