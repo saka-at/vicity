@@ -373,7 +373,7 @@ function reportReply(status, id, outcome, error) {
     return json(status, { ...legacy, id, outcome: { version: 1, ...outcome } });
 }
 
-const rejectReport = (status, error, id = null) => reportReply(status, id, { state: 'rejected' }, error);
+const rejectReport = (status, error) => reportReply(status, null, { state: 'rejected' }, error);
 
 export function renderMessage(meta, id, admit, hasLogs, tester = '') {
     if (admit.action === 'count') {
@@ -421,7 +421,7 @@ async function postToChannel(env, meta, id, admit, logs, tester) {
         if (file && refused(res)) {
             if (!res.redirected) logState = 'dropped';
             if (res.status !== 429) {
-                payload.content = `${content}\n(logs not attached to this retry, HTTP ${res.status})`.slice(0, 3990);
+                payload.content = `${content}\n(logs not attached: the channel refused the file, HTTP ${res.status})`.slice(0, 3990);
                 res = await send(false);
             }
         }
@@ -553,8 +553,8 @@ export default {
         } catch {
             return rejectReport(503, 'unavailable');
         }
+        if (admit.action === 'closed') return rejectReport(429, 'daily_limit');
         const id = crypto.randomUUID().slice(0, 8);
-        if (admit.action === 'closed') return rejectReport(429, 'daily_limit', id);
         if (admit.action === 'quiet') return reportReply(200, id, { state: 'counted-only', duplicateKind: 'quiet' });
 
         return postToChannel(env, meta, id, admit, logs, tester);

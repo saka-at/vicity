@@ -50,7 +50,10 @@ that a maintainer received or read anything. Treat missing or unfamiliar outcome
 Both successful repeat paths keep `duplicate: true`. A failed milestone still has `outcome.duplicateKind`.
 Full report attempts include `outcome.logs` even on failure. A refused upload stays `"dropped"` if the retry
 fails. An inconclusive upload is `"unknown"`. Only upload 4xx responses other than 429 trigger one text-only
-retry. Webhook failures keep HTTP 502 and `error: "upstream"`, including webhook 429. Relay limits keep HTTP 429.
+retry. Webhook failures keep HTTP 502 and `error: "upstream"`. Relay limits keep HTTP 429.
+
+If the webhook returns HTTP 429 directly on upload, the relay skips the retry and returns HTTP 502 with
+`error: "upstream"`, `state: "rejected"` and `logs: "dropped"`. This rejection can be temporary.
 
 `outcome.version` versions this reply independently. The owner decision on the incident-signature version
 shared with both launchers is pending. Signature handling and repeat counting are unchanged.

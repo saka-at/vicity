@@ -151,7 +151,7 @@ async function send(env, { meta, file, ip = '1.2.3.4', headers = {}, method = 'P
     if (body) {
         const bytes = new Uint8Array(await body.arrayBuffer());
         init.body = bytes;
-        init.headers['content-length'] = String(bytes.length);
+        init.headers['content-length'] ??= String(bytes.length);
     }
     const res = await worker.fetch(new Request('https://relay.test' + path, init), env);
     return { status: res.status, body: await res.json().catch(() => null) };
@@ -162,6 +162,13 @@ function checkReply({ status, body }, expectedStatus, legacy, outcome) {
     assert.equal(status, expectedStatus);
     assert.match(body.id, /^[0-9a-f]{8}$/);
     assert.deepEqual(body, { ...legacy, id: body.id, outcome: { version: 1, ...outcome } });
+}
+
+function checkReject(reply, status, error) {
+    assert.deepEqual(reply, {
+        status,
+        body: { ok: false, error, id: null, outcome: { version: 1, state: 'rejected' } },
+    });
 }
 
 test('a crash report with logs is posted once, safely', async () => {
@@ -175,6 +182,15 @@ test('a crash report with logs is posted once, safely', async () => {
     assert.deepEqual(payload.allowed_mentions.parse, []);
     assert.doesNotMatch(payload.content, /@everyone/);
     assert.equal(payload.content.match(/```/g).length, 2);
+});
+
+test('feedback with logs is posted with its zip', async () => {
+    const meta = { kind: 'feedback', version: '1.0', message: 'Great build!' };
+    const r = await send(makeEnv(), { meta, file: zip });
+    checkReply(r, 200, { ok: true, duplicate: false }, { state: 'posted-with-logs', logs: 'accepted' });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].file.name, `vicity-feedback-${r.body.id}.zip`);
+    assert.match(posts[0].payload.content, /Great build!/);
 });
 
 test('both duplicate kinds keep the legacy flag, only a milestone posts a count', async () => {
@@ -196,15 +212,17 @@ test('both duplicate kinds keep the legacy flag, only a milestone posts a count'
     assert.equal(posts.length, 4);
 });
 
-test('a failed milestone keeps its kind without claiming an accepted count', async () => {
-    const env = makeEnv({ IP_PER_HOUR: '5' });
-    for (let i = 0; i < 4; i++) await send(env, { meta: crash() });
-    upstream = () => new Response(null, { status: 503 });
-    const r = await send(env, { meta: crash(), file: zip });
-    checkReply(r, 502, { ok: false, error: 'upstream' }, { state: 'unknown', duplicateKind: 'milestone' });
-    assert.equal(posts.length, 4);
-    assert.equal(posts[3].file, null);
-});
+for (const [status, state] of [[403, 'rejected'], [503, 'unknown']]) {
+    test(`a milestone keeps its kind on webhook HTTP ${status}`, async () => {
+        const env = makeEnv({ IP_PER_HOUR: '5' });
+        for (let i = 0; i < 4; i++) await send(env, { meta: crash() });
+        upstream = () => new Response(null, { status });
+        const r = await send(env, { meta: crash(), file: zip });
+        checkReply(r, 502, { ok: false, error: 'upstream' }, { state, duplicateKind: 'milestone' });
+        assert.equal(posts.length, 4);
+        assert.equal(posts[3].file, null);
+    });
+}
 
 test('an address is limited to 3 an hour', async () => {
     const env = makeEnv();
@@ -258,34 +276,32 @@ test('testers are outside the daily cap', async () => {
     const env = makeEnv({ GLOBAL_PER_DAY: '1' });
     assert.equal((await send(env, { meta: crash({ signature: 'aaaaaaaaaaaaaaa1' }), ip: '7.7.7.1' })).status, 200);
     const capped = await send(env, { meta: crash({ signature: 'aaaaaaaaaaaaaaa2' }), ip: '7.7.7.2' });
-    checkReply(capped, 429, { ok: false, error: 'daily_limit' }, { state: 'rejected' });
+    checkReject(capped, 429, 'daily_limit');
+    assert.equal(posts.length, 1);
     assert.equal((await send(env, { meta: crash({ signature: 'aaaaaaaaaaaaaaa3' }), headers: { 'x-jaxe-tester': TESTER_KEY } })).status, 200);
 });
 
 test('a wrong tester key is refused and still counts against the address', async () => {
     const env = makeEnv();
     const headers = { 'x-jaxe-tester': 'jxt_guess' };
-    const st = [];
-    for (let i = 0; i < 4; i++) st.push((await send(env, { meta: crash(), headers })).body.error);
-    assert.deepEqual(st, ['bad_tester_key', 'bad_tester_key', 'bad_tester_key', 'rate_limited']);
+    for (let i = 0; i < 3; i++) checkReject(await send(env, { meta: crash(), headers }), 403, 'bad_tester_key');
+    checkReject(await send(env, { meta: crash(), headers }), 429, 'rate_limited');
     assert.equal(posts.length, 0);
 });
 
 test('bad uploads are refused and nothing is posted', async () => {
     const env = makeEnv();
     const evil = makeZip([['payload.exe', 'MZ']]);
-    assert.deepEqual(await send(env, { meta: crash(), file: evil }), {
-        status: 400,
-        body: { ok: false, error: 'logs_bad_entries', id: null, outcome: { version: 1, state: 'rejected' } },
-    });
+    checkReject(await send(env, { meta: crash(), file: evil }), 400, 'logs_bad_entries');
     const nested = makeZip([['sub/run.log', 'x']]);
-    assert.equal((await send(env, { meta: crash(), file: nested })).body.error, 'logs_bad_entries');
-    assert.equal((await send(env, { meta: crash(), file: new Uint8Array(500), ip: '5.5.5.5' })).body.error, 'logs_not_a_zip');
+    checkReject(await send(env, { meta: crash(), file: nested }), 400, 'logs_bad_entries');
+    checkReject(await send(env, { meta: crash(), file: new Uint8Array(500), ip: '5.5.5.5' }), 400, 'logs_not_a_zip');
     assert.equal(checkZip(zip, 100), 'too_large');
     assert.equal(checkZip(zip, lim.maxZipBytes), null);
     const huge = makeZip([['run.log', 'x'.repeat(3 * 1024 * 1024)]]);
     const big = await send(env, { meta: crash(), file: huge, ip: '6.6.6.6' });
-    assert.equal(big.status, 413);
+    checkReject(big, 413, 'too_large');
+    checkReject(await send(makeEnv({ MAX_ZIP_BYTES: '100' }), { meta: crash(), file: zip }), 413, 'logs_too_large');
     assert.equal(posts.length, 0);
 });
 
@@ -307,11 +323,34 @@ test('meta is checked and cleaned', async () => {
 
 test('only the launcher may call', async () => {
     const env = makeEnv();
-    assert.equal((await send(env, { meta: crash(), headers: { origin: 'https://x' } })).status, 403);
-    assert.equal((await send(env, { meta: crash(), headers: { 'user-agent': 'curl/8' } })).status, 403);
-    assert.equal((await send(env, { method: 'GET' })).status, 405);
+    checkReject(await send(env, { meta: crash(), headers: { origin: 'https://x' } }), 403, 'forbidden');
+    checkReject(await send(env, { meta: crash(), headers: { 'user-agent': 'curl/8' } }), 403, 'forbidden');
+    checkReject(await send(env, { method: 'GET' }), 405, 'method');
     assert.equal((await send(env, { meta: crash(), path: '/x' })).status, 404);
-    assert.equal((await send(makeEnv({ FLUXER_WEBHOOK_URL: '' }), { meta: crash() })).status, 503);
+    checkReject(await send(makeEnv({ FLUXER_WEBHOOK_URL: '' }), { meta: crash() }), 503, 'not_configured');
+    assert.equal(posts.length, 0);
+});
+
+test('invalid report requests are rejected before posting', async () => {
+    const env = makeEnv();
+    checkReject(await send(env, { headers: { 'content-length': '0' } }), 411, 'length_required');
+    checkReject(await send(env, { headers: { 'content-type': 'text/plain' } }), 415, 'content_type');
+    checkReject(await send(env, { headers: { 'content-type': 'multipart/form-data' } }), 400, 'bad_form');
+    checkReject(await send(env, { meta: '{bad' }), 400, 'bad_meta');
+    checkReject(await send(env, { meta: crash({ summary: '' }) }), 400, 'empty_report');
+    assert.equal(posts.length, 0);
+});
+
+test('limiter failures at either admission step reject the report', async () => {
+    for (const step of ['address', 'report']) {
+        const env = makeEnv();
+        const limiter = env.LIMITER.get();
+        env.LIMITER.get = () => ({
+            fetch: (url, init) => JSON.parse(init.body).op === step ? new Response(null, { status: 503 }) : limiter.fetch(url, init),
+        });
+        checkReject(await send(env, { meta: crash() }), 503, 'unavailable');
+    }
+    assert.equal(posts.length, 0);
 });
 
 test('a refused attachment retries only the text with the same report ID', async () => {
@@ -324,7 +363,24 @@ test('a refused attachment retries only the text with the same report ID', async
     assert.ok(posts[1].payload.content.includes(r.body.id));
     assert.equal(posts[1].file, null);
     assert.equal(posts[1].payload.attachments, undefined);
-    assert.match(posts[1].payload.content, /logs not attached/);
+    assert.equal(posts[1].payload.content, posts[0].payload.content + '\n(logs not attached: the channel refused the file, HTTP 413)');
+});
+
+test('a refused upload and refused text retry leave logs dropped', async () => {
+    upstream = ({ file }) => new Response(null, { status: file ? 413 : 403 });
+    const r = await send(makeEnv(), { meta: crash(), file: zip });
+    checkReply(r, 502, { ok: false, error: 'upstream' }, { state: 'rejected', logs: 'dropped' });
+    assert.equal(posts.length, 2);
+    assert.ok(posts[0].file);
+    assert.equal(posts[1].file, null);
+});
+
+test('a network error on the first upload leaves both outcomes unknown', async () => {
+    upstream = () => { throw new Error('private details'); };
+    const r = await send(makeEnv(), { meta: crash(), file: zip });
+    checkReply(r, 502, { ok: false, error: 'upstream' }, { state: 'unknown', logs: 'unknown' });
+    assert.equal(posts.length, 1);
+    assert.ok(posts[0].file);
 });
 
 for (const [status, state, logs] of [[429, 'rejected', 'dropped'], [500, 'unknown', 'unknown']]) {
