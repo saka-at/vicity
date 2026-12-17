@@ -391,6 +391,13 @@ the pairs agree in direction, for the whole run and per segment, and the same fo
 figures every run has (`leaderboard figures`, `board` in its JSON): only when every run measured the same
 stretches, left out the same seconds and had its frame times the same way.
 
+Use standalone `gate.ps1` summaries directly. For launcher runs supply the full Benchmark report.
+Its preset archive hash (`identity.build.save` starting with `preset:`) identifies a detached
+launcher summary, which is refused. The selected pass must be comparable with no issues, the
+report must be complete and unstopped, and restoration must have succeeded. These checks also
+apply with `--other-pc` and `--allow-fail`. `--force` only prints diagnostics (exit 2, no winner).
+Compare JSON distinguishes `comparable` from `refused` and includes warnings and forced diagnostics.
+
 ## The launcher's Benchmark
 
 The launcher's **Benchmark** (Home; `vicity.exe --benchmark [--yours]` without a window;
