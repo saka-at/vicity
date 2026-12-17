@@ -14834,6 +14834,7 @@ fn pipeline_waits_line() {
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
+    readback_counts: [u64; 4],
     since: std::time::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
@@ -14863,6 +14864,7 @@ impl Meter {
         crate::dropwhy::restart();
         PRESENTED.store(0, Ordering::Relaxed);
         Meter {
+            readback_counts: [0; 4],
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -15388,6 +15390,15 @@ impl Meter {
                     to_ms(dd[8]),
                     to_ms(dd[9]),
                     to_ms(dd[10]),
+                );
+            }
+            let counts = crate::copyback::readbacks::upload_snapshots();
+            if counts != self.readback_counts {
+                self.readback_counts = counts;
+                let [retried, exhausted, unsettled, resent] = counts;
+                tracing::info!(
+                    "readback uploads since the start: upload snapshot retried {retried}, exhausted {exhausted}, unsettled \
+                     {unsettled}, resends {resent}"
                 );
             }
             crate::cardzones::report();
