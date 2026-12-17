@@ -65,7 +65,9 @@
 //! - `1`: live. `VICITY_SEND_AS_PREPARED_PARTS` sets the most groups (2-8,
 //!   default 3).
 //!
-//! A line every 5 s while it is on.
+//! A line every 5 s while it is on. `planned_split_calls` and `planned_groups`
+//! include valid multi-group plans in both modes. `cut` and `groups` count
+//! only calls and groups selected for live sending, not completed GPU flights.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -156,7 +158,9 @@ const CUT_READ_FILL: usize = 10;
 const CUT_READ_HOST: usize = 11;
 const CUT_READ_COPY: usize = 12;
 const MISSED: usize = 13;
-const N: usize = 14;
+const PLANNED_SPLIT_CALLS: usize = 14;
+const PLANNED_GROUPS: usize = 15;
+const N: usize = 16;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -437,20 +441,12 @@ fn send_cut(
     let planning = std::time::Instant::now();
     let bounds = plan(lists);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
-    let n = lists.len();
-    let sound = bounds.len() >= 2
-        && bounds[0] == 0
-        && bounds[bounds.len() - 1] == n
-        && bounds.windows(2).all(|w| w[0] < w[1]);
-    let groups = bounds.len() - 1;
-    if !sound || groups < 2 || m != LIVE {
-        add(WHOLE, 1);
+    if !count_plan(m, lists.len(), &bounds, add) {
         // The caller sends the call as one submission, which takes the lock.
         drop(guard);
         return false;
     }
-    add(CUT, 1);
-    add(GROUPS, groups as u64);
+    let groups = bounds.len() - 1;
     let _handing = Handing::start(lock, guard);
     for g in 0..groups {
         HAND.with_borrow_mut(|h| {
@@ -461,6 +457,26 @@ fn send_cut(
         send(&lists[bounds[g]..bounds[g + 1]]);
     }
     true
+}
+
+/// Account for a split even in report mode. Only a live split may send groups.
+fn count_plan(m: u8, n: usize, bounds: &[usize], mut count: impl FnMut(usize, u64)) -> bool {
+    if bounds.len() >= 3
+        && bounds[0] == 0
+        && bounds[bounds.len() - 1] == n
+        && bounds.windows(2).all(|w| w[0] < w[1])
+    {
+        let groups = (bounds.len() - 1) as u64;
+        count(PLANNED_SPLIT_CALLS, 1);
+        count(PLANNED_GROUPS, groups);
+        if m == LIVE {
+            count(CUT, 1);
+            count(GROUPS, groups);
+            return true;
+        }
+    }
+    count(WHOLE, 1);
+    false
 }
 
 /// The submission lock of a call being sent in groups, on its thread.
@@ -574,7 +590,7 @@ fn line_due() {
     tracing::info!(
         "send as prepared (VICITY_SEND_AS_PREPARED={}) last 5 s: calls={} cut={} groups={} sent_whole={} small={} \
          plan_ms={:.3}; cut-offs: named_twice={} run_or_setup={} title_write={} read_refresh={} read_fill={} \
-         read_host={} read_copy={} targets_missed={}",
+         read_host={} read_copy={} targets_missed={} planned_split_calls={} planned_groups={}",
         name(mode()),
         d[CALLS],
         d[CUT],
@@ -590,6 +606,8 @@ fn line_due() {
         d[CUT_READ_HOST],
         d[CUT_READ_COPY],
         d[MISSED],
+        d[PLANNED_SPLIT_CALLS],
+        d[PLANNED_GROUPS],
     );
 }
 
@@ -1139,6 +1157,24 @@ mod tests {
                 Err(std::sync::TryLockError::WouldBlock)
             ));
             assert!(take_held(lock).is_none());
+        }
+    }
+
+    #[test]
+    fn report_counts_valid_splits_without_sending_them() {
+        // Local counters: other tests also plan calls in parallel.
+        let check = |mode, bounds: &[usize]| {
+            let mut d = [0u64; N];
+            let send = count_plan(mode, 2, bounds, |i, n| d[i] += n);
+            let planned = (d[PLANNED_SPLIT_CALLS], d[PLANNED_GROUPS]);
+            (send, planned, (d[CUT], d[GROUPS]), d[WHOLE])
+        };
+        assert_eq!(check(REPORT, &[0, 1, 2]), (false, (1, 2), (0, 0), 1));
+        assert_eq!(check(LIVE, &[0, 1, 2]), (true, (1, 2), (1, 2), 0));
+        for mode in [REPORT, LIVE] {
+            for bounds in [&[][..], &[0, 2], &[0, 1, 1, 2], &[0, 1, 3], &[1, 1, 2]] {
+                assert_eq!(check(mode, bounds), (false, (0, 0), (0, 0), 1));
+            }
         }
     }
 
