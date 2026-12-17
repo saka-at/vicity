@@ -104,6 +104,16 @@ fn summary_keys(j: &Json) -> Result<(), String> {
     check(&["identity", "build"], &["vicity_sha256", "jaxe_sha256", "title_sha256", "launcher_sha256", "input", "save"])?;
     check(&["adapter"], &["name"])?;
     check(&["settings"], &[FRAME_CAP_SETTING])?;
+    if let Some(Json::Obj(fields)) = j.get("settings") {
+        // Run::read collects these by exact name. An exact duplicate
+        // would silently replace the first value in the map.
+        let mut settings = BTreeSet::new();
+        for (key, _) in fields {
+            if !PER_RUN_SETTINGS.contains(&key.as_str()) && !settings.insert(key) {
+                return Err(format!("duplicate setting {key}"));
+            }
+        }
+    }
     check(&["gameplay"], &["seconds", "source"])?;
     check(&["thresholds"], &["skip_s"])?;
     check(&["fps"], &["median"])?;
@@ -1020,6 +1030,11 @@ mod tests {
         let inner = set(gate.clone(), &["identity", "build", "save"], "preset:abc");
         let out = compare(&pair(inner), &Options { other_pc: true, ..Options::default() }).unwrap();
         assert!(out.refused && out.text.contains("without its Benchmark report"));
+        let mut duplicate = gate.clone();
+        let Json::Obj(fields) = &mut duplicate else { unreachable!() };
+        let Some((_, Json::Obj(settings))) = fields.iter_mut().find(|(k, _)| k == "settings") else { unreachable!() };
+        settings.push(("foo".into(), Json::from("shadow")));
+        assert!(summary_of("bad", duplicate, None).is_err());
         let bad = set(s, &["fps", "MEDIAN"], "shadow");
         assert!(summary_of("bad", bad, None).is_err());
     }
