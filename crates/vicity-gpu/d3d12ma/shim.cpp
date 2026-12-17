@@ -36,7 +36,6 @@
 #include <cstring>
 #include <shared_mutex>
 #include <type_traits>
-#include <unordered_map>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -166,53 +165,116 @@ static InfoKey key_of(const D3D12_RESOURCE_DESC* d) {
     return k;
 }
 
-// The most descriptions kept; past it the cache starts again. One device a run (the allocator's).
-static const size_t INFO_KEPT = 16384;
+// The most descriptions kept: `INFO_SETS` sets of `INFO_WAYS` slots. A description has one set, by
+// its key's hash (`set_of`); a set full gives up the slot answered longest ago (`used`, the insert
+// count then), so a description asked again and again stays, the others go one at a time as new
+// ones come, and the cache, once full, stays full: nothing is cleared whole. One device a run (the
+// allocator's).
+static const size_t INFO_WAYS = 8;
+static const size_t INFO_SETS = 2048;
+static const size_t INFO_KEPT = INFO_WAYS * INFO_SETS;
+static_assert((INFO_SETS & (INFO_SETS - 1)) == 0, "a power of two of sets");
+
+struct InfoSlot {
+    InfoKey key;
+    D3D12_RESOURCE_ALLOCATION_INFO info;
+    // The insert count (`g_info_ticks`) at its insert or its last answer: written on a hit under the
+    // shared lock (an atomic of its own), read for the eviction under the exclusive one.
+    std::atomic<UINT32> used;
+    bool kept;
+};
+
 static std::atomic<bool> g_info_cache{false};
 // None of the cache is destroyed at the process's exit: the title's exit is the CRT's `exit`
 // (`vicity_hle` `modules/kernel.rs`), whose static destructors run while the title's render and
-// streaming threads may still place textures. So the lock has no destructor to run and the map is
-// never freed (a pointer: no destructor is registered for it). Not a function's static: its first
-// use would take MSVC's thread-safe start, a variable of the executable's static TLS
-// (`_Init_thread_epoch`).
+// streaming threads may still place textures. So the lock and the slots have no destructor to run,
+// and nothing is allocated: the slots are a zeroed static array (no dynamic initializer, nothing
+// that can fail to be made). Not a function's static: its first use would take MSVC's thread-safe
+// start, a variable of the executable's static TLS (`_Init_thread_epoch`).
 static std::shared_mutex g_info_lock;
 static_assert(std::is_trivially_destructible_v<std::shared_mutex>, "the lock outlives the exit");
-static std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash>* const g_infos =
-    new std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash>;
+static_assert(std::is_trivially_destructible_v<InfoSlot>, "the slots outlive the exit");
+static InfoSlot g_info_slots[INFO_KEPT];
+// Inserts so far (wrapping: ages are differences), and slots kept.
+static std::atomic<UINT32> g_info_ticks{0};
+static std::atomic<size_t> g_info_count{0};
+
+// The first slot of `key`'s set.
+static InfoSlot* set_of(const InfoKey& key) {
+    const UINT64 h = static_cast<UINT64>(InfoKeyHash{}(key)) * 0x9e3779b97f4a7c15ull;
+    return &g_info_slots[((h >> 32) & (INFO_SETS - 1)) * INFO_WAYS];
+}
 
 // Whether the device's answers are kept (`allocation_info`): said once, before the allocator is made.
 extern "C" void vicity_d3d12ma_info_cache(int on) {
     g_info_cache.store(on != 0, std::memory_order_relaxed);
 }
 
-// What `desc` takes: kept by description with the cache (answers the device refused are not kept).
-static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+// What `desc` takes: kept by description with the cache (answers the device refused are not kept);
+// `hit` (where given) says whether it was kept already. A hit takes the lock shared; a miss asks the
+// device with no lock held, then takes it exclusive to insert, looking again first (another thread
+// may have inserted the same description meanwhile: kept once). Where the lock cannot be taken the
+// device is asked, as without the cache.
+static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
+                                                     bool* hit = nullptr) {
+    if (hit) *hit = false;
     if (!g_info_cache.load(std::memory_order_relaxed)) return device->GetResourceAllocationInfo(0, 1, desc);
     const InfoKey key = key_of(desc);
-    {
+    InfoSlot* const set = set_of(key);
+    try {
         std::shared_lock<std::shared_mutex> read(g_info_lock);
-        auto found = g_infos->find(key);
-        if (found != g_infos->end()) return found->second;
+        const UINT32 now = g_info_ticks.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < INFO_WAYS; ++i) {
+            InfoSlot& slot = set[i];
+            if (slot.kept && slot.key == key) {
+                // Stored only where it changes: hot descriptions' slots are not written at every hit.
+                if (slot.used.load(std::memory_order_relaxed) != now) slot.used.store(now, std::memory_order_relaxed);
+                if (hit) *hit = true;
+                return slot.info;
+            }
+        }
+    } catch (...) {
     }
     const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, desc);
     if (info.SizeInBytes == UINT64_MAX) return info;
     try {
         std::unique_lock<std::shared_mutex> write(g_info_lock);
-        if (g_infos->size() >= INFO_KEPT) g_infos->clear();
-        g_infos->emplace(key, info);
+        InfoSlot* victim = nullptr;
+        UINT32 oldest = 0;
+        const UINT32 now = g_info_ticks.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < INFO_WAYS; ++i) {
+            InfoSlot& slot = set[i];
+            if (!slot.kept) {
+                if (!victim || victim->kept) victim = &slot;
+                continue;
+            }
+            // Inserted by another thread since the look above: kept once.
+            if (slot.key == key) return info;
+            const UINT32 age = now - slot.used.load(std::memory_order_relaxed);
+            if (!victim || (victim->kept && age > oldest)) {
+                victim = &slot;
+                oldest = age;
+            }
+        }
+        if (!victim->kept) g_info_count.fetch_add(1, std::memory_order_relaxed);
+        victim->key = key;
+        victim->info = info;
+        victim->kept = true;
+        victim->used.store(g_info_ticks.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     } catch (...) {
         // Not kept: asked again next time.
     }
     return info;
 }
 
-// `allocation_info` for the tests (`texheap`'s, on the software adapter): its answer, and how many
-// descriptions are kept.
+// `allocation_info` for the tests (`texheap`'s, on the software adapter): its answer, whether it was
+// kept already (`hit`), and how many descriptions are kept.
 extern "C" UINT64 vicity_d3d12ma_allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
-                                               D3D12_RESOURCE_ALLOCATION_INFO* info) {
-    *info = allocation_info(device, desc);
-    std::shared_lock<std::shared_mutex> read(g_info_lock);
-    return g_infos->size();
+                                               D3D12_RESOURCE_ALLOCATION_INFO* info, int* hit) {
+    bool kept = false;
+    *info = allocation_info(device, desc, &kept);
+    *hit = kept ? 1 : 0;
+    return g_info_count.load(std::memory_order_relaxed);
 }
 
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
