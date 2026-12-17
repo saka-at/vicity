@@ -73,39 +73,7 @@ fn scheduling(luid: windows::Win32::Foundation::LUID) -> Option<State> {
 
 #[cfg(windows)]
 pub(super) fn read() -> Option<(String, State)> {
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-        IDXGIAdapter1, IDXGIFactory6,
-    };
-
-    // Match the engine's high-performance ordering without starting a D3D12
-    // device in PC setup. Report the actual queried card. Never substitute
-    // the iGPU's state if a discrete card's query fails.
-    unsafe {
-        let factory = CreateDXGIFactory1::<IDXGIFactory6>().ok()?;
-        for i in 0.. {
-            let adapter = factory
-                .EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                    i,
-                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                )
-                .ok()?;
-            let desc = adapter.GetDesc1().ok()?;
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let end = desc
-                .Description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..end])
-                .trim()
-                .to_owned();
-            return Some((name, scheduling(desc.AdapterLuid)?));
-        }
-    }
-    None
+    crate::hardware::adapter::scheduling(scheduling)
 }
 
 #[cfg(test)]
@@ -129,7 +97,9 @@ mod tests {
     #[test]
     #[ignore = "read-only check on a machine with a WDDM 2.7+ GPU"]
     fn read_running_scheduler() {
+        let hw = crate::hardware::detect();
         let (gpu, state) = read().expect("could not query the preferred GPU");
+        assert_eq!(hw.gpu, gpu);
         eprintln!("{gpu} | hardware scheduling {state:?}");
         assert!(!gpu.is_empty());
     }
