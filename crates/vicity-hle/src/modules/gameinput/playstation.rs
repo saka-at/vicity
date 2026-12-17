@@ -779,6 +779,8 @@ pub(super) fn rumble_report_with_lightbar(
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
     let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
         48
+    } else if pad == Sony::DualSense && triggers.left[0] != 0 {
+        33 // the left trigger, including explicit OFF, occupies bytes 22..33
     } else {
         32
     };
@@ -942,6 +944,467 @@ pub(super) fn slots(
     xinput
 }
 
+/// Owned by one reader for the lifetime of one connection. The clock and
+/// report sink are supplied by the reader (or a hardware-free test).
+#[cfg(any(windows, test))]
+mod output {
+    use std::time::{Duration, Instant};
+
+    use super::{Sony, Triggers, effect_off, resolve_trigger_transition, rumble_report_with_lightbar};
+
+    const WRITE_MS: u32 = 100;
+    const RETRY_MS: [u32; 4] = [20, 40, 80, 160];
+    const SAMPLE_MS: u32 = 20;
+
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct Effects {
+        pub motors: (u16, u16),
+        pub triggers: Triggers,
+        pub lightbar: Option<[u8; 3]>,
+        pub haptics: bool,
+    }
+
+    impl Effects {
+        fn motors_active(self) -> bool {
+            (self.motors.0 | self.motors.1) >> 8 != 0
+        }
+
+        fn releases(self, previous: Self) -> bool {
+            let stopped = |old: u16, new: u16| old >> 8 != 0 && new >> 8 == 0;
+            let active = |mode| !matches!(mode, 0 | 0x05);
+            let released = |old, new| active(old) && !active(new);
+            stopped(previous.motors.0, self.motors.0)
+                || stopped(previous.motors.1, self.motors.1)
+                || released(previous.triggers.left[0], self.triggers.left[0])
+                || released(previous.triggers.right[0], self.triggers.right[0])
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Completion {
+        Bytes(usize),
+        Failed,
+        Timeout,
+        Disconnected,
+    }
+
+    #[derive(Default)]
+    struct Counters {
+        attempts: u64,
+        failures: u64,
+        short: u64,
+        retries: u64,
+        superseded: u64,
+        uncertain_off_sent: u64,
+        last_log: Option<Instant>,
+    }
+
+    impl Counters {
+        fn log(&mut self, now: Instant) {
+            if self.failures == 0
+                || self.last_log.is_some_and(|last| now.duration_since(last) < Duration::from_secs(10))
+            {
+                return;
+            }
+            self.last_log = Some(now);
+            tracing::info!(
+                attempts = self.attempts,
+                failures = self.failures,
+                short = self.short,
+                retries = self.retries,
+                superseded = self.superseded,
+                uncertain_off_sent = self.uncertain_off_sent,
+                "PlayStation HID output"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum State {
+        Fresh,
+        Acknowledged(Effects),
+        Uncertain { retry_at: Instant, motors_may_run: bool },
+        Disconnected,
+    }
+
+    pub(super) struct Output {
+        pad: Sony,
+        bluetooth: bool,
+        length: usize,
+        manage_triggers: bool,
+        desired: Effects,
+        state: State,
+        failures: usize,
+        counters: Counters,
+    }
+
+    impl Output {
+        pub(super) fn new(pad: Sony, bluetooth: bool, length: usize, hooks: bool) -> Self {
+            Self {
+                pad,
+                bluetooth,
+                length,
+                manage_triggers: pad == Sony::DualSense && hooks,
+                desired: Effects::default(),
+                state: State::Fresh,
+                failures: 0,
+                counters: Counters::default(),
+            }
+        }
+
+        /// Sample even after exhausting retries, so a quiet pad can still
+        /// receive a new request. Keep the input liveness deadline separate.
+        pub(super) fn wait_ms(&self, now: Instant) -> u32 {
+            if let State::Uncertain { retry_at, .. } = self.state
+                && self.failures <= RETRY_MS.len()
+            {
+                let ms = retry_at.saturating_duration_since(now).as_millis() as u32;
+                return ms.clamp(1, SAMPLE_MS);
+            }
+            SAMPLE_MS
+        }
+
+        fn attempt(
+            &mut self,
+            releasing: bool,
+            timeout_ms: u32,
+            now: impl Fn() -> Instant,
+            sink: impl FnOnce(&[u8], u32) -> Completion,
+        ) -> bool {
+            let mut wanted = self.desired;
+            let motors_may_run = match self.state {
+                State::Acknowledged(sent) => sent.motors_active(),
+                State::Uncertain { motors_may_run, .. } => motors_may_run,
+                _ => false,
+            };
+            // Audio mode omits the motor-valid bits. If an uncertain
+            // write could have left a motor running, first explicitly
+            // clear it. Acknowledge only that clear and sample the latest
+            // audio request again on the next reader wake.
+            if matches!(self.state, State::Uncertain { .. })
+                && motors_may_run
+                && !wanted.motors_active()
+            {
+                wanted.haptics = false;
+            }
+            let mut triggers = wanted.triggers;
+            if self.manage_triggers {
+                if let State::Acknowledged(sent) = self.state
+                    && !releasing
+                {
+                    triggers = resolve_trigger_transition(sent.triggers, triggers);
+                } else {
+                    // A zero mode omits the trigger from the report. An
+                    // unconfirmed ON may have reached either side.
+                    for side in [&mut triggers.left, &mut triggers.right] {
+                        if side[0] == 0 {
+                            *side = effect_off();
+                        }
+                    }
+                }
+            }
+            let report = rumble_report_with_lightbar(
+                self.pad,
+                self.bluetooth,
+                self.length,
+                wanted.motors.0,
+                wanted.motors.1,
+                triggers,
+                wanted.lightbar,
+                wanted.haptics,
+            );
+            self.counters.attempts += 1;
+            match sink(&report, timeout_ms) {
+                Completion::Bytes(n) if n == report.len() => {
+                    if matches!(self.state, State::Uncertain { .. })
+                        && ((!wanted.motors_active() && !wanted.haptics)
+                            || triggers.left == effect_off()
+                            || triggers.right == effect_off())
+                    {
+                        self.counters.uncertain_off_sent += 1;
+                    }
+                    self.state = State::Acknowledged(wanted);
+                    self.failures = 0;
+                    return true;
+                }
+                Completion::Bytes(_) => self.counters.short += 1,
+                Completion::Disconnected => self.state = State::Disconnected,
+                Completion::Failed | Completion::Timeout => {}
+            }
+            if !matches!(self.state, State::Disconnected) {
+                let delay = RETRY_MS[self.failures.min(RETRY_MS.len() - 1)];
+                self.state = State::Uncertain {
+                    retry_at: now() + Duration::from_millis(delay.into()),
+                    motors_may_run: motors_may_run || wanted.motors_active(),
+                };
+                self.failures += 1;
+            }
+            self.counters.failures += 1;
+            false
+        }
+
+        /// False ends this connection. A changed request replaces the only
+        /// pending value. Keep the cooldown under changing load, except when
+        /// a motor or trigger needs releasing.
+        pub(super) fn service(
+            &mut self,
+            wanted: Effects,
+            now: impl Fn() -> Instant,
+            sink: impl FnOnce(&[u8], u32) -> Completion,
+        ) -> bool {
+            let release = wanted.releases(self.desired);
+            if wanted != self.desired {
+                if matches!(self.state, State::Uncertain { .. }) {
+                    self.counters.superseded += 1;
+                }
+                self.desired = wanted;
+                self.failures = 0;
+            }
+            // A new connection starts with still motors. With trigger
+            // hooks, clear any effects left by an earlier run at startup.
+            match self.state {
+                State::Disconnected => return false,
+                State::Fresh if !self.manage_triggers && wanted == Effects::default() => return true,
+                State::Acknowledged(sent) if sent == wanted => return true,
+                State::Uncertain { retry_at, .. }
+                    if self.failures > RETRY_MS.len() || (!release && now() < retry_at) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            if self.failures != 0 {
+                self.counters.retries += 1;
+            }
+            self.attempt(false, WRITE_MS, &now, sink);
+            self.counters.log(now());
+            !matches!(self.state, State::Disconnected)
+        }
+
+        /// Consume the pending state. One best-effort release on loss of
+        /// input, up to three on shutdown sharing one write's time budget.
+        pub(super) fn finish(
+            mut self,
+            shutdown: bool,
+            now: impl Fn() -> Instant,
+            sleep: impl Fn(Duration),
+            mut sink: impl FnMut(&[u8], u32) -> Completion,
+        ) {
+            let deadline = now() + Duration::from_millis(WRITE_MS.into());
+            self.desired = Effects::default();
+            for delay in [0, 10, 20] {
+                if matches!(self.state, State::Disconnected) || (delay != 0 && !shutdown) {
+                    break;
+                }
+                if delay != 0 {
+                    let pause = Duration::from_millis(delay);
+                    if now() + pause >= deadline {
+                        break;
+                    }
+                    sleep(pause);
+                }
+                let left = deadline.saturating_duration_since(now()).as_millis() as u32;
+                if left == 0 {
+                    break;
+                }
+                if delay != 0 {
+                    self.counters.retries += 1;
+                }
+                if self.attempt(true, left, &now, &mut sink) {
+                    break;
+                }
+            }
+            self.counters.log(now());
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        fn connection() -> Output {
+            Output::new(Sony::DualSense, false, 48, true)
+        }
+
+        fn on(low: u16) -> Effects {
+            Effects {
+                motors: (low, 0),
+                triggers: Triggers { left: [0x21; 11], right: [0x26; 11] },
+                lightbar: Some([10, 20, 30]),
+                haptics: true,
+            }
+        }
+
+        fn assert_off(report: &[u8]) {
+            assert_eq!(&report[..5], &[2, 0x0F, 0, 0, 0]);
+            assert_eq!((report[11], report[22]), (0x05, 0x05));
+        }
+
+        #[test]
+        fn explicit_release_fits_a_short_usb_buffer() {
+            let mut out = Output::new(Sony::DualSense, false, 32, true);
+            out.service(Effects::default(), Instant::now, |report, _| {
+                assert_off(report);
+                assert_eq!(&report[22..33], &effect_off());
+                Completion::Bytes(32)
+            });
+            assert_eq!(out.counters.short, 1);
+        }
+
+        #[test]
+        fn quiet_retry_requires_a_full_write() {
+            for failure in [Completion::Failed, Completion::Bytes(47), Completion::Timeout] {
+                let mut out = connection();
+                let wanted = on(0x8000);
+                let mut now = Instant::now();
+                let mut reports = Vec::new();
+                out.service(wanted, || now, |report, _| {
+                    reports.push(report.to_vec());
+                    failure
+                });
+                assert!(matches!(out.state, State::Uncertain { .. }));
+                // Only the read wait expires. No input or new request.
+                now += Duration::from_millis(out.wait_ms(now).into());
+                out.service(wanted, || now, |report, _| {
+                    reports.push(report.to_vec());
+                    Completion::Bytes(report.len())
+                });
+                assert_eq!(reports.len(), 2);
+                assert_eq!(reports[0], reports[1]);
+                assert_eq!(&reports[1][45..48], &[10, 20, 30]);
+                assert!(matches!(out.state, State::Acknowledged(sent) if sent == wanted));
+                assert_eq!(out.counters.short, u64::from(matches!(failure, Completion::Bytes(_))));
+                out.service(wanted, || now, |_, _| panic!("already acknowledged"));
+            }
+        }
+
+        #[test]
+        fn latest_request_supersedes_pending_output() {
+            let mut out = connection();
+            let now = Instant::now();
+            out.service(on(0x1000), || now, |_, _| Completion::Failed);
+            out.service(on(0x2000), || now, |_, _| panic!("backoff"));
+            let due = now + Duration::from_millis(20);
+            out.service(on(0x3000), || due, |report, _| {
+                assert_eq!(report[4], 0x30);
+                Completion::Bytes(report.len())
+            });
+            assert_eq!((out.counters.attempts, out.counters.superseded), (2, 2));
+        }
+
+        #[test]
+        fn uncertain_on_forces_immediate_off_and_retries_it() {
+            let mut out = connection();
+            let now = Instant::now();
+            let off = Effects::default();
+            out.service(off, || now, |report, _| Completion::Bytes(report.len()));
+            out.service(on(0x8000), || now, |_, _| Completion::Timeout);
+            // Same as the last acknowledgement, before the ON retry is due.
+            out.service(off, || now, |report, _| {
+                assert_off(report);
+                Completion::Bytes(0)
+            });
+            let due = now + Duration::from_millis(20);
+            out.service(off, || due, |report, _| {
+                assert_off(report);
+                Completion::Bytes(report.len())
+            });
+            assert_eq!(out.counters.attempts, 4);
+            assert_eq!(out.counters.uncertain_off_sent, 1);
+        }
+
+        #[test]
+        fn uncertain_motor_off_precedes_audio_restore() {
+            let mut out = connection();
+            let now = Instant::now();
+            let audio = Effects { haptics: true, ..Effects::default() };
+            out.service(on(0x8000), || now, |_, _| Completion::Timeout);
+            out.service(audio, || now, |report, _| {
+                assert_off(report);
+                Completion::Bytes(report.len())
+            });
+            out.service(audio, || now, |report, _| {
+                assert_eq!(report[1] & 3, 0);
+                Completion::Failed
+            });
+            let later = now + Duration::from_millis(20);
+            out.service(audio, || later, |report, _| {
+                assert_eq!(report[1] & 3, 0);
+                Completion::Bytes(report.len())
+            });
+            assert!(matches!(out.state, State::Acknowledged(sent) if sent == audio));
+            assert_eq!(out.counters.attempts, 4);
+        }
+
+        #[test]
+        fn retries_back_off_from_completion_and_stop() {
+            let mut out = connection();
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let mut writes = Vec::new();
+            for _ in 0..100 {
+                out.service(on(0x8000), || clock.get(), |_, timeout| {
+                    writes.push(clock.get().duration_since(start).as_millis());
+                    clock.set(clock.get() + Duration::from_millis(timeout.into()));
+                    Completion::Timeout
+                });
+                let wait = out.wait_ms(clock.get());
+                assert!(wait > 0);
+                clock.set(clock.get() + Duration::from_millis(wait.into()));
+            }
+            assert_eq!(writes, [0, 120, 260, 440, 700]);
+            assert_eq!(out.counters.retries, 4);
+            out.service(Effects::default(), || clock.get(), |report, _| {
+                assert_off(report);
+                Completion::Bytes(report.len())
+            });
+            assert_eq!(out.counters.uncertain_off_sent, 1);
+        }
+
+        #[test]
+        fn disconnect_stops_retries_and_reconnect_starts_fresh() {
+            let mut out = connection();
+            let now = Instant::now();
+            out.service(on(0x8000), || now, |_, _| Completion::Failed);
+            let later = || now + Duration::from_secs(1);
+            assert!(!out.service(on(0x8000), later, |_, _| Completion::Disconnected));
+            assert!(!out.service(on(0x8000), later, |_, _| panic!("disconnected")));
+            out.finish(false, later, |_| panic!(), |_, _| panic!("disconnected"));
+
+            let mut next = connection();
+            next.service(Effects::default(), later, |report, _| {
+                assert_off(report);
+                Completion::Bytes(report.len())
+            });
+            assert_eq!((next.counters.attempts, next.counters.retries), (1, 0));
+        }
+
+        #[test]
+        fn shutdown_release_shares_one_deadline() {
+            for (shutdown, spent, expected) in [
+                (true, 0, vec![100, 90, 70]),
+                (true, 80, vec![100, 10]),
+                (true, 100, vec![100]),
+                (false, 0, vec![100]),
+            ] {
+                let mut out = connection();
+                out.service(on(0x8000), Instant::now, |_, _| Completion::Failed);
+                let clock = Cell::new(Instant::now());
+                let advance = |delay| clock.set(clock.get() + delay);
+                let mut budgets = Vec::new();
+                out.finish(shutdown, || clock.get(), advance, |report, ms| {
+                    assert_off(report);
+                    budgets.push(ms);
+                    advance(Duration::from_millis(ms.min(spent).into()));
+                    Completion::Failed
+                });
+                assert_eq!(budgets, expected);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -959,8 +1422,8 @@ mod host {
         HidD_GetSerialNumberString, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        CloseHandle, ERROR_DEVICE_NOT_CONNECTED, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -971,11 +1434,11 @@ mod host {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
+    use super::output::{Completion, Effects, Output};
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, clear_effects,
-        configured_lightbar, dongle_empty, effect_off, enabled, hooks_enabled, mac, parse,
-        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, sync_active_hooks,
-        triggers,
+        configured_lightbar, dongle_empty, enabled, hooks_enabled, mac, parse, serial_mac,
+        sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -986,10 +1449,6 @@ mod host {
     /// there. Over Bluetooth Windows can keep the device after the pad is
     /// switched off or out of range, and a read then waits for ever.
     const QUIET_MS: u32 = 500;
-
-    /// The longest a reader waits for a rumble report to go out before it
-    /// gives up on it and reads on.
-    const WRITE_MS: u32 = 100;
 
     /// The longest the end of the game waits for the readers to release
     /// their pads.
@@ -1049,7 +1508,7 @@ mod host {
     }
 
     /// Asks pad `id` (a connection id from [`pads`]) to run its motors at
-    /// these speeds; its reader sends them with the next report. A pad that
+    /// these speeds; its reader samples them on input or a timer. A pad that
     /// went away is ignored.
     pub(in super::super) fn rumble(id: u64, low: u16, high: u16) {
         if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
@@ -1197,13 +1656,16 @@ mod host {
             .flatten()
     }
 
-    /// Writes one output report, waiting at most [`WRITE_MS`] for it;
-    /// `false` when it did not go out (the reader then notices a pad that
-    /// went away on its own).
-    fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
+    fn write(handle: HANDLE, event: HANDLE, report: &[u8], timeout_ms: u32) -> Completion {
+        let failed = |error| match error {
+            ERROR_DEVICE_NOT_CONNECTED => Completion::Disconnected,
+            WAIT_TIMEOUT => Completion::Timeout,
+            _ => Completion::Failed,
+        };
         // SAFETY: plain data; only the event is set.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = event;
+        let operation = &raw mut overlapped;
         let mut put = 0;
         // SAFETY: the report and `overlapped` outlive the write: every way
         // out below waits for it to end first.
@@ -1213,24 +1675,29 @@ mod host {
                 report.as_ptr(),
                 report.len() as u32,
                 std::ptr::null_mut(),
-                &mut overlapped,
+                operation,
             )
         };
         // SAFETY: plain query.
-        if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
-            return false;
+        if started == 0 {
+            let error = unsafe { GetLastError() };
+            if error != ERROR_IO_PENDING {
+                return failed(error);
+            }
         }
         // SAFETY: the write started above.
-        if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) } != 0 {
-            return true;
+        if unsafe { GetOverlappedResultEx(handle, operation, &mut put, timeout_ms, 0) } != 0 {
+            return Completion::Bytes(put as usize);
         }
+        // SAFETY: capture the completion error before cancellation.
+        let error = unsafe { GetLastError() };
         // SAFETY: cancel the write and wait for it to end, so nothing reads
         // the report once we return.
         unsafe {
-            CancelIoEx(handle, &overlapped);
-            GetOverlappedResult(handle, &overlapped, &mut put, 1);
+            CancelIoEx(handle, operation);
+            GetOverlappedResult(handle, operation, &mut put, 1);
         }
-        false
+        failed(error)
     }
 
     /// Opens the pads not open yet, each with a reader thread.
@@ -1282,7 +1749,7 @@ mod host {
             // Bluetooth, and the DualShock 4 adapter without a pad: it does
             // not answer.
             if !full_reports(handle, pad, &mut reports.feature) {
-                tracing::debug!(path = %lower, pad = name, "PlayStation pad listed but not answering");
+                tracing::debug!(pad = name, "PlayStation pad listed but not answering");
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
                 continue;
@@ -1313,7 +1780,7 @@ mod host {
                     unsafe { CloseHandle(handle) };
                     return;
                 }
-                tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport");
+                tracing::info!(pad = name, bluetooth, "PlayStation pad already open over the other transport");
                 if let Some(mac) = mac {
                     TWINS
                         .lock()
@@ -1324,7 +1791,7 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             };
-            tracing::info!(path = %lower, pad = name, bluetooth, triggers = enabled(), "PlayStation pad connected");
+            tracing::info!(pad = name, bluetooth, triggers = enabled(), "PlayStation pad connected");
             sync_active_hooks();
             if pad == Sony::DualSense {
                 super::super::haptics::on_playstation_connected();
@@ -1362,22 +1829,44 @@ mod host {
         bluetooth: bool,
     }
 
-    /// Reads reports until the pad goes away, then forgets it. Between
-    /// reports it sends the pad the motor speeds the title asked for, when
-    /// they changed: here rather than on the title's thread, which a write
-    /// to a pad that went quiet would hold up.
+    /// A retry can now run with a read outstanding. Drain that read on
+    /// every early exit, including a disconnect reported by the write.
+    struct PendingRead {
+        handle: HANDLE,
+        overlapped: *mut OVERLAPPED,
+        done: bool,
+    }
+
+    impl Drop for PendingRead {
+        fn drop(&mut self) {
+            if !self.done {
+                let mut got = 0;
+                // SAFETY: the guard drops before the stack OVERLAPPED,
+                // input buffer, event or handle can be reused or freed.
+                unsafe {
+                    CancelIoEx(self.handle, self.overlapped);
+                    GetOverlappedResult(self.handle, self.overlapped, &mut got, 1);
+                }
+            }
+        }
+    }
+
+    /// All HID waits and output retries stay on this connection's reader.
     fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
         let Link {
             pad: kind,
             dongle,
             bluetooth,
         } = link;
-        // Sets the state, and tells the motor speeds the title wants.
-        let set = |state: Option<PadState>| {
-            lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
+        // Publish input and sample the latest motors under one short lock.
+        // On an output timer wake, leave the input state alone.
+        let sample = |state: Option<Option<PadState>>| {
+            let mut pads = lock();
+            let pad = pads.iter_mut().find(|pad| pad.id == id)?;
+            if let Some(state) = state {
                 pad.state = state;
-                pad.rumble
-            })
+            }
+            Some(pad.rumble)
         };
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
@@ -1386,69 +1875,34 @@ mod host {
                 CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
             )
         };
-        // The speeds and effects the pad was sent last (a new connection's
-        // motors are still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
-        // A pad keeps the last trigger effect it was sent, also from a run
-        // that ended or crashed with one set: as if one were set, so that
-        // the first report releases both triggers.
-        let mut sent_triggers = if hooks_enabled() && kind == Sony::DualSense {
-            Triggers {
-                left: [0xFF; 11],
-                right: [0xFF; 11],
-            }
-        } else {
-            Triggers::default()
-        };
+        let can_write = reports.output > 0 && !wrote.is_null();
+        let connect = || Output::new(kind, bluetooth, reports.output, hooks_enabled());
+        let mut output = (can_write && !dongle).then(connect);
         let lightbar = configured_lightbar();
-        let mut sent_lightbar = false;
-        // Whether the pad's audio haptics were playing when it was last sent
-        // a report: when they start, the pad is sent one without the motor
-        // bits, so a report sent before does not keep them off.
-        let haptics = || kind == Sony::DualSense && super::super::haptics::playing();
-        let mut sent_haptics = false;
-        let mut write_failed = false;
         let exiting = || RELEASING.load(Ordering::Acquire);
+        let sink = |report: &[u8], ms| write(handle, wrote, report, ms);
+        let service = |output: &mut Output, motors| {
+            let wanted = Effects {
+                motors,
+                triggers: if kind == Sony::DualSense {
+                    triggers()
+                } else {
+                    Triggers::default()
+                },
+                lightbar,
+                haptics: kind == Sony::DualSense && super::super::haptics::playing(),
+            };
+            exiting() || output.service(wanted, Instant::now, sink)
+        };
+        let mut motors = (0, 0);
         let why = 'pad: loop {
-            if exiting() {
-                break 'pad "exiting";
-            }
             if event.is_null() {
                 break 'pad "no event";
             }
-            let wanted_triggers = triggers();
-            let need_lightbar = lightbar.is_some() && !sent_lightbar;
-            let wanted_haptics = haptics();
-            if (wanted != sent
-                || wanted_triggers != sent_triggers
-                || need_lightbar
-                || wanted_haptics != sent_haptics)
-                && reports.output > 0
-                && !wrote.is_null()
+            if let Some(out) = &mut output
+                && !service(out, motors)
             {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = true;
-                sent_haptics = wanted_haptics;
-                let report = rumble_report_with_lightbar(
-                    kind,
-                    bluetooth,
-                    reports.output,
-                    wanted.0,
-                    wanted.1,
-                    outgoing_triggers,
-                    lightbar,
-                    wanted_haptics,
-                );
-                if !write(handle, wrote, &report) && !write_failed && !exiting() {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
-                }
+                break 'pad "device disconnected";
             }
             if exiting() {
                 break 'pad "exiting";
@@ -1456,6 +1910,7 @@ mod host {
             // SAFETY: plain data; only the event is set.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             overlapped.hEvent = event;
+            let operation = &raw mut overlapped;
             let mut got = 0;
             // SAFETY: the buffer and `overlapped` outlive the read: every way
             // out below waits for it to end first.
@@ -1465,18 +1920,26 @@ mod host {
                     reports.input.as_mut_ptr(),
                     reports.input.len() as u32,
                     std::ptr::null_mut(),
-                    &mut overlapped,
+                    operation,
                 )
             };
             // SAFETY: plain query.
             if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
                 break 'pad if exiting() { "exiting" } else { "read failed" };
             }
+            let mut pending = PendingRead { handle, overlapped: operation, done: false };
+            let quiet = Duration::from_millis(QUIET_MS.into());
+            let mut probe = Instant::now() + quiet;
             loop {
-                // SAFETY: the read started above.
-                let done =
-                    unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, QUIET_MS, 0) };
+                let now = Instant::now();
+                let mut wait = probe.saturating_duration_since(now).as_millis().max(1) as u32;
+                if let Some(out) = &output {
+                    wait = wait.min(out.wait_ms(now));
+                }
+                // SAFETY: the read started above and the guard drains it on exit.
+                let done = unsafe { GetOverlappedResultEx(handle, operation, &mut got, wait, 0) };
                 if done != 0 {
+                    pending.done = true;
                     if got == 0 {
                         break 'pad "read nothing";
                     }
@@ -1487,38 +1950,53 @@ mod host {
                     break 'pad if exiting() { "exiting" } else { "read failed" };
                 }
                 if exiting() {
-                    // SAFETY: cancel the read and wait for it to end, so
-                    // nothing writes into the input buffer once we return.
-                    unsafe {
-                        CancelIoEx(handle, &overlapped);
-                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
-                    }
                     break 'pad "exiting";
                 }
-                // Silent: whatever was held is not held any more, and the
-                // pad may be gone without the read failing.
-                set(None);
-                if !full_reports(handle, kind, &mut reports.feature) {
-                    // SAFETY: cancel the read and wait for it to end, so
-                    // nothing writes into the input buffer once we return.
-                    unsafe {
-                        CancelIoEx(handle, &overlapped);
-                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                if Instant::now() >= probe {
+                    // Silent: whatever was held is no longer held. A pad
+                    // can disappear without the pending read failing.
+                    sample(Some(None));
+                    if !full_reports(handle, kind, &mut reports.feature) {
+                        break 'pad "not answering";
                     }
-                    break 'pad "not answering";
+                    probe = Instant::now() + quiet;
+                }
+                if let Some(out) = &mut output {
+                    let Some(latest) = sample(None) else {
+                        break 'pad "removed";
+                    };
+                    if !service(out, latest) {
+                        break 'pad "device disconnected";
+                    }
                 }
             }
             let report = &reports.input[..got as usize];
-            // The adapter without a pad: nothing held, and no pad listed.
-            let state = if dongle && dongle_empty(report) {
-                Some(None)
+            if dongle && dongle_empty(report) {
+                // The adapter survives the physical pad. Discard its
+                // pending writes and motor mailbox across that boundary.
+                output = None;
+                if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
+                    pad.state = None;
+                    pad.rumble = (0, 0);
+                }
+                motors = (0, 0);
             } else {
-                parse(kind, report, bluetooth).map(Some)
-            };
-            if let Some(state) = state
-                && let Some(asked) = set(state)
-            {
-                wanted = asked;
+                let state = parse(kind, report, bluetooth);
+                if dongle && state.is_some() && can_write && output.is_none() {
+                    output = Some(connect());
+                    // A late request for the previous pad may have arrived
+                    // while the adapter was empty. Publish and reset together.
+                    if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
+                        pad.rumble = (0, 0);
+                        pad.state = state;
+                    }
+                    motors = (0, 0);
+                } else {
+                    let Some(latest) = sample(state.map(Some)) else {
+                        break 'pad "removed";
+                    };
+                    motors = latest;
+                }
             }
         };
         tracing::info!(
@@ -1536,26 +2014,8 @@ mod host {
             pad.releasing = true;
             pad.state = None;
         }
-        if reports.output > 0 && !wrote.is_null() {
-            let off = if kind == Sony::DualSense && hooks_enabled() {
-                Triggers {
-                    left: effect_off(),
-                    right: effect_off(),
-                }
-            } else {
-                Triggers::default()
-            };
-            let report = rumble_report_with_lightbar(
-                kind,
-                bluetooth,
-                reports.output,
-                0,
-                0,
-                off,
-                None,
-                haptics(),
-            );
-            let _ = write(handle, wrote, &report);
+        if let Some(output) = output {
+            output.finish(exiting(), Instant::now, std::thread::sleep, sink);
         }
         forget(id);
         // SAFETY: ours, and nothing uses them any more.
