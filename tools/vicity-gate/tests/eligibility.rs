@@ -27,14 +27,16 @@ impl Lab {
     }
 
     fn report(&self, build: &str, low: usize, variant: &str) -> Json {
-        let base = 1_900_000_000;
+        let fixture = variant.starts_with("fixture");
+        let base = if fixture { 1_796_904_324 } else { 1_900_000_000 };
         let mut log = String::new();
         let mut line = |t: f64, target: &str, msg: &str| {
             let time = format_time(base as f64 + t);
             log.push_str(&format!("{time}  INFO {target}: {msg}\n"));
         };
-        let fps = if matches!(variant, "fast" | "short" | "empty") { 60 } else { 50 };
+        let fps = if matches!(variant, "pin" | "fast" | "short" | "empty") { 60 } else { 50 };
         for t in (2..420).step_by(5) {
+            if variant == "frame-hole" && t == 122 { continue; }
             let draws = if t < 60 { 12 } else { 3000 };
             let dropped = match (variant, t) {
                 ("dropped", 122) => "1",
@@ -59,9 +61,13 @@ impl Lab {
         if variant == "reset" {
             gate(90., "play clock starts at 90 s");
         }
-        let shift = variant.parse::<f64>().unwrap_or_default() / 1000.;
+        let shift = match variant {
+            "fixture-jitter" => 0.45,
+            _ if fixture => 0.2,
+            _ => variant.parse::<f64>().unwrap_or_default() / 1000.,
+        };
         gate(100. + shift, "segment spin starts");
-        gate(160. + shift, "segment spin ends");
+        gate(if fixture { 115. + shift } else { 160. + shift }, "segment spin ends");
         if variant == "repeat" {
             gate(170., "segment spin starts");
             gate(175., "segment spin ends");
@@ -70,38 +76,75 @@ impl Lab {
         gate(422., "vicity-engine.exe exited with 0x00000000 (ended normally)");
         gate(422., "commit left lowest 3500 MB at 100.0 s into the run");
 
-        let mut csv = "unix_ms,seconds,fps,present_p50_ms,present_p99_ms,present_max_ms,draws,presents_us\n".to_owned();
-        for t in 98..=176 {
-            if (t == 120 && matches!(variant, "hole" | "slow")) || (t == 100 && variant == "cross") {
-                continue;
+        let mut csv = "unix_ms,seconds,fps,present_p50_ms,present_p99_ms,present_max_ms,draws,dropped,presents_us\n".to_owned();
+        if fixture {
+            // The archive predates presents_us. Use a continuous zero-drop
+            // stretch, retaining the actual columns and timer phase. Supply
+            // synthetic presents summing to each real span plus 650 us.
+            let mut rows = include_str!("fixtures/perf-20261210-130520.csv").lines();
+            csv = format!("{},presents_us\n", rows.next().unwrap());
+            let mut before = None;
+            for (i, row) in rows.enumerate().skip(99).take(18) {
+                let mut fields: Vec<_> = row.split(',').collect();
+                let end: u64 = fields[0].parse().unwrap();
+                let span = end - before.unwrap_or(end - 1000);
+                before = Some(end);
+                if i == low { fields[15] = "500"; }
+                if i == 108 {
+                    match variant {
+                        "fixture-hole" => continue,
+                        "fixture-reset" => fields[1] = "0.0",
+                        "fixture-drop" => fields[16] = "1.0",
+                        "fixture-malformed" => csv.push_str("bad,row\n"),
+                        _ => {}
+                    }
+                }
+                let n = if i == 110 { 25 } else { 50 };
+                let us = span * 1000 + 650;
+                let times = (0..n).map(|k| (us / n + u64::from(k < us % n)).to_string()).collect::<Vec<_>>();
+                let line = format!("{},{}\n", fields.join(","), times.join(" "));
+                csv.push_str(&line);
+                if variant == "fixture-order" && i == 108 { csv.push_str(&line); }
             }
-            let draws = if variant == "missing" && t == 100 {
-                ""
-            } else if t == low || variant == "empty" || (variant == "short" && (110..131).contains(&t)) {
-                "500"
-            } else {
-                "3000"
-            };
-            let slow = matches!(t, 130 | 131);
-            let (n, ms) = if slow { (25, 40) } else { (50, 20) };
-            let shift: usize = variant.strip_prefix("move").and_then(|v| v.parse().ok()).unwrap_or_default();
-            let offset = |end: usize| match end {
-                109..=111 => shift,
-                112 if shift == 1000 => 500, // keep both following spans positive
-                _ => 0,
-            };
-            let span = 1000 + offset(t) - offset(t - 1);
-            let times = match (variant, t) {
-                _ if span != 1000 => (span * 1000).to_string(),
-                ("estimated", _) => String::new(),
-                ("slow", 121) | ("cross", 101) => "2000000".to_owned(),
-                _ => vec![(ms * 1000).to_string(); n].join(" "),
-            };
-            let unix_ms = (base + t) * 1000 + offset(t);
-            let seconds = if variant == "restart" && t >= 120 { (t - 120) as f64 } else {
-                t as f64 + offset(t) as f64 / 1000.0
-            };
-            csv.push_str(&format!("{unix_ms},{seconds},{n},{ms},{ms},{ms},{draws},{times}\n"));
+        } else {
+            for t in 98..=176 {
+                if (t == 120 && matches!(variant, "hole" | "slow")) || (t == 100 && variant == "cross") {
+                    continue;
+                }
+                let draws = if variant == "missing" && t == 100 {
+                    ""
+                } else if t == low || variant == "empty" || (variant == "short" && (110..131).contains(&t)) {
+                    "500"
+                } else {
+                    "3000"
+                };
+                let slow = matches!(t, 130 | 131);
+                let (n, ms) = if slow { (25, 40) } else if variant == "pin" { (100, 10) } else { (50, 20) };
+                let shift: usize = variant.strip_prefix("move").and_then(|v| v.parse().ok()).unwrap_or_default();
+                let offset = |end: usize| match end {
+                    109..=111 => shift,
+                    112 if shift == 1000 => 500, // keep both following spans positive
+                    _ => 0,
+                };
+                let span = 1000 + offset(t) - offset(t - 1);
+                let times = match (variant, t) {
+                    _ if span != 1000 => (span * 1000).to_string(),
+                    ("estimated", _) => String::new(),
+                    ("slow", 121) | ("cross", 101) => "2000000".to_owned(),
+                    _ => vec![(ms * 1000).to_string(); n].join(" "),
+                };
+                let unix_ms = (base + t) * 1000 + offset(t);
+                let seconds = if variant == "restart" && t >= 120 { (t - 120) as f64 } else {
+                    t as f64 + offset(t) as f64 / 1000.0
+                };
+                csv.push_str(&format!("{unix_ms},{seconds},{n},{ms},{ms},{ms},{draws},0,{times}\n"));
+            }
+        }
+        if variant == "round" {
+            for (at, fraction) in [(100., "000400"), (160., "999800"), (60., "000600"), (420., "000400")] {
+                let stamp = format_time(base as f64 + at);
+                log = log.replace(&stamp, &stamp.replace("000Z", &format!("{fraction}Z")));
+            }
         }
         fs::write(self.0.join("log"), log).unwrap();
         fs::write(self.0.join("perf.csv"), csv).unwrap();
@@ -119,7 +162,7 @@ impl Lab {
             fs::remove_file(&result).unwrap();
         }
         let out = Command::new(BIN).current_dir(&self.0)
-            .args(["compare", "a", "b", "a", "b", "a", "b", "--intended", "build", "--json", "out.json"])
+            .args(["compare", "a", "b", "a", "b", "a", "b", "--json", "out.json"])
             .args(flags).output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         assert_eq!(out.status.code(), Some(if refused { 2 } else { 0 }), "{text} {:?}", String::from_utf8_lossy(&out.stderr));
@@ -127,7 +170,7 @@ impl Lab {
         assert_eq!(json.get("refused"), Some(&Json::Bool(refused)), "{text}");
         if refused {
             assert!(!text.contains("is better"), "{text}");
-            assert!(text.contains("REFUSED"));
+            assert!(text.contains("REFUSED") || text.contains("warning (--force)"));
             assert!(!json.pretty().contains("\"winner\""));
             assert!(json.get("board").is_none() && json.get("fps").is_none());
         }
@@ -199,21 +242,18 @@ fn relocated_exclusions_hide_identical_hitches() {
 }
 
 #[test]
-fn exact_clock_and_complete_evidence_required() {
+fn complete_rows_and_consistent_ordinals_required() {
     let lab = Lab::new();
     let a = clean(&lab.report("a", 110, ""));
-    for variant in ["1", "999", "1000", "estimated", "empty", "hole", "missing", "cross", "reset", "restart", "dropped", "unknown", "repeat"] {
+    for variant in ["1", "999", "1000", "frame-hole", "slow", "estimated", "empty", "hole", "missing", "cross", "reset", "restart", "dropped", "unknown", "repeat"] {
         let b = lab.report("b", 110, variant);
         lab.compare(&a, &clean(&b), &[], true);
-        if !matches!(variant, "1000" | "repeat") {
+        if !matches!(variant, "1" | "999" | "1000" | "repeat") {
             assert_eq!(b.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("unverified"), "{variant}");
         }
     }
-    for variant in ["slow", "repeat"] {
+    for variant in ["1", "999", "round", "repeat"] {
         let left = lab.report("a", 110, variant);
-        if variant == "slow" {
-            assert_eq!(left.at(&["board", "figures", "frame_ms", "longest"]).and_then(Json::num), Some(2000.));
-        }
         let (_, result) = lab.compare(&clean(&left), &clean(&lab.report("b", 110, variant)), &[], false);
         if variant == "repeat" {
             let Some(Json::Arr(segments)) = result.get("segments") else { panic!() };
@@ -235,7 +275,7 @@ fn legacy_and_malformed_evidence_cannot_win() {
     let valid = pass("standard", &b, None);
     let old = Json::obj().with("pass", "standard").with("summary", b.clone());
     lab.compare(&left, &wrap(vec![old.clone()]), &[], true);
-    lab.compare(&a, &b, &[], true);
+    lab.compare(&a, &b, &[], false);
     lab.compare(&left, &clean(&b), &["--force"], true);
     let mut legacy = b.clone();
     if let Json::Obj(fields) = &mut legacy {
@@ -244,6 +284,13 @@ fn legacy_and_malformed_evidence_cannot_win() {
     lab.compare(&left, &clean(&legacy), &[], true);
     let malformed = |stopped: Json, problems: Json| Json::obj().with("schema", "vicity-benchmark/1")
         .with("stopped", stopped).with("restore_problems", problems).with("passes", vec![valid.clone()]);
+    for (bad, reason) in [
+        (malformed(Json::Bool(true), Json::from(0usize)), "stopped"),
+        (malformed(Json::Bool(false), Json::from(1usize)), "restore_problems"),
+    ] {
+        let (text, _) = lab.compare(&left, &bad, &[], true);
+        assert!(text.contains(reason));
+    }
     for bad in [
         malformed(Json::from("false"), Json::from(0usize)),
         malformed(Json::Bool(false), Json::Bool(false)),
@@ -253,8 +300,7 @@ fn legacy_and_malformed_evidence_cannot_win() {
         wrap(vec![valid.clone().with("Pass", "yours")]),
         wrap(vec![old.clone().with("comparable", "false")]),
         wrap(vec![old.with("comparable", Json::Null)]),
-        clean(&b).with("stopped", true),
-        clean(&b).with("restore_problems", 1usize),
+        clean(&b).with("Stopped", true),
         clean(&b).with("schema", "vicity-gate-summary/1"),
     ] {
         fs::write(lab.0.join("bad"), bad.pretty()).unwrap();
@@ -278,7 +324,7 @@ fn stale_and_malformed_maps_are_not_alignment() {
         clean(&Json::parse(&new).unwrap())
     };
     for (from, to) in [
-        ("vicity-eligibility/1", "vicity-eligibility/2"),
+        ("vicity-eligibility/2", "vicity-eligibility/1"),
         ("unix_ms+presents_us", "estimated"),
         ("per frame", "estimated from percentiles"),
         ("\"origin_ms\": 40000", "\"origin_ms\": 40001"),
@@ -290,11 +336,10 @@ fn stale_and_malformed_maps_are_not_alignment() {
     }
     // Shift just the excluded block, keeping total eligible time, segment
     // endpoints, interval counts and all sources unchanged.
-    for shift in [1, 999, 1000] {
+    lab.compare(&clean(&a), &clean(&lab.report("b", 110, "move1")), &[], false);
+    for shift in [999, 1000] {
         let shifted = lab.report("b", 110, &format!("move{shift}"));
-        assert_eq!(shifted.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("exact"));
-        let (text, _) = lab.compare(&clean(&a), &clean(&shifted), &[], true);
-        assert!(text.contains("different scored intervals"));
+        lab.compare(&clean(&a), &clean(&shifted), &[], true);
     }
     for t in [60., 100., 160.] {
         let start = 1_900_000_000. + t;
@@ -303,4 +348,51 @@ fn stale_and_malformed_maps_are_not_alignment() {
             lab.compare(&clean(&a), &bad, &[], true);
         }
     }
+}
+
+#[test]
+fn archived_row_phase_and_lost_evidence() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "fixture");
+    for b in [&a, &lab.report("b", 0, "fixture-jitter")] {
+        let (_, result) = lab.compare(&a, b, &[], false);
+        assert_eq!(result.at(&["fps", "winner"]), Some(&Json::Null));
+        let Some(Json::Arr(board)) = result.get("board") else { panic!() };
+        assert!(board.iter().all(|m| m.get("winner") == Some(&Json::Null)));
+    }
+    let low = lab.report("a", 105, "fixture");
+    lab.compare(&low, &lab.report("b", 105, "fixture-jitter"), &[], false);
+    for pos in [106, 110] {
+        lab.compare(&low, &lab.report("b", pos, "fixture"), &[], true);
+    }
+    lab.compare(&a, &lab.report("b", 114, "fixture"), &[], true);
+    for variant in ["fixture-hole", "fixture-reset", "fixture-drop", "fixture-malformed", "fixture-order"] {
+        let bad = lab.report("b", 0, variant);
+        assert_eq!(bad.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("unverified"));
+        lab.compare(&a, &bad, &[], true);
+    }
+}
+
+#[test]
+fn missing_option_values_do_not_consume_switches() {
+    for args in [
+        &["compare", "--pass", "--force"][..],
+        &["compare", "--json", "--other-pc"],
+        &["compare", "--intended=--force"],
+        &["report", "--perf", "--json", "out.json"],
+    ] {
+        let out = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("needs a value"));
+    }
+}
+
+#[test]
+fn matching_numbers_match_main() {
+    let lab = Lab::new();
+    let a = lab.report("a", 110, "");
+    let b = lab.report("b", 110, "pin");
+    let (text, _) = lab.compare(&a, &b, &[], false);
+    // Captured by running this fixture against the gate at origin/main 06114b1.
+    assert_eq!(text, include_str!("fixtures/compare-06114b1.txt").replace("\r\n", "\n"));
 }

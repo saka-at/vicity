@@ -384,30 +384,8 @@ tools\vicity-gate\target\release\vicity-gate.exe compare `
     (Get-Item $g\*-a3\summary.json) (Get-Item $g\*-b3\summary.json) --intended build
 ```
 
-The standalone gate summaries above are diagnostic. They lack the launcher's completion and admission
-evidence, so this example returns REFUSED (exit 2). Add `--force` to see the individual medians. Force always
-returns a warning and a refusal, even for an otherwise comparable pair. It never names a winner.
-
-For a scored comparison, give Benchmark reports in alternating A/B pairs. Each report must record a completed
-run with zero restore problems and an explicitly comparable selected pass with an empty issue list. Legacy
-reports without this evidence remain unverified. Neither `--allow-fail` nor `--other-pc` overrides these checks.
-The title, launcher, scenario, save, settings and adapter are compared as before, subject to `--intended`
-and the explicit machine exceptions below.
-
-The report records `board.eligibility` (`vicity-eligibility/1`). Frame windows and ordered segment origins
-are relative to the gate play clock in milliseconds. Each segment has an ordinal ID, name, duration and
-ordered `[start_ms, end_ms, eligible]` intervals relative to its own origin. A low-draw row and its successor
-are excluded, including when the low row precedes the segment. Whole spans are retained, including multi-second
-rows. Boundary crossings, holes, missing current or previous draws, incomplete present evidence, missing or
-nonzero drop counts on scored frame lines and visible clock discontinuities make alignment unverified.
-The report retains the original figures for diagnosis. This checks the rows available to the reporter.
-The CSV reader does not expose its discarded rows or the per-row dropped-work column. A clock reset
-that leaves no gap in the retained rows can therefore go undetected.
-
-Only exact matches across every run can score. A different origin, position, duration or exclusion, even
-by 1 ms, blocks the whole comparison, including median FPS. An empty board, estimated frame times or an
-unknown evidence version also blocks it. No common subset is cut out of the route. Regenerating a report from
-raw logs can recover interval data, but cannot establish launcher completion or pass admission.
+Give A/B pairs in alternating order. The title, launcher, scenario, save, settings and adapter
+must match apart from `--intended` and the explicit machine exceptions below.
 
 Use standalone `gate.ps1` summaries directly. For launcher runs supply the full Benchmark report.
 Its preset archive hash (`identity.build.save` starting with `preset:`) identifies a detached
@@ -415,6 +393,31 @@ launcher summary, which is refused. The selected pass must be comparable with no
 report must be complete and unstopped, and restoration must have succeeded. These checks also
 apply with `--other-pc` and `--allow-fail`. `--force` only prints diagnostics (exit 2, no winner).
 Compare JSON distinguishes `comparable` from `refused` and includes warnings and forced diagnostics.
+
+### Matching the scored seconds
+
+New summaries add `board.eligibility` (`vicity-eligibility/2`). The gate records ordered
+segments by ID and name, their play-clock origins and durations, boundary crossings and
+each row's segment-relative `[start_ms, end_ms, eligible]`. The board still selects rows
+ending from start + 1 second through the end. Low draws exclude that row and the next,
+including when the low row precedes the segment. No rows are trimmed to make a match.
+
+The layer samples about once a second on a timer independent of the markers. Across every
+pair of runs, each segment must have the same keep/exclude flags by ordinal. At most one
+additional trailing kept row is allowed. Durations, actual first and last row edges and
+both edges of every exclusion must each differ by less than a second. A one-row shift of
+an exclusion fails even if the total measured time agrees. Play-clock origins and the
+wall-clock phase of frame lines may differ. The reporter still checks each run's own
+windows, including the half-second start allowance and millisecond timestamp rounding.
+
+Spans above 1.5 periods suggest a missing sample (1500 ms per row, 7500 ms for frame
+lines). A row needs both draw counts and per-frame presents summing to its span within
+2 ms, one millisecond per recorded edge. Discarded CSV rows, clock discontinuities,
+missing or nonzero drop counts in measured rows or frame lines, estimated timings,
+empty boards and missing or obsolete evidence block scoring, including median FPS.
+Existing report figures remain available for diagnosis. Older summaries alone cannot
+establish alignment. A fresh report needs complete logs and cannot certify launcher
+admission or successful cleanup.
 
 ## The launcher's Benchmark
 

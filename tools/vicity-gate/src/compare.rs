@@ -104,20 +104,31 @@ fn summary_keys(j: &Json) -> Result<(), String> {
     check(&["identity", "build"], &["vicity_sha256", "jaxe_sha256", "title_sha256", "launcher_sha256", "input", "save"])?;
     check(&["adapter"], &["name"])?;
     check(&["settings"], &[FRAME_CAP_SETTING])?;
-    check(&["gameplay"], &["seconds", "source"])?;
-    check(&["thresholds"], &["skip_s"])?;
+    check(&["gameplay"], &["seconds", "source", "start", "end", "windows"])?;
+    check(&["thresholds"], &["skip_s", "min_draws"])?;
     check(&["fps"], &["median"])?;
     check(&["frame_ms"], &["median"])?;
     if let Some(Json::Arr(segments)) = j.get("segments") {
         for seg in segments {
-            unique_keys(seg, &["name", "fps"])?;
+            unique_keys(seg, &["name", "fps", "start", "end"])?;
             if let Some(fps) = seg.get("fps") {
                 unique_keys(fps, &["median"])?;
             }
         }
     }
-    check(&["board"], &["measured", "min_draws", "figures"])?;
-    check(&["board", "figures"], &["frame_times"])?;
+    check(&["board"], &["measured", "min_draws", "figures", "segments", "eligibility"])?;
+    check(&["board", "figures"], &["frame_times", "frames", "seconds", "rows", "rows_left_out"])?;
+    check(&["board", "eligibility"], &["schema", "clock", "source", "confidence", "problems", "frame_windows_ms", "segments"])?;
+    if let Some(board) = j.get("board") {
+        for seg in list(board, "segments").unwrap_or_default() {
+            unique_keys(seg, &["name", "frame_times", "rows", "rows_left_out"])?;
+        }
+        if let Some(proof) = board.get("eligibility") {
+            for seg in list(proof, "segments").unwrap_or_default() {
+                unique_keys(seg, &["id", "name", "origin_ms", "duration_ms", "intervals", "crossings"])?;
+            }
+        }
+    }
     for (path, _, _) in BOARD {
         check(&["board", "figures"], &[path[0]])?;
         if path.len() == 2 {
@@ -228,18 +239,27 @@ const BOARD: &[(&[&str], &str, bool)] = &[
     (&["ms_per_1000_draws"], "ms a frame per 1,000 draws", false),
 ];
 
-/// All positions are integral milliseconds relative to the same play clock.
-#[derive(PartialEq)]
-struct Windows {
-    frames: Vec<(i64, i64)>,
-    segments: Vec<Stretch>,
-}
-
-#[derive(PartialEq)]
+/// Compare by segment-local ordinal. Phase can change the number of complete
+/// rows by one, but must never shift an exclusion or hide a missing row.
 struct Stretch {
     name: String,
-    origin: i64,
+    duration: i64,
     intervals: Vec<(i64, i64, bool)>,
+}
+
+fn aligned(left: &[Stretch], right: &[Stretch]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| {
+        let (x, y) = (&a.intervals, &b.intervals);
+        a.name == b.name && a.duration.abs_diff(b.duration) < 1000
+            && x.len().abs_diff(y.len()) <= 1
+            // Do not add phase error to duration error at either edge.
+            && x[0].0.abs_diff(y[0].0) < 1000
+            && x[x.len() - 1].1.abs_diff(y[y.len() - 1].1) < 1000
+            && x.iter().zip(y).all(|(&(start, end, keep), &(s, e, k))| {
+                keep == k && (keep || (start.abs_diff(s) < 1000 && end.abs_diff(e) < 1000))
+            })
+            && x.iter().skip(y.len()).chain(y.iter().skip(x.len())).all(|row| row.2)
+    })
 }
 
 fn integer(value: &Json) -> Option<i64> {
@@ -256,17 +276,17 @@ fn list<'a>(obj: &'a Json, key: &str) -> Option<&'a [Json]> {
 
 /// Validate each record independently before comparing it. Two equally
 /// incomplete or estimated maps are no proof of equal observations.
-fn windows(j: &Json) -> Option<Windows> {
+fn windows(j: &Json) -> Option<Vec<Stretch>> {
     let board = j.get("board")?;
     let figures = board.get("figures")?;
     let proof = board.get("eligibility")?;
     let gameplay = j.get("gameplay")?;
     let draws = board.get("min_draws")?.num()?;
-    if proof.get("schema")?.str()? != "vicity-eligibility/1"
+    if proof.get("schema")?.str()? != "vicity-eligibility/2"
         || proof.get("clock")?.str()? != "gate play clock"
         || gameplay.get("source")?.str()? != "gate play clock"
         || proof.get("source")?.str()? != "unix_ms+presents_us"
-        || proof.get("confidence")?.str()? != "exact"
+        || proof.get("confidence")?.str()? != "row"
         || !list(proof, "problems")?.is_empty()
         || figures.get("frame_times")?.str()? != "per frame"
         || integer(figures.get("frames")?)? <= 0
@@ -287,7 +307,7 @@ fn windows(j: &Json) -> Option<Windows> {
     let skip = (j.at(&["thresholds", "skip_s"])?.num()? * 1000.0).round() as i64;
     let route = j.at(&["identity", "build", "input"])?.str()?;
     if route.trim().is_empty() || route == "none" || duration <= 0
-        || (gameplay.get("seconds")?.num()? * 1000.0).round() != duration as f64
+        || ((gameplay.get("seconds")?.num()? * 1000.0).round() - duration as f64).abs() > 1.0
     {
         return None;
     }
@@ -296,12 +316,14 @@ fn windows(j: &Json) -> Option<Windows> {
         let Json::Arr(edges) = span else { return None };
         let [a, b] = edges.as_slice() else { return None };
         let (a, b) = (integer(a)?, integer(b)?);
-        if a < skip || a >= b || b > duration || frames.last().is_some_and(|&(_, end)| end != a) {
+        if a < skip.saturating_sub(501) || a >= b || b - a > 7500 || b > duration || frames.last().is_some_and(|&(_, end)| end != a) {
             return None;
         }
         frames.push((a, b));
     }
-    if frames.is_empty() || integer(gameplay.get("windows")?)? != frames.len() as i64 {
+    if frames.is_empty() || integer(gameplay.get("windows")?)? != frames.len() as i64
+        || frames[0].0 > skip.saturating_add(7500) || duration - frames.last()?.1 > 7500
+    {
         return None;
     }
     let recorded = list(j, "segments")?;
@@ -315,8 +337,9 @@ fn windows(j: &Json) -> Option<Windows> {
     for (id, seg) in stretches.iter().enumerate() {
         let origin = integer(seg.get("origin_ms")?)?;
         let name = seg.get("name")?.str()?;
+        let length = integer(seg.get("duration_ms")?)?;
         if integer(seg.get("id")?)? != segments.len() as i64 || name.is_empty()
-            || origin < previous_end || !list(seg, "crossings")?.is_empty()
+            || origin < previous_end || length <= 0
         {
             return None;
         }
@@ -327,22 +350,47 @@ fn windows(j: &Json) -> Option<Windows> {
             let Json::Arr(parts) = span else { return None };
             let [a, b, Json::Bool(keep)] = parts.as_slice() else { return None };
             let (a, b) = (integer(a)?, integer(b)?);
-            if a != cursor || b <= a {
+            // inside() includes ends from start + 1 s. The previous row
+            // ends before that cut, even if this row straddles the marker.
+            if !(998..=1500).contains(&(b - a)) || b > length
+                || if intervals.is_empty() { a > 1000 || b < 1000 } else { a != cursor }
+            {
                 return None;
             }
             if *keep { measured += 1 } else { excluded += 1 }
             intervals.push((a, b, *keep));
             cursor = b;
         }
-        if measured == before || cursor != integer(seg.get("duration_ms")?)? {
+        if measured == before || length - cursor >= 1500 {
             return None;
         }
-        previous_end = origin + cursor;
+        let first = intervals[0];
+        let mut start_crossing = false;
+        let mut end_crossing = false;
+        for crossing in list(seg, "crossings")? {
+            let Json::Arr(edges) = crossing else { return None };
+            let [a, b] = edges.as_slice() else { return None };
+            let (a, b) = (integer(a)?, integer(b)?);
+            if !(998..=1500).contains(&(b - a)) {
+                return None;
+            }
+            if a <= 0 && b >= 0 && !start_crossing && (b == first.0 || (a, b) == (first.0, first.1)) {
+                start_crossing = true;
+            } else if a == cursor && a <= length && b >= length && !end_crossing {
+                end_crossing = true;
+            } else {
+                return None;
+            }
+        }
+        if (first.0 != 0 && !start_crossing) || (length - cursor >= 1000 && !end_crossing) {
+            return None;
+        }
+        previous_end = origin + length;
         if previous_end > duration {
             return None;
         }
         if recorded.is_empty() {
-            if name != "gameplay" || origin != skip || previous_end != duration {
+            if name != "gameplay" || origin.abs_diff(skip) > 1 || previous_end != duration {
                 return None;
             }
         } else {
@@ -358,14 +406,14 @@ fn windows(j: &Json) -> Option<Windows> {
                 return None;
             }
         }
-        segments.push(Stretch { name: name.into(), origin, intervals });
+        segments.push(Stretch { name: name.into(), duration: length, intervals });
     }
     if segments.is_empty() || measured != integer(figures.get("rows")?)?
         || excluded != integer(figures.get("rows_left_out")?)?
     {
         return None;
     }
-    Some(Windows { frames, segments })
+    Some(segments)
 }
 
 /// What of a summary the comparison needs.
@@ -540,15 +588,15 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
     let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = (runs.iter().step_by(2).collect(), runs.iter().skip(1).step_by(2).collect());
     let mut refusals = Vec::new();
-    let mut reference = None;
+    let mut verified: Vec<Vec<Stretch>> = Vec::new();
     for (file, selected) in summaries {
         selected.check(file, &mut refusals);
         match windows(selected) {
             None => refusals.push(format!("{file}: unverified scored intervals (need complete per-frame board and exact play clock)")),
-            Some(w) if reference.as_ref().is_some_and(|first| first != &w) => {
-                refusals.push(format!("{file}: different scored intervals on the play clock"));
+            Some(w) if verified.iter().any(|other| !aligned(other, &w)) => {
+                refusals.push(format!("{file}: different scored intervals by segment row"));
             }
-            Some(w) => reference = Some(w),
+            Some(w) => verified.push(w),
         }
     }
     let sources: BTreeSet<&str> = runs.iter().map(|r| r.board.as_ref().map_or("none", |b| b.1.as_str())).collect();
@@ -809,13 +857,16 @@ mod tests {
     use super::*;
 
     fn with_board(mut j: Json, figures: Json) -> Json {
+        let play = j.at(&["gameplay", "seconds"]).unwrap().num().unwrap() as usize;
+        let frames: Vec<_> = (30..play).step_by(5)
+            .map(|s| Json::from(vec![Json::from(s * 1000), Json::from((s + 5).min(play) * 1000)]))
+            .collect();
         let map = Json::parse(r#"{
-            "schema":"vicity-eligibility/1","clock":"gate play clock",
-            "source":"unix_ms+presents_us","confidence":"exact","problems":[],
-            "frame_windows_ms":[[30000,35000]],
+            "schema":"vicity-eligibility/2","clock":"gate play clock",
+            "source":"unix_ms+presents_us","confidence":"row","problems":[],
             "segments":[{"id":0,"name":"spin","origin_ms":40000,"duration_ms":1000,
                          "intervals":[[0,1000,true]],"crossings":[]}]
-        }"#).unwrap();
+        }"#).unwrap().with("frame_windows_ms", frames);
         let Json::Obj(fields) = &mut j else { unreachable!() };
         fields.retain(|(k, _)| k != "board");
         j.with("board", Json::obj().with("measured", "segments spin").with("min_draws", 1000.0)
@@ -835,7 +886,7 @@ mod tests {
             .with("schema", SCHEMA)
             .with("verdict", "PASS")
             .with("thresholds", Json::obj().with("skip_s", 30.0).with("min_draws", 1000.0))
-            .with("gameplay", Json::obj().with("seconds", play).with("windows", 1usize).with("source", "gate play clock")
+            .with("gameplay", Json::obj().with("seconds", play).with("windows", (play as usize).saturating_sub(30).div_ceil(5)).with("source", "gate play clock")
                 .with("start", crate::report::format_time(0.0)).with("end", crate::report::format_time(play)))
             .with("segments", vec![Json::obj().with("name", "spin")
                 .with("start", crate::report::format_time(40.0)).with("end", crate::report::format_time(41.0))
@@ -1179,6 +1230,20 @@ mod tests {
         assert!(out.refused && out.text.contains("without its Benchmark report"));
         let bad = set(s, &["fps", "MEDIAN"], "shadow");
         assert!(summary_of("bad", bad, None).is_err());
+    }
+
+    #[test]
+    fn phase_and_duration_allowances_do_not_stack() {
+        let run = |phase: i64, duration: i64| [Stretch {
+            name: "spin".into(), duration,
+            intervals: (phase..duration).step_by(1000)
+                .take_while(|start| start + 1000 <= duration)
+                .map(|start| (start, start + 1000, true)).collect(),
+        }];
+        let a = run(999, 60999);
+        assert!(aligned(&a, &run(502, 60800)));
+        assert!(!aligned(&a, &run(2, 60001)));
+        assert!(aligned(&run(0, 60000), &run(500, 60000)));
     }
 
     #[test]

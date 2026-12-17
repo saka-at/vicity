@@ -509,6 +509,7 @@ mod tests {
         Row {
             t,
             span: presents.iter().sum::<f64>() / 1000.0,
+            dropped: Some(0.0),
             mark: 0,
             fps: presents.len() as f64 * 1000.0 / presents.iter().sum::<f64>(),
             present_p50: at(0.5),

@@ -249,7 +249,7 @@ pub struct Summary {
     pub messages_left_out: u64,
     /// The rows of the layer's performance log, one a second, when the
     /// report was given it (`--perf`; [`crate::perf`]).
-    pub perf: Vec<crate::perf::Row>,
+    pub perf: crate::perf::Log,
     pub events: Events,
     pub exit_code: Option<u32>,
     pub end_how: Option<String>,
@@ -581,7 +581,7 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
         errors: BTreeMap::new(),
         messages: Vec::new(),
         messages_left_out: 0,
-        perf: Vec::new(),
+        perf: crate::perf::Log::default(),
         events: Events::default(),
         exit_code: None,
         end_how: None,
@@ -1226,13 +1226,26 @@ impl Summary {
         if self.gate.segments.iter().any(|g| g.end.is_none()) {
             problems.insert("unfinished segment");
         }
-        if self.perf.windows(2).any(|w| {
+        if self.perf.malformed > 0 {
+            problems.insert("discarded malformed performance rows");
+        }
+        if self.perf.out_of_order > 0 {
+            problems.insert("discarded out-of-order performance rows");
+        }
+        if self.perf.invalid_cells {
+            problems.insert("invalid performance clock or present value");
+        }
+        if self.perf.clock_reset || self.perf.windows(2).any(|w| {
             ms(w[1].t) <= ms(w[0].t) || ms(w[1].t - w[1].span) != ms(w[0].t)
         }) {
             problems.insert("performance clock discontinuity");
         }
         let frames: Vec<_> = self.window.iter().map(|&i| {
             let frame = &self.frames[i];
+            // host.rs emits a frame line on the first tick after 5 s.
+            if ms(frame.t) - ms(self.frames[i-1].t) > 7500 {
+                problems.insert("gap in frame lines");
+            }
             if !frame.dropped_recorded || frame.dropped != 0.0 {
                 problems.insert("missing drop count or dropped work");
             }
@@ -1250,54 +1263,60 @@ impl Summary {
                 problems.insert("invalid segment order or bounds");
             }
             previous_end = b;
-            let mut cursor = a;
+            let mut cursor = None;
             let mut intervals = Vec::new();
             let mut any = false;
             for (row, keep) in eligibility(inside(&self.perf, &[(start, end)]), self.thresholds.min_draws) {
                 let (from, to) = (ms(row.t - row.span), ms(row.t));
-                if from != cursor || to <= from {
+                if cursor.is_some_and(|last| from != last) || !(998..=1500).contains(&(to - from)) {
                     problems.insert("gap or overlap");
+                }
+                if row.dropped != Some(0.0) {
+                    problems.insert("missing CSV drop count or dropped work");
                 }
                 if row.draws.is_none() || row.draws_before.is_none() {
                     problems.insert("missing current or previous draws");
                 }
                 if row.presents.is_empty() {
                     problems.insert("estimated frame times");
-                } else if row.presents.iter().sum::<f64>().round() != (to - from) as f64 {
-                    // A missing CSV row also lengthens its successor's span.
-                    // A genuine multi-second row has presents for that time.
+                } else if (row.presents.iter().sum::<f64>() - (to - from) as f64).abs() > 2.0 + 1e-6 {
+                    // unix_ms has one millisecond of uncertainty at each edge.
                     problems.insert("incomplete present evidence");
                 }
                 any |= keep;
                 intervals.push(Json::from(vec![
                     Json::from((from - a) as f64), Json::from((to - a) as f64), Json::Bool(keep),
                 ]));
-                cursor = to;
+                cursor = Some(to);
             }
-            if cursor != b || !any {
+            // The timer is independent of the markers. A partial trailing
+            // period is normal. A whole missing second needs a crossing row.
+            if !any || cursor.is_none_or(|last| b - last >= 1000 && !self.perf.iter().any(|r| {
+                ms(r.t - r.span) == last && r.t > end
+            })) {
                 problems.insert("incomplete or empty segment");
             }
             // Even a row outside the end-time filter may straddle a
             // boundary. Preserve its full extent for diagnosis.
             let crossings: Vec<_> = self.perf.iter().filter_map(|row| {
                 let (from, to) = (ms(row.t - row.span), ms(row.t));
-                [a, b].iter().any(|&edge| from < edge && edge < to).then(|| {
+                [start, end].iter().any(|&edge| row.t - row.span < edge && edge < row.t).then(|| {
+                    if !(998..=1500).contains(&(to - from)) {
+                        problems.insert("gap at segment boundary");
+                    }
                     Json::from(vec![Json::from((from - a) as f64), Json::from((to - a) as f64)])
                 })
             }).collect();
-            if !crossings.is_empty() {
-                problems.insert("row crosses a segment boundary");
-            }
             segments.push(Json::obj()
                 .with("id", id).with("name", name)
                 .with("origin_ms", (a - origin) as f64).with("duration_ms", (b - a) as f64)
                 .with("intervals", intervals).with("crossings", crossings));
         }
         Json::obj()
-            .with("schema", "vicity-eligibility/1")
+            .with("schema", "vicity-eligibility/2")
             .with("clock", self.play_source)
             .with("source", "unix_ms+presents_us")
-            .with("confidence", if problems.is_empty() { "exact" } else { "unverified" })
+            .with("confidence", if problems.is_empty() { "row" } else { "unverified" })
             .with("problems", problems.into_iter().map(Json::from).collect::<Vec<_>>())
             .with("frame_windows_ms", frames)
             .with("segments", segments)
