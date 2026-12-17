@@ -118,6 +118,7 @@ struct Frame {
     draws: f64,
     /// Draws, mesh dispatches and dispatches it dropped (no host pipeline).
     dropped: f64,
+    dropped_recorded: bool,
 }
 
 impl Frame {
@@ -198,6 +199,8 @@ pub struct Gate {
     pub device_loss_stop: Option<String>,
     /// When the gate's play clock started (it saw the world drawn).
     pub play_clock: Option<f64>,
+    /// More than one play clock or an unmatched segment marker.
+    pub ambiguous_clock: bool,
     /// The scenario's name.
     pub scenario: Option<String>,
     pub segments: Vec<Segment>,
@@ -468,6 +471,7 @@ fn frame(t: f64, msg: &str, retain_invalid_fps: bool) -> Option<Frame> {
         Err(_) if retain_invalid_fps => f64::NAN,
         Err(_) => return None,
     };
+    let dropped = number_before(rest, " without a host pipeline");
     Some(Frame {
         t,
         fps,
@@ -475,7 +479,8 @@ fn frame(t: f64, msg: &str, retain_invalid_fps: bool) -> Option<Frame> {
         prep: number_after(rest, "ms/frame (")?,
         gpu: number_before(rest, " ms on the GPU")?,
         draws: number_before(rest, " draws/frame")?,
-        dropped: number_before(rest, " without a host pipeline").unwrap_or(0.0),
+        dropped: dropped.unwrap_or(0.0),
+        dropped_recorded: dropped.is_some(),
     })
 }
 
@@ -798,6 +803,7 @@ fn gate_line(t: f64, msg: &str, s: &mut Summary) {
             }
         }
     } else if msg.starts_with("play clock starts") {
+        g.ambiguous_clock |= g.play_clock.is_some();
         g.play_clock.get_or_insert(t);
     } else if let Some(rest) = msg.strip_prefix("segment ") {
         // "segment <name> starts" / "segment <name> ends" (a name has no spaces).
@@ -808,9 +814,11 @@ fn gate_line(t: f64, msg: &str, s: &mut Summary) {
             Some((name, what)) if what.starts_with("ends") => {
                 if let Some(seg) = g.segments.iter_mut().rev().find(|s| s.name == name && s.end.is_none()) {
                     seg.end = Some(t);
+                } else {
+                    g.ambiguous_clock = true;
                 }
             }
-            _ => {}
+            _ => g.ambiguous_clock = true,
         }
     } else if let Some(rest) = msg.strip_prefix("world step ") {
         // "world step confirmed: <name> ..." / "world step not confirmed: <name>: why".
@@ -1205,6 +1213,96 @@ impl Summary {
             .collect()
     }
 
+    /// Record the actual observations, never a clipped intersection. The
+    /// play clock is common to all stretches, including repeated names.
+    fn eligibility_json(&self) -> Json {
+        use crate::board::{eligibility, inside};
+        let ms = |t: f64| (t * 1000.0).round() as i64;
+        let origin = ms(self.play_start.unwrap_or_default());
+        let mut problems = std::collections::BTreeSet::new();
+        if self.play_source != "gate play clock" || self.gate.ambiguous_clock {
+            problems.insert("missing or restarted play clock");
+        }
+        if self.gate.segments.iter().any(|g| g.end.is_none()) {
+            problems.insert("unfinished segment");
+        }
+        if self.perf.windows(2).any(|w| {
+            ms(w[1].t) <= ms(w[0].t) || ms(w[1].t - w[1].span) != ms(w[0].t)
+        }) {
+            problems.insert("performance clock discontinuity");
+        }
+        let frames: Vec<_> = self.window.iter().map(|&i| {
+            let frame = &self.frames[i];
+            if !frame.dropped_recorded || frame.dropped != 0.0 {
+                problems.insert("missing drop count or dropped work");
+            }
+            Json::from(vec![Json::from((ms(self.frames[i-1].t) - origin) as f64),
+                            Json::from((ms(frame.t) - origin) as f64)])
+        }).collect();
+
+        let mut segments = Vec::new();
+        let mut previous_end = origin;
+        let mut names = self.gate.segments.iter().filter(|g| g.end.is_some());
+        for (id, (start, end)) in self.measured().0.into_iter().enumerate() {
+            let name = names.next().map_or("gameplay", |g| g.name.as_str());
+            let (a, b) = (ms(start), ms(end));
+            if a < previous_end || a >= b || self.play_end.is_none_or(|t| b > ms(t)) {
+                problems.insert("invalid segment order or bounds");
+            }
+            previous_end = b;
+            let mut cursor = a;
+            let mut intervals = Vec::new();
+            let mut any = false;
+            for (row, keep) in eligibility(inside(&self.perf, &[(start, end)]), self.thresholds.min_draws) {
+                let (from, to) = (ms(row.t - row.span), ms(row.t));
+                if from != cursor || to <= from {
+                    problems.insert("gap or overlap");
+                }
+                if row.draws.is_none() || row.draws_before.is_none() {
+                    problems.insert("missing current or previous draws");
+                }
+                if row.presents.is_empty() {
+                    problems.insert("estimated frame times");
+                } else if row.presents.iter().sum::<f64>().round() != (to - from) as f64 {
+                    // A missing CSV row also lengthens its successor's span.
+                    // A genuine multi-second row has presents for that time.
+                    problems.insert("incomplete present evidence");
+                }
+                any |= keep;
+                intervals.push(Json::from(vec![
+                    Json::from((from - a) as f64), Json::from((to - a) as f64), Json::Bool(keep),
+                ]));
+                cursor = to;
+            }
+            if cursor != b || !any {
+                problems.insert("incomplete or empty segment");
+            }
+            // Even a row outside the end-time filter may straddle a
+            // boundary. Preserve its full extent for diagnosis.
+            let crossings: Vec<_> = self.perf.iter().filter_map(|row| {
+                let (from, to) = (ms(row.t - row.span), ms(row.t));
+                [a, b].iter().any(|&edge| from < edge && edge < to).then(|| {
+                    Json::from(vec![Json::from((from - a) as f64), Json::from((to - a) as f64)])
+                })
+            }).collect();
+            if !crossings.is_empty() {
+                problems.insert("row crosses a segment boundary");
+            }
+            segments.push(Json::obj()
+                .with("id", id).with("name", name)
+                .with("origin_ms", (a - origin) as f64).with("duration_ms", (b - a) as f64)
+                .with("intervals", intervals).with("crossings", crossings));
+        }
+        Json::obj()
+            .with("schema", "vicity-eligibility/1")
+            .with("clock", self.play_source)
+            .with("source", "unix_ms+presents_us")
+            .with("confidence", if problems.is_empty() { "exact" } else { "unverified" })
+            .with("problems", problems.into_iter().map(Json::from).collect::<Vec<_>>())
+            .with("frame_windows_ms", frames)
+            .with("segments", segments)
+    }
+
     fn board_json(&self) -> Json {
         if self.perf.is_empty() {
             return Json::Null;
@@ -1213,6 +1311,7 @@ impl Summary {
         let segments = self.board_segments().into_iter().map(|(name, b)| b.json().with("name", name)).collect();
         Json::obj()
             .with("measured", what.as_str())
+            .with("eligibility", self.eligibility_json())
             .with("min_draws", self.thresholds.min_draws)
             .with("figures", self.board_measured().map_or(Json::Null, |b| b.json()))
             .with("segments", Json::Arr(segments))

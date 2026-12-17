@@ -144,16 +144,23 @@ pub fn in_world(row: &Row, min_draws: f64) -> bool {
     !low(row.draws) && !low(row.draws_before)
 }
 
+/// Scoring and the comparison evidence must visit the same rows, including
+/// the transition after a low-draw row outside the requested stretch.
+pub(crate) fn eligibility<'a>(
+    rows: impl IntoIterator<Item = &'a Row>,
+    min_draws: f64,
+) -> impl Iterator<Item = (&'a Row, bool)> {
+    rows.into_iter().map(move |row| (row, in_world(row, min_draws)))
+}
+
 /// The figures of `rows` (in the log's order), less those that drew under
 /// `min_draws` a frame. None when no frame is left.
 pub fn board(rows: &[&Row], min_draws: f64) -> Option<Board> {
     // A second under the least draws is a menu's or a loading screen's, and
     // so is part of the one after it in the log (the frame that crossed
     // into the world), measured or not: both are left out.
-    let measured: Vec<&Row> = rows
-        .iter()
-        .filter(|r| in_world(r, min_draws))
-        .copied()
+    let measured: Vec<&Row> = eligibility(rows.iter().copied(), min_draws)
+        .filter_map(|(row, keep)| keep.then_some(row))
         .collect();
     let rows_left_out = rows.len() - measured.len();
     let per_frame = !measured.is_empty() && measured.iter().all(|r| !r.presents.is_empty());
