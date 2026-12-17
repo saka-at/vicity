@@ -938,6 +938,158 @@ impl Refusal {
 
 // ---- the map ----
 
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+
+/// The ordered host descriptions, without addresses (decoded inputs move every build).
+/// Only triangle descriptions reach this path. Index format includes unindexed geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Schema {
+    Top(u32),
+    Bottom(Arc<[TriangleLayout]>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TriangleLayout {
+    flags: i32,
+    vertices: u32,
+    vertex_format: i32,
+    indices: u32,
+    index_format: i32,
+    transform: bool,
+}
+
+impl Schema {
+    /// Called with the prebuild stand-ins installed, including transform presence.
+    fn of(job: &Job) -> Self {
+        if job.top {
+            return Self::Top(job.count);
+        }
+        Self::Bottom(job.geometries.iter().map(|d| {
+            // SAFETY: describe accepts triangles only.
+            let t = unsafe { d.Anonymous.Triangles };
+            TriangleLayout {
+                flags: d.Flags.0,
+                vertices: t.VertexCount,
+                vertex_format: t.VertexFormat.0,
+                indices: t.IndexCount,
+                index_format: t.IndexFormat.0,
+                transform: t.Transform3x4 != 0,
+            }
+        }).collect())
+    }
+}
+
+/// One publication at a name. Even a clone of identical data has a new generation.
+/// Keep the original eligible prebuild's scratch across compaction and refits.
+#[derive(Clone, Debug)]
+struct Contract {
+    generation: u64,
+    flags: u32,
+    bytes: u64,
+    update_scratch: u64,
+    schema: Option<Schema>,
+}
+
+fn generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Contract {
+    fn copied(&self, bytes: u64) -> Self {
+        Self { generation: generation(), bytes, ..self.clone() }
+    }
+
+    fn updatable(&self) -> bool {
+        self.flags & ALLOW_UPDATE != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Policy {
+    trace: bool,
+    fast_top: bool,
+}
+
+impl Policy {
+    fn flags(self, top: bool, flags: u32) -> u32 {
+        if top && self.fast_top { top_fast_build(flags) } else { fast_trace(self.trace, top, flags) }
+    }
+}
+
+/// A full build's prebuild is also the fallback for a refit. A refit's sizing
+/// comes from the source build, including when the refit drops ALLOW_UPDATE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Plan {
+    sizing: u32,
+    flags: u32,
+    bytes: u64,
+    scratch: u64,
+    update_scratch: u64,
+    source: Option<u64>,
+}
+
+impl Plan {
+    fn current(self, generation: Option<u64>) -> bool {
+        self.source.is_none() || self.source == generation
+    }
+
+    fn fits(self, destination: u64, scratch: u64) -> bool {
+        self.bytes != 0 && self.bytes <= destination && self.scratch <= scratch
+    }
+
+    fn output(self, schema: Option<Schema>) -> Contract {
+        Contract {
+            generation: generation(),
+            flags: self.flags,
+            bytes: self.bytes,
+            update_scratch: self.update_scratch,
+            schema: if self.flags & ALLOW_UPDATE != 0 { schema } else { None },
+        }
+    }
+}
+
+/// Select before placement. The source must be resident for all its recorded
+/// bytes. A compacted source can legitimately be smaller than a full build.
+/// A failed fit of the returned full plan needs additional storage.
+fn plan(
+    job: &Job,
+    policy: Policy,
+    source: Option<&Contract>,
+    destination: u64,
+    scratch: u64,
+) -> Plan {
+    if job.flags & PERFORM_UPDATE != 0
+        && let Some(s) = source
+        && s.updatable() && s.update_scratch != 0
+        && s.schema.is_some() && s.schema == job.schema
+        && (s.flags ^ job.flags) & (ALLOW_COMPACTION | 0x10) == 0
+    {
+        let eligible = s.flags & !PERFORM_UPDATE;
+        let update = Plan {
+            sizing: eligible,
+            flags: (eligible & !ALLOW_UPDATE) | (job.flags & ALLOW_UPDATE) | PERFORM_UPDATE,
+            bytes: s.bytes,
+            scratch: s.update_scratch,
+            update_scratch: s.update_scratch,
+            source: Some(s.generation),
+        };
+        if update.fits(destination, scratch) {
+            return update;
+        }
+    }
+    let flags = policy.flags(job.top, job.flags & !PERFORM_UPDATE);
+    Plan {
+        sizing: flags,
+        flags,
+        bytes: job.info.ResultDataMaxSizeInBytes,
+        scratch: job.info.ScratchDataSizeInBytes,
+        update_scratch: job.info.UpdateScratchDataSizeInBytes,
+        source: None,
+    }
+}
+
 /// The layer's record of a host structure, by its name in [`MAP`].
 struct Structure {
     /// The buffer it lies in: the [`Block`] of the title's structure memory its name lies in, or
@@ -955,8 +1107,7 @@ struct Structure {
     /// names it. `None` in a slab or a block made whole.
     span: Option<Arc<Span>>,
     top: bool,
-    /// Built with `ALLOW_UPDATE`.
-    updatable: bool,
+    contract: Contract,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -2191,6 +2342,7 @@ struct Job {
     instances: Option<(u64, u32)>,
     /// Top level: its instance array's range ([`instance_array`]).
     array: Option<Arc<Range>>,
+    schema: Option<Schema>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
@@ -2236,6 +2388,7 @@ impl Job {
             transforms: Vec::new(),
             instances: None,
             array: None,
+            schema: None,
             info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
             block: None,
             span: None,
@@ -2319,7 +2472,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| map().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.contract.updatable()).map(|s| s.size))
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
@@ -2531,9 +2684,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
         // compacted again; a clone keeps the source's flags and compacted size.
-        let (updatable, compactable, compacted, updated) = match compact {
-            Some(_) => (from.updatable, false, None, None),
-            None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+        let contract = from.contract.copied(size);
+        let (compactable, compacted, updated) = match compact {
+            Some(_) => (false, None, None),
+            None => (from.compactable, from.compacted.clone(), from.updated.clone()),
         };
         if let Some(n) = compact {
             C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -2602,7 +2756,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 lease: None,
                 span,
                 top,
-                updatable,
+                contract,
                 holds,
                 range,
                 ranges,
@@ -2741,6 +2895,9 @@ fn size_job(ready: &Ready, job: &mut Job) {
             job.geometries[p.0].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
         }
         {
+            if job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0 {
+                job.schema = Some(Schema::of(job));
+            }
             let instances = if job.top && job.count > 0 { stand_in } else { 0 };
             let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
             // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
@@ -2923,16 +3080,17 @@ fn fast_trace(on: bool, top: bool, flags: u32) -> u32 {
 /// Use the same policy for sizing, recording and refits. Keep bottom-level
 /// geometry, instance counts, transforms and visibility masks intact.
 fn host_build_flags(top: bool, flags: u32) -> u32 {
+    policy(top).flags(top, flags)
+}
+
+fn policy(top: bool) -> Policy {
     static FAST_TOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if top && *FAST_TOP.get_or_init(|| {
+    let fast_top = top && *FAST_TOP.get_or_init(|| {
         let enabled = std::env::var_os("VICITY_TLAS_FAST_BUILD").is_some_and(|s| s == "1");
         tracing::info!(enabled, "top-level acceleration structures prefer fast builds (VICITY_TLAS_FAST_BUILD)");
         enabled
-    }) {
-        top_fast_build(flags)
-    } else {
-        fast_trace(fast_trace_on(), top, flags)
-    }
+    });
+    Policy { trace: !fast_top && fast_trace_on(), fast_top }
 }
 
 fn top_fast_build(flags: u32) -> u32 {
@@ -3363,6 +3521,123 @@ mod fast_trace_tests {
 }
 
 #[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    const ON: Policy = Policy { trace: true, fast_top: false };
+
+    fn build(flags: u32, top: bool) -> Job {
+        let mut job = Job::new(0x1000, top, flags, 1);
+        job.info.ResultDataMaxSizeInBytes = 1024;
+        job.info.ScratchDataSizeInBytes = 512;
+        job.info.UpdateScratchDataSizeInBytes = if flags & ALLOW_UPDATE != 0 { 256 } else { 0 };
+        if !top {
+            job.geometries.push(D3D12_RAYTRACING_GEOMETRY_DESC::default());
+        }
+        job.schema = Some(Schema::of(&job));
+        job
+    }
+
+    fn initial(flags: u32, top: bool, policy: Policy) -> Contract {
+        let job = build(flags, top);
+        plan(&job, policy, None, 1024, 512).output(job.schema)
+    }
+
+    #[test]
+    fn refits_keep_source_sizing_until_terminal() {
+        for trace in [true, false] {
+            let policy = Policy { trace, fast_top: false };
+            let mut s = initial(0x09, false, policy);
+            assert_eq!(s.flags, 0x09);
+            for flags in [0x29, 0x29, 0x28] {
+                let job = build(flags, false);
+                let p = plan(&job, policy, Some(&s), 1024, 256);
+                assert_eq!((p.sizing, p.flags, p.scratch), (0x09, flags, 256));
+                assert_eq!(p.source, Some(s.generation));
+                s = p.output(job.schema);
+            }
+            assert!(!s.updatable());
+            let full = plan(&build(0x29, false), policy, Some(&s), 1024, 512);
+            assert_eq!((full.source, full.flags, full.scratch), (None, 0x09, 512));
+        }
+    }
+
+    #[test]
+    fn clone_and_compaction_preserve_contract_but_replace_generation() {
+        let s = initial(0x0b, false, ON);
+        let clone = s.copied(s.bytes);
+        let compact = clone.copied(384);
+        assert_ne!(s.generation, clone.generation);
+        for source in [&clone, &compact] {
+            let p = plan(&build(0x2a, false), ON, Some(source), source.bytes, 256);
+            assert_eq!((p.sizing, p.flags, p.bytes, p.scratch), (0x0b, 0x2a, source.bytes, 256));
+            assert!(p.current(Some(source.generation)));
+            assert!(!p.current(Some(s.generation)));
+            assert!(!p.current(None));
+        }
+    }
+
+    #[test]
+    fn changed_layout_requires_full_build() {
+        let top = initial(9, true, ON);
+        let mut job = build(0x28, true);
+        job.count += 1;
+        job.schema = Some(Schema::of(&job));
+        assert!(plan(&job, ON, Some(&top), 1024, 512).source.is_none());
+        let bottom = initial(9, false, ON);
+        for change in 0..6 {
+            let mut job = build(0x28, false);
+            let d = &mut job.geometries[0];
+            match change {
+                0 => d.Anonymous.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT,
+                1 => d.Anonymous.Triangles.Transform3x4 = 16,
+                2 => d.Anonymous.Triangles.VertexCount = 3,
+                3 => d.Anonymous.Triangles.IndexFormat = DXGI_FORMAT_R16_UINT,
+                4 => d.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                _ => job.geometries.push(D3D12_RAYTRACING_GEOMETRY_DESC::default()),
+            }
+            job.schema = Some(Schema::of(&job));
+            let p = plan(&job, ON, Some(&bottom), 1024, 512);
+            assert_eq!((p.source, p.flags), (None, 4));
+        }
+    }
+
+    #[test]
+    fn inadequate_ranges_never_authorize_refit_or_small_rebuild() {
+        let s = initial(9, false, ON);
+        let job = build(0x28, false);
+        for (dest, scratch) in [(1023, 512), (1024, 255)] {
+            let p = plan(&job, ON, Some(&s), dest, scratch);
+            assert_eq!((p.source, p.sizing, p.flags), (None, 4, 4));
+            assert!(!p.fits(dest, scratch));
+            assert!(p.fits(1024, 512));
+        }
+        for bad in [Contract { bytes: 0, ..s.clone() }, Contract { update_scratch: 0, ..s }] {
+            assert!(plan(&job, ON, Some(&bad), 1024, 512).source.is_none());
+        }
+    }
+
+    #[test]
+    fn full_flags_match_policy_and_top_updates_inherit_it() {
+        for trace in [false, true] {
+            for fast_top in [false, true] {
+                let policy = Policy { trace, fast_top };
+                for top in [false, true] {
+                    for f in 0..0x20 {
+                        let expected = if top && fast_top { top_fast_build(f) } else { fast_trace(trace, top, f) };
+                        let p = plan(&build(f, top), policy, None, 1024, 512);
+                        assert_eq!((p.sizing, p.flags, p.source), (expected, expected, None));
+                    }
+                }
+                let s = initial(9, true, policy);
+                let p = plan(&build(0x28, true), policy, Some(&s), 1024, 256);
+                assert_eq!((p.sizing, p.flags), (s.flags, (s.flags & !1) | 0x20));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod indexed_table_tests {
     use super::next_indexed;
 
@@ -3631,7 +3906,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.contract.updatable(), s.size, s.resource.clone(), s.gpu, s.lease.clone()));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
@@ -3767,6 +4042,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
             // (before its print is taken below)
+            let mapped_update_scratch = m.get(&job.dest).map_or(0, |s| s.contract.update_scratch);
             let noted = ran.as_ref().filter(|_| rehydrate && job.print.is_some()).cloned();
             put(
                 m,
@@ -3778,7 +4054,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     lease,
                     span,
                     top: job.top,
-                    updatable: flags & 0x1 != 0,
+                    contract: Contract {
+                        generation: generation(),
+                        flags: inputs.Flags.0 as u32,
+                        bytes: size,
+                        update_scratch: if updating {
+                            mapped_update_scratch
+                        } else {
+                            info.UpdateScratchDataSizeInBytes
+                        },
+                        schema: if flags & ALLOW_UPDATE != 0 { job.schema.take() } else { None },
+                    },
                     holds,
                     range,
                     ranges,
