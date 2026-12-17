@@ -50,6 +50,7 @@ use windows::core::PCSTR;
 
 use super::Shader;
 use super::host::GraphicsState;
+use super::resident::Reject;
 
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
@@ -212,6 +213,28 @@ struct Disk {
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
+/// Only the hint writer consults this index. A new masked request needs
+/// its own persisted target evidence in addition to the base recipe.
+pub(super) fn persisted(base: &str, shaders: &[Arc<Shader>], masked: bool) -> Result<(), Reject> {
+    let disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    disk.as_ref().ok_or(Reject::Recipe)?.check(base, shaders, masked)
+}
+
+impl Disk {
+    fn check(&self, base: &str, shaders: &[Arc<Shader>], masked: bool) -> Result<(), Reject> {
+        if !self.keys.contains(base) {
+            return Err(Reject::Recipe);
+        }
+        if !shaders.iter().all(|s| self.shaders.contains(&s.hash)) {
+            return Err(Reject::Container);
+        }
+        if masked && !self.quads.contains(base) {
+            return Err(Reject::Variant);
+        }
+        Ok(())
+    }
+}
+
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
 fn append<'a>(
@@ -242,6 +265,16 @@ fn append<'a>(
 /// or nothing put aside. What a failed write leaves unwritten is put aside
 /// again.
 pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
+    let result = save_records();
+    // blobs saves resident hints first. Retry deferred observations only
+    // after all appends succeeded and both DISK and NOTED were released.
+    if matches!(result, Some(Ok(_))) {
+        super::resident::save();
+    }
+    result
+}
+
+fn save_records() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
@@ -286,7 +319,9 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, containers) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.into_iter().map(|s| s.hash.clone()));
+                // Match visit_shaders: in-memory replacements can retain
+                // the original name while storing different bytes.
+                disk.shaders.extend(new_shaders.iter().map(|s| blake3::hash(&s.container).to_hex()[..16].to_owned()));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads);
@@ -305,10 +340,19 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     let count = new.len();
-    disk.keys.extend(new.into_iter().map(|(key, _)| key));
+    // Index the key the replay will reconstruct, even for an incomplete
+    // recording of the live state. Never certify the supplied name alone.
+    disk.keys.extend(new.into_iter().filter_map(|(_, body)| listed(&body).map(|r| r.key())));
     if !new_quads.is_empty() {
         let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+            // Isolate a torn final line before publishing any new key.
+            let mut lines = String::from("\n");
+            for key in &new_quads {
+                lines.push_str(key);
+                lines.push('\n');
+            }
+            file.write_all(lines.as_bytes())?;
+            file.sync_data()
         });
         match written {
             Ok(()) => disk.quads.extend(new_quads),
@@ -555,6 +599,31 @@ mod tests {
             seed.len(),
             seed.len() - matched.len(),
         );
+    }
+
+    #[test]
+    fn persisted_hints_require_reconstructed_key_container_and_quad() {
+        let shader = super::super::shader("vertex", b"stored graphics program");
+        let mut record = Record::new(true);
+        record.shader(&shader);
+        let key = listed(&record.body()).unwrap().key();
+        let mut disk = Disk {
+            keys: HashSet::from([key.clone()]),
+            whole: 0,
+            shaders: HashSet::new(),
+            shaders_whole: 0,
+            quads: HashSet::new(),
+        };
+        let shaders = std::slice::from_ref(&shader);
+        assert!(listed(&record.body()[..8]).is_none());
+        assert_eq!(disk.check(&"a".repeat(32), shaders, false), Err(Reject::Recipe));
+        disk.shaders.insert(blake3::hash(b"different bytes").to_hex()[..16].to_owned());
+        assert_eq!(disk.check(&key, shaders, false), Err(Reject::Container));
+        disk.shaders.insert(blake3::hash(&shader.container).to_hex()[..16].to_owned());
+        assert!(disk.check(&key, shaders, false).is_ok());
+        assert_eq!(disk.check(&key, shaders, true), Err(Reject::Variant));
+        disk.quads.insert(key.clone());
+        assert!(disk.check(&key, shaders, true).is_ok());
     }
 
     #[test]

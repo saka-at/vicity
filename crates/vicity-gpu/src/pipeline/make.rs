@@ -273,6 +273,9 @@ impl Pending {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             if self.made.set(None).is_ok() {
                 resident::skipped(&self.key);
+                if self.asked.load(Ordering::Relaxed) != u64::MAX {
+                    resident::changed();
+                }
             }
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -371,6 +374,9 @@ impl Pending {
             // Before it is published: a draw that finds it made finds this too.
             self.made_how.store(clock.finish(), Ordering::Relaxed);
             let published = self.made.set(made).is_ok();
+            if published && !usable && self.asked.load(Ordering::Relaxed) != u64::MAX {
+                resident::changed();
+            }
             if let Some(kind) = admission {
                 resident::finish(kind, usable && published);
             }
@@ -1238,6 +1244,40 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
+/// Cache writer only. Borrow the existing job briefly, releasing SHARED
+/// before consulting the disk index or quarantine. No job is scheduled.
+pub(super) fn eligible(key: &str) -> Result<(), resident::Reject> {
+    let p = SHARED.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().and_then(|jobs| jobs.get(key)).cloned().ok_or(resident::Reject::Recipe)?;
+    check_hint(&p, super::quarantine::skipped(key), super::created::persisted)
+}
+
+fn check_hint(
+    p: &Pending,
+    quarantined: bool,
+    persisted: impl FnOnce(&str, &[Arc<Shader>], bool) -> Result<(), resident::Reject>,
+) -> Result<(), resident::Reject> {
+    use resident::Reject;
+    if quarantined {
+        return Err(Reject::Quarantine);
+    }
+    if p.computes() || p.shaders.is_empty() || matches!(p.made.get(), Some(None))
+        || super::skipped_shader(&p.shaders).is_some() || left_out(&p.shaders).is_some()
+    {
+        return Err(Reject::Excluded);
+    }
+    // listed marks the exact job only after resolving every container,
+    // and a quad only after matching the base graphics target set.
+    if p.replayed.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let base = p.base.as_deref().unwrap_or(p);
+    if p.base.is_some() && base.graphics.is_none() {
+        return Err(Reject::Variant);
+    }
+    persisted(base.key(), &base.shaders, p.base.is_some())
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`VICITY_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) -> used::Order {
@@ -1252,8 +1292,8 @@ fn queue(p: &Arc<Pending>) -> used::Order {
     // be observed. Always make those, and keep offline precompile complete.
     let compute = p.computes();
     let can_wait = compute && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
-    let may_defer = can_wait && p.replayed.load(Ordering::Relaxed);
-    let order = used::order(p.key(), compute, may_defer);
+    let replayed = p.replayed.load(Ordering::Relaxed);
+    let order = used::order(p.key(), compute, can_wait, replayed);
     if order == used::Order::Defer {
         // Only speculative work is deferred. ready() still submits the
         // real dispatch at REQUESTED priority and waits for completion.
@@ -2647,6 +2687,7 @@ pub(crate) fn given_up(o: &super::hang::Overdue<Arc<Pending>>) {
          other makings waited in it)"
     );
     if p.made.set(None).is_ok() {
+        resident::changed();
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -2986,6 +3027,34 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         })
+    }
+
+    #[test]
+    fn hints_need_exact_replay_or_persistence_and_never_own_jobs() {
+        use resident::Reject;
+        let shaders = vec![shader("vertex", "0123456789abcdef")];
+        let base = Arc::new(Pending::new(shaders.clone(), Some(Box::default())));
+        let quad = Pending::quad_of(&base);
+        let missing = |_: &str, _: &[Arc<Shader>], _: bool| Err(Reject::Recipe);
+        assert_eq!(check_hint(&base, false, missing), Err(Reject::Recipe));
+        base.replayed.store(true, Ordering::Relaxed);
+        assert!(check_hint(&base, false, missing).is_ok());
+        assert_eq!(check_hint(&quad, false, |key, _, masked| {
+            assert!(masked && key == base.key());
+            Err(Reject::Variant)
+        }), Err(Reject::Variant));
+        assert!(check_hint(&quad, false, |_, _, _| Ok(())).is_ok());
+        quad.replayed.store(true, Ordering::Relaxed);
+        assert!(check_hint(&quad, false, missing).is_ok());
+        assert_eq!(check_hint(&quad, true, missing), Err(Reject::Quarantine));
+        assert!(quad.made.set(None).is_ok());
+        assert_eq!(check_hint(&quad, false, missing), Err(Reject::Excluded));
+        let no_state = Pending::quad_of(&Arc::new(Pending::new(shaders, None)));
+        assert_eq!(check_hint(&no_state, false, |_, _, _| Ok(())), Err(Reject::Variant));
+        drop(quad);
+        assert_eq!(Arc::strong_count(&base), 1);
+        assert!(base.made.get().is_none());
+        assert_eq!(base.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
     }
 
     #[test]

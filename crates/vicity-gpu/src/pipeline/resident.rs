@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -22,7 +22,6 @@ const MAX: usize = 8192;
 const SEED: &str = include_str!("../../../vicity-game/src/early_pipelines/b99f876b74d4a77f.txt");
 
 struct Plan {
-    cap: usize,
     /// Only actual local graphics requests and known fade pairs reserve a slot.
     keys: HashSet<String>,
     /// A bundled key may be a compute pipeline or have no recipe. Let an
@@ -35,21 +34,34 @@ struct Plan {
     /// These slots come from spare and never displace a learned key.
     late_free: AtomicUsize,
     late_kept: AtomicUsize,
-    previous: Vec<String>,
+    has_previous: bool,
     loaded: AtomicUsize,
-    seen: Mutex<Seen>,
 }
 
-#[derive(Default)]
-struct Seen {
-    keys: Vec<String>,
-    /// Indices into keys. Only the cache writer sorts or copies the strings.
-    costly: Vec<(bool, Duration, usize)>,
-    ready: usize,
-    waited_ms: usize,
-    pending: usize,
-    misses: [usize; 3],
-    dirty: bool,
+// Only the first-request CAS winner for a shared key gets a ticket. Keep
+// a separate tail for costly requests so even an entirely slow opening
+// cannot spend it. No reader waits on a slot that is still being filled.
+const TAIL: usize = MAX / 8;
+
+#[derive(Clone, Copy)]
+struct Sample {
+    key: [u8; 32],
+    wait: Duration,
+    pending: bool,
+}
+
+struct Learning {
+    previous: Vec<String>,
+    budget: usize,
+    slots: Box<[OnceLock<Sample>]>,
+    total: AtomicUsize,
+    late: AtomicUsize,
+    omitted: AtomicUsize,
+    ready: AtomicUsize,
+    waited_ms: AtomicUsize,
+    pending: AtomicUsize,
+    misses: [AtomicUsize; 3],
+    dirty: AtomicBool,
 }
 
 /// Observations at first request. A recipe that was only created by the
@@ -64,29 +76,58 @@ pub(super) enum Miss {
     Unlisted,
 }
 
-impl Seen {
-    fn note(&mut self, key: &str, wait: Option<Duration>, pending: bool, cause: Miss) {
-        if self.keys.len() >= MAX {
-            return;
+impl Learning {
+    fn new(previous: Vec<String>, cap: usize) -> Self {
+        Self {
+            previous,
+            // No live slots at zero. Still rotate at most one eighth
+            // of the on-disk list for the next preferred queue.
+            budget: if cap == 0 { TAIL } else { cap.div_ceil(8) },
+            slots: (0..MAX + TAIL).map(|_| OnceLock::new()).collect(),
+            total: AtomicUsize::new(0),
+            late: AtomicUsize::new(0),
+            omitted: AtomicUsize::new(0),
+            ready: AtomicUsize::new(0),
+            waited_ms: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
+            misses: Default::default(),
+            dirty: AtomicBool::new(false),
         }
-        let index = self.keys.len();
-        self.keys.push(key.to_owned());
-        match wait {
-            None => self.ready += 1,
-            Some(wait) => {
-                self.misses[cause as usize] += 1;
-                let slow = wait >= Duration::from_millis(1);
-                self.waited_ms += usize::from(slow);
-                self.pending += usize::from(pending);
-                if slow || pending {
-                    self.costly.push((pending, wait, index));
-                }
-            }
+    }
+
+    fn note(&self, key: &str, wait: Option<Duration>, pending: bool, cause: Miss) {
+        let ticket = self.total.fetch_add(1, Relaxed);
+        if wait.is_some() {
+            self.misses[cause as usize].fetch_add(1, Relaxed);
+        } else {
+            self.ready.fetch_add(1, Relaxed);
         }
-        self.dirty = true;
+        let wait = wait.unwrap_or_default();
+        let slow = wait >= Duration::from_millis(1);
+        if slow {
+            self.waited_ms.fetch_add(1, Relaxed);
+        }
+        if pending {
+            self.pending.fetch_add(1, Relaxed);
+        }
+        let slot = if ticket < MAX {
+            Some(&self.slots[ticket])
+        } else if slow || pending {
+            self.slots[MAX..].get(self.late.fetch_add(1, Relaxed))
+        } else {
+            None
+        };
+        if let Some(slot) = slot && let Ok(key) = key.as_bytes().try_into() {
+            // Exactly one producer per slot. The writer only uses get().
+            let _ = slot.set(Sample { key, wait, pending });
+        } else {
+            self.omitted.fetch_add(1, Relaxed);
+        }
+        self.dirty.store(true, Release);
     }
 }
 
+static LEARNING: OnceLock<Learning> = OnceLock::new();
 static PLAN: OnceLock<Plan> = OnceLock::new();
 
 /// Kept graphics pipelines for a PC of 30 GiB or more (a 31-32 GB one, or a
@@ -205,14 +246,16 @@ pub(crate) fn begin(total_gib: Option<u64>, quads: &HashSet<String>) {
     let available = crate::host::available_physical_ram();
     let setting = std::env::var("VICITY_PRELOAD_GRAPHICS").ok();
     let cap = limit(total_gib, available, setting.as_deref());
-    if cap == 0 {
+    let previous = read(dir);
+    let plan = live_plan(&previous, quads, cap);
+    let learned = previous.len();
+    let _ = LEARNING.set(Learning::new(previous, cap));
+    let Some(mut plan) = plan else {
         tracing::info!(
             "pipelines: no extra graphics pipelines held (RAM limit or VICITY_PRELOAD_GRAPHICS=0)"
         );
         return;
-    }
-    let previous = read(dir);
-    let mut plan = Plan::new(previous, quads, cap);
+    };
     // Disabled by default. A/B by retaining up to 16 newly created
     // graphics pipelines on the same recorded route, at the same cap.
     if let Some(n) = std::env::var("VICITY_PRELOAD_LATE")
@@ -224,7 +267,7 @@ pub(crate) fn begin(total_gib: Option<u64>, quads: &HashSet<String>) {
     tracing::info!(
         cap,
         late_reserved = plan.late_free.load(Relaxed),
-        learned = plan.previous.len(),
+        learned,
         known_masked_draws = quads.len(),
         candidates = plan.keys.len(),
         spare = plan.spare.load(Relaxed),
@@ -243,11 +286,14 @@ pub(super) enum Admission {
     Late,
 }
 
+fn live_plan(previous: &[String], quads: &HashSet<String>, cap: usize) -> Option<Plan> {
+    (cap != 0).then(|| Plan::new(previous, quads, cap))
+}
+
 impl Plan {
-    fn new(previous: Vec<String>, quads: &HashSet<String>, cap: usize) -> Self {
-        let keys = candidates(&previous, quads, cap);
+    fn new(previous: &[String], quads: &HashSet<String>, cap: usize) -> Self {
+        let keys = candidates(previous, quads, cap);
         Self {
-            cap,
             spare: AtomicUsize::new(cap - keys.len()),
             keys,
             seed: SEED.lines().filter(|s| valid(s)).collect(),
@@ -255,16 +301,15 @@ impl Plan {
             predicted: AtomicUsize::new(0),
             late_free: AtomicUsize::new(0),
             late_kept: AtomicUsize::new(0),
-            previous,
+            has_previous: !previous.is_empty(),
             loaded: AtomicUsize::new(0),
-            seen: Mutex::default(),
         }
     }
 
     /// Before publishing the plan. No history on a cold launch, so no
     /// reliable way to distinguish streaming from the first bulk load.
     fn reserve_late(&mut self, n: usize) {
-        if self.previous.is_empty() {
+        if !self.has_previous {
             return;
         }
         let spare = self.spare.get_mut();
@@ -350,72 +395,166 @@ pub(super) fn finish(kind: Admission, loaded: bool) {
 /// Only the winner of the first-request CAS records this key. Include
 /// late pipelines which ran out of budget as well as successful draws.
 pub(super) fn note(key: &str, wait: Option<Duration>, pending: bool, cause: Miss) {
-    let Some(plan) = PLAN.get() else { return };
-    let mut seen = plan.seen.lock().unwrap_or_else(|e| e.into_inner());
-    seen.note(key, wait, pending, cause);
+    if let Some(learning) = LEARNING.get() {
+        learning.note(key, wait, pending, cause);
+    }
 }
 
-/// Keep the v1 format and its complete recent history. Move late draws and
-/// long waits to the front for the next start. Bound the promotion so a
-/// cold first run does not displace most of the opening scene. Ties keep
-/// the original order of first use. All sorting happens on the writer.
-fn ranked(
-    keys: &[String],
-    mut costly: Vec<(bool, Duration, usize)>,
-    previous: &[String],
-    budget: usize,
-) -> Vec<String> {
-    costly.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let promote = costly.into_iter().take(budget).map(|(_, _, i)| keys[i].as_str());
-    merge(promote.chain(keys.iter().chain(previous).map(String::as_str)), MAX)
+/// A pending request can still end in a final negative answer.
+pub(super) fn changed() {
+    if let Some(learning) = LEARNING.get() {
+        learning.dirty.store(true, Release);
+    }
 }
 
-/// Sampled by the detailed HUD, never block the render workers for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reject {
+    Recipe,
+    Container,
+    Variant,
+    Quarantine,
+    Excluded,
+}
+
+#[derive(Default)]
+struct Ranked {
+    keys: Vec<String>,
+    sampled: usize,
+    duplicates: usize,
+    rejected: [usize; 5],
+    promoted: usize,
+    over_budget: usize,
+}
+
+impl Learning {
+    fn take_snapshot(&self, waiting: impl FnOnce() -> bool) -> bool {
+        if !self.dirty.swap(false, Acquire) {
+            return false;
+        }
+        if waiting() {
+            self.dirty.store(true, Release);
+            return false;
+        }
+        true
+    }
+
+    fn publish(&self, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        write().inspect_err(|_| self.dirty.store(true, Release))
+    }
+
+    /// Validate both the opening and the tail before either can displace
+    /// history. Only promoted tail keys may consume space in the v1 file.
+    fn ranked(&self, mut check: impl FnMut(&str) -> Result<(), Reject>) -> Ranked {
+        let mut result = Ranked::default();
+        let mut unique = HashSet::new();
+        let mut rejected = HashSet::new();
+        let mut opening = Vec::new();
+        let mut costly = Vec::new();
+        let total = self.total.load(Relaxed);
+        let late = if total >= MAX { self.late.load(Relaxed) } else { 0 };
+        let slots = self.slots.iter().take(total.min(MAX) + late.min(TAIL));
+        for (i, slot) in slots.enumerate() {
+            let Some(sample) = slot.get() else { continue };
+            result.sampled += 1;
+            let Ok(key) = std::str::from_utf8(&sample.key) else {
+                result.rejected[Reject::Recipe as usize] += 1;
+                continue;
+            };
+            if !unique.insert(key) {
+                result.duplicates += 1;
+                continue;
+            }
+            if let Err(why) = check(key) {
+                result.rejected[why as usize] += 1;
+                rejected.insert(key);
+                continue;
+            }
+            if i < MAX {
+                opening.push(key);
+            }
+            if sample.pending || sample.wait >= Duration::from_millis(1) {
+                costly.push((sample.pending, sample.wait, key));
+            }
+        }
+        // Stable ties keep the order of first use.
+        costly.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        result.promoted = self.budget.min(costly.len());
+        result.over_budget = costly.len() - result.promoted;
+        let promote = costly.into_iter().take(self.budget).map(|(_, _, key)| key);
+        // Preserve unobserved history even during a partial replay. A
+        // rejected observation must not sneak back through that history.
+        let older = self.previous.iter().map(String::as_str).filter(|key| !rejected.contains(key));
+        result.keys = merge(promote.chain(opening).chain(older), MAX);
+        result
+    }
+}
+
+/// Sampled by the detailed HUD.
 pub(super) fn coverage() -> Option<(usize, usize)> {
-    let seen = PLAN.get()?.seen.try_lock().ok()?;
-    (!seen.keys.is_empty()).then_some((seen.ready, seen.keys.len()))
+    let learning = LEARNING.get()?;
+    let ready = learning.ready.load(Relaxed);
+    let total = learning.total.load(Relaxed);
+    (total != 0).then_some((ready, total))
 }
 
 pub(crate) fn waiting() -> bool {
-    PLAN.get()
-        .is_some_and(|p| p.seen.lock().unwrap_or_else(|e| e.into_inner()).dirty)
+    LEARNING.get().is_some_and(|l| l.dirty.load(Acquire))
 }
 
-/// On the existing cache writer and at shutdown. Never touch the disk
-/// while a title thread might be blocked on the observations lock.
+/// blobs::save_created calls us first. Defer a dirty snapshot to the
+/// successful created::save callback if any records still await append.
+/// Clear dirty *before* checking so concurrent notes always get a retry.
 pub(crate) fn save() {
     static WRITER: Mutex<()> = Mutex::new(());
-    let (Some(plan), Some(dir)) = (PLAN.get(), blobs::dir()) else {
+    let (Some(learning), Some(dir)) = (LEARNING.get(), blobs::dir()) else {
         return;
     };
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let (keys, costly, ready, waits, pending, misses) = {
-        let mut seen = plan.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if !std::mem::take(&mut seen.dirty) {
-            return;
-        }
-        (seen.keys.clone(), seen.costly.clone(), seen.ready, seen.waited_ms, seen.pending, seen.misses)
-    };
-    let next = ranked(&keys, costly, &plan.previous, plan.cap.div_ceil(8));
+    if !learning.take_snapshot(super::created::waiting) {
+        return;
+    }
+    // Take counters before validation and I/O. Concurrent producers
+    // set dirty themselves, so the next summary includes their results.
+    let ready = learning.ready.load(Relaxed);
+    let waits_over_1ms = learning.waited_ms.load(Relaxed);
+    let pending = learning.pending.load(Relaxed);
+    let misses = learning.misses.each_ref().map(|n| n.load(Relaxed));
+    let omitted = learning.omitted.load(Relaxed);
+    let next = learning.ranked(super::make::eligible);
+    let total = next.sampled + omitted;
+    let plan = PLAN.get();
+    let count = |field: fn(&Plan) -> &AtomicUsize| plan.map_or(0, |p| field(p).load(Relaxed));
+    let saved = learning.publish(|| write(dir, &next.keys));
+    let [recipe, container, variant, quarantine, excluded] = next.rejected;
     tracing::info!(
-        loaded = plan.loaded.load(Relaxed),
-        asked = keys.len(),
+        loaded = count(|p| &p.loaded),
+        asked = total,
         ready,
-        waits_over_1ms = waits,
+        waits_over_1ms,
         pending,
-        learned = next.len(),
-        bundled = plan.seeded.load(Relaxed),
-        predicted_fades = plan.predicted.load(Relaxed),
-        free_slots = plan.spare.load(Relaxed),
+        sampled = next.sampled,
+        omitted,
+        saturated = total >= MAX,
+        promoted = if saved.is_ok() { next.promoted } else { 0 },
+        over_budget = next.over_budget,
+        rejected_duplicate = next.duplicates,
+        rejected_recipe = recipe,
+        rejected_container = container,
+        rejected_variant = variant,
+        rejected_quarantine = quarantine,
+        rejected_excluded = excluded,
+        learned = next.keys.len(),
+        bundled = count(|p| &p.seeded),
+        predicted_fades = count(|p| &p.predicted),
+        free_slots = count(|p| &p.spare),
         late_warmed = misses[Miss::Warmed as usize],
         late_listed = misses[Miss::Listed as usize],
         late_unlisted = misses[Miss::Unlisted as usize],
-        fresh_kept = plan.late_kept.load(Relaxed),
-        fresh_free = plan.late_free.load(Relaxed),
+        fresh_kept = count(|p| &p.late_kept),
+        fresh_free = count(|p| &p.late_free),
         "pipelines: graphics first uses since startup"
     );
-    if let Err(error) = write(dir, &next) {
-        plan.seen.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+    if let Err(error) = saved {
         tracing::warn!(%error, "pipelines: could not save graphics first uses");
     }
 }
@@ -427,10 +566,10 @@ mod tests {
     #[test]
     fn late_reserve_is_optional_and_bounded_by_unused_capacity() {
         let local = "b".repeat(32);
-        let mut cold = Plan::new(Vec::new(), &HashSet::new(), 128);
+        let mut cold = Plan::new(&[], &HashSet::new(), 128);
         cold.reserve_late(16);
         assert_eq!(cold.admit_late(), None);
-        let mut plan = Plan::new(vec![local.clone()], &HashSet::new(), 2);
+        let mut plan = Plan::new(&[local.clone()], &HashSet::new(), 2);
         assert_eq!(plan.admit_late(), None);
         plan.reserve_late(16);
         assert_eq!(plan.admit(&local, None), Some(Admission::Local));
@@ -443,8 +582,8 @@ mod tests {
         plan.finish(Admission::Late, true);
         plan.finish(Admission::Local, true);
         assert_eq!(plan.late_kept.load(Relaxed), 1);
-        assert_eq!(plan.loaded.load(Relaxed), plan.cap);
-        let mut big = Plan::new(vec![local], &HashSet::new(), 128);
+        assert_eq!(plan.loaded.load(Relaxed), 2);
+        let mut big = Plan::new(&[local], &HashSet::new(), 128);
         big.reserve_late(usize::MAX);
         assert_eq!(big.late_free.load(Relaxed), 64);
         assert_eq!(big.spare.load(Relaxed), 63);
@@ -453,7 +592,7 @@ mod tests {
     #[test]
     fn usable_graphics_claim_only_spare_slots() {
         let local = "b".repeat(32);
-        let plan = Plan::new(vec![local.clone()], &HashSet::new(), 2);
+        let plan = Plan::new(&[local.clone()], &HashSet::new(), 2);
         let mut seeds = SEED.lines().filter(|s| valid(s));
         // A missing recipe or compute-only seed never calls admit.
         let _unusable = seeds.next().unwrap();
@@ -477,7 +616,7 @@ mod tests {
 
     #[test]
     fn concurrent_replay_never_spends_a_reserved_slot() {
-        let plan = Plan::new(vec!["a".repeat(32)], &HashSet::new(), 18);
+        let plan = Plan::new(&["a".repeat(32)], &HashSet::new(), 18);
         let hints: Vec<_> = plan.seed.iter().copied().take(128).collect();
         std::thread::scope(|scope| {
             for group in hints.chunks(16) {
@@ -499,21 +638,149 @@ mod tests {
 
     #[test]
     fn missed_draws_then_longest_waits_have_bounded_priority() {
-        let mut seen = Seen::default();
-        seen.note("opening", None, false, Miss::Unlisted);
-        seen.note("brief", Some(Duration::from_micros(990)), false, Miss::Warmed);
-        seen.note("wait", Some(Duration::from_millis(1)), false, Miss::Listed);
-        seen.note("long", Some(Duration::from_millis(9)), false, Miss::Warmed);
-        seen.note("lost", Some(Duration::ZERO), true, Miss::Unlisted);
-        assert_eq!(seen.ready, 1);
-        assert_eq!(seen.waited_ms, 2);
-        assert_eq!(seen.pending, 1);
-        assert_eq!(seen.misses, [2, 1, 1]);
-        let previous = ["long".to_owned(), "older".to_owned()];
-        assert_eq!(
-            ranked(&seen.keys, seen.costly, &previous, 2),
-            ["lost", "long", "opening", "brief", "wait", "older"]
-        );
+        let k = |i| format!("{i:032x}");
+        let seen = Learning::new(vec![k(3), k(5)], 16);
+        seen.note(&k(0), None, false, Miss::Unlisted);
+        seen.note(&k(1), Some(Duration::from_micros(990)), false, Miss::Warmed);
+        seen.note(&k(2), Some(Duration::from_millis(1)), false, Miss::Listed);
+        seen.note(&k(3), Some(Duration::from_millis(9)), false, Miss::Warmed);
+        seen.note(&k(4), Some(Duration::ZERO), true, Miss::Unlisted);
+        assert_eq!(seen.ready.load(Relaxed), 1);
+        assert_eq!(seen.waited_ms.load(Relaxed), 2);
+        assert_eq!(seen.pending.load(Relaxed), 1);
+        assert_eq!(seen.misses.each_ref().map(|n| n.load(Relaxed)), [2, 1, 1]);
+        assert_eq!(seen.ranked(|_| Ok(())).keys, [4, 3, 0, 1, 2, 5].map(k));
+    }
+
+    #[test]
+    fn full_opening_still_learns_slow_and_pending_with_bounded_storage() {
+        let keys: Vec<_> = (0..MAX).map(|i| format!("{i:032x}")).collect();
+        let plan = live_plan(&keys, &HashSet::new(), MAX).unwrap();
+        let seen = Learning::new(Vec::new(), MAX);
+        for key in &keys {
+            assert_eq!(plan.admit(key, None), Some(Admission::Local));
+            plan.finish(Admission::Local, true);
+            seen.note(key, None, false, Miss::Listed);
+        }
+        assert_eq!(plan.loaded.load(Relaxed), MAX);
+        let slow = "a".repeat(32);
+        let pending = "b".repeat(32);
+        assert_eq!(plan.admit(&slow, None), None);
+        seen.note(&slow, Some(Duration::from_millis(8)), false, Miss::Listed);
+        seen.note(&pending, Some(Duration::ZERO), true, Miss::Unlisted);
+        seen.note(&"c".repeat(32), None, false, Miss::Warmed);
+        let ranked = seen.ranked(|_| Ok(()));
+        assert_eq!(ranked.keys.len(), MAX);
+        assert_eq!(&ranked.keys[..2], &[pending, slow]);
+        assert_eq!(&ranked.keys[2..], &keys[..MAX - 2]);
+        assert_eq!(ranked.sampled, MAX + 2);
+        assert_eq!(seen.omitted.load(Relaxed), 1);
+        for i in MAX..MAX + 2 * TAIL {
+            seen.note(&format!("{i:032x}"), Some(Duration::ZERO), true, Miss::Listed);
+        }
+        assert_eq!(seen.slots.len(), MAX + TAIL);
+        assert!(std::mem::size_of_val(&*seen.slots) <= (MAX + TAIL) * 64);
+        assert_eq!(seen.ranked(|_| Ok(())).sampled, MAX + TAIL);
+        assert_eq!(seen.omitted.load(Relaxed), 3 + TAIL);
+        assert_eq!(seen.pending.load(Relaxed), 1 + 2 * TAIL);
+        assert_eq!(seen.total.load(Relaxed), MAX + 3 + 2 * TAIL);
+    }
+
+    #[test]
+    fn duplicates_invalid_and_quarantined_never_spend_a_promotion() {
+        let previous: Vec<_> = (0..MAX).map(|i| format!("{i:032x}")).collect();
+        let mut old = previous.clone();
+        old.pop();
+        old.insert(0, "d".repeat(32));
+        let seen = Learning::new(old, 16);
+        for key in ['a', 'b', 'c', 'd', 'e', 'e', 'f'] {
+            seen.note(&key.to_string().repeat(32), Some(Duration::ZERO), true, Miss::Listed);
+        }
+        let ranked = seen.ranked(|key| match key.as_bytes()[0] {
+            b'a' => Err(Reject::Recipe),
+            b'b' => Err(Reject::Container),
+            b'c' => Err(Reject::Variant),
+            b'd' => Err(Reject::Quarantine),
+            _ => Ok(()),
+        });
+        assert_eq!(ranked.duplicates, 1);
+        assert_eq!(ranked.rejected, [1, 1, 1, 1, 0]);
+        assert_eq!(ranked.promoted, 2);
+        assert_eq!(&ranked.keys[..2], &["e".repeat(32), "f".repeat(32)]);
+        assert_eq!(&ranked.keys[2..], &previous[..MAX - 2]);
+    }
+
+    #[test]
+    fn zero_retention_has_no_plan_even_with_seeds_quads_and_history() {
+        let base = SEED.lines().find(|k| valid(k)).unwrap().to_owned();
+        let keys = vec![base.clone(), super::super::make::quad_key(&base)];
+        assert!(live_plan(&keys, &HashSet::from([base]), 0).is_none());
+        let seen = Learning::new(Vec::new(), 0);
+        for key in &keys {
+            seen.note(key, None, false, Miss::Listed);
+        }
+        assert_eq!(seen.ranked(|_| Ok(())).keys, keys);
+        seen.note(&"f".repeat(32), Some(Duration::ZERO), true, Miss::Unlisted);
+        let ranked = seen.ranked(|_| Ok(()));
+        assert_eq!(ranked.promoted, 1);
+        assert_eq!(seen.total.load(Relaxed), 3);
+        assert_eq!(seen.ready.load(Relaxed), 2);
+        assert_eq!(seen.pending.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn telemetry_off_and_on_learn_the_same_first_uses() {
+        // The switch is read once. Isolate its state from other tests.
+        if let Ok(mode) = std::env::var("VICITY_TEST_GRAPHICS_LEARNING") {
+            assert_eq!(crate::cardzones::times(), mode == "1");
+            assert!(LEARNING.set(Learning::new(Vec::new(), 0)).is_ok());
+            let key = "a".repeat(32);
+            note(&key, Some(Duration::from_millis(2)), true, Miss::Unlisted);
+            assert_eq!(coverage(), Some((0, 1)));
+            assert_eq!(LEARNING.get().unwrap().ranked(|_| Ok(())).keys, [key.clone()]);
+            assert!(PLAN.get().is_none());
+            assert_eq!(admit(&key, None), None);
+            assert_eq!(admit_late(), None);
+            return;
+        }
+        for mode in ["0", "1"] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("resident::tests::telemetry_off_and_on_learn_the_same_first_uses")
+                .env("VICITY_TEST_GRAPHICS_LEARNING", mode)
+                .env("VICITY_CARD_TIMES", mode)
+                .output().unwrap();
+            assert!(child.status.success(), "{child:?}");
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        }
+    }
+
+    #[test]
+    fn concurrent_notes_survive_deferral_and_failed_publication() {
+        let seen = Learning::new(Vec::new(), 16);
+        seen.note(&"a".repeat(32), None, false, Miss::Listed);
+        assert!(!seen.take_snapshot(|| true));
+        assert!(seen.take_snapshot(|| false));
+        let result = seen.publish(|| {
+            std::thread::scope(|scope| {
+                for i in 0..8 {
+                    let seen = &seen;
+                    scope.spawn(move || seen.note(&format!("{i:032x}"), None, false, Miss::Listed));
+                }
+            });
+            Err(io::Error::other("injected failure"))
+        });
+        assert!(result.is_err());
+        assert!(seen.take_snapshot(|| false));
+        assert_eq!(seen.ranked(|_| Ok(())).keys.len(), 9);
+        assert!(seen.publish(|| Err(io::Error::other("retry"))).is_err());
+        assert!(seen.take_snapshot(|| false));
+        seen.publish(|| {
+            seen.note(&"b".repeat(32), None, false, Miss::Listed);
+            Ok(())
+        }).unwrap();
+        assert!(seen.take_snapshot(|| false));
+        assert_eq!(seen.ranked(|_| Ok(())).keys.len(), 10);
+        assert!(!seen.take_snapshot(|| false));
     }
 
     #[test]
