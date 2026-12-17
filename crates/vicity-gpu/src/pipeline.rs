@@ -123,14 +123,14 @@ pub(crate) struct Translated {
     binding_plan: OnceLock<Arc<host::Plan>>,
     pub(crate) host: vicity_shader::emit::HostShader,
     pub(crate) used: Vec<vicity_shader::UsedResource>,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
+    /// Whether the shader's code can store to buffer memory ([`store_kinds`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]);
+    /// Whether it can store through raw addresses ([`store_kinds`]);
     /// true when its code is not known.
     pub(crate) stores_by_address: bool,
     /// Whether it can store to textures through unordered access
-    /// ([`stores_images`]); true when its code is not known.
+    /// ([`store_kinds`]); true when its code is not known.
     pub(crate) stores_images: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
@@ -466,9 +466,11 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: vicity_shader::emit::HostShader, programs: Vec<vicity_shader::NativeProgram>) -> Translated {
     use vicity_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let StoreKinds {
+        stores,
+        stores_by_address,
+        stores_images,
+    } = store_kinds(&programs);
     let threads = programs.iter().find_map(|p| match p.io {
         vicity_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -511,67 +513,74 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &vicity_shader::NativeProgram) -> bool {
-    use vicity_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
+/// Writes inferred from the console programs, not from a replacement or cached DXIL.
+/// A write by address also touches buffer memory. An image write need not do either.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StoreKinds {
+    stores: bool,
+    stores_by_address: bool,
+    stores_images: bool,
 }
 
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &vicity_shader::NativeProgram) -> bool {
-    use vicity_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
+impl StoreKinds {
+    const ALL: Self = Self {
+        stores: true,
+        stores_by_address: true,
+        stores_images: true,
     };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
 }
 
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &vicity_shader::NativeProgram) -> bool {
+/// Decode each program at most once, even when the host shader came from the cache.
+/// Be conservative for unknown instructions in the relevant encoding, and for
+/// indirect jumps. Scratch stores never reach a buffer's host copy.
+fn store_kinds(programs: &[vicity_shader::NativeProgram]) -> StoreKinds {
     use vicity_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+
+    if programs.is_empty() {
+        return StoreKinds::ALL;
+    }
+    let mut kinds = StoreKinds::default();
+    for program in programs {
+        let Ok(code) = decode(&program.code) else {
+            return StoreKinds::ALL;
+        };
+        for i in &code {
+            match i.encoding {
+                Encoding::Mubuf
+                | Encoding::Mtbuf
+                | Encoding::Smem
+                | Encoding::Flat
+                | Encoding::Global => {
+                    let writes = i.name().is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    });
+                    kinds.stores |= writes;
+                    kinds.stores_by_address |= writes
+                        && matches!(
+                            i.encoding,
+                            Encoding::Smem | Encoding::Flat | Encoding::Global
+                        );
+                }
+                Encoding::Sop1 => {
+                    let indirect = i
+                        .name()
+                        .is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
+                    kinds.stores |= indirect;
+                    kinds.stores_by_address |= indirect;
+                }
+                Encoding::Mimg => {
+                    kinds.stores_images |= i
+                        .name()
+                        .is_none_or(|n| n.contains("store") || n.contains("atomic"));
+                }
+                _ => continue,
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            if kinds == StoreKinds::ALL {
+                return kinds;
+            }
         }
-    })
+    }
+    kinds
 }
 
 #[repr(C)]
@@ -1221,5 +1230,78 @@ mod stream_tests {
         assert_eq!(subobject_end(8, 9, 16), None);
         assert_eq!(subobject_end(usize::MAX, 1, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::{StoreKinds, store_kinds};
+    use vicity_shader::{HwStage, NativeProgram};
+
+    const END: u32 = 0xbf81_0000; // s_endpgm
+
+    fn program(words: &[u32]) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 1,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: Default::default(),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn scratch_and_unreachable_stores_do_not_count() {
+        // scratch_store_dword, s_scratch_store_dword, end, unreachable buffer_store_dword
+        let p = program(&[0xdc70_4000, 0, 0xf454_0000, 0, END, 0xe070_0000, 0]);
+        assert_eq!(store_kinds(&[p]), StoreKinds::default());
+    }
+
+    #[test]
+    fn combine_programs_without_conflating_buffer_address_and_image_writes() {
+        let buffer = program(&[0xe070_0000, 0, END]); // buffer_store_dword
+        let image = program(&[0xf044_0000, 0, END]); // image_atomic_add
+        let address = program(&[0xdc70_8000, 0, END]); // global_store_dword
+        assert_eq!(
+            store_kinds(std::slice::from_ref(&image)),
+            StoreKinds {
+                stores_images: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            store_kinds(&[buffer, image]),
+            StoreKinds {
+                stores: true,
+                stores_images: true,
+                stores_by_address: false
+            }
+        );
+        assert_eq!(
+            store_kinds(&[address]),
+            StoreKinds {
+                stores_images: false,
+                ..StoreKinds::ALL
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_code_remains_conservative() {
+        assert_eq!(store_kinds(&[]), StoreKinds::ALL);
+        assert_eq!(
+            store_kinds(&[program(&[END]), program(&[0xe070_0000])]),
+            StoreKinds::ALL
+        );
+        // Indirect control flow may write by address, but does not imply an image write.
+        assert_eq!(
+            store_kinds(&[program(&[0xbe80_2000])]),
+            StoreKinds {
+                stores_images: false,
+                ..StoreKinds::ALL
+            }
+        );
     }
 }
