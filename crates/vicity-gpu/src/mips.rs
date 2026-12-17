@@ -1800,6 +1800,11 @@ fn piece_slices(shape: &Shape) -> u32 {
     if layout.desc.dimension == vicity_formats::texture::Dimension::Tex3d { 1 } else { layout.slices }
 }
 
+// Only a change with actual subresources to fill can fail coverage.
+fn has_upload_target<H>(c: &Change<H>) -> bool {
+    c.hosted.is_some() && c.shape.as_ref().is_some_and(|s| c.first < s.layout().desc.mips)
+}
+
 /// Complete in order. A worker may already have taken the original
 /// interval, or even queued its uploads. Widen the next change before
 /// further reads and check what actually arrived when it completes.
@@ -1808,8 +1813,9 @@ fn advance<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>) 
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
         let first = c.first;
+        let target = has_upload_target(&c);
         r.retry = !complete(store, handle, r, c);
-        if r.retry {
+        if r.retry && target {
             premise(INCOMPLETE, || {
                 format!("handle {handle:#x} cannot show levels from {first}, keeping {:?}", r.shown.as_ref().map(|s| s.0))
             });
@@ -3182,9 +3188,16 @@ pub(crate) fn line(frames: f64) {
     let wrong: [u64; PREMISES] = std::array::from_fn(|i| WRONG[i].load(Relaxed));
     let sum: u64 = wrong.iter().sum();
     if sum != SAID.swap(sum, Relaxed) {
-        let all: Vec<String> =
-            wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
-        tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+        let other: Vec<String> = (0..PREMISES)
+            .filter(|&i| wrong[i] > 0 && !matches!(i, INCOMPLETE | LOADED_INCOMPLETE | REBASED | PLACE))
+            .map(|i| format!("{} {}", PREMISE_NAMES[i], wrong[i]))
+            .collect();
+        tracing::warn!(
+            "mip handles: premises found wrong since the start (each said once): incomplete {}; loaded-incomplete {}; \
+             rebased {}; misplaced reads {}{}{}",
+            wrong[INCOMPLETE], wrong[LOADED_INCOMPLETE], wrong[REBASED], wrong[PLACE],
+            if other.is_empty() { "" } else { "; " }, other.join("; ")
+        );
     }
 }
 
@@ -3228,6 +3241,7 @@ mod coverage_tests {
         fail: Failure,
         made: Cell<bool>,
         shows: Cell<u32>,
+        publication: Cell<Option<(Option<u32>, u32)>>,
         replaced: Cell<bool>,
         copies: RefCell<Vec<(u32, u32)>>,
     }
@@ -3295,8 +3309,9 @@ mod coverage_tests {
         }
 
         fn exchange(
-            _: u64, r: &Record<Self>, _: u32, _: Arc<Shape>, hosted: Arc<Self>, copies: Vec<(u32, u32)>,
+            _: u64, r: &Record<Self>, first: u32, _: Arc<Shape>, hosted: Arc<Self>, copies: Vec<(u32, u32)>,
         ) {
+            hosted.publication.set(Some((r.shown.as_ref().map(|s| s.0), first)));
             if let Some((_, _, old)) = &r.shown {
                 old.replaced.set(true);
             }
@@ -3340,6 +3355,61 @@ mod coverage_tests {
         assert_eq!(upload.0.shows.get(), 1);
         assert_eq!(r.shown.as_ref().unwrap().0, 2);
         r
+    }
+
+    #[test]
+    fn coverage_requires_a_host_layout_and_in_range_level() {
+        let mut store = Store::<Fake>::default();
+        let mut r = Record::new(range(1));
+        request_levels(&mut store, &mut r, 3);
+        let c = &mut r.changes[0];
+        assert!(has_upload_target(c));
+        for first in [4, 5] {
+            c.first = first;
+            assert!(!has_upload_target(c));
+        }
+        c.first = 3;
+        let host = c.hosted.take();
+        assert!(!has_upload_target(c));
+        c.hosted = host;
+        c.shape = None;
+        assert!(!has_upload_target(c));
+    }
+
+    #[test]
+    fn successful_growth_publishes_in_request_order() {
+        let mut store = Store::<Fake>::default();
+        let mut r = Record::new(range(1));
+        for first in [2, 1, 0] {
+            request_levels(&mut store, &mut r, first);
+        }
+        // The last read lands first. Main copies the kept levels in
+        // ascending order from the immediately preceding publication.
+        let zero = read(&mut r.changes[2], Failure::None, false).unwrap();
+        let one = read(&mut r.changes[1], Failure::None, false).unwrap();
+        advance(&mut store, 1, &mut r);
+        assert!(r.shown.is_none() && store.by_name.is_empty());
+        let two = read(&mut r.changes[0], Failure::None, false).unwrap();
+        advance(&mut store, 1, &mut r);
+        assert_eq!(two.2, [0, 1]);
+        assert_eq!(one.2, [0]);
+        assert_eq!(zero.2, [0]);
+        assert_eq!(two.0.publication.get(), Some((None, 2)));
+        assert_eq!(one.0.publication.get(), Some((Some(2), 1)));
+        assert_eq!(zero.0.publication.get(), Some((Some(1), 0)));
+        assert!(two.0.copies.borrow().is_empty());
+        assert_eq!(*one.0.copies.borrow(), [(0, 1), (1, 2)]);
+        assert_eq!(*zero.0.copies.borrow(), [(0, 1), (1, 2), (2, 3)]);
+        assert_eq!([two.0.shows.get(), one.0.shows.get(), zero.0.shows.get()], [1; 3]);
+        assert!(r.changes.is_empty() && !r.retry && r.shown_whole);
+        let (first, _, shown) = r.shown.unwrap();
+        assert_eq!(first, 0);
+        assert!(Arc::ptr_eq(&shown, &zero.0));
+        let name = r.shown_name.unwrap();
+        assert_eq!(name.first, 0);
+        assert_eq!(store.by_name.len(), 1);
+        assert_eq!(store.by_name[&name].users, 1);
+        assert!(Arc::ptr_eq(&store.by_name[&name].hosted, &shown));
     }
 
     fn failed_growth(fail: Failure, slices: u32) {
@@ -3461,8 +3531,42 @@ mod coverage_tests {
         assert_eq!(r.shown.unwrap().0, 2);
     }
 
+    // Keep the slot reuse test's release and next hand-out together.
+    static LIVE_HANDLES: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn failed_part_of_a_read_stays_failed_through_landed() {
+        let _guard = LIVE_HANDLES.lock().unwrap();
+        let range = range(1);
+        let shape = crate::texevents::handle_shape(&range.desc, range.first).unwrap();
+        let len = shape.layout().bytes_from(range.first) as usize;
+        let half = len / 2;
+        let handle = hand_out(&range);
+        let at = read_into_as(handle, 0, len as u64, true) as usize;
+        let (first, last) = (destination(at, half), destination(at + half, len - half));
+        issued(handle);
+        landed(first, false);
+        with_mips(|m| {
+            assert!(m.buffers[&at].failed);
+            assert_eq!(record(m, handle).unwrap().changes[0].open, 1);
+        });
+        let failed = WRONG[UNLANDED].load(Relaxed);
+        landed(last, true);
+        assert!(WRONG[UNLANDED].load(Relaxed) > failed);
+        assert!(!reads_pending(handle));
+        with_mips(|m| {
+            assert!(!m.buffers.contains_key(&at));
+            let r = record(m, handle).unwrap();
+            // Hosted::for_handle also returns None without a device.
+            assert!(r.changes.is_empty() && r.retry && r.shown.is_none());
+            assert!(r.shown_name.is_none() && r.cpu_image.is_none());
+        });
+        release(handle);
+    }
+
     #[test]
     fn released_generation_cannot_complete_a_reused_slot() {
+        let _guard = LIVE_HANDLES.lock().unwrap();
         let pending = || {
             let handle = hand_out(&range(1));
             let ptr = read_into_as(handle, 0, 4096, true);
@@ -3509,14 +3613,70 @@ mod coverage_tests {
     }
 
     #[test]
-    fn shifted_bc_excludes_unaligned_padding() {
+    fn packed_tail_requires_the_whole_block_for_all_its_levels() {
+        let mut range = range(1);
+        range.desc[7] = 9 << 16 | 1;
+        let mut r = Record::new(range);
+        let mut store = Store::<Fake>::default();
+        for short in [true, false] {
+            request_levels(&mut store, &mut r, 4);
+            let c = &mut r.changes[0];
+            let shape = c.shape.as_ref().unwrap();
+            let layout = shape.layout();
+            assert_eq!(layout.first_tail_mip, 4);
+            let bytes = vec![0x5a; layout.alignment as usize - usize::from(short)];
+            let h = c.hosted.as_ref().unwrap();
+            let d = detile(shape, h, c.new, 0, &bytes, false, None, DETILED_BYTES, false);
+            if short {
+                assert!(d.misplaced && d.done.is_empty() && d.upload.is_none());
+            } else {
+                assert!(!d.misplaced);
+                assert_eq!(d.done, [(4, 0), (5, 0), (6, 0), (7, 0), (8, 0)]);
+                assert_eq!(d.upload.as_ref().unwrap().2, [0, 1, 2, 3, 4]);
+            }
+            c.done.extend(d.done);
+            c.issued = true;
+            advance(&mut store, 1, &mut r);
+            assert_eq!(r.shown.as_ref().map(|s| s.0), (!short).then_some(4));
+            assert_eq!(store.by_name.is_empty(), short);
+        }
+    }
+
+    fn shifted_bc_range() -> Range {
         let mut range = range(6);
         range.desc[4] = 264;
         range.desc[6] = 264;
         range.desc[8] = 71; // BC1, 66 texels at the held level.
         range.shifted = true;
         range.kind = Kind::Whole;
-        let mut r = Record::new(range);
+        range
+    }
+
+    #[test]
+    fn shifted_bc_missing_face_is_not_published() {
+        let mut r = Record::new(shifted_bc_range());
+        let mut store = Store::<Fake>::default();
+        request_levels(&mut store, &mut r, 2);
+        let c = &mut r.changes[0];
+        let shape = c.shape.as_ref().unwrap();
+        let image = (shifted_layout(&r.key, 2).unwrap(), 2);
+        let bytes = vec![0; image.0.size as usize];
+        let h = c.hosted.as_mut().unwrap();
+        Arc::get_mut(h).unwrap().fail = Failure::Detile(4);
+        let d = detile(shape, h, c.new, 0, &bytes, false, Some(&image), DETILED_BYTES, false);
+        let upload = d.upload.unwrap();
+        assert_eq!(upload.2.len(), 10);
+        assert_eq!(d.done, [0, 1, 2, 3, 5].map(|s| [(2, s), (3, s)]).concat());
+        c.done.extend(d.done);
+        c.issued = true;
+        advance(&mut store, 1, &mut r);
+        assert_eq!(upload.0.shows.get(), 0);
+        assert!(r.retry && r.shown.is_none() && store.by_name.is_empty());
+    }
+
+    #[test]
+    fn shifted_bc_excludes_unaligned_padding() {
+        let mut r = Record::new(shifted_bc_range());
         let mut store = Store::<Fake>::default();
         request_levels(&mut store, &mut r, 2);
         let c = &mut r.changes[0];
