@@ -218,7 +218,10 @@ struct Blocked<'a>(&'a Ending, usize);
 impl<'a> Blocked<'a> {
     fn enter(ending: &'a Ending, fence: &Fence) -> Self {
         let at = fence as *const Fence as usize;
-        ending.blocked.lock().unwrap_or_else(|e| e.into_inner()).push(at);
+        let mut blocked = ending.blocked.lock().unwrap_or_else(|e| e.into_inner());
+        crate::phonetail::stage(10, crate::phonetail::Kind::RegistryLock);
+        blocked.push(at);
+        drop(blocked);
         Self(ending, at)
     }
 }
@@ -226,6 +229,7 @@ impl<'a> Blocked<'a> {
 impl Drop for Blocked<'_> {
     fn drop(&mut self) {
         let mut blocked = self.0.blocked.lock().unwrap_or_else(|e| e.into_inner());
+        crate::phonetail::stage(10, crate::phonetail::Kind::UnregisterLock);
         if let Some(i) = blocked.iter().position(|&f| f == self.1) {
             blocked.swap_remove(i);
         }
@@ -255,24 +259,29 @@ impl Fence {
         gone: impl Fn() -> Option<&'static str>,
         settle: impl FnOnce(),
     ) -> HRESULT {
-        if self.value.load(Ordering::Acquire) >= value {
+        let completed = self.value.load(Ordering::Acquire);
+        if completed >= value {
             return S_OK;
         }
         if ending.ended() {
             return DEVICE_REMOVED;
         }
+        crate::phonetail::entry(self as *const Fence as usize, value, completed);
         settle();
         let _blocked = Blocked::enter(ending, self);
         let mut gone_since = None;
         let reached = loop {
             let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            crate::phonetail::stage(10, crate::phonetail::Kind::WaitersLock);
             let (waiters, _) = self
                 .changed
                 .wait_timeout_while(waiters, LOOK_EVERY, |_| {
                     self.value.load(Ordering::Acquire) < value && !ending.ended()
                 })
                 .unwrap_or_else(|e| e.into_inner());
-            let reached = self.value.load(Ordering::Acquire) >= value;
+            let completed = self.value.load(Ordering::Acquire);
+            crate::phonetail::checked(completed);
+            let reached = completed >= value;
             drop(waiters);
             if reached || ending.ended() {
                 break reached;
@@ -286,6 +295,8 @@ impl Fence {
                 None => gone_since = None,
             }
         };
+        drop(_blocked);
+        crate::phonetail::wake(reached);
         if reached { S_OK } else { DEVICE_REMOVED }
     }
 }
@@ -323,6 +334,7 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    crate::phonetail::publish(this as usize, value);
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;

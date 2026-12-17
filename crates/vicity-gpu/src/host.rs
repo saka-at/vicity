@@ -2465,6 +2465,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    crate::phonetail::start();
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -6462,6 +6463,7 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
         return false;
     }
     line.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+    crate::phonetail::defer(fence as usize, value);
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6543,6 +6545,7 @@ pub(crate) fn settle_now(why: usize) {
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    crate::phonetail::stage(why, crate::phonetail::Kind::SubmittedLock);
     drop(locking);
     host.settle(&mut submitted, why);
 }
@@ -6550,6 +6553,7 @@ pub(crate) fn settle_now(why: usize) {
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+    crate::phonetail::stage(WHY_FENCE, crate::phonetail::Kind::RelayReturn);
 }
 
 /// Since the last frame-rate line, with [`late`]: the most host lists
@@ -6647,6 +6651,7 @@ fn late_threads() {
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let mut line = line();
+    crate::phonetail::stage(why, crate::phonetail::Kind::LineLock);
     if done(&line) {
         return;
     }
@@ -6659,8 +6664,10 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    crate::phonetail::stage(why, crate::phonetail::Kind::RelayWait);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        crate::phonetail::stage(why, crate::phonetail::Kind::LineAgain);
     }
     drop(noted);
     drop(line);
@@ -6727,6 +6734,7 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                crate::phonetail::observed(completed);
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -9917,7 +9925,10 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence.this(), value),
+                Late::Signal(fence, value) => {
+                    crate::phonetail::relay_signal(fence.addr(), value);
+                    crate::fence::set(fence.this(), value);
+                }
             }
         }
         if last > 0 {
@@ -10205,6 +10216,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            crate::phonetail::submit(queue, || (submitted[queue] + 1, lists.len()));
             // SAFETY: closed lists and our queue.
             unsafe { execute(&self.queues[queue], queue_type(queue), lists, "a submission") };
         }
@@ -10243,6 +10255,7 @@ impl Host {
             // only its signal, as `send_lists` does for no list.)
             if !span.is_empty() {
                 crate::cardzones::sending(self, queue);
+                crate::phonetail::submit(queue, || (submitted[queue] + 1, span.len()));
                 // SAFETY: closed lists and our queue.
                 unsafe { execute(&self.queues[queue], queue_type(queue), &lists[span.clone()], "a submission's group") };
             }
@@ -10638,6 +10651,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += order.len();
+            crate::phonetail::flight(sent.queue, sent.fence);
             items.push(Late::Run(Flight {
                 number: sent.number,
                 queue: sent.queue,
@@ -10721,6 +10735,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += 1;
+            crate::phonetail::flight(sent.queue, sent.fence);
             items.push(Late::Run(Flight {
                 number,
                 queue: sent.queue,
@@ -15784,6 +15799,7 @@ impl Host {
             format,
             plain,
         ) {
+            crate::phonetail::present(frame);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -16051,6 +16067,7 @@ impl Host {
                 crate::xefg::before_present();
                 crate::replay::record::present(&back, D3D12_RESOURCE_STATE_PRESENT);
                 let result = p.swap_chain.Present(0, present_flags());
+                crate::phonetail::present(frame);
                 presented(result);
                 crate::xefg::after_present(result.0 == 0);
                 if flown != 0 {

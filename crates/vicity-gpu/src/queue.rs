@@ -444,6 +444,7 @@ pub(crate) fn release_held(by: Releaser) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
+                        crate::phonetail::issue(|| (queue(q as This).kind, fence.addr(), value));
                         if !crate::host::late_signal(fence.this(), value) {
                             crate::fence::set(fence.this(), value);
                         }
@@ -748,6 +749,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
+    crate::phonetail::issue(|| (if this.is_null() { 0 } else { queue(this).kind }, fence as usize, value));
     if crate::host::late_signal(fence, value) {
         return S_OK;
     }
@@ -977,7 +979,9 @@ extern "system" fn present(
         return 0x8000_4004_u32 as HRESULT; // E_ABORT
     }
     // A submitted flight may still be in progress even after the marker.
+    crate::phonetail::present_wait();
     crate::host::settle_for_fence();
+    crate::phonetail::wake(true);
     crate::copyback::readbacks::retry_at_frame_end();
     crate::rt::audit_present();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
