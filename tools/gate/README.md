@@ -384,12 +384,8 @@ tools\vicity-gate\target\release\vicity-gate.exe compare `
     (Get-Item $g\*-a3\summary.json) (Get-Item $g\*-b3\summary.json) --intended build
 ```
 
-The summaries are given in pairs: a, b, a, b. `compare` refuses when the runs differ in anything but what
-`--intended` names (the build, a setting by name), by content: the title, the launcher, the scenario, the save,
-every setting, the adapter. It refuses runs that failed. Then it gives the difference of each pair and whether
-the pairs agree in direction, for the whole run and per segment, and the same for each of the leaderboards'
-figures every run has (`leaderboard figures`, `board` in its JSON): only when every run measured the same
-stretches, left out the same seconds and had its frame times the same way.
+Give A/B pairs in alternating order. The title, launcher, scenario, save, settings and adapter
+must match apart from `--intended` and the explicit machine exceptions below.
 
 Use standalone `gate.ps1` summaries directly. For launcher runs supply the full Benchmark report.
 Its preset archive hash (`identity.build.save` starting with `preset:`) identifies a detached
@@ -397,6 +393,54 @@ launcher summary, which is refused. The selected pass must be comparable with no
 report must be complete and unstopped, and restoration must have succeeded. These checks also
 apply with `--other-pc` and `--allow-fail`. `--force` only prints diagnostics (exit 2, no winner).
 Compare JSON distinguishes `comparable` from `refused` and includes warnings and forced diagnostics.
+
+### Matching the scored seconds
+
+New summaries add `board.eligibility` (`vicity-eligibility/2`). The gate records ordered
+segments by ID and name, their play-clock origins and durations, boundary crossings and
+each row's segment-relative `[start_ms, end_ms, eligible]`. The board still selects rows
+ending from start + 1 second through the end. Low draws exclude that row and the next,
+including when the low row precedes the segment. No rows are trimmed to make a match.
+
+The layer samples about once a second on a timer independent of the markers. Across every
+pair of runs, compare checks each segment separately.
+
+- Durations must differ by less than 500 ms. This allows marker scheduling jitter
+  with room above the largest spread observed in archived coast, phone and churn
+  segments (176 ms across churn c01 at 6.072, 5.968 and 5.896 s).
+- Measure the first row's start from the start marker and the last row's end from
+  the end marker. Each offset must differ by less than 1000 ms. This allows a
+  slightly longer segment to fit one extra trailing **kept** row. All common rows
+  must match by ordinal on keep/exclude. Both edges of every exclusion must agree
+  to less than 1000 ms from the start marker. Moving one exclusion one row fails.
+- The sum of kept present times (`scored_us`) may differ by at most 1.998 s per
+  segment, the previous two 999 ms edge allowances combined. This cap includes
+  any duration difference and present timing slack. For earlier eligibility maps
+  with only short rows, compare reserves 5 ms for rounding each board total.
+
+Rows must span at least 998 ms and have both draw counts. Per-frame presents must
+sum to the row span within 2 ms, one millisecond per timestamp edge. Frame lines
+have a separate 7500 ms gap limit (1.5 five-second periods) to detect lost windows.
+The reporter allows the first window to start half a second early and accounts for
+millisecond rounding. Discarded CSV rows, clock discontinuities, missing or nonzero
+drop counts in measured rows or frame lines, estimated timings and empty boards
+block comparison. Legacy summaries without interval evidence need regeneration
+from complete logs. Regeneration alone cannot certify launcher admission or cleanup.
+
+#### Known limits
+
+- Headline median FPS and frame ms use all gameplay frame-line windows after
+  the skip, including time before and between segments. Their positions are not
+  matched across runs. Only the play-length rule (within 20% of the median) guards
+  against different coverage of those windows.
+- Rows longer than 1500 ms inside a segment count as usual with complete present
+  evidence. Without it they fail. A stall across a segment edge can put the whole
+  row on just one side of the comparison. Compare reports **refused with stall**
+  and gives the segment, row end time and length. Show this refusal with the results.
+  Do not rerun until the stall disappears. Other checks, including the frame-line
+  gap limit, still apply to runs with stalls.
+- Standalone admissions are unlabelled. The launcher wrapper and preset checks
+  guard against accidental use of a detached pass. They cannot detect tampering.
 
 ## The launcher's Benchmark
 
@@ -429,10 +473,10 @@ the card offers its download, and `--benchmark` needs `--download-save`. A pass 
 and reads the summary of the Standard pass (`--pass yours` for the other):
 
 ```powershell
-tools\vicity-gate\target\release\vicity-gate.exe compare <a run of ours>\summary.json <report.json> --other-pc
+tools\vicity-gate\target\release\vicity-gate.exe compare <our-report.json> <report.json> --other-pc
 ```
 
-`--other-pc` is for a run made elsewhere (a player's report, or the launcher's run beside `gate.ps1`'s): settings
+`--other-pc` is for a run made elsewhere (for example a player's report): settings
 that name a folder are not compared, and a different launcher or save by content (the launcher's `vicity.exe`
 against `vicity.ps1`, the player's profile beside the preset's story) is a note instead of a refusal. The adapter is
 not compared either. The scenario, the build, the title and every other setting still have to match (`--intended`

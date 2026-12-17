@@ -27,7 +27,7 @@ vicity-gate perf <perf.csv> [--json <out>] [--mark <n>] [--min-draws <n>]
 vicity-gate compare <a1.json> <b1.json> [<a2.json> <b2.json> ...] [--json <out>] [--intended <build|NAME,...>]
                  [--allow-fail] [--allow-other-adapters] [--force] [--other-pc] [--pass <standard|yours>]
   (a file may be a launcher Benchmark report: the summary of its pass, standard unless --pass names another)
-report: PASS 0, FAIL 2, ERROR 3. compare: 0, or 2 when the runs are not comparable. perf: 0, or 2 with no frames.
+report: PASS 0, FAIL 2, ERROR 3. compare: 0, or 2 for refusal or --force. perf: 0, or 2 with no frames.
 tools/gate/README.md";
 
 /// The source tree's marker (vicity-core policy.rs): nothing that holds game
@@ -86,6 +86,9 @@ impl Args {
                     Some(v) => v,
                     None => it.next().ok_or(format!("--{name} needs a value"))?.clone(),
                 };
+                if value.is_empty() || value.starts_with("--") {
+                    return Err(format!("--{name} needs a value, got '{value}'"));
+                }
                 out.options.push((name.to_owned(), value));
             } else {
                 return Err(format!("unknown argument --{name}"));
