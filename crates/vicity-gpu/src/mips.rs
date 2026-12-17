@@ -42,7 +42,8 @@
 //! thread that landed the last bytes. A change is complete when it was
 //! [`issued`] and all its buffers are detiled, and the changes of a handle
 //! complete in the order they were opened (the first waits for none; a
-//! later one for the one before): at completion the levels it keeps are
+//! later one for the one before). Only a change with complete coverage
+//! replaces the shown texture. On success the levels it keeps are
 //! copied on the card from the texture the handle shows (the one before
 //! it), its texture becomes the handle's (the registry's entry at the
 //! handle, `crate::texevents::handle_shows`), and the slots showing the
@@ -344,7 +345,7 @@ struct Name {
 type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
 
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
-struct Change {
+struct Change<H = Hosted> {
     /// Its number in the handle's changes.
     id: u64,
     /// The first title level the handle holds once it is complete.
@@ -355,12 +356,14 @@ struct Change {
     /// The texture of its levels; none where the layout library does not
     /// know the description, or the host makes no such texture.
     shape: Option<Arc<Shape>>,
-    hosted: Option<Arc<Hosted>>,
+    hosted: Option<Arc<H>>,
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    done: crate::host::FastSet<(u32, u32)>,
+    /// Private until this change can be shown, just like its GPU texture.
+    cpu_slices: BTreeMap<u32, Vec<u8>>,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -373,7 +376,7 @@ struct Change {
 }
 
 /// A handle's record.
-struct Record {
+struct Record<H = Hosted> {
     range: Range,
     /// `range.desc` as the views' descriptions are compared
     /// (`crate::resource::placed_desc_key`).
@@ -381,21 +384,19 @@ struct Record {
     /// The texture the handle shows (the registry's entry at the handle):
     /// its first title level, shape and texture. None before the first
     /// change is complete.
-    shown: Option<(u32, Arc<Shape>, Arc<Hosted>)>,
+    shown: Option<(u32, Arc<Shape>, Arc<H>)>,
     /// The name under which the store has the texture shown, if it is the
     /// store's (the handle is one of its users); whether it holds every
     /// piece of its levels; with [`kept_check`], its pieces' hashes.
     shown_name: Option<Name>,
     shown_whole: bool,
     shown_hashes: Option<Arc<Hashes>>,
-    /// The first level of the last change opened.
-    target: u32,
+    /// A rejected change may have left the title ahead of the shown range.
+    retry: bool,
     /// Changes not complete, oldest first.
-    changes: VecDeque<Change>,
+    changes: VecDeque<Change<H>>,
     next_change: u64,
-    /// With `range.cpu_read`: level 0's slices detiled so far, and the
-    /// image once they all are.
-    cpu_slices: BTreeMap<u32, Vec<u8>>,
+    /// With `range.cpu_read`: the first complete level 0 image.
     cpu_image: Option<CpuImage>,
     /// A loaded handle's own ([`hand_out_loaded`]); none for a mip handle.
     /// A loaded handle's `range` is its texture as one load: the texture
@@ -846,7 +847,7 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+fn open_change<H: MipTexture>(store: &mut Store<H>, r: &mut Record<H>, first: u32, new: (u32, u32)) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -855,7 +856,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => (shape.as_deref().and_then(H::for_handle), false, None),
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -868,7 +869,6 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     }
     let id = r.next_change;
     r.next_change += 1;
-    r.target = first;
     r.changes.push_back(Change {
         id,
         first,
@@ -877,7 +877,8 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: Default::default(),
+        cpu_slices: BTreeMap::new(),
         name,
         found,
         found_hashes,
@@ -885,8 +886,26 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     });
 }
 
+impl<H> Record<H> {
+    fn new(range: Range) -> Self {
+        Self {
+            range,
+            key: crate::resource::placed_desc_key(&range.desc),
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            retry: false,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_image: None,
+            loaded: None,
+        }
+    }
+}
+
 /// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
+fn levels_of<H>(r: &Record<H>) -> u32 {
     crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
 }
 
@@ -894,25 +913,11 @@ fn levels_of(r: &Record) -> u32 {
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
-    let key = crate::resource::placed_desc_key(&range.desc);
     if range.content.is_none() && !range.cpu_read {
         let texinfo = range.texinfo;
         premise(KEPT_UNNAMED, || format!("texinfo {texinfo:#x} handed out with no name: its textures are not kept"));
     }
-    let mut record = Record {
-        range: *range,
-        key,
-        shown: None,
-        shown_name: None,
-        shown_whole: false,
-        shown_hashes: None,
-        target: range.first,
-        changes: VecDeque::new(),
-        next_change: 0,
-        cpu_slices: BTreeMap::new(),
-        cpu_image: None,
-        loaded: None,
-    };
+    let mut record = Record::new(*range);
     let mips = levels_of(&record);
     with_mips(|m| {
         open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
@@ -960,6 +965,25 @@ fn free(m: &mut Mips, handle: u64) {
     crate::texevents::handle_released(handle);
 }
 
+/// Only shown is committed. While recovering, accept reads all the way
+/// to the committed range even if a pending growth also expects them.
+/// The title derives reads from its own cur/held. We cannot make it
+/// reissue omitted reads here (#83b), only accept them and refuse gaps.
+fn before_change<H>(r: &Record<H>) -> u32 {
+    let pending = r.changes.back().map(|c| c.first);
+    if !r.retry && let Some(first) = pending {
+        return first;
+    }
+    let committed = r.shown.as_ref().map_or_else(|| levels_of(r), |s| s.0);
+    committed.max(pending.unwrap_or(0))
+}
+
+fn request_levels<H: MipTexture>(store: &mut Store<H>, r: &mut Record<H>, first: u32) {
+    let before = before_change(r);
+    add(if first < before { GROWN } else { SHRUNK }, 1);
+    open_change(store, r, first, (first, before.max(first)));
+}
+
 /// The in-place handle's level set becomes the levels from `first` on
 /// (fewer than it holds: a growth, whose new levels' reads follow; more: a
 /// drop, with no read). The change is open until [`issued`]; the handle
@@ -972,9 +996,7 @@ pub fn set_levels(handle: u64, first: u32) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        let before = r.target;
-        add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        request_levels(&mut m.store, r, first);
     });
 }
 
@@ -1408,13 +1430,8 @@ pub fn landed(into: Destination, ok: bool) {
         if let Some(upload) = d.upload {
             queue([upload]);
         }
-        for (slice, image) in d.cpu {
-            r.cpu_slices.insert(slice, image);
-        }
-        if r.range.cpu_read && r.cpu_image.is_none() {
-            r.cpu_image = cpu_image_of(r, &shape);
-        }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+        c.cpu_slices.extend(d.cpu);
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
@@ -1426,8 +1443,8 @@ pub fn landed(into: Destination, ok: bool) {
 const PLACEMENT: u64 = 512;
 
 /// What a buffer's detiling made.
-struct Detiled {
-    upload: Option<Op>,
+struct Detiled<U> {
+    upload: Option<U>,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1485,14 +1502,12 @@ fn place(layout: &vicity_formats::texture::Layout, level: u32, slice: u32) -> (u
     (start, start + extent)
 }
 
-/// The subresource of `hosted` (of `shape`) that holds title level `level`
+/// The host subresource for the shape's (base, held) and title level `level`
 /// of slice `slice`, if it holds it.
-fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option<u32> {
-    let (base, held) = shape.levels();
+fn subresource((base, held): (u32, u32), d: &D3D12_RESOURCE_DESC, level: u32, slice: u32) -> Option<u32> {
     if level < held.max(base) {
         return None;
     }
-    let d = hosted.desc();
     let mips = u32::from(d.MipLevels).max(1);
     let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
@@ -1556,9 +1571,9 @@ fn relocated(
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
 #[allow(clippy::too_many_arguments)]
-fn detile(
+fn detile<H: MipTexture>(
     shape: &Shape,
-    hosted: &Arc<Hosted>,
+    hosted: &Arc<H>,
     new: (u32, u32),
     offset: u64,
     bytes: &[u8],
@@ -1566,7 +1581,7 @@ fn detile(
     image: Option<&(vicity_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
-) -> Detiled {
+) -> Detiled<H::Upload> {
     let _zone = vicity_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
@@ -1612,11 +1627,11 @@ fn detile(
     let mut parts = Vec::with_capacity(pieces.len());
     let mut total = 0u64;
     for &(level, slice) in &pieces {
-        let Some(sub) = subresource(shape, hosted, level, slice) else {
+        let Some(sub) = subresource(shape.levels(), hosted.desc(), level, slice) else {
             d.misplaced = true;
             continue;
         };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        let Some((mut f, rows, row_bytes, n)) = hosted.footprint(sub) else {
             d.misplaced = true;
             continue;
         };
@@ -1630,10 +1645,10 @@ fn detile(
     }
     // Create the host D3D12 texture on the worker thread (free-threaded) so
     // `Host::texture_send` doesn't stall the submission thread on `CreatePlacedResource`.
-    if hosted.texture(crate::texevents::Maker::Thread).is_none() {
+    if !hosted.make_resource() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let Some((buffer, at, data)) = hosted.upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -1657,7 +1672,7 @@ fn detile(
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        if !hosted.detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1685,21 +1700,19 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(hosted.upload(buffer, copies));
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
 }
 
-/// The plain image of level 0 of `r` (of `shape`'s layout), once each of its
-/// slices was detiled.
-fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
+/// The plain image of level 0 once all the change's slices were detiled.
+fn cpu_image_of(slices: BTreeMap<u32, Vec<u8>>, shape: &Shape) -> Option<CpuImage> {
     let layout = shape.layout();
-    if (r.cpu_slices.len() as u32) < layout.slices {
+    if (slices.len() as u32) < layout.slices {
         return None;
     }
     let m = layout.mips.first()?;
-    let slices = std::mem::take(&mut r.cpu_slices);
     let bytes: Vec<u8> = slices.into_values().flatten().collect();
     Some(CpuImage {
         bytes: bytes.into(),
@@ -1711,119 +1724,197 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     })
 }
 
-/// Completes `r`'s changes that are complete, oldest first: each only once
-/// the one before it is.
-fn advance(store: &mut Store, handle: u64, r: &mut Record) {
-    while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
-        let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+/// The device side of a change. Tests use the same queue, coverage and
+/// store logic with a description and a recording exchange in place of D3D.
+trait MipTexture: Sized {
+    type Buffer;
+    type Upload;
+
+    fn footprint(&self, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+        footprint(self.desc(), sub)
+    }
+    fn make_resource(&self) -> bool;
+    /// The mapping must hold len writable bytes for the lifetime of the buffer.
+    fn upload_memory(&self, len: u64) -> Option<(Self::Buffer, u64, *mut u8)>;
+    fn detile_into(
+        &self, layout: &vicity_formats::texture::Layout, bytes: &[u8], data: *mut u8, parts: &[crate::texture::Part],
+    ) -> bool {
+        crate::texture::detile_into(layout, bytes, data, parts)
+    }
+    fn upload(self: &Arc<Self>, buffer: Self::Buffer, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>) -> Self::Upload;
+    fn for_handle(shape: &Shape) -> Option<Arc<Self>>;
+    fn desc(&self) -> &D3D12_RESOURCE_DESC;
+    fn unmade(&self) -> bool;
+    fn bytes(&self) -> Option<u64>;
+    fn exchange(
+        handle: u64, r: &Record<Self>, first: u32, shape: Arc<Shape>, hosted: Arc<Self>, copies: Vec<(u32, u32)>,
+    );
+}
+
+impl MipTexture for Hosted {
+    type Buffer = ID3D12Resource;
+    type Upload = Op;
+
+    fn make_resource(&self) -> bool {
+        self.texture(crate::texevents::Maker::Thread).is_some()
+    }
+
+    fn upload_memory(&self, len: u64) -> Option<(Self::Buffer, u64, *mut u8)> {
+        crate::texevents::upload_memory(len)
+    }
+
+    fn upload(self: &Arc<Self>, buffer: Self::Buffer, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>) -> Op {
+        Op::Upload { into: self.clone(), buffer, copies }
+    }
+
+    fn for_handle(shape: &Shape) -> Option<Arc<Self>> {
+        Hosted::for_handle(shape)
+    }
+
+    fn desc(&self) -> &D3D12_RESOURCE_DESC {
+        Hosted::desc(self)
+    }
+
+    fn unmade(&self) -> bool {
+        Hosted::unmade(self)
+    }
+
+    fn bytes(&self) -> Option<u64> {
+        Hosted::bytes(self)
+    }
+
+    fn exchange(
+        handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Self>, copies: Vec<(u32, u32)>,
+    ) {
+        let mut ops = Vec::new();
+        if !copies.is_empty() {
+            let from = r.shown.as_ref().expect("checked copy source").2.clone();
+            ops.push(Op::Copy { from, into: hosted.clone(), subresources: copies });
+        }
+        exchange(handle, r, first, shape, hosted, ops);
     }
 }
 
-/// The change `c` of `handle` is complete: the levels it keeps are copied on
-/// the card from the texture the handle shows into its own, which the
-/// handle shows from now on, and the drain makes the slots showing the
-/// handle again after those copies. Its texture enters the store if it
-/// holds every piece of its levels; the texture shown before is let go
-/// ([`Store::release`]). A change found in the store shows its texture with
-/// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
-    let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+fn piece_slices(shape: &Shape) -> u32 {
+    let layout = shape.layout();
+    if layout.desc.dimension == vicity_formats::texture::Dimension::Tex3d { 1 } else { layout.slices }
+}
+
+/// Complete in order. A worker may already have taken the original
+/// interval, or even queued its uploads. Widen the next change before
+/// further reads and check what actually arrived when it completes.
+/// Queued uploads retain their own buffer and destination until drained.
+fn advance<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>) {
+    while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
+        let Some(c) = r.changes.pop_front() else { break };
+        let first = c.first;
+        r.retry = !complete(store, handle, r, c);
+        if r.retry {
+            premise(INCOMPLETE, || {
+                format!("handle {handle:#x} cannot show levels from {first}, keeping {:?}", r.shown.as_ref().map(|s| s.0))
+            });
+        }
+        if let Some(next) = r.changes.front_mut()
+            && !next.found
+            && let Some(shape) = &next.shape
+        {
+            let before = r.shown.as_ref().map_or(shape.layout().desc.mips, |s| s.0);
+            if before > next.new.1 {
+                premise(REBASED, || format!("handle {handle:#x} also needs levels {}..{before}", next.new.1));
+            }
+            next.new.1 = before.max(next.first);
+        }
+    }
+}
+
+/// Only a whole store hit or a complete set of uploads and proven copies
+/// may change the registry, store holds, CPU image or shown level. This
+/// proves sources at enqueue time. A later drain failure needs host feedback.
+fn complete<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>, c: Change<H>) -> bool {
+    let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return false };
+    if c.first >= shape.layout().desc.mips || hosted.unmade() {
+        if c.found && let Some(name) = c.name {
+            store.release(name, &hosted);
+        }
+        return false;
+    }
     if c.found {
-        let Some(name) = c.name else { return };
+        let Some(name) = c.name else { return false };
         // The texture it shows already: the change's hold is let go.
         if r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
             store.release(name, &hosted);
-            return;
+            return true;
         }
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        H::exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
         r.shown = Some((c.first, shape, hosted));
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
-        return;
+        return true;
     }
-    let layout = shape.layout();
-    let slices = if layout.desc.dimension == vicity_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
+    let end = shape.layout().desc.mips;
+    let slices = piece_slices(&shape);
+    let before = r.shown.as_ref().map_or(end, |s| s.0);
+    if before == c.first && r.shown_whole {
+        return r.shown.as_ref().is_some_and(|s| !s.2.unmade());
+    }
+    // done contains only mapped pieces whose upload was queued. Never
+    // use the queued predecessor's intent as proof of what can be copied.
+    let missing = (c.first..before)
         .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
         .filter(|p| !c.done.contains(p))
         .count();
     if missing > 0 {
-        premise(PLACE, || {
-            format!(
-                "handle {handle:#x}: {missing} of the (level, slice) pieces of levels {}..{} it brings were in no read \
-                 whole: not uploaded",
-                c.new.0, c.new.1
-            )
-        });
+        premise(PLACE, || format!("handle {handle:#x}: missing {missing} pieces of levels {}..{before}", c.first));
+        return false;
     }
-    // The levels it holds already, with nothing brought: no change.
-    if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
-        return;
-    }
-    // Whether it will hold every piece of its levels, and their hashes.
-    let mut whole = missing == 0;
     let mut hashes = c.hashes;
-    let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
+    let mut subresources = Vec::new();
+    let kept = c.first.max(before)..end;
     if !kept.is_empty() {
-        match &r.shown {
-            Some((_, old_shape, old)) => {
-                whole &= r.shown_whole;
-                let mut subresources = Vec::new();
-                let mut lacking = 0;
+        let Some((_, old_shape, old)) = &r.shown else { return false };
+        if !r.shown_whole || old.unmade() {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        let mut bytes = 0;
+        for level in kept {
+            for slice in 0..slices {
+                let (Some(from), Some(to)) = (
+                    subresource(old_shape.levels(), old.desc(), level, slice),
+                    subresource(shape.levels(), hosted.desc(), level, slice),
+                ) else {
+                    premise(PLACE, || format!("handle {handle:#x}: no copy mapping for level {level} slice {slice}"));
+                    return false;
+                };
+                subresources.push((from, to));
                 #[cfg(feature = "diagnostics")]
-                let mut bytes = 0;
-                for &level in &kept {
-                    for slice in 0..slices {
-                        match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
-                            (Some(from), Some(to)) => {
-                                subresources.push((from, to));
-                                #[cfg(feature = "diagnostics")]
-                                {
-                                    // This calls the device; only the diagnostic byte counter needs it.
-                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
-                                }
-                                if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
-                                    hashes.insert((level, slice), h);
-                                }
-                            }
-                            _ => lacking += 1,
-                        }
-                    }
+                {
+                    // This calls the device; only the diagnostic byte counter needs it.
+                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
                 }
-                if lacking > 0 {
-                    whole = false;
-                    premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
+                if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
+                    hashes.insert((level, slice), h);
                 }
-                add(CARD_COPIES, subresources.len() as u64);
-                #[cfg(feature = "diagnostics")]
-                add(CARD_BYTES, bytes);
-                if !subresources.is_empty() {
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
-                }
-            }
-            None => {
-                whole = false;
-                premise(PLACE, || {
-                    format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
-                });
             }
         }
+        add(CARD_COPIES, subresources.len() as u64);
+        #[cfg(feature = "diagnostics")]
+        add(CARD_BYTES, bytes);
     }
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+    H::exchange(handle, r, c.first, shape.clone(), hosted.clone(), subresources);
     let hashes = kept_check().then(|| Arc::new(hashes));
-    let indexed = match c.name {
-        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
-        _ => None,
-    };
+    let indexed = c.name.filter(|&name| store.enter(name, r.key, &hosted, hashes.clone()));
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
         store.release(old_name, old);
     }
+    if r.range.cpu_read && r.cpu_image.is_none() {
+        r.cpu_image = cpu_image_of(c.cpu_slices, &shape);
+    }
     r.shown = Some((c.first, shape, hosted));
-    (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+    (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, true, hashes);
+    true
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
@@ -1922,8 +2013,8 @@ impl Going {
 }
 
 /// A texture of the store.
-struct Stored {
-    hosted: Arc<Hosted>,
+struct Stored<H> {
+    hosted: Arc<H>,
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
@@ -1937,9 +2028,8 @@ struct Stored {
 
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
-#[derive(Default)]
-struct Store {
-    by_name: crate::host::FastMap<Name, Stored>,
+struct Store<H = Hosted> {
+    by_name: crate::host::FastMap<Name, Stored<H>>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1953,11 +2043,25 @@ struct Store {
     limit: u64,
 }
 
-impl Store {
+impl<H> Default for Store<H> {
+    fn default() -> Self {
+        Self {
+            by_name: Default::default(),
+            kept: BTreeMap::new(),
+            tick: 0,
+            kept_bytes: 0,
+            going: VecDeque::new(),
+            looked: 0,
+            limit: 0,
+        }
+    }
+}
+
+impl<H: MipTexture> Store<H> {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
-    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<H>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             return None;
@@ -1990,7 +2094,7 @@ impl Store {
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<H>, hashes: Option<Arc<Hashes>>) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -2007,7 +2111,7 @@ impl Store {
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it; else it leaves the store.
-    fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
+    fn release(&mut self, name: Name, hosted: &Arc<H>) {
         let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
         s.users = s.users.saturating_sub(1);
         if s.users > 0 {
@@ -2213,7 +2317,21 @@ thread_local! {
     static NOTES: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A handle for loaded texture `l`, its texture complete at once: the bytes
+/// One detile visits each (level, slice) at most once and only records
+/// mapped, successful pieces. A short upload must not even become unsent
+/// CPU data. It has never been queued, so it can be dropped here.
+fn loaded_upload<H: MipTexture>(shape: &Shape, hosted: &Arc<H>, bytes: &[u8]) -> Option<(H::Upload, *const u8)> {
+    let mips = shape.layout().desc.mips;
+    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+    let required = mips as usize * piece_slices(shape) as usize;
+    if d.misplaced || d.done.len() != required {
+        premise(PLACE, || format!("loaded texture: {} of {required} pieces from {} bytes", d.done.len(), bytes.len()));
+        return None;
+    }
+    Some((d.upload?, d.base))
+}
+
+/// A handle for loaded texture `l`. On success the bytes
 /// at `l.memory` are detiled here, on the calling thread, into upload
 /// memory by the full layout of `l.desc` (the levels and places the texture
 /// events take for the description, `crate::texevents::handle_shape`), and
@@ -2240,20 +2358,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         shifted: false,
         content: None,
     };
-    let mut record = Record {
-        range,
-        key,
-        shown: None,
-        shown_name: None,
-        shown_whole: false,
-        shown_hashes: None,
-        target: 0,
-        changes: VecDeque::new(),
-        next_change: 0,
-        cpu_slices: BTreeMap::new(),
-        cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
-    };
+    let mut record = Record::new(range);
+    record.loaded = Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false }));
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if l.memory != 0 && l.size != 0 => {
@@ -2261,35 +2367,22 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             // gave the card as its memory: committed and readable, written
             // by the storage read before the place.
             let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
-            let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
-            let layout = shape.layout();
-            let slices = if layout.desc.dimension == vicity_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
-                premise(PLACE, || {
-                    format!(
-                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                         where the layout puts them (size {:#x}): not uploaded",
-                        l.size, layout.size
-                    )
-                });
+            if let Some((upload, base)) = loaded_upload(shape, hosted, bytes) {
+                if let Op::Upload { buffer, copies, .. } = &upload
+                    && let Some(loading) = record.loaded.as_mut()
+                {
+                    loading.unsent = Some(Unsent { _buffer: buffer.clone(), base, copies: copies.clone() });
+                }
+                ops.push(upload);
+                ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+                record.shown = Some((0, shape.clone(), hosted.clone()));
             }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-            }
-            ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
-            record.shown = Some((0, shape.clone(), hosted.clone()));
         }
-        _ => premise(PLACE, || {
-            format!(
-                "the layout library knows no console layout of loaded texture {texture:#x}'s description, or it has \
-                 no bytes: it is not uploaded"
-            )
-        }),
+        _ => premise(PLACE, || format!("loaded texture {texture:#x} has no layout, host texture or bytes")),
+    }
+    let complete = record.shown.is_some();
+    if !complete {
+        premise(LOADED_INCOMPLETE, || format!("loaded texture {texture:#x} unavailable ({} bytes)", l.size));
     }
     let handle = with_mips(|m| {
         let handle = insert(m, record);
@@ -2308,7 +2401,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }
         handle
     });
-    if handle != HANDLE {
+    // Only give up the title's source pages after a complete upload.
+    if complete && handle != HANDLE {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
     handle
@@ -2717,7 +2811,7 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     let mut parts = Vec::with_capacity(slices as usize);
     let (mut total, mut rows, mut row_bytes) = (0u64, 0u32, 0u64);
     for slice in 0..slices {
-        let sub = subresource(shape, hosted, level, slice)?;
+        let sub = subresource(shape.levels(), d, level, slice)?;
         let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut bytes = 0u64;
         total = total.next_multiple_of(PLACEMENT);
@@ -2865,7 +2959,10 @@ const KEPT_OTHER_DESC: usize = 15;
 const KEPT_READ: usize = 16;
 const KEPT_DIFFERENT: usize = 17;
 const KEPT_NO_BUDGET: usize = 18;
-const PREMISES: usize = 19;
+const INCOMPLETE: usize = 19;
+const LOADED_INCOMPLETE: usize = 20;
+const REBASED: usize = 21;
+const PREMISES: usize = 22;
 const PREMISE_NAMES: [&str; PREMISES] = [
     "a handle not known",
     "a handle used after its release",
@@ -2886,6 +2983,9 @@ const PREMISE_NAMES: [&str; PREMISES] = [
     "a read made for a change answered from the store",
     "a piece of a found texture detiled again differs from what filled it (VICITY_KEPT_CHECK; expected 0)",
     "no budget reported for the card's memory (nothing is kept)",
+    "incomplete mip changes withheld (title may need to retry reads)",
+    "incomplete loaded textures withheld",
+    "queued changes needing additional reads after a failed predecessor",
 ];
 /// Since the start, in every build.
 static WRONG: [AtomicU64; PREMISES] = [const { AtomicU64::new(0) }; PREMISES];
@@ -3104,6 +3204,377 @@ fn kept_cap() -> Option<u64> {
         }
         cap
     })
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    enum Failure {
+        #[default]
+        None,
+        Staging,
+        Detile(u32),
+    }
+
+    // No host in unit tests. Use the real console layout and detiler,
+    // with an owned staging buffer and observable copies and shows.
+    #[derive(Default)]
+    struct Fake {
+        desc: D3D12_RESOURCE_DESC,
+        footprints: Vec<(u32, u32, u32)>,
+        fail: Failure,
+        made: Cell<bool>,
+        shows: Cell<u32>,
+        replaced: Cell<bool>,
+        copies: RefCell<Vec<(u32, u32)>>,
+    }
+
+    impl MipTexture for Fake {
+        type Buffer = Vec<u8>;
+        type Upload = (Arc<Self>, Vec<u8>, Vec<u32>);
+
+        fn for_handle(shape: &Shape) -> Option<Arc<Self>> {
+            let layout = shape.layout();
+            let base = shape.levels().0 as usize;
+            let volume = layout.desc.dimension == vicity_formats::texture::Dimension::Tex3d;
+            let mut f = Fake::default();
+            f.desc.Dimension = if volume { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D };
+            f.desc.DepthOrArraySize = if volume { layout.desc.depth } else { layout.slices } as u16;
+            f.desc.MipLevels = (layout.mips.len() - base) as u16;
+            f.footprints = layout.mips[base..].iter().map(|m| (m.width * layout.desc.element_bytes, m.height, m.depth)).collect();
+            Some(Arc::new(f))
+        }
+
+        fn desc(&self) -> &D3D12_RESOURCE_DESC {
+            &self.desc
+        }
+
+        fn unmade(&self) -> bool {
+            false
+        }
+
+        fn bytes(&self) -> Option<u64> {
+            None
+        }
+
+        fn footprint(&self, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+            let (row, rows, depth) = self.footprints[sub as usize % self.footprints.len()];
+            let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            f.Footprint.Depth = depth;
+            f.Footprint.RowPitch = row.next_multiple_of(256);
+            Some((f, rows, row.into(), u64::from(f.Footprint.RowPitch * rows * depth)))
+        }
+
+        fn make_resource(&self) -> bool {
+            self.made.set(true);
+            true
+        }
+
+        fn upload_memory(&self, len: u64) -> Option<(Vec<u8>, u64, *mut u8)> {
+            assert!(self.made.get());
+            if matches!(self.fail, Failure::Staging) {
+                return None;
+            }
+            let mut buffer = vec![0; len as usize];
+            let data = buffer.as_mut_ptr();
+            Some((buffer, 0, data))
+        }
+
+        fn detile_into(
+            &self, layout: &vicity_formats::texture::Layout, bytes: &[u8], data: *mut u8, parts: &[crate::texture::Part],
+        ) -> bool {
+            !matches!(self.fail, Failure::Detile(slice) if parts[0].slice == slice)
+                && crate::texture::detile_into(layout, bytes, data, parts)
+        }
+
+        fn upload(self: &Arc<Self>, buffer: Vec<u8>, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>) -> Self::Upload {
+            (self.clone(), buffer, copies.into_iter().map(|c| c.0).collect())
+        }
+
+        fn exchange(
+            _: u64, r: &Record<Self>, _: u32, _: Arc<Shape>, hosted: Arc<Self>, copies: Vec<(u32, u32)>,
+        ) {
+            if let Some((_, _, old)) = &r.shown {
+                old.replaced.set(true);
+            }
+            hosted.shows.set(hosted.shows.get() + 1);
+            hosted.copies.replace(copies);
+        }
+    }
+
+    fn range(slices: u32) -> Range {
+        Range {
+            kind: Kind::InPlace,
+            texinfo: 1,
+            class: 1,
+            desc: [3, 0, 0, 0, 256, 0, 256, 4 << 16 | slices, 28, 1, 0, 0, 0, 0],
+            first: 2,
+            size: 1 << 24,
+            cpu_read: false,
+            shifted: false,
+            content: Some(Content { path: 1, index: 1 }),
+        }
+    }
+
+    fn read(c: &mut Change<Fake>, fail: Failure, cpu: bool) -> Option<<Fake as MipTexture>::Upload> {
+        let shape = c.shape.as_ref().unwrap();
+        let hosted = c.hosted.as_mut().unwrap();
+        Arc::get_mut(hosted).unwrap().fail = fail;
+        let bytes = vec![0x5a; shape.layout().size as usize];
+        let d = detile(shape, hosted, c.new, 0, &bytes, cpu, None, DETILED_BYTES, false);
+        assert!(hosted.made.get());
+        c.done.extend(d.done);
+        c.cpu_slices.extend(d.cpu);
+        c.issued = true;
+        d.upload
+    }
+
+    fn initial(store: &mut Store<Fake>, slices: u32) -> Record<Fake> {
+        let mut r = Record::new(range(slices));
+        request_levels(store, &mut r, 2);
+        let upload = read(&mut r.changes[0], Failure::None, false).unwrap();
+        advance(store, 1, &mut r);
+        assert_eq!(upload.0.shows.get(), 1);
+        assert_eq!(r.shown.as_ref().unwrap().0, 2);
+        r
+    }
+
+    fn failed_growth(fail: Failure, slices: u32) {
+        let mut store = Store::default();
+        let mut r = initial(&mut store, slices);
+        let old = r.shown.as_ref().unwrap().2.clone();
+        let name = r.shown_name.unwrap();
+        request_levels(&mut store, &mut r, 1);
+        request_levels(&mut store, &mut r, 0);
+        // Level 0 landed first, before the failure of its predecessor.
+        let queued = read(&mut r.changes[1], Failure::None, false).unwrap();
+        assert_eq!(r.changes[1].new, (0, 1));
+        let partial = read(&mut r.changes[0], fail, false);
+        let failed = r.changes[0].hosted.as_ref().unwrap();
+        assert_eq!(r.changes[0].done.len(), slices as usize - 1);
+        let weak = Arc::downgrade(failed);
+        advance(&mut store, 1, &mut r);
+        assert!(r.retry && r.changes.is_empty());
+        assert_eq!(queued.0.shows.get(), 0);
+        assert!(!old.replaced.get());
+        assert_eq!(r.shown.as_ref().unwrap().0, 2);
+        assert!(Arc::ptr_eq(&old, &r.shown.as_ref().unwrap().2));
+        assert_eq!(store.by_name.len(), 1);
+        assert_eq!(store.by_name[&name].users, 1);
+        if let Some((h, _, _)) = &partial {
+            assert_eq!(h.shows.get(), 0);
+            assert!(weak.upgrade().is_some(), "queued upload owns the incomplete texture");
+        }
+        drop(partial);
+        assert!(weak.upgrade().is_none());
+
+        request_levels(&mut store, &mut r, 0);
+        assert_eq!(r.changes[0].new, (0, 2));
+        let retry = read(&mut r.changes[0], Failure::None, false).unwrap();
+        assert_eq!(retry.2.len(), 2 * slices as usize);
+        advance(&mut store, 1, &mut r);
+        assert!(!r.retry && old.replaced.get());
+        assert_eq!(retry.0.shows.get(), 1);
+        assert_eq!(r.shown.as_ref().unwrap().0, 0);
+        assert_eq!(r.shown_name.unwrap().first, 0);
+        let expected: Vec<_> = (0..2).flat_map(|l| (0..slices).map(move |s| (2 * s + l, 4 * s + l + 2))).collect();
+        assert_eq!(*retry.0.copies.borrow(), expected);
+    }
+
+    #[test]
+    fn staging_failure_with_queued_growth() {
+        failed_growth(Failure::Staging, 1);
+    }
+
+    #[test]
+    fn detile_failure_with_queued_growth() {
+        failed_growth(Failure::Detile(0), 1);
+    }
+
+    #[test]
+    fn missing_cube_face_with_queued_growth() {
+        failed_growth(Failure::Detile(4), 6);
+    }
+
+    #[test]
+    fn rebase_before_queued_read_lands() {
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        request_levels(&mut store, &mut r, 1);
+        request_levels(&mut store, &mut r, 0);
+        assert!(read(&mut r.changes[0], Failure::Staging, false).is_none());
+        advance(&mut store, 1, &mut r);
+        assert_eq!(r.changes[0].new, (0, 2));
+        let retry = read(&mut r.changes[0], Failure::None, false).unwrap();
+        advance(&mut store, 1, &mut r);
+        assert_eq!(retry.2, [0, 1]);
+        assert_eq!(retry.0.shows.get(), 1);
+    }
+
+    #[test]
+    fn shrink_requires_every_kept_mapping() {
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 6);
+        let old = r.shown.as_ref().unwrap().2.clone();
+        request_levels(&mut store, &mut r, 3);
+        let c = &mut r.changes[0];
+        Arc::get_mut(c.hosted.as_mut().unwrap()).unwrap().desc.DepthOrArraySize = 5;
+        c.issued = true;
+        advance(&mut store, 1, &mut r);
+        assert!(r.retry && !old.replaced.get());
+        assert_eq!(store.by_name.len(), 1);
+        request_levels(&mut store, &mut r, 3);
+        r.changes[0].issued = true;
+        advance(&mut store, 1, &mut r);
+        let (first, _, new) = r.shown.unwrap();
+        assert_eq!(first, 3);
+        assert_eq!(*new.copies.borrow(), [(1, 0), (3, 1), (5, 2), (7, 3), (9, 4), (11, 5)]);
+    }
+
+    #[test]
+    fn failed_first_load_keeps_cpu_slices_private() {
+        let mut store = Store::<Fake>::default();
+        let mut r = Record::new(Range { first: 0, cpu_read: true, ..range(6) });
+        request_levels(&mut store, &mut r, 0);
+        let partial = read(&mut r.changes[0], Failure::Detile(5), true).unwrap();
+        assert_eq!(r.changes[0].cpu_slices.len(), 5);
+        advance(&mut store, 1, &mut r);
+        assert_eq!(partial.0.shows.get(), 0);
+        assert!(r.shown.is_none() && r.cpu_image.is_none());
+        request_levels(&mut store, &mut r, 0);
+        assert_eq!(r.changes[0].new, (0, 4));
+        let full = read(&mut r.changes[0], Failure::None, true).unwrap();
+        advance(&mut store, 1, &mut r);
+        assert_eq!(full.0.shows.get(), 1);
+        let image = r.cpu_image.as_ref().unwrap().bytes.clone();
+        assert_eq!(image.len(), 256 * 256 * 4 * 6);
+        request_levels(&mut store, &mut r, 2);
+        r.changes[0].issued = true;
+        advance(&mut store, 1, &mut r);
+        request_levels(&mut store, &mut r, 0);
+        let _partial = read(&mut r.changes[0], Failure::Detile(4), true).unwrap();
+        advance(&mut store, 1, &mut r);
+        assert!(Arc::ptr_eq(&image, &r.cpu_image.unwrap().bytes));
+        assert_eq!(r.shown.unwrap().0, 2);
+    }
+
+    #[test]
+    fn released_generation_cannot_complete_a_reused_slot() {
+        let pending = || {
+            let handle = hand_out(&range(1));
+            let ptr = read_into_as(handle, 0, 4096, true);
+            let dest = destination(ptr as usize, 4096);
+            issued(handle);
+            (handle, dest)
+        };
+        let (old, late) = pending();
+        release(old);
+        let (fresh, current) = pending();
+        assert_eq!(parts(old).unwrap().0, parts(fresh).unwrap().0);
+        landed(late, true);
+        with_mips(|m| {
+            assert!(matches!(record_in(&mut m.slots, old), Err(STALE)));
+            let r = record(m, fresh).unwrap();
+            assert!(r.shown.is_none());
+            assert_eq!(r.changes[0].open, 1);
+        });
+        landed(current, false);
+        release(fresh);
+    }
+
+    #[test]
+    fn whole_store_hit_recovers_without_reads_or_copies() {
+        let mut store = Store::default();
+        let source = initial(&mut store, 1);
+        let name = source.shown_name.unwrap();
+        let mut r = Record::new(range(1));
+        request_levels(&mut store, &mut r, 1);
+        assert!(read(&mut r.changes[0], Failure::Staging, false).is_none());
+        request_levels(&mut store, &mut r, 2);
+        assert!(r.changes[1].found);
+        r.changes[1].issued = true;
+        advance(&mut store, 2, &mut r);
+        let h = &source.shown.unwrap().2;
+        assert!(Arc::ptr_eq(h, &r.shown.as_ref().unwrap().2));
+        assert!(!r.retry && h.copies.borrow().is_empty());
+        assert_eq!(store.by_name[&name].users, 2);
+        request_levels(&mut store, &mut r, 2);
+        r.changes[0].issued = true;
+        advance(&mut store, 2, &mut r);
+        assert_eq!(store.by_name[&name].users, 2);
+        assert_eq!(h.shows.get(), 2);
+    }
+
+    #[test]
+    fn shifted_bc_excludes_unaligned_padding() {
+        let mut range = range(6);
+        range.desc[4] = 264;
+        range.desc[6] = 264;
+        range.desc[8] = 71; // BC1, 66 texels at the held level.
+        range.shifted = true;
+        range.kind = Kind::Whole;
+        let mut r = Record::new(range);
+        let mut store = Store::<Fake>::default();
+        request_levels(&mut store, &mut r, 2);
+        let c = &mut r.changes[0];
+        let shape = c.shape.as_ref().unwrap();
+        // The adapter may support unaligned BC tops. Check both mappings
+        // independently of its answer, including the hidden physical mips.
+        for base in [0, 2] {
+            let desc = crate::resource::placed_desc_from(&r.key, base, 4);
+            let host = crate::resource::placed_host_desc(&desc).unwrap();
+            assert_eq!(subresource((base, 2), &host, 1, 0), None);
+            assert_eq!(subresource((base, 2), &host, 2, 0), Some(2 - base));
+            assert_eq!(subresource((base, 2), &host, 3, 5), Some(6 * (4 - base) - 1));
+        }
+        let image = (shifted_layout(&r.key, 2).unwrap(), 2);
+        let bytes = vec![0; image.0.size as usize];
+        let h = c.hosted.as_ref().unwrap();
+        let d = detile(shape, h, c.new, 0, &bytes, false, Some(&image), DETILED_BYTES, false);
+        let subs = d.upload.unwrap().2;
+        match shape.levels() {
+            (0, 2) => assert_eq!(subs, [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23]),
+            (2, 2) => assert_eq!(subs, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            levels => panic!("unexpected BC levels {levels:?}"),
+        }
+        c.done.extend(d.done);
+        c.issued = true;
+        advance(&mut store, 1, &mut r);
+        assert_eq!(r.shown.unwrap().0, 2);
+    }
+
+    #[test]
+    fn loaded_upload_requires_all_faces() {
+        let shape = crate::texevents::handle_shape(&range(6).desc, 0).unwrap();
+        let bytes = vec![0; shape.layout().size as usize];
+        for failure in [Failure::Staging, Failure::Detile(3)] {
+            let mut h = Fake::for_handle(&shape).unwrap();
+            Arc::get_mut(&mut h).unwrap().fail = failure;
+            assert!(loaded_upload(&shape, &h, &bytes).is_none());
+            assert!(h.made.get());
+        }
+        let h = Fake::for_handle(&shape).unwrap();
+        let (upload, _) = loaded_upload(&shape, &h, &bytes).unwrap();
+        assert_eq!(upload.2.len(), 24);
+    }
+
+    #[test]
+    fn volume_has_one_piece_per_level() {
+        let mut range = range(8);
+        range.desc[0] = 4;
+        range.desc[4] = 32;
+        range.desc[6] = 32;
+        range.desc[11] = 1; // Linear, eight depth slices but only four subresources.
+        let shape = crate::texevents::handle_shape(&range.desc, 0).unwrap();
+        assert_eq!(shape.layout().slices, 8);
+        let h = Fake::for_handle(&shape).unwrap();
+        let bytes = vec![0; shape.layout().size as usize];
+        let (upload, _) = loaded_upload(&shape, &h, &bytes).unwrap();
+        assert_eq!(upload.2, [0, 1, 2, 3]);
+    }
 }
 
 #[cfg(test)]
