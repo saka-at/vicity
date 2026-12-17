@@ -655,6 +655,11 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
         } else {
             add(COPIES, 1);
             add(COPY_BYTES, c.bytes());
+            // A frame retry can claim after copies() checked alive and
+            // release OWNED_SENDS to make upload memory. Publish in_air
+            // before that claim or let it queue before this submission
+            // checks for uploads. Same lock order as land().
+            let _alive = c.rb.lock_alive();
             c.rb.sent.fetch_add(1, Relaxed);
             c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
         }

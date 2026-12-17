@@ -17,10 +17,14 @@ struct Guest(*mut [u8]);
 
 impl Guest {
     fn new() -> Self {
-        let guest = Self(Box::into_raw(vec![0; SIZE].into_boxed_slice()));
+        Self::with_len(SIZE)
+    }
+
+    fn with_len(len: usize) -> Self {
+        let guest = Self(Box::into_raw(vec![0; len].into_boxed_slice()));
         // Model the coherent heap's reservation without marking the simulated
         // heap as permanently committed memory in the process-wide copier.
-        regions::reserved(guest.address(), SIZE, 0x2000, 0x183, 0x22004, false);
+        regions::reserved(guest.address(), len, 0x2000, 0x183, 0x22004, false);
         guest
     }
 
@@ -33,8 +37,8 @@ impl Guest {
     }
 
     fn fill(&mut self, range: std::ops::Range<usize>, value: u8) {
-        assert!(range.start <= range.end && range.end <= SIZE);
-        // SAFETY: this fixture owns SIZE bytes and all guest access is
+        assert!(range.start <= range.end && range.end <= self.0.len());
+        // SAFETY: this fixture owns the slice and all guest access is
         // performed on this thread through the original pointer.
         unsafe {
             self.pointer()
@@ -45,11 +49,11 @@ impl Guest {
 
     fn create(&self) -> Arc<Shadow> {
         let address = self.address();
+        let len = self.0.len() as u64;
         wcheap::creating(0x80, 0x10, true, false);
-        shadow::register(1, address as u64, SIZE as u64);
+        shadow::register(1, address as u64, len);
         wcheap::create_ended(true);
-        let shadow =
-            shadow::find(address as u64, SIZE as u64).expect("GPU copy of the guest object");
+        let shadow = shadow::find(address as u64, len).expect("GPU copy of the guest object");
         assert!(
             shadow.readback().is_some(),
             "guest buffer must be a readback object"
@@ -670,6 +674,43 @@ fn failed_resend_survives_a_matching_landing() {
     closing(&rb);
     assert!(EVER[UPLOAD_RESENT].load(Relaxed) > resent);
     assert!(!rb.resend.load(Relaxed));
+}
+
+#[test]
+#[ignore = "requires D3D12 and exclusive use of the upload queue"]
+fn aborted_frame_retries_leave_staging_reusable() {
+    for (len, own) in [(SIZE, false), (5 << 20, true)] {
+        let guest = Guest::with_len(len);
+        let copy = guest.create();
+        let rb = copy.readback().unwrap();
+        // Take the initial upload. No GPU work uses these pieces.
+        assert_eq!(shadow::owned_sends(0).len(), 1);
+        let (waiting, dedicated) = shadow::staging_counts();
+        assert_eq!(waiting, 0);
+        rb.request_resend();
+        rb.in_air.lock().unwrap().push_back(1);
+        for _ in 0..512 {
+            retry_at_frame_end();
+            assert_eq!(shadow::staging_counts(), (0, dedicated));
+        }
+        rb.in_air.lock().unwrap().pop_front();
+        {
+            let _busy = rb.lock_alive();
+            retry_at_frame_end();
+        }
+        assert!(rb.resend.load(Relaxed));
+        assert!(!shadow::owned_sends_waiting());
+        assert_eq!(shadow::staging_counts(), (0, dedicated));
+
+        retry_at_frame_end();
+        let sends = shadow::owned_sends(0);
+        assert_eq!(sends.len(), 1);
+        assert!(Arc::ptr_eq(&sends[0].copy, &copy));
+        assert_eq!(sends[0].len, len as u64);
+        assert_eq!(sends[0].own_buffer(), own);
+        assert_eq!(shadow::staging_counts(), (0, dedicated + usize::from(own)));
+        assert!(!rb.resend.load(Relaxed));
+    }
 }
 
 #[test]
