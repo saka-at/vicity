@@ -978,6 +978,7 @@ extern "system" fn present(
     }
     // A submitted flight may still be in progress even after the marker.
     crate::host::settle_for_fence();
+    crate::copyback::readbacks::retry_at_frame_end();
     crate::rt::audit_present();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
