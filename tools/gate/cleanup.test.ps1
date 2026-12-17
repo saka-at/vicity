@@ -15,7 +15,7 @@ function Assert-GateTest([bool]$pass, $what) {
     if (-not $pass) { throw "gate test failed: $what ($($notes -join ' | '))" }
     $script:passed++
 }
-function New-Fixture {
+function New-Fixture([switch]$BeforeStage) {
     $script:notes = New-Object Collections.Generic.List[string]
     $script:state = @{}
     $script:Install = Join-Path $root ([guid]::NewGuid().ToString())
@@ -37,6 +37,7 @@ function New-Fixture {
     [IO.File]::WriteAllText($slot, 'player')
     [IO.File]::WriteAllText($settings, 'original')
     Enter-GateInstall
+    if ($BeforeStage) { return }
     $Exe = $dummy
     $anyWorld = $false
     $savePreset = ''
@@ -47,14 +48,18 @@ function Assert-Restored {
     Assert-GateTest ((Get-Sha256 $GameExe) -eq (Get-Sha256 $dummy)) 'build content'
     Assert-GateTest ([IO.File]::ReadAllText($slot) -ceq 'player') 'save content'
     Assert-GateTest ([IO.File]::ReadAllText($settings) -ceq 'original') 'settings content'
-    foreach ($path in $absent, $worldScript, $journal, "$journal.ready", $fence, $exeKeep, $savesKeep) {
+    foreach ($path in "$Install\.gate-lock", "$Install\.gate-settings-keep", $absent, $worldScript, $journal, "$journal.ready", $fence, $exeKeep, $savesKeep) {
         Assert-GateTest (-not (Test-Path -LiteralPath $path)) "removed $path"
     }
 }
-function Retry-Fixture([bool]$blocked) {
+function Retry-Fixture([bool]$blocked, $reason = "") {
     $state = @{}
     $refused = $false
-    try { Enter-GateInstall } catch { $refused = $true }
+    try { Enter-GateInstall } catch {
+        $refused = $true
+        if ($reason) { Assert-GateTest ($_ -match $reason) "expected $reason, got $_" }
+        if (-not $blocked) { throw }
+    }
     finally { if ($state.Lock) { $state.Lock.Dispose() } }
     Assert-GateTest ($refused -eq $blocked) "recovery refused=$blocked"
 }
@@ -65,9 +70,9 @@ function Wait-Fixture($file) {
     }
     throw "fixture failed to signal $file"
 }
-function Wait-FixtureExit {
+function Wait-FixtureExit($name = $processName) {
     for ($i = 0; $i -lt 100; $i++) {
-        $children = [Diagnostics.Process]::GetProcessesByName($processName)
+        $children = [Diagnostics.Process]::GetProcessesByName($name)
         if (-not $children.Count) { return }
         foreach ($child in $children) { $child.Dispose() }
         Start-Sleep -Milliseconds 50
@@ -82,7 +87,42 @@ function Stop-Fixture($child) {
     } finally { $child.Dispose() }
 }
 
+function Start-FixtureGame($mode = 'now') {
+    Start-GateLauncher $dummy "$mode $processName"
+    $child = Wait-GateGame
+    Assert-GateTest ($null -ne $child) 'find loop returned an owned game'
+    Wait-Fixture "$Install\started"
+    $child
+}
+function Test-GateExitRace([bool]$denied) {
+    New-Fixture
+    $child = Start-FixtureGame
+    $child | Add-Member -Force ScriptMethod WaitForExit { param($ms) return $false }
+    $state.Job | Add-Member -Force ScriptMethod Kill {
+        param($handle)
+        [IO.File]::WriteAllText("$Install\done", '')
+        if ($denied) { throw 'exited concurrently' }
+    }
+    Close-GateGame $child $false $false 'fixture'
+    Assert-GateTest (-not $state.Unknown -and [bool]($notes -match '^exit observed: ViCity')) 'exit proven'
+    Assert-GateTest ([bool]($notes -match '^kill requested:') -and -not ($notes -match '^killed:')) 'natural exit wins'
+    Assert-GateTest ((Complete-GateRun 2) -eq 2) 'report verdict kept'
+    Assert-Restored
+}
+
 Initialize-GateJob
+$LauncherTimeout = 5
+$clock = [Diagnostics.Stopwatch]::StartNew()
+Add-Type -TypeDefinition @'
+using System.IO;
+using System.Threading;
+public class BriefLock {
+    public static void Hold(string path) {
+        var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(650); stream.Dispose(); });
+    }
+}
+'@
 $processName = "g22-gate-fixture-$([guid]::NewGuid().ToString('N'))"
 $gameNames = @($processName)
 $TitleId = '1234'
@@ -104,24 +144,182 @@ public class Fixture {
     }
     public static void Main(string[] args) {
         if (args.Length != 0) {
+            if (args[0] == "write-dump") {
+                File.WriteAllText("dumping", "");
+                Thread.Sleep(11000);
+                File.WriteAllText("dumped", "");
+                return;
+            }
+            if (args[0] == "orphan") {
+                Start(typeof(Fixture).Assembly.Location, "");
+                return;
+            }
+            if (args[0] == "detached") {
+                Start(typeof(Fixture).Assembly.Location, "delay " + args[1]);
+                return;
+            }
             if (args[0] == "late") {
                 Start(typeof(Fixture).Assembly.Location, "delay " + args[1]);
                 File.WriteAllText("waiting", "");
             } else {
                 if (args[0] == "delay") Thread.Sleep(500);
-                Start(Path.GetFullPath("bin\\" + args[1] + ".exe"), "");
+                string image = Path.GetFullPath("bin\\" + args[1] + ".exe");
+                Start(image, "");
+                if (args[0] == "dump") Start(image, "write-dump");
                 return;
             }
         } else File.WriteAllText("started", "");
-        for (int i = 0; i < 300 && !File.Exists("done"); i++) Thread.Sleep(50);
+        for (int i = 0; i < 300 && !File.Exists("done"); i++) {
+            if (File.Exists("relaunch") && !File.Exists("second")) {
+                File.WriteAllText("second", "");
+                Start(typeof(Fixture).Assembly.Location, "");
+                return;
+            }
+            Thread.Sleep(50);
+        }
         File.WriteAllText("exiting", "");
     }
 }
 '@
     New-Fixture
+    $boot = Get-GateBoot
+    Assert-GateTest ($boot -gt 0 -and $boot -eq (Get-GateBoot)) 'stable System creation time'
+    Write-GateFence
+    $state.Lock.Dispose()
+    Retry-Fixture $true 'recorded gate still running'
+    Assert-GateTest ((Test-Path $fence) -and [IO.File]::ReadAllText($slot) -eq 'test') 'same boot holds'
+    & {
+        function Get-GateBoot { $script:boot + 1 }
+        Retry-Fixture $false
+    }
+    Assert-Restored
+
+    Test-GateExitRace $true
+    Test-GateExitRace $false
+
+    New-Fixture
+    $child = Start-FixtureGame 'detached'
+    $child | Add-Member -Force ScriptMethod WaitForExit { param($ms) return $false }
+    Close-GateGame $child $false $false 'fixture'
+    Assert-GateTest ($notes -contains "killed: ViCity $($child.Id) had not ended 10 s after the close") 'reporter text'
+    Assert-GateTest ((Complete-GateRun 0) -eq 0) 'pass kept'
+    Assert-Restored
+
+    New-Fixture
+    $child = Start-FixtureGame
+    [IO.File]::WriteAllText("$Install\relaunch", '')
+    Assert-GateTest ($child.WaitForExit(5000)) 'first game exited'
+    Close-GateGame $child $true $false 'fixture'
+    Assert-GateTest (Exit-GateInstall) 'relaunch drained'
+    Assert-GateTest ([bool]($notes -match '^killed: ViCity')) 'replacement found and stopped'
+    Assert-Restored
+
+    New-Fixture
+    $child = Start-FixtureGame 'dump'
+    Wait-Fixture "$Install\dumping"
+    [IO.File]::WriteAllText("$Install\done", '')
+    Assert-GateTest ($child.WaitForExit(5000)) 'game exits before writer'
+    Assert-GateTest (Exit-GateInstall) 'writer given over ten seconds'
+    Assert-GateTest ((Test-Path "$Install\dumped") -and -not ($notes -match '^kill requested:')) 'writer finished naturally'
+    Assert-Restored
+
+    New-Fixture
     [IO.File]::WriteAllText($GameExe, 'staged build')
     Assert-GateTest (Exit-GateInstall) 'success'
     Assert-Restored
+
+    New-Fixture -BeforeStage
+    $Exe = $dummy
+    $anyWorld = $false
+    $savePreset = ''
+    [BriefLock]::Hold($GameExe)
+    Install-GateFiles
+    Assert-GateTest ($state.Ready) 'stage retries a busy image'
+    [BriefLock]::Hold($GameExe)
+    Assert-GateTest (Exit-GateInstall) 'restore retries a busy image'
+    Assert-Restored
+
+    New-Fixture -BeforeStage
+    Save-GateSettings
+    New-Item -ItemType Directory -Path "$savesKeep.tmp" | Out-Null
+    [IO.File]::WriteAllText("$exeKeep.tmp", 'partial')
+    $state.Lock.Dispose()
+    Retry-Fixture $false
+    Assert-GateTest (-not (Test-Path "$exeKeep.tmp") -and -not (Test-Path "$savesKeep.tmp")) 'pre-ready partial copies removed'
+    Assert-Restored
+
+    New-Fixture
+    $state.Lock.Dispose()
+    Remove-Item -LiteralPath $runDir -Recurse
+    # The fixture parent has exited, but its direct child could still launch a game.
+    $info = [Diagnostics.ProcessStartInfo]::new($dummy, 'orphan')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.WorkingDirectory = $Install
+    $other = [Diagnostics.Process]::Start($info)
+    Write-GateRecord $fence "v2 $boot $($other.Id) $($other.StartTime.ToUniversalTime().ToFileTimeUtc())"
+    Wait-Fixture "$Install\started"
+    Assert-GateTest ($other.WaitForExit(5000)) 'fixture gate exited'
+    $other.Dispose()
+    $other = $null
+    Retry-Fixture $true 'possible gate child'
+    Assert-GateTest ((Test-Path $fence) -and [IO.File]::ReadAllText($slot) -eq 'test') 'orphan launcher veto'
+    [IO.File]::WriteAllText("$Install\done", '')
+    Wait-FixtureExit "$processName-launch"
+    Retry-Fixture $false
+    Assert-Restored
+
+    New-Fixture
+    $state.Lock.Dispose()
+    # Same PID, different creation FILETIME simulates reuse after a gate crash.
+    Write-GateRecord $fence "v2 $boot $PID 1"
+    [BriefLock]::Hold($GameExe)
+    Retry-Fixture $false
+    Assert-Restored
+
+    New-Fixture
+    $state.Lock.Dispose()
+    foreach ($file in $fence, $journal) {
+        foreach ($bad in '', '{', ([string][char]0), '{}') {
+            [IO.File]::WriteAllText($file, $bad)
+            Retry-Fixture $true 'invalid .*If the gate refuses'
+            Assert-GateTest ((Test-Path $file) -and [IO.File]::ReadAllText($slot) -eq 'test') 'bad record retained'
+        }
+        Remove-Item -LiteralPath $file
+    }
+
+    New-Fixture
+    $child = Start-FixtureGame
+    [IO.File]::WriteAllText("$Install\done", '')
+    Assert-GateTest ($child.WaitForExit(5000)) 'exited before removal'
+    [BriefLock]::Hold($fence)
+    Assert-GateTest (Exit-GateInstall) 'fence removal retries'
+    Assert-Restored
+
+    New-Fixture
+    & {
+        function Get-GateCandidates($processName) {
+            # No associated process, so Handle cannot be opened.
+            [Diagnostics.Process]::new()
+            [Diagnostics.Process]::GetProcessesByName($processName)
+        }
+        $child = Start-FixtureGame
+        Assert-GateTest (-not $state.Unknown) 'unopenable candidate skipped'
+        Assert-GateTest (Exit-GateInstall) 'other candidate stopped'
+    }
+    Assert-Restored
+
+    New-Fixture
+    $child = Start-FixtureGame
+    $child | Add-Member -Force ScriptMethod WaitForExit { param($ms) return $false }
+    $state.Job | Add-Member -Force ScriptMethod Kill { param($handle) }
+    $timeout = $false
+    try { Close-GateGame $child $false $true 'fixture' }
+    catch { $timeout = $_ -match 'timeout waiting for ViCity' }
+    Assert-GateTest ($timeout -and $state.Unknown) 'unobserved exit sets Unknown'
+    Assert-GateTest ((Complete-GateRun 0) -eq 3 -and (Test-Path $fence)) 'cleanup overrides pass'
+    [IO.File]::WriteAllText("$Install\done", '')
+    Wait-FixtureExit
 
     foreach ($part in 'slot', 'GameExe', 'settings', 'absent', 'worldScript') {
         New-Fixture
@@ -130,7 +328,7 @@ public class Fixture {
         try {
             Assert-GateTest (-not (Exit-GateInstall)) "locked $part fails visibly"
             Assert-GateTest (Test-Path -LiteralPath $journal) "locked $part retains journal"
-            Assert-GateTest (Test-Path -LiteralPath "$runDir\keep\settings.ini") 'settings backup retained'
+            Assert-GateTest (Test-Path -LiteralPath "$Install\.gate-settings-keep\settings.ini") 'settings backup retained'
             if ($part -eq 'slot') { Assert-GateTest (Test-Path -LiteralPath $savesKeep) 'save retained' }
             if ($part -eq 'GameExe') { Assert-GateTest (Test-Path -LiteralPath $exeKeep) 'build retained' }
         } finally { $lock.Dispose() }
@@ -145,10 +343,13 @@ public class Fixture {
     Assert-Restored
 
     New-Fixture
-    [IO.File]::WriteAllText("$runDir\keep\settings.ini", 'wrong')
+    [IO.File]::WriteAllText("$Install\.gate-settings-keep\settings.ini", 'wrong')
     Assert-GateTest (-not (Exit-GateInstall)) 'changed backup rejected'
     Assert-GateTest ([IO.File]::ReadAllText($settings) -ceq 'test') 'bad backup never restored'
     Retry-Fixture $true
+    Retry-Fixture $true
+    $left = @(Get-ChildItem -LiteralPath $Bin -Filter '*.gate-left-*')
+    Assert-GateTest ($left.Count -eq 1 -and $left[0].Name -match '\.gate-left-\d{8}-\d{6}-\d{7}$') 'one timestamped exe per incident'
 
     New-Fixture
     Start-GateLauncher $dummy "now $processName"
@@ -178,7 +379,7 @@ public class Fixture {
     Wait-Fixture "$Install\waiting"
     Assert-GateTest (-not [VicityGate.Job]::Wait($state.Job.Launcher, 1)) 'launcher timeout'
     Assert-GateTest (-not (Exit-GateInstall)) 'foreign game defers recovery'
-    Assert-GateTest (Test-Path $journal) 'recovery pending while other game runs'
+    Assert-GateTest ((Test-Path $journal) -and -not (Test-Path $fence)) 'foreign veto retains journal only'
     Assert-GateTest ([bool]($notes -match '^killed: ViCity .*kill confirmed')) 'late child confirmed'
     Assert-GateTest (-not $other.HasExited) 'other install untouched'
     Stop-Fixture $other
@@ -191,6 +392,9 @@ public class Fixture {
     $info.WorkingDirectory = $Install
     $other = [Diagnostics.Process]::Start($info)
     Wait-Fixture "$Install\started"
+    $refused = $false
+    try { Install-GateFiles } catch { $refused = $_ -match 'another game is running' }
+    Assert-GateTest ($refused) 'foreign game vetoes staging'
     Assert-GateTest (-not (Exit-GateInstall)) 'foreign game blocks restore'
     Retry-Fixture $true
     Assert-GateTest (-not $other.HasExited -and [IO.File]::ReadAllText($slot) -eq 'test') 'foreign game and save untouched'
@@ -215,6 +419,8 @@ public class Fixture {
     Start-GateLauncher $dummy "now $processName"
     Wait-Fixture "$Install\started"
     $state.Image = [VicityGate.Job]::Canonical($otherExe)
+    try { $null = Wait-GateGame } catch { }
+    Assert-GateTest ($state.Unknown) 'find failure sets Unknown'
     Assert-GateTest (-not (Exit-GateInstall)) 'wrong canonical path quarantined'
     Assert-GateTest (-not ($notes -match '(kill requested|killed): ViCity')) 'ambiguous child left alone'
     Assert-GateTest ((Test-Path $journal) -and (Test-Path $fence)) 'ambiguity retains journal'

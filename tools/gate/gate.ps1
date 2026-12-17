@@ -664,7 +664,9 @@ if ($DryRun) {
     }
     if ($anyWorld) { Write-Host '  world      the steps are made by a script of the mod menu (VISE), which this run turns on' }
     if (Get-Process -Name $gameNames -ErrorAction SilentlyContinue) { Write-Host '  WARNING    a vicity-engine.exe runs now: a run would not start' }
-    foreach ($left in $savesKeep, $exeKeep) { if (Test-Path -LiteralPath $left) { Write-Host "  NOTE       $left is left from a run that did not end: the next run puts it back first, and keeps what is in place now beside it" } }
+    foreach ($left in $fence, $journal, $savesKeep, $exeKeep) {
+        if (Test-Path -LiteralPath $left) { Write-Host "  NOTE       recovery pending at $left. The next run checks for writers first. See README: If the gate refuses to start." }
+    }
     if ($VerifyRender) { Write-Host "  check      uncapped $VerifyRender, no frame generation, six-target scene audit" }
     if ($MaxBackgroundCpuPercent) { Write-Host "  check      build processes before launch, CPU outside the game <= $MaxBackgroundCpuPercent% during segments (3 s sustained)" }
     Write-Host 'dry run: nothing was started'
@@ -789,7 +791,7 @@ public sealed class Job : IDisposable {
     }
     [DllImport("kernel32", SetLastError=true)] static extern SafeFileHandle CreateJobObject(IntPtr sa, string name);
     [DllImport("kernel32", SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr bytes);
-    [DllImport("kernel32", SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr list, int flags, IntPtr key, ref IntPtr value, IntPtr size, IntPtr prev, IntPtr ret);
+    [DllImport("kernel32", SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr list, int flags, IntPtr key, IntPtr value, IntPtr size, IntPtr prev, IntPtr ret);
     [DllImport("kernel32")] static extern void DeleteProcThreadAttributeList(IntPtr list);
     [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr ps, IntPtr ts, bool inherit, int flags, IntPtr env, string cwd, ref StartupEx start, out ProcessInfo pi);
@@ -818,13 +820,15 @@ public sealed class Job : IDisposable {
         IntPtr bytes = IntPtr.Zero;
         InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref bytes);
         s.attributes = Marshal.AllocHGlobal(bytes);
+        IntPtr slot = IntPtr.Zero;
         bool ready = false;
         try {
             ready = InitializeProcThreadAttributeList(s.attributes, 1, 0, ref bytes);
             if (!ready) throw new Win32Exception();
-            IntPtr handle = job.DangerousGetHandle();
+            slot = Marshal.AllocHGlobal(IntPtr.Size);
+            Marshal.WriteIntPtr(slot, job.DangerousGetHandle());
             // PROC_THREAD_ATTRIBUTE_JOB_LIST, EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE
-            if (!UpdateProcThreadAttribute(s.attributes, 0, (IntPtr)0x2000D, ref handle, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
+            if (!UpdateProcThreadAttribute(s.attributes, 0, (IntPtr)0x2000D, slot, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
                 throw new Win32Exception();
             ProcessInfo pi;
             var cmd = new StringBuilder("\"" + app + "\" " + args);
@@ -834,6 +838,7 @@ public sealed class Job : IDisposable {
             CloseHandle(pi.thread);
         } finally {
             if (ready) DeleteProcThreadAttributeList(s.attributes);
+            Marshal.FreeHGlobal(slot);
             Marshal.FreeHGlobal(s.attributes);
             GC.KeepAlive(job);
         }
@@ -865,11 +870,14 @@ public sealed class Job : IDisposable {
     }
     public static string Canonical(string file) {
         using (var stream = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
-            var path = new StringBuilder(32768);
-            int n = GetFinalPathNameByHandle(stream.SafeFileHandle, path, path.Capacity, 0);
-            if (n <= 0 || n >= path.Capacity) throw new Win32Exception();
-            return path.ToString();
+            return Canonical(stream.SafeFileHandle);
         }
+    }
+    public static string Canonical(SafeFileHandle file) {
+        var path = new StringBuilder(32768);
+        int n = GetFinalPathNameByHandle(file, path, path.Capacity, 0);
+        if (n <= 0 || n >= path.Capacity) throw new Win32Exception();
+        return path.ToString();
     }
     public static string Image(IntPtr process) {
         var path = new StringBuilder(32768);
@@ -877,69 +885,153 @@ public sealed class Job : IDisposable {
         if (!QueryFullProcessImageName(process, 0, path, ref n)) throw new Win32Exception();
         return Canonical(path.ToString());
     }
-    // SystemBootEnvironmentInformation starts with the boot identifier.
-    public static Guid BootId() {
-        var info = new byte[32];
-        if (NtQuerySystemInformation(90, info, info.Length, IntPtr.Zero) != 0) throw new InvalidOperationException("unknown boot");
-        Array.Resize(ref info, 16);
-        var boot = new Guid(info);
-        if (boot == Guid.Empty) throw new InvalidOperationException("unknown boot");
-        return boot;
+    // SYSTEM_PROCESS_INFORMATION (class 5). Unlike opening PID 4 this needs
+    // no special rights. Creation FILETIMEs don't move with the wall clock.
+    // The System process survives hibernate (so can writers) and may survive
+    // Fast Startup (conservative). A full restart creates a new System.
+    public static long CreationTime(int pid, bool checkChildren) {
+        for (int size = 1 << 20; size <= 64 << 20; size *= 2) {
+            var info = new byte[size];
+            int status = NtQuerySystemInformation(5, info, size, IntPtr.Zero);
+            if (status == unchecked((int)0xc0000004)) continue; // STATUS_INFO_LENGTH_MISMATCH
+            if (status != 0) break;
+            int idOffset = IntPtr.Size == 8 ? 80 : 68;
+            long created = 0;
+            for (int pos = 0; ; ) {
+                if (BitConverter.ToInt32(info, pos + idOffset) == pid)
+                    created = BitConverter.ToInt64(info, pos + 32);
+                // A gate killed during CreateProcess can leave a launcher
+                // about to start a game. Parent PID is only a veto, never
+                // authority to signal anything.
+                if (checkChildren && BitConverter.ToInt32(info, pos + idOffset + IntPtr.Size) == pid)
+                    throw new InvalidOperationException("possible gate child still running");
+                int next = BitConverter.ToInt32(info, pos);
+                if (next == 0) break;
+                pos += next;
+            }
+            if (created > 0 || checkChildren) return created;
+            break;
+        }
+        throw new InvalidOperationException("cannot verify process creation time");
+    }
+
+    [DllImport("ntdll")] static extern int NtQueryInformationProcess(IntPtr process, int kind, IntPtr buffer, int size, out int used);
+    [DllImport("shell32", CharSet=CharSet.Unicode)] static extern IntPtr CommandLineToArgvW(string cmd, out int count);
+    [DllImport("kernel32")] static extern IntPtr LocalFree(IntPtr p);
+
+    // The dump helper uses the same image and job. Inspect argv on the
+    // pinned member, never by PID. Unknown roles must drain on their own.
+    public static bool IsGame(IntPtr process) {
+        const int size = 0x11000;
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try {
+            int used, count;
+            // ProcessCommandLineInformation returns a UNICODE_STRING.
+            if (NtQueryInformationProcess(process, 60, buffer, size, out used) != 0) return false;
+            int length = (ushort)Marshal.ReadInt16(buffer);
+            if (length == 0) return false;
+            string cmd = Marshal.PtrToStringUni(Marshal.ReadIntPtr(buffer, IntPtr.Size), length / 2);
+            IntPtr argv = CommandLineToArgvW(cmd, out count);
+            if (argv == IntPtr.Zero) return false;
+            try {
+                return count == 1 || (count > 1 && Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, IntPtr.Size)) != "write-dump");
+            } finally { LocalFree(argv); }
+        } finally { Marshal.FreeHGlobal(buffer); }
     }
 }
 }
 '@
 }
 
+function Get-GateCandidates($processName) { [Diagnostics.Process]::GetProcessesByName($processName) }
+
 function Find-GateChild($job, $image, $processName) {
     # The name only narrows the lookup. Pin the handle BEFORE checking job
     # membership and the resolved image, and keep it open through shutdown.
     $found = $null
-    foreach ($candidate in [Diagnostics.Process]::GetProcessesByName($processName)) {
-        try {
-            $handle = $candidate.Handle
-            if (-not $job.Owns($handle)) { continue }
-            if ($found -or [VicityGate.Job]::Image($handle) -cne $image) { throw 'ambiguous game in launcher job' }
+    $candidates = @(Get-GateCandidates $processName)
+    try {
+        foreach ($candidate in $candidates) {
+            try { $handle = $candidate.Handle } catch { continue }
+            if (-not $handle -or $handle -eq [IntPtr]::Zero -or [VicityGate.Job]::Wait($handle, 0)) { continue }
+            try {
+                if (-not $job.Owns($handle) -or -not [VicityGate.Job]::IsGame($handle)) { continue }
+                if ([VicityGate.Job]::Image($handle) -cne $image) { throw 'ambiguous game in launcher job' }
+            } catch {
+                if ([VicityGate.Job]::Wait($handle, 0)) { continue }
+                throw
+            }
+            if ($found -and -not $found.HasExited) { throw 'ambiguous game in launcher job' }
             $found = $candidate
-        } finally {
-            if ($found -ne $candidate) { $candidate.Dispose() }
         }
+    } catch {
+        $found = $null
+        throw
+    } finally {
+        foreach ($candidate in $candidates) { if ($found -ne $candidate) { $candidate.Dispose() } }
     }
     $found
 }
 
-function Stop-GateChild($job, $handle, $description) {
+function Stop-GateChild($job, $handle, $description, $afterClose = $null, $timeoutMs = 10000) {
     if (-not [VicityGate.Job]::Wait($handle, 0)) {
         Add-Line "kill requested: $description"
-        $job.Kill($handle)
-        if (-not [VicityGate.Job]::Wait($handle, 10000)) { throw "timeout waiting for $description after kill request" }
-        if ([VicityGate.Job]::ExitCode($handle) -ne -1) { throw "unknown kill outcome for $description (exit observed)" }
-        Add-Line "killed: $description (kill confirmed)"
+        $failure = $null
+        try { $job.Kill($handle) } catch { $failure = $_ }
+        if (-not [VicityGate.Job]::Wait($handle, $timeoutMs)) {
+            if ($failure) { throw $failure }
+            throw "timeout waiting for $description after kill request"
+        }
+        # A natural exit can win even after a successful TerminateProcess.
+        # Only the signaled handle decides whether it is safe to proceed.
+        $code = $null
+        try { $code = [VicityGate.Job]::ExitCode($handle) } catch { }
+        if (-not $failure -and $code -eq -1) {
+            if ($null -ne $afterClose) { Add-Line "killed: $description had not ended $afterClose s after the close" }
+            else { Add-Line "killed: $description (kill confirmed)" }
+        }
     }
     Add-Line "exit observed: $description"
 }
 
+function Remove-GateFence {
+    for ($i = 0; ; $i++) {
+        try { Remove-Verified $fence; return }
+        catch {
+            if ($i -ge 10) { throw "cannot remove $($fence): $_" }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
 function Complete-GateJob {
     $job = $state.Job
-    if ($state.Unknown) { throw 'unknown child status' }
+    if ($state.Unknown -and $job.Active()) { throw 'unknown child status' }
     if ($job.Launcher -ne [IntPtr]::Zero) {
         Stop-GateChild $job $job.Launcher 'launcher'
     }
     # Even on launcher timeout, look after its exit. A helper may still
     # be spawning the game. Only zero active members proves quiescence.
     $drain = [Diagnostics.Stopwatch]::StartNew()
+    # The dump writer can take 60 s. Re-scan after exit for a relaunch.
     while ($job.Active()) {
+        if ($state.Proc -and $state.Proc.HasExited) {
+            $state.Proc.Dispose()
+            $state.Proc = $null
+        }
         if (-not $state.Proc) {
             $state.Proc = Find-GateChild $job $state.Image $processName
         }
         if ($state.Proc -and -not $state.Proc.HasExited) {
-            Stop-GateChild $job $state.Proc.Handle "ViCity $($state.Proc.Id)"
+            $remaining = 75000 - $drain.ElapsedMilliseconds
+            if ($remaining -le 0) { throw 'timeout waiting for launcher job to empty' }
+            Stop-GateChild $job $state.Proc.Handle "ViCity $($state.Proc.Id)" -timeoutMs ([Math]::Min(10000L, $remaining))
         }
         if (-not $job.Active()) { break }
-        if ($drain.ElapsedMilliseconds -ge 10000) { throw 'timeout waiting for launcher job to empty' }
+        if ($drain.ElapsedMilliseconds -ge 75000) { throw 'timeout waiting for launcher job to empty' }
         Start-Sleep -Milliseconds 100
     }
-    Remove-Verified $fence
+    Remove-GateFence
 }
 
 Initialize-GateJob
@@ -974,10 +1066,22 @@ function Remove-Verified($file) {
     if (Test-Path -LiteralPath $file) { throw "$file still exists" }
 }
 
+function Write-GateRecord($path, $value) {
+    $stream = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($value)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
+}
+
 function Save-GateSettings {
-    $keep = Join-Path $runDir 'keep'
+    $keep = Join-Path $Install '.gate-settings-keep'
     New-Item -ItemType Directory -Force $keep | Out-Null
-    $record = @{ Keep = $keep; Title = $TitleId; Image = $state.Image }
+    $record = @{
+        Incident = Get-Date -Format 'yyyyMMdd-HHmmss-fffffff'
+        Keep = $keep; Title = $TitleId; Image = $state.Image
+    }
     foreach ($name in 'settings.ini', 'launcher-wrote.ini') {
         $file = Join-Path $dataDir $name
         $record[$name] = 'absent'
@@ -990,7 +1094,7 @@ function Save-GateSettings {
         }
     }
     # Publish both presence decisions together, before the first change.
-    [IO.File]::WriteAllText("$journal.tmp", ($record | ConvertTo-Json))
+    Write-GateRecord "$journal.tmp" ($record | ConvertTo-Json)
     [IO.File]::Move("$journal.tmp", $journal)
     $state.Staged = $true
 }
@@ -1026,14 +1130,31 @@ function Copy-GateBuild($stream, $file) {
     } finally { $source.Dispose() }
 }
 
-function Assert-GateIdle {
-    if (Test-Path -LiteralPath $fence) {
-        $boot = [guid][IO.File]::ReadAllText($fence)
-        if ($boot -eq [guid]::Empty -or $boot -eq [VicityGate.Job]::BootId()) {
-            throw "unknown launcher or game status: $fence. Restart Windows before retrying"
-        }
-        Remove-Verified $fence
+function Get-GateBoot { [VicityGate.Job]::CreationTime(4, $false) }
+
+function Write-GateFence {
+    $boot = Get-GateBoot
+    $created = [VicityGate.Job]::CreationTime($PID, $false)
+    Write-GateRecord $fence "v2 $boot $PID $created"
+}
+
+# Called only under the install lock and exclusive image guards. The gate
+# identity is a veto for recovery, never a way to acquire a kill target.
+function Resolve-GateFence {
+    $value = [IO.File]::ReadAllText($fence)
+    if ($value -cnotmatch '\Av2 ([1-9][0-9]{0,17}) ([1-9][0-9]{0,8}) ([1-9][0-9]{0,17})\z') {
+        throw "invalid or legacy $fence. See README: If the gate refuses to start"
     }
+    $boot, $ownerId, $created = [long]$Matches[1], [int]$Matches[2], [long]$Matches[3]
+    if ($boot -eq (Get-GateBoot) -and [VicityGate.Job]::CreationTime($ownerId, $true) -eq $created) {
+        throw "recorded gate still running: $fence"
+    }
+    Assert-GateIdle -Recover
+    Remove-GateFence
+}
+
+function Assert-GateIdle([switch]$Recover) {
+    if (-not $Recover -and (Test-Path -LiteralPath $fence)) { throw "unexpected fence: $fence" }
     # Other installs may share saves (junctions or data overrides). A game
     # outside this job can veto staging or recovery, never become a target.
     foreach ($name in $gameNames) {
@@ -1045,18 +1166,31 @@ function Assert-GateIdle {
     }
 }
 
-function Open-GateImages {
-    Assert-GateIdle
-    if ([VicityGate.Job]::Canonical($GameExe) -cne $state.Image) { throw 'install image changed' }
-    $guards = @{}
-    try {
-        foreach ($name in $gameNames) {
-            $path = Join-Path $Bin "$name.exe"
-            if ($name -eq $processName -or (Test-Path -LiteralPath $path)) {
-                $guards[$name] = [IO.File]::Open($path, 'Open', 'ReadWrite', 'None')
+function Open-GateImages([switch]$Recover) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        Assert-GateIdle -Recover:$Recover
+        $guards = @{}
+        try {
+            foreach ($name in $gameNames) {
+                $path = Join-Path $Bin "$name.exe"
+                if ($name -eq $processName -or (Test-Path -LiteralPath $path)) {
+                    $guards[$name] = [IO.File]::Open($path, 'Open', 'ReadWrite', 'None')
+                }
             }
+            break
+        } catch {
+            foreach ($stream in $guards.Values) { $stream.Dispose() }
+            if ($timer.ElapsedMilliseconds -ge 10000) { throw "cannot lock image $path after 10 s: $_" }
+            Start-Sleep -Milliseconds 250
         }
-        Assert-GateIdle
+    }
+    try {
+        $image = [VicityGate.Job]::Canonical($guards[$processName].SafeFileHandle)
+        if ($Recover) { $state.Image = $image }
+        if ($image -cne $state.Image) { throw 'install image changed' }
+        Assert-GateIdle -Recover:$Recover
+        if ($Recover -and (Test-Path -LiteralPath $fence)) { Resolve-GateFence }
         return $guards
     } catch {
         foreach ($stream in $guards.Values) { $stream.Dispose() }
@@ -1064,10 +1198,22 @@ function Open-GateImages {
     }
 }
 
-# Recover interrupted runs as well as this one. The existing save/build
-# keep files are themselves commit markers, removed only after verification.
-function Restore-Install([switch]$Retry) {
-    Assert-GateIdle
+function Read-GateJournal {
+    $record = $null
+    if (Test-Path -LiteralPath $journal) {
+        try {
+            $record = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($journal))
+            if (-not $record.Title -or -not $record.Image -or -not [IO.Path]::IsPathRooted($record.Keep) -or
+                $record.'settings.ini' -notmatch '^(absent|[a-f0-9]{64})$' -or
+                $record.'launcher-wrote.ini' -notmatch '^(absent|[a-f0-9]{64})$') { throw 'invalid fields' }
+            if ($record.Incident) {
+                # Only older journals used <run>\keep and lacked an incident ID.
+                if ($record.Incident -notmatch '\A[0-9]{8}-[0-9]{6}-[0-9]{7}\z') { throw 'invalid incident stamp' }
+                if ($record.Keep -ne (Join-Path $Install '.gate-settings-keep')) { throw 'invalid settings location' }
+            }
+        } catch { throw "invalid journal $journal. See README: If the gate refuses to start" }
+        if ($record.Title -ne $TitleId -or $record.Image -ne $state.Image) { throw "wrong install for $journal" }
+    }
     if (Test-Path -LiteralPath "$journal.ready") {
         $expected = [IO.File]::ReadAllText("$journal.ready")
         if (-not (Test-Path -LiteralPath $savesKeep -PathType Container) -or
@@ -1075,15 +1221,17 @@ function Restore-Install([switch]$Retry) {
             throw 'missing or changed recovery material'
         }
     } elseif ($state.Ready) { throw 'missing recovery marker' }
-    $record = $null
-    if (Test-Path -LiteralPath $journal) {
-        $record = [IO.File]::ReadAllText($journal) | ConvertFrom-Json
-        if ($record.Title -ne $TitleId -or $record.Image -ne $state.Image) { throw "wrong install for $journal" }
-    }
+    $record
+}
+
+# Recover interrupted runs as well as this one. The existing save/build
+# keep files are themselves commit markers, removed only after verification.
+function Restore-Install([switch]$Retry) {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fffffff'
     $ok = $true
-    $guards = Open-GateImages
+    $guards = Open-GateImages -Recover:$Retry
     try {
+        $record = Read-GateJournal
         if ($Retry) {
             foreach ($part in "$savesKeep.tmp", "$savesKeep.done") {
                 if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Recurse -Force }
@@ -1104,9 +1252,16 @@ function Restore-Install([switch]$Retry) {
             try {
                 $stream = $guards[$processName]
                 if ($Retry) {
-                    $left = [IO.File]::Open("$GameExe.gate-left-$stamp", 'CreateNew', 'Write')
-                    try { $stream.CopyTo($left) } finally { $left.Dispose() }
-                    $stream.Position = 0
+                    $incident = if ($record.Incident) { $record.Incident } else {
+                        (Get-Item -LiteralPath $exeKeep).CreationTimeUtc.ToString('yyyyMMdd-HHmmss-fffffff')
+                    }
+                    $aside = "$GameExe.gate-left-$incident"
+                    if (-not (Test-Path -LiteralPath $aside -PathType Leaf)) {
+                        $left = [IO.File]::Open("$aside.tmp", 'Create', 'Write')
+                        try { $stream.CopyTo($left); $left.Flush($true) } finally { $left.Dispose() }
+                        [IO.File]::Move("$aside.tmp", $aside)
+                        $stream.Position = 0
+                    }
                 }
                 Copy-GateBuild $stream $exeKeep
                 if ($Retry) { Add-Line 'PUT BACK: recovered the build from an interrupted run' }
@@ -1125,6 +1280,11 @@ function Restore-Install([switch]$Retry) {
             if (Test-Path -LiteralPath $savesKeep) { Remove-SaveKeep }
             Remove-Verified $exeKeep
             Remove-Verified $journal
+            $keep = Join-Path $Install '.gate-settings-keep'
+            if (Test-Path -LiteralPath $keep) {
+                foreach ($name in 'settings.ini', 'launcher-wrote.ini') { Remove-Verified (Join-Path $keep $name) }
+                [IO.Directory]::Delete($keep)
+            }
         }
     } finally {
         foreach ($stream in $guards.Values) { $stream.Dispose() }
@@ -1133,8 +1293,9 @@ function Restore-Install([switch]$Retry) {
 }
 
 function Enter-GateInstall {
-    $state.Lock = [IO.FileStream]::new((Join-Path $Install '.gate-lock'), 'OpenOrCreate', 'ReadWrite', 'None', 1, 'DeleteOnClose')
-    $state.Image = [VicityGate.Job]::Canonical($GameExe)
+    $state.Lock = [IO.FileStream]::new(
+        [string](Join-Path $Install '.gate-lock'), [IO.FileMode]::OpenOrCreate,
+        [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
     Restore-Install -Retry
 }
 
@@ -1155,8 +1316,9 @@ function Exit-GateInstall {
 
 function Start-GateLauncher($app, $arguments) {
     Assert-GateIdle
-    $state.Job = [VicityGate.Job]::new()
-    [IO.File]::WriteAllText($fence, [VicityGate.Job]::BootId().ToString())
+    $job = [VicityGate.Job]::new()
+    try { Write-GateFence } catch { $job.Dispose(); throw }
+    $state.Job = $job
     $state.Job.Start($app, $arguments, $Install)
 }
 
@@ -1175,7 +1337,7 @@ function Install-GateFiles {
         }
         # Until all parts verify, a missing backup is never evidence that
         # a previous restore succeeded. Commit before modifying the install.
-        [IO.File]::WriteAllText("$journal.ready", "$(Get-Sha256 $journal) $([bool]$Exe)")
+        Write-GateRecord "$journal.ready" "$(Get-Sha256 $journal) $([bool]$Exe)"
         $state.Ready = $true
         if ($Exe) { Copy-GateBuild $stream $Exe }
         Install-Save
@@ -1257,6 +1419,43 @@ function Send-Pad([string]$step) {
     Add-Line "pad step not written: $step"
 }
 
+function Wait-GateGame {
+    if (-not [VicityGate.Job]::Wait($state.Job.Launcher, ($LauncherTimeout * 1000))) {
+        Add-Line "timeout: launcher after $LauncherTimeout s"
+        throw "the launcher had not ended after $LauncherTimeout s (vicity.ps1 -NoGui)"
+    }
+    $proc = $null
+    for ($i = 0; $i -lt 100 -and -not $proc; $i++) {
+        try { $proc = Find-GateChild $state.Job $state.Image $processName }
+        catch { $state.Unknown = $true; throw }
+        if (-not $proc) { Start-Sleep -Milliseconds 200 }
+    }
+    $state.Proc = $proc
+    $proc
+}
+
+function Close-GateGame($proc, $ended, $quick, $why) {
+    if (-not $ended) {
+        $proc.Refresh()
+        $asked = $false
+        try { $asked = $proc.CloseMainWindow() } catch { }
+        Add-Line "stop requested (the window's close$(if (-not $asked) { ': it has no window to close' })) at $(Get-Now) s: $why"
+        $wait = if ($quick -or -not $asked) { 10 } else { $CloseTimeout }
+        if (-not $proc.WaitForExit($wait * 1000)) {
+            Add-Line "timeout: ViCity $($proc.Id) after $wait s"
+            try { Stop-GateChild $state.Job $proc.Handle "ViCity $($proc.Id)" $wait }
+            catch { $state.Unknown = $true; throw }
+        } else { Add-Line "exit observed: ViCity $($proc.Id)" }
+    }
+    if ($ended) { Add-Line "exit observed: ViCity $($proc.Id)" }
+    if ($proc.HasExited) { Add-Line ("vicity-engine.exe exited with 0x{0:X8}" -f ([int64]$proc.ExitCode -band 0xFFFFFFFFL)) }
+}
+
+function Complete-GateRun($code) {
+    if (-not (Exit-GateInstall)) { return 3 }
+    return $code
+}
+
 # ---- the run ---------------------------------------------------------------------------------------------------
 
 $state = @{}
@@ -1298,17 +1497,7 @@ try {
     try {
         Start-GateLauncher "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -NoGui' -f $Launcher)
     } finally { Remove-Item env:VICITY_GATE_SETTINGS -ErrorAction SilentlyContinue }
-    if (-not [VicityGate.Job]::Wait($state.Job.Launcher, ($LauncherTimeout * 1000))) {
-        Add-Line "timeout: launcher after $LauncherTimeout s"
-        throw "the launcher had not ended after $LauncherTimeout s (vicity.ps1 -NoGui)"
-    }
-    $proc = $null
-    for ($i = 0; $i -lt 100 -and -not $proc; $i++) {
-        try { $proc = Find-GateChild $state.Job $state.Image $processName }
-        catch { $state.Unknown = $true; throw }
-        if (-not $proc) { Start-Sleep -Milliseconds 200 }
-    }
-    $state.Proc = $proc
+    $proc = Wait-GateGame
     $said = if (Test-Path -LiteralPath "$overrides.messages") { (Get-Content -LiteralPath "$overrides.messages") -join ' | ' } else { '' }
     if ($said) { Add-Line "launcher said: $said" }
     if (-not $proc) { throw "the launcher started no vicity-engine.exe$(if ($said) { ": $said" })" }
@@ -1489,20 +1678,7 @@ try {
 
     # The end: the measurement first, so that the shutdown never counts.
     Add-Line "measurement ends at $(Get-Now) s: $why$(if ($ended) { 'vicity-engine.exe ended by itself' })"
-    if (-not $ended) {
-        $proc.Refresh()
-        $asked = $false
-        try { $asked = $proc.CloseMainWindow() } catch { }
-        Add-Line "stop requested (the window's close$(if (-not $asked) { ': it has no window to close' })) at $(Get-Now) s: $why"
-        $wait = if ($quick -or -not $asked) { 10 } else { $CloseTimeout }
-        if (-not $proc.WaitForExit($wait * 1000)) {
-            Add-Line "timeout: ViCity $($proc.Id) after $wait s"
-            try { Stop-GateChild $state.Job $proc.Handle "ViCity $($proc.Id)" }
-            catch { $state.Unknown = $true; throw }
-        } else { Add-Line "exit observed: ViCity $($proc.Id)" }
-    }
-    if ($ended) { Add-Line "exit observed: ViCity $($proc.Id)" }
-    if ($proc.HasExited) { Add-Line ("vicity-engine.exe exited with 0x{0:X8}" -f ([int64]$proc.ExitCode -band 0xFFFFFFFFL)) }
+    Close-GateGame $proc $ended $quick $why
     if ($null -ne $memLow) { Add-Line "commit left lowest $memLow MB at $([Math]::Round($memLowAt, 1)) s into the run (the system's, sampled every 0.5 s)" }
 
     # What the run was given: every setting the launcher wrote for it.
@@ -1621,7 +1797,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $runDir 'summary.json'), ([ordered]@{ schema = 'vicity-gate-summary/1'; verdict = 'ERROR'; reasons = @($msg) } | ConvertTo-Json -Depth 4))
     $code = 3
 } finally {
-    if (-not (Exit-GateInstall)) { $code = 3 }
+    $code = Complete-GateRun $code
 }
 Write-Host "gate: $runDir"
 exit $code

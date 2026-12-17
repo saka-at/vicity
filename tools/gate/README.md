@@ -125,9 +125,11 @@ changes anything (`data\<title>\saves.gate-keep`), and put back over the run's s
 install's `bin\vicity-engine.exe` is kept the same way (`vicity-engine.exe.gate-keep`). The game's settings file is copied and
 restored. The launcher's rolling save backup is skipped for gate runs.
 
-A run that died (the PC stopped, the gate was killed) leaves its save in place and the copy beside it. The next
-run puts the copy back first and says so in capitals; what was in place, with anything played on it since, is
-kept as `saves.gate-left-<time>`. If the game is played before that next run, it is played on the run's save.
+An interruption can leave the benchmark save, settings and build in place. Avoid playing until recovery
+finishes. The next run checks for writers before trying recovery. It preserves a changed save as
+`saves.gate-left-<time>`, changed settings beside their originals and one build per incident as
+`<exe>.gate-left-<time>`. The settings backups live in `.gate-settings-keep` under the install, independent
+of the run folder.
 
 A scenario with a `save` keeps the player's profile (the part of the save that remembers the accepted first-start
 screens) and replaces the story's slots with the preset's. An install that never ran the game has no profile: the
@@ -153,6 +155,55 @@ Everything of a run goes to its own folder under `%LOCALAPPDATA%\vicity\vicity-g
 
 The exit code is the verdict: 0 PASS, 2 FAIL, 3 ERROR (3 also when something of the install could not be put
 back: the lines above it say what and where its copy is). 1: the gate itself failed.
+
+## If the gate refuses to start
+
+`not started: install locked or recovery incomplete` means the gate stopped before staging.
+`QUARANTINE` means cleanup could not finish. Both return 3. Read the detail on the same line and
+the preceding messages in `gate-lines.txt`. Paths below are relative to the affected install.
+Older installs use `jaxe` in place of `vicity-engine` and `jaxe.ps1` in place of `vicity.ps1`.
+
+| Message or detail | What to do |
+| --- | --- |
+| `a vicity-engine.exe runs` or `another game is running` | Close the game normally in every session, including other installs. Give a dump writer time to finish. Retry. |
+| `.gate-lock` open error | Another gate may hold the install. Wait for it. Check folder permissions. The lock closes automatically. Never delete it to bypass a live gate. |
+| `cannot lock image` | The gate tried for 10 seconds. Close readers of either exe and check write access. Retry. |
+| `unknown child status`, `ambiguous game`, `timeout waiting for` or a job/handle error | A process could still be writing. The gate waits up to 75 seconds for remaining members including dump writers. Do the idle checks below. |
+| `recorded gate still running`, `possible gate child still running`, `cannot verify process creation time` or `unexpected fence` | The previous gate or launcher may still be alive. Wait and retry. If uncertain, use Restart in Windows. |
+| `invalid or legacy` fence, `cannot remove` or read error on `.gate-active` | A damaged, older or locked fence needs the idle checks below. Release file locks before retrying. |
+| `install image changed` or `wrong install` | Check the title, path, junctions and build against `.gate-recovery.json`. Return to the original install before recovery. |
+| `invalid journal`, `missing recovery marker`, `missing or changed recovery material` or `missing or changed backup` | Restore intact copies from the same run if available. Otherwise follow manual recovery below. |
+| `THE SAVE WAS NOT PUT BACK`, `THE BUILD WAS NOT PUT BACK`, `SETTINGS NOT RESTORED`, `WORLD SCRIPT NOT REMOVED` or `install recovery incomplete` | Check the named file, locks, permissions and free space. Retry with the recovery files intact. |
+
+**Check for writers first.** Pause scheduled runs. In PowerShell run
+`Get-Process vicity-engine,jaxe -ErrorAction SilentlyContinue`. Expect no output. In Task Manager,
+Details, show the Command line column and check all sessions for both names, including `write-dump`,
+and for PowerShell running `gate.ps1`, `vicity.ps1` or `jaxe.ps1`. Wait for those to exit.
+If you cannot verify this, restart Windows and check again before starting anything.
+Hibernate preserves processes. Fast Startup may preserve the kernel even though it signs users out.
+A full restart changes the System process creation time used by the fence.
+
+**Fence only.** Retry first. With both images idle and locked, a valid `.gate-active` clears after a
+new boot or once the recorded gate and possible launcher have gone. After the idle checks, if an old
+or broken fence still prevents recovery, delete only `.gate-active` and retry. Leave the journal,
+its `.ready` marker and the backups for the gate.
+
+**Manual recovery for damaged records.** Keep launchers and other users out throughout. First copy
+the current files and all recovery material to a separate safe folder. Use the original title ID.
+
+1. Replace `data\<title>\saves` with a complete copy of `data\<title>\saves.gate-keep`. Move the
+   current tree aside first so benchmark-only files cannot survive a merge.
+2. For a build swap, copy `bin\vicity-engine.exe.gate-keep` over `bin\vicity-engine.exe`.
+3. For each of `settings.ini` and `launcher-wrote.ini`, copy the original from `.gate-settings-keep`
+   to `data\<title>`. Older journals point to `<run>\keep` in `Keep`. Verify hashes with `Get-FileHash`
+   against the journal when intact. Remove a generated file only if you know it was originally absent.
+4. Remove `bin\scripts\vicity_gate.luau`. Verify the restored save tree, executable and settings
+   against the originals. If a needed copy or presence decision is missing, recover it from a known
+   good backup before proceeding. Never use a `.tmp` file as an original.
+5. Only after verification, remove `.gate-active`, `.gate-recovery.json`, `.gate-recovery.json.ready`,
+   `.gate-recovery.json.tmp`, `.gate-settings-keep`, `data\<title>\saves.gate-keep` (also its `.tmp`
+   and `.done` siblings), `bin\vicity-engine.exe.gate-keep` and its `.tmp` sibling if present.
+   Keep the separate backup and any `.gate-left-*` files until satisfied.
 
 ## Working while it runs
 
