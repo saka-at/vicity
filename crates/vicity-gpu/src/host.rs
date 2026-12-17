@@ -5390,7 +5390,7 @@ enum Late {
     Write(usize, crate::queue::Written, usize, u64),
     /// A fence signalled behind the flights before it (a reference held:
     /// the title may release the fence before the flights land).
-    Signal(crate::fence::FenceRef, u64),
+    Signal(crate::fence::DeferredSignal),
 }
 
 struct Line {
@@ -6454,7 +6454,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
+pub(crate) fn late_signal(signal: impl FnOnce() -> crate::fence::DeferredSignal) -> bool {
     if !late() {
         return false;
     }
@@ -6462,7 +6462,7 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+    line.line.push(Late::Signal(signal()));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -9918,7 +9918,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence.this(), value),
+                Late::Signal(signal) => signal.publish(),
             }
         }
         if last > 0 {
