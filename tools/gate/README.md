@@ -409,6 +409,13 @@ by 1 ms, blocks the whole comparison, including median FPS. An empty board, esti
 unknown evidence version also blocks it. No common subset is cut out of the route. Regenerating a report from
 raw logs can recover interval data, but cannot establish launcher completion or pass admission.
 
+Use standalone `gate.ps1` summaries directly. For launcher runs supply the full Benchmark report.
+Its preset archive hash (`identity.build.save` starting with `preset:`) identifies a detached
+launcher summary, which is refused. The selected pass must be comparable with no issues, the
+report must be complete and unstopped, and restoration must have succeeded. These checks also
+apply with `--other-pc` and `--allow-fail`. `--force` only prints diagnostics (exit 2, no winner).
+Compare JSON distinguishes `comparable` from `refused` and includes warnings and forced diagnostics.
+
 ## The launcher's Benchmark
 
 The launcher's **Benchmark** (Home; `vicity.exe --benchmark [--yours]` without a window;
