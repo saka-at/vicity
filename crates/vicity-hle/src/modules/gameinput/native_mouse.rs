@@ -1935,6 +1935,12 @@ pub(super) fn analog_triggers(
     typed: &mut PadState,
     pointer: PointerKeys,
 ) {
+    // The title reads GameInput under the same hub lock as this poll.
+    // Avoid the bindings and ramp locks entirely when startup options rule
+    // out analog emulation. A live F10 disable still needs step(false) to reset.
+    if !native_mouse_hooks_wanted() || !super::mouse::mnk_enabled() {
+        return;
+    }
     static STATE: Mutex<Option<(super::analog::AnalogTriggers, std::time::Instant)>> =
         Mutex::new(None);
     let active = native_mouse_enabled()

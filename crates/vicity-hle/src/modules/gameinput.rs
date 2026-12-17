@@ -1840,15 +1840,21 @@ mod host {
         // The title window and the poll thread need not have the same layout.
         // SAFETY: plain queries. Poll levels (no typematic repeats), reporting
         // sided modifiers once and leaving mouse buttons to the mouse mapper.
-        let thread = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
-        let layout = unsafe { GetKeyboardLayout(thread) };
+        // A pad-only session still needs F3/F10. Defer the thread and layout
+        // queries until the first held key, then share the layout for this poll.
+        let mut layout = None;
         (0x08..=0xFE_u8)
             .filter(|vk| !(0x10..=0x12).contains(vk))
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-            .map(|vk| KeyState {
-                scan_code: unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, layout) },
-                virtual_key: vk,
-                ..Default::default()
+            .map(|vk| {
+                let layout = *layout.get_or_insert_with(|| unsafe {
+                    GetKeyboardLayout(GetWindowThreadProcessId(hwnd, std::ptr::null_mut()))
+                });
+                KeyState {
+                    scan_code: unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, layout) },
+                    virtual_key: vk,
+                    ..Default::default()
+                }
             })
             .collect()
     }
