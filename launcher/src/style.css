@@ -1097,10 +1097,11 @@ input.text::placeholder { color: var(--faint); }
 .trun { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 10px; align-items: start; }
 .trun .tn { width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; font-size: 11.5px; font-weight: 700; color: var(--dim); background: rgba(255, 255, 255, 0.05); }
 .trun.tkept .tn { background: var(--grad); color: var(--on-acc); }
-.trun .tb { min-width: 0; }
-.trun b { display: block; font-size: 12.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trun .tb { min-width: 0; overflow-wrap: anywhere; }
+.trun b { display: block; font-size: 12.5px; font-weight: 600; color: var(--ink); }
 .trun small { display: block; margin-top: 3px; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
 .trun.tkept small { color: var(--acc); }
+.trun .twarn { color: var(--amber); }
 .tbar { position: relative; height: 6px; margin-top: 6px; border-radius: 3px; background: rgba(255, 255, 255, 0.07); }
 .tbar i { display: block; height: 100%; width: var(--w); border-radius: inherit; background: var(--faint); transition: width 0.6s var(--ease); }
 .tbar.ok i { background: var(--grad); }
