@@ -354,6 +354,101 @@ fn legacy_state(state: u32) -> u32 {
     MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
 
+fn needs(i: usize) -> u32 {
+    if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ }
+}
+
+type Move = (usize, u32, u32);
+
+/// One current state per host texture. If slots disagree, the first
+/// description supplies the original layout for the reverse walk.
+struct Plan {
+    hosts: [Option<usize>; 7],
+    states: [u32; 7],
+    moved: Vec<Move>,
+}
+
+impl Plan {
+    fn require(&mut self, i: usize, wanted: u32) -> Option<Move> {
+        let host = self.hosts[i]?;
+        let first = self.hosts.iter().position(|&h| h == Some(host))?;
+        let state = self.states[first];
+        let next = if state & wanted != 0 { state } else { wanted };
+        for (j, h) in self.hosts.iter().enumerate() {
+            if *h == Some(host) {
+                self.states[j] = next;
+            }
+        }
+        if next == state {
+            return None;
+        }
+        let change = (first, legacy_state(state), legacy_state(next));
+        self.moved.push(change);
+        Some(change)
+    }
+
+    fn source(&mut self, i: usize) -> Option<Move> {
+        let host = self.hosts[i]?;
+        let first = self.hosts.iter().position(|&h| h == Some(host))?;
+        let state = legacy_state(self.states[first]);
+        // barriers::side maps shader reads to GENERIC_READ, which
+        // also holds a copy read. Reuse that layout for dispatch.
+        if state & (0x40 | 0x80) != 0
+            || crate::barriers::holds(crate::barriers::state_layout(state), crate::barriers::ACCESS_COPY_SOURCE)
+        {
+            return None;
+        }
+        self.require(first, ffx::STATE_COMPUTE_READ)
+    }
+}
+
+/// XeSS uses fewer inputs, but any named slot can be an alias source.
+/// Finish alias copies before moving their destinations. Only an explicitly
+/// named source needing a read layout moves ahead of its copy.
+pub(crate) fn prepare_dispatch<'a>(
+    list: &crate::host::HostList,
+    named: [This; 7],
+    states: &mut [u32; 7],
+    inputs: usize,
+) -> ([Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 7], Vec<Move>) {
+    let host: [_; 7] = std::array::from_fn(|i| {
+        if i < inputs || i == OUTPUT { crate::resource::host_resource(named[i]) } else { None }
+    });
+    let mut plan = Plan {
+        hosts: host.map(|h| h.map(|r| r.as_raw() as usize)),
+        states: *states,
+        moved: Vec::new(),
+    };
+    let record = |(i, from, to): Move| {
+        crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+    };
+    for i in 0..inputs {
+        if host[i].is_none() {
+            continue;
+        }
+        let source = crate::resource::alias_of(named[i]);
+        if let Some(s) = source
+            && let Some(j) = named.iter().position(|&r| r == s)
+        {
+            // Resolve an otherwise unused XeSS mask only if it supplies this copy.
+            if plan.hosts[j].is_none() {
+                plan.hosts[j] = crate::resource::host_resource(s).map(|r| r.as_raw() as usize);
+            }
+            if let Some(change) = plan.source(j) {
+                record(change);
+            }
+        }
+        crate::dlss::prepare_input(list, named[i], source);
+    }
+    for i in (0..inputs).chain([OUTPUT]) {
+        if let Some(change) = plan.require(i, needs(i)) {
+            record(change);
+        }
+    }
+    *states = plan.states;
+    (host, plan.moved)
+}
+
 fn once_failed(what: &str, result: u32) {
     FAILED.fetch_add(1, Relaxed);
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -385,23 +480,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
+        let mut states = title.resources.map(|r| r.state);
+        let (host, moved) = prepare_dispatch(list, named, &mut states, OUTPUT);
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
@@ -409,9 +489,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
+                    Some(h) => {
+                        crate::list::uses(list, named[i], legacy_state(needs(i)));
+                        ffx::resource(h, states[i])
+                    }
                     None => ffx::Resource::NONE,
                 };
             }
@@ -433,7 +515,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
+        for &(i, from, to) in moved.iter().rev() {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some(result) = result else { return };
@@ -488,4 +570,74 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transitions(states: &mut [u32; 7], hosts: [Option<usize>; 7]) -> Vec<Move> {
+        let mut plan = Plan { hosts, states: *states, moved: Vec::new() };
+        for i in 0..7 {
+            plan.require(i, needs(i));
+        }
+        *states = plan.states;
+        plan.moved
+    }
+
+    #[test]
+    fn only_resolved_slots_needing_a_change_get_a_transition_pair() {
+        // Compare with the old plan for all combinations of host copies
+        // and readable inputs / writable output, including missing masks.
+        for ready in 0u32..128 {
+            let states = std::array::from_fn(|i| {
+                if ready & (1 << i) == 0 { 1 << 8 } else { needs(i) }
+            });
+            for hosts in 0u32..128 {
+                let mut stated = states;
+                let slots = std::array::from_fn(|i| (hosts & (1 << i) != 0).then_some(i));
+                let moved = transitions(&mut stated, slots);
+                let before = 2 * (hosts & !ready).count_ones() as usize;
+                assert_eq!(2 * moved.len(), before);
+                for (i, from, to) in moved {
+                    assert_ne!(hosts & (1 << i), 0);
+                    assert_eq!((from, to), (4, if i == OUTPUT { 8 } else { 0x40 }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_masks_share_one_transition_but_distinct_textures_do_not() {
+        for (second, count) in [(1, 1), (2, 2)] {
+            let mut states = [1 << 8; 7];
+            let hosts = [None, None, None, None, Some(1), Some(second), None];
+            let moved = transitions(&mut states, hosts);
+            assert_eq!(moved.len(), count);
+            assert_eq!(states[4..6], [ffx::STATE_COMPUTE_READ; 2]);
+        }
+    }
+
+    #[test]
+    fn conflicting_masks_use_the_first_layout_and_one_read_transition() {
+        let mut states = [1 << 8; 7];
+        states[5] = ffx::STATE_UNORDERED_ACCESS;
+        let hosts = [None, None, None, None, Some(1), Some(1), None];
+        assert_eq!(transitions(&mut states, hosts), [(4, 4, 0x40)]);
+        assert_eq!(states[4..6], [ffx::STATE_COMPUTE_READ; 2]);
+    }
+
+    #[test]
+    fn named_source_moves_once_before_copy_and_restores_in_reverse() {
+        let mut plan = Plan { hosts: [None; 7], states: [1 << 8; 7], moved: Vec::new() };
+        plan.hosts[0] = Some(1);
+        plan.hosts[OUTPUT] = Some(2);
+        assert_eq!(plan.source(0), Some((0, 4, 0x40)));
+        assert_eq!(plan.source(0), None);
+        assert_eq!(plan.require(0, needs(0)), None);
+        assert_eq!(plan.source(OUTPUT), Some((OUTPUT, 4, 0x40)));
+        assert_eq!(plan.require(OUTPUT, needs(OUTPUT)), Some((OUTPUT, 0x40, 8)));
+        let back: Vec<_> = plan.moved.iter().rev().map(|&(i, a, b)| (i, b, a)).collect();
+        assert_eq!(back, [(OUTPUT, 8, 0x40), (OUTPUT, 0x40, 4), (0, 0x40, 4)]);
+    }
 }
