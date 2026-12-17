@@ -304,7 +304,17 @@ fn interval_failure(summary: &Json) -> String {
         let details = problems.iter().filter_map(Json::str).collect::<Vec<_>>().join(", ");
         return format!("interval evidence failed ({details})");
     }
-    if proof.get("schema").and_then(Json::str).is_some_and(|s| s != "vicity-eligibility/2") {
+    // Older /2 summaries can use rounded board seconds only for short rows.
+    let legacy_long_row = |seg: &Json| {
+        seg.get("scored_us").is_none() && list(seg, "intervals").is_some_and(|rows| rows.iter().any(|row| {
+            let Json::Arr(parts) = row else { return false };
+            let [a, b, Json::Bool(_)] = parts.as_slice() else { return false };
+            integer(a).zip(integer(b)).is_some_and(|(a, b)| b - a > crate::perf::STALL_MS)
+        }))
+    };
+    if proof.get("schema").and_then(Json::str).is_some_and(|s| s != "vicity-eligibility/2")
+        || list(proof, "segments").is_some_and(|segments| segments.iter().any(legacy_long_row))
+    {
         return "legacy interval evidence (regenerate from complete logs)".into();
     }
     if list(proof, "segments").is_none_or(<[_]>::is_empty)
@@ -647,9 +657,18 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
     let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = (runs.iter().step_by(2).collect(), runs.iter().skip(1).step_by(2).collect());
     let mut refusals = Vec::new();
+    let mut stalls = Vec::new();
     let mut verified: Vec<Vec<Stretch>> = Vec::new();
-    for (file, selected) in summaries {
+    for (i, (file, selected)) in summaries.iter().enumerate() {
         selected.check(file, &mut refusals);
+        // Only interval_failure diagnoses a boundary stall. A long row by
+        // itself says neither that comparison failed nor that the row was kept.
+        if let Some(rows) = selected.at(&["board", "eligibility"]).and_then(|p| list(p, "stalls")) {
+            let side = if i % 2 == 0 { "A" } else { "B" };
+            for stall in rows.iter().filter_map(Json::str) {
+                stalls.push(format!("run {side} ({file}), pair {}: {stall}", i / 2 + 1));
+            }
+        }
         match windows(selected) {
             None => refusals.push(format!("{file}: {}", interval_failure(selected))),
             Some(w) if verified.iter().any(|other| !aligned(other, &w)) => {
@@ -771,25 +790,24 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     if o.force {
         notes.push("warning (--force): diagnostic only, no winner".into());
     }
-    let base = Json::obj()
-        .with("schema", "vicity-gate-compare/1")
-        .with("refused", refused)
-        .with("comparable", comparable)
-        .with("warnings", notes.iter().map(|n| Json::from(n.as_str())).collect::<Vec<_>>());
     if refused {
-        for (file, selected) in summaries {
-            if let Some(proof) = selected.at(&["board", "eligibility"]) {
-                for stall in list(proof, "stalls").unwrap_or_default().iter().filter_map(Json::str) {
-                    refusals.push(format!("{file}: {stall}"));
-                }
-            }
-        }
         if !comparable {
             let _ = writeln!(text, "REFUSED: these runs are not comparable");
         }
         for r in refusals.iter().chain(&notes) {
             let _ = writeln!(text, "  {r}");
         }
+    }
+    for stall in &stalls {
+        let _ = writeln!(text, "note: {stall}");
+    }
+    let base = Json::obj()
+        .with("schema", "vicity-gate-compare/1")
+        .with("refused", refused)
+        .with("comparable", comparable)
+        .with("warnings", notes.iter().map(|n| Json::from(n.as_str())).collect::<Vec<_>>())
+        .with("notes", stalls.into_iter().map(Json::from).collect::<Vec<_>>());
+    if refused {
         let mut json = base.with("reasons", refusals.iter().map(|r| Json::from(r.as_str())).collect::<Vec<_>>());
         if o.force {
             let mut diagnostics = Vec::new();

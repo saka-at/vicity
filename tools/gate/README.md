@@ -415,8 +415,11 @@ pair of runs, compare checks each segment separately.
   to less than 1000 ms from the start marker. Moving one exclusion one row fails.
 - The sum of kept present times (`scored_us`) may differ by at most 1.998 s per
   segment, the previous two 999 ms edge allowances combined. This cap includes
-  any duration difference and present timing slack. For earlier eligibility maps
-  with only short rows, compare reserves 5 ms for rounding each board total.
+  any duration difference and present timing slack. The 1.998 s cap bounds scored
+  time only, with position differences limited to less than 1 s at each edge
+  relative to its own marker and less than 1.5 s at the last row's end relative
+  to the start marker. For earlier eligibility maps with only short rows, compare
+  reserves 5 ms for rounding each board total.
 
 Rows must span at least 998 ms and have both draw counts. Per-frame presents must
 sum to the row span within 2 ms, one millisecond per timestamp edge. Frame lines
@@ -433,12 +436,20 @@ from complete logs. Regeneration alone cannot certify launcher admission or clea
   the skip, including time before and between segments. Their positions are not
   matched across runs. Only the play-length rule (within 20% of the median) guards
   against different coverage of those windows.
-- Rows longer than 1500 ms inside a segment count as usual with complete present
-  evidence. Without it they fail. A stall across a segment edge can put the whole
-  row on just one side of the comparison. Compare reports **refused with stall**
-  and gives the segment, row end time and length. Show this refusal with the results.
-  Do not rerun until the stall disappears. Other checks, including the frame-line
-  gap limit, still apply to runs with stalls.
+- Compare notes each row longer than 1500 ms that overlaps a segment, even on refusal,
+  for example `note: run B (b), pair 1: stall in segment 0 (spin), row ending at unix_ms 1900000120600, 1600 ms`.
+  JSON `notes` carries the same text without `note: `. The length covers the whole
+  row, which can contain several frames. Kept interior rows with complete present
+  evidence score in full. Low-draw exclusions still apply.
+- Against a steady run, interior stalls of roughly 1.5 to 2.5 s can pass. Longer
+  stalls usually cost two or more rows. Losing two rows or shifting an exclusion gives
+  `different scored intervals by segment row`. A frame-line gap over 7500 ms gives
+  `interval evidence failed (gap in frame lines)`. A stall across a marker gives
+  `interval evidence failed (stall across segment boundary)`, including a long
+  hitch at a churn teleport. The notes name both segments at a shared marker.
+  Compare prints `REFUSED: these runs are not comparable` before the reasons and notes.
+  Show and report the run with its notes and any refusal. Never rerun it to get
+  an admitted comparison.
 - Standalone admissions are unlabelled. The launcher wrapper and preset checks
   guard against accidental use of a detached pass. They cannot detect tampering.
 

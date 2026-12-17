@@ -36,7 +36,7 @@ impl Lab {
         };
         let fps = if matches!(variant, "pin" | "fast" | "short" | "empty") { 60 } else { 50 };
         for t in (2..420).step_by(5) {
-            if variant == "frame-hole" && t == 122 { continue; }
+            if matches!(variant, "frame-hole" | "stall-frame-hole") && t == 122 { continue; }
             let draws = if t < 60 { 12 } else { 3000 };
             let dropped = match (variant, t) {
                 ("dropped", 122) => "1",
@@ -74,7 +74,13 @@ impl Lab {
             gate(edge + 8.060, "segment c02 ends");
         } else {
             gate(100. + shift, "segment spin starts");
-            gate(if fixture { 115. + shift } else { 160. + shift }, "segment spin ends");
+            let end = match variant {
+                "longer-499" => 160.499,
+                "longer-500" => 160.500,
+                _ if fixture => 115. + shift,
+                _ => 160. + shift,
+            };
+            gate(end, "segment spin ends");
         }
         if variant == "repeat" {
             gate(170., "segment spin starts");
@@ -130,7 +136,9 @@ impl Lab {
                 let (n, ms) = if slow { (25, 40) } else if variant == "pin" { (100, 10) } else { (50, 20) };
                 let shift: usize = variant.strip_prefix("move").and_then(|v| v.parse().ok()).unwrap_or_default();
                 let offset = |end: usize| match end {
+                    106.. if variant == "churn-stall" => 610,
                     _ if variant.starts_with("churn") => if end < 106 { 10 } else { 15 },
+                    120.. if matches!(variant, "stall-three" | "stall-frame-hole") => 2000,
                     120.. if matches!(variant, "stall" | "stall-short" | "stall-empty") => 600,
                     160.. if variant == "stall-end" => 600,
                     109..=111 => shift,
@@ -292,6 +300,115 @@ fn adjacent_churn_segments_can_fit_an_extra_trailing_row() {
     }
     lab.compare(&a, &b, &[], false);
     lab.compare(&lab.report("a", 102, "churn"), &lab.report("b", 103, "churn-long"), &[], true);
+}
+
+// Lab::compare repeats the pair three times. Each input must have exactly
+// one line per affected segment, with the same details in the JSON.
+fn assert_b_notes(text: &str, json: &Json, stalls: &[&str]) {
+    let mut notes = Vec::new();
+    for pair in 1..=3 {
+        for stall in stalls {
+            notes.push(format!("run B (b), pair {pair}: {stall}"));
+        }
+    }
+    let lines: Vec<_> = text.lines().filter_map(|line| line.strip_prefix("note: ")).collect();
+    assert_eq!(lines, notes);
+    assert_eq!(json.get("notes"), Some(&Json::Arr(notes.into_iter().map(Json::from).collect())));
+}
+
+#[test]
+fn admitted_stall_is_a_note_even_with_force() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let b = lab.report("b", 0, "stall");
+    for flags in [&[][..], &["--force"], &["--intended", "VICITY_UPSCALER"]] {
+        let (text, json) = lab.compare(&a, &b, flags, !flags.is_empty());
+        assert_b_notes(&text, &json, &["stall in segment 0 (spin), row ending at unix_ms 1900000120600, 1600 ms"]);
+        assert_eq!(json.get("comparable"), Some(&Json::Bool(!flags.contains(&"--intended"))));
+        match flags {
+            [] => assert!(json.get("reasons").is_none()),
+            ["--force"] => assert_eq!(json.get("reasons"), Some(&Json::Arr(vec![]))),
+            _ => assert!(!json.get("reasons").unwrap().pretty().contains("stall")),
+        }
+    }
+}
+
+#[test]
+fn shared_churn_stall_names_both_segments() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "churn");
+    let b = lab.report("b", 0, "churn-stall");
+    let (text, json) = lab.compare(&a, &b, &[], true);
+    let reason = "interval evidence failed (stall across segment boundary)";
+    assert!(text.contains(reason), "{text}");
+    assert!(json.get("reasons").unwrap().pretty().contains(reason));
+    assert_b_notes(&text, &json, &[
+        "stall in segment 0 (c01), row ending at unix_ms 1900000106610, 1600 ms",
+        "stall in segment 1 (c02), row ending at unix_ms 1900000106610, 1600 ms",
+    ]);
+}
+
+#[test]
+fn interior_stall_costing_two_rows_refuses() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let b = lab.report("b", 0, "stall-three");
+    for (run, rows) in [(&a, 60.), (&b, 58.)] {
+        assert_eq!(run.at(&["board", "figures", "rows"]).and_then(Json::num), Some(rows));
+        assert_eq!(run.at(&["board", "figures", "seconds"]).and_then(Json::num), Some(60.));
+    }
+    let (text, json) = lab.compare(&a, &b, &[], true);
+    let reason = "b: different scored intervals by segment row";
+    assert!(text.contains(reason), "{text}");
+    assert_eq!(json.get("reasons"), Some(&Json::Arr(vec![Json::from(reason); 3])));
+    let stall = "stall in segment 0 (spin), row ending at unix_ms 1900000122000, 3000 ms";
+    assert_b_notes(&text, &json, &[stall]);
+    let (text, json) = lab.compare(&a, &lab.report("b", 0, "stall-frame-hole"), &[], true);
+    assert!(text.contains("interval evidence failed (gap in frame lines)"), "{text}");
+    assert_b_notes(&text, &json, &[stall]);
+}
+
+#[test]
+fn excluded_stall_is_reported_but_unscored() {
+    let lab = Lab::new();
+    let a = lab.report("a", 120, "");
+    let b = lab.report("b", 120, "stall");
+    assert_eq!(b.at(&["board", "figures", "seconds"]).and_then(Json::num), Some(57.));
+    assert_eq!(b.at(&["board", "figures", "frame_ms", "longest"]).and_then(Json::num), Some(40.));
+    let (text, json) = lab.compare(&a, &b, &[], false);
+    assert_b_notes(&text, &json, &["stall in segment 0 (spin), row ending at unix_ms 1900000120600, 1600 ms"]);
+}
+
+#[test]
+fn old_summary_without_scored_us_requires_short_rows() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let old = |variant| {
+        let b = lab.report("b", 0, variant).pretty();
+        Json::parse(&b.lines().filter(|line| !line.contains("\"scored_us\"")).collect::<String>()).unwrap()
+    };
+    lab.compare(&a, &old(""), &[], false);
+    let (text, _) = lab.compare(&a, &old("stall"), &[], true);
+    assert!(text.contains("legacy interval evidence (regenerate from complete logs)"), "{text}");
+}
+
+#[test]
+fn legacy_interval_schema_requests_regeneration() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let b = lab.report("b", 0, "");
+    let old = Json::parse(&b.pretty().replace("vicity-eligibility/2", "vicity-eligibility/1")).unwrap();
+    let (text, _) = lab.compare(&a, &old, &[], true);
+    assert!(text.contains("legacy interval evidence (regenerate from complete logs)"), "{text}");
+}
+
+#[test]
+fn segment_duration_difference_refuses_at_500_ms() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    lab.compare(&a, &lab.report("b", 0, "longer-499"), &[], false);
+    let (text, _) = lab.compare(&a, &lab.report("b", 0, "longer-500"), &[], true);
+    assert!(text.contains("different scored intervals by segment row"), "{text}");
 }
 
 #[test]
