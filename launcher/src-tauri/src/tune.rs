@@ -138,7 +138,7 @@ pub const DETAIL_KEYS: [&str; 14] = [
 pub const INPUT_SCRIPT: &str =
     "45s press A\r\n60s press A\r\n75s press A\r\n90s press A\r\n20s stick r 0.6 0\r\n";
 
-/// Up to this long to reach the world (a first start compiles shaders).
+/// Overall run limit, including loading and sampling (a first start compiles shaders).
 pub const MAX_RUN: Duration = Duration::from_secs(7 * 60);
 /// This long in the world, then the game is closed.
 pub const IN_WORLD: Duration = Duration::from_secs(100);
@@ -386,6 +386,72 @@ pub fn measure(text: &str) -> Reading {
 
 // ---------- deciding ----------
 
+/// How measurement finished, independent of the reading and subsequent teardown.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RunEnd {
+    Completed,
+    EndedEarly,
+    Stopped,
+    WorldTimedOut,
+    SamplingTimedOut,
+}
+
+/// Only a child confirmed running at the close request can complete a measurement.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Close {
+    NotRunning,
+    Clean,
+    Failed,
+    TimedOut,
+}
+
+impl Close {
+    fn after_request(exit_success: Option<bool>, deadline_reached: bool) -> Option<Self> {
+        match exit_success {
+            Some(true) => Some(Self::Clean),
+            Some(false) => Some(Self::Failed),
+            None if deadline_reached => Some(Self::TimedOut),
+            None => None,
+        }
+    }
+}
+
+fn measurement_end(
+    running: bool,
+    stopped: bool,
+    elapsed: Duration,
+    in_world: Option<Duration>,
+) -> Option<RunEnd> {
+    if stopped {
+        Some(RunEnd::Stopped)
+    } else if !running {
+        Some(RunEnd::EndedEarly)
+    } else if in_world.is_some_and(|t| t >= IN_WORLD) {
+        Some(RunEnd::Completed)
+    } else if elapsed >= MAX_RUN {
+        Some(if in_world.is_some() {
+            RunEnd::SamplingTimedOut
+        } else {
+            RunEnd::WorldTimedOut
+        })
+    } else {
+        None
+    }
+}
+
+impl RunEnd {
+    fn at_close(self, close: Close) -> Self {
+        // The game can exit between the last poll and the close request.
+        if self == Self::Completed && close == Close::NotRunning {
+            Self::EndedEarly
+        } else {
+            self
+        }
+    }
+}
+
 /// One run of the game.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -396,14 +462,16 @@ pub struct Run {
     pub lines: usize,
     /// The log showed the world.
     pub world: bool,
-    /// The game ended by itself before it was closed (a crash, or closed by hand).
+    pub end: RunEnd,
+    pub close: Close,
+    /// Kept for launchers reading the original progress and report format.
     pub ended_early: bool,
     /// Seconds the game ran.
     pub secs: u64,
 }
 
 /// What the runs come to.
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Outcome {
     /// The step to recommend: the first (most detailed) that reached the target, else the fastest one.
@@ -411,11 +479,12 @@ pub struct Outcome {
     /// Its frame rate.
     pub fps: Option<f64>,
     pub reached: bool,
+    pub restore_failed: bool,
 }
 
 /// Whether the runs can stop here: this run reached the target (`if ($fps -ge $target) { break }`).
 pub fn reached(target: u32, run: &Run) -> bool {
-    run.fps.is_some_and(|f| f >= f64::from(target))
+    run.end == RunEnd::Completed && run.fps.is_some_and(|f| f >= f64::from(target))
 }
 
 /// `Invoke-Tune`'s choice: the most detailed step that reaches the target, else the step closest to it (the
@@ -426,10 +495,11 @@ pub fn decide(target: u32, runs: &[Run]) -> Outcome {
             kept: Some(r.step),
             fps: r.fps,
             reached: true,
+            restore_failed: false,
         };
     }
     let mut best: Option<&Run> = None;
-    for r in runs {
+    for r in runs.iter().filter(|r| r.end == RunEnd::Completed) {
         if let Some(f) = r.fps
             && best.and_then(|b| b.fps).is_none_or(|bf| f > bf)
         {
@@ -440,7 +510,28 @@ pub fn decide(target: u32, runs: &[Run]) -> Outcome {
         kept: best.map(|r| r.step),
         fps: best.and_then(|r| r.fps),
         reached: false,
+        restore_failed: false,
     }
+}
+
+/// A stopped or failed session cannot offer even an earlier step. A journal left
+/// behind can mean cleanup failed even when the file copies all succeeded.
+fn final_outcome(
+    target: u32,
+    runs: &[Run],
+    stopped: bool,
+    failed: Option<&str>,
+    restore_problems: &[String],
+    journal_pending: bool,
+) -> Outcome {
+    let restore_failed = !restore_problems.is_empty() || journal_pending;
+    if stopped || failed.is_some() || restore_failed {
+        return Outcome {
+            restore_failed,
+            ..Outcome::default()
+        };
+    }
+    decide(target, runs)
 }
 
 /// The report file's text (`logs\tune-*.txt`, the classic launcher's format, in English).
@@ -461,6 +552,10 @@ pub fn report_text(
             name(k),
             o.fps.unwrap_or_default()
         ),
+        (None, _) if o.restore_failed => {
+            "Nothing to recommend. Recommendations withheld because restore did not finish.".into()
+        }
+        (None, _) if runs.iter().any(|r| r.fps.is_some()) => "Nothing to recommend.".to_owned(),
         (None, _) => "No run gave a frame rate reading: nothing to recommend.".to_owned(),
     };
     let mut lines = vec![head];
@@ -470,23 +565,39 @@ pub fn report_text(
     if let Some(e) = failed {
         lines.push(format!("The game did not start: {e}"));
     }
-    lines.push(match save {
-        Some(n) => format!("Played on the save preset {n}; your own save was put back."),
-        None => "Played on your own save.".into(),
-    });
-    lines.push("Nothing was changed: the launcher offers these settings to take.".into());
+    if o.kept.is_some() {
+        lines.push(match save {
+            Some(n) => format!("Played on the save preset {n}; your own save was put back."),
+            None => "Played on your own save.".into(),
+        });
+        lines.push("Nothing was changed: the launcher offers these settings to take.".into());
+    }
     lines.push(String::new());
     for r in runs {
-        lines.push(match r.fps {
+        let mut line = match r.fps {
             Some(f) => format!("{}: {f} fps", name(r.step)),
             None => format!("{}: no reading", name(r.step)),
+        };
+        line.push_str(match r.end {
+            RunEnd::Completed if r.fps.is_none() => " (excluded: no usable samples)",
+            RunEnd::Completed => "",
+            RunEnd::EndedEarly => " (excluded: game exited or could not be tracked before close)",
+            RunEnd::Stopped => " (excluded: stopped by the user)",
+            RunEnd::WorldTimedOut => " (excluded: never reached the world in time)",
+            RunEnd::SamplingTimedOut => " (excluded: sampling window cut short by the run limit)",
         });
+        line.push_str(match r.close {
+            Close::Failed => " (warning: non-zero exit during close)",
+            Close::TimedOut => " (warning: close timed out, forced termination requested)",
+            Close::Clean | Close::NotRunning => "",
+        });
+        lines.push(line);
     }
     lines.iter().map(|l| format!("{l}\r\n")).collect()
 }
 // i18n-ignore-end
 
-/// [`report_text`] in the player's language, for `--tune`'s output (the same lines; English: the same text).
+/// Localized CLI summary. Detailed diagnostics are in the English report file.
 pub fn report_shown(
     target: u32,
     runs: &[Run],
@@ -495,6 +606,9 @@ pub fn report_shown(
     failed: Option<&str>,
     save: Option<&str>,
 ) -> String {
+    if crate::i18n::code() == "en" {
+        return report_text(target, runs, o, stopped, failed, save);
+    }
     let head = match (o.kept, o.reached) {
         (Some(k), true) => tr!("tune.report.reached", step = step_shown(k), target = target),
         (Some(k), false) => tr!(
@@ -503,6 +617,7 @@ pub fn report_shown(
             step = step_shown(k),
             fps = o.fps.unwrap_or_default()
         ),
+        (None, _) if runs.iter().any(|r| r.fps.is_some()) => tr!("ui.tune.head_none"),
         (None, _) => tr!("tune.report.none"),
     };
     let mut lines = vec![head];
@@ -512,11 +627,13 @@ pub fn report_shown(
     if let Some(e) = failed {
         lines.push(tr!("tune.report.failed", error = e));
     }
-    lines.push(match save {
-        Some(n) => tr!("tune.report.save_preset", name = n),
-        None => tr!("tune.report.save_own"),
-    });
-    lines.push(tr!("tune.report.nothing_changed"));
+    if o.kept.is_some() {
+        lines.push(match save {
+            Some(n) => tr!("tune.report.save_preset", name = n),
+            None => tr!("tune.report.save_own"),
+        });
+        lines.push(tr!("tune.report.nothing_changed"));
+    }
     lines.push(String::new());
     for r in runs {
         lines.push(match r.fps {
@@ -1280,29 +1397,18 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
         let t0 = Instant::now();
         let mut world_at: Option<Instant> = None;
         let mut next_look = t0 + LOOK_EVERY;
-        let mut ended_early = false;
-        loop {
-            let exited = cx
-                .game
-                .lock()
-                .ok()
-                .and_then(|mut g| g.as_mut().map(|c| c.try_wait().ok().flatten().is_some()))
-                .unwrap_or(true);
-            if exited {
-                ended_early = true;
-                break;
-            }
-            if cx.stop.load(Ordering::SeqCst) {
-                stopped = true;
-                break;
-            }
-            if t0.elapsed() >= MAX_RUN {
-                break;
-            }
-            if world_at.is_some_and(|w| w.elapsed() >= IN_WORLD) {
-                break;
-            }
+        let end = loop {
+            let running =
+                cx.game.lock().ok().is_some_and(|mut g| {
+                    g.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+                });
             let now = Instant::now();
+            stopped = cx.stop.load(Ordering::SeqCst);
+            if let Some(end) =
+                measurement_end(running, stopped, now - t0, world_at.map(|w| now - w))
+            {
+                break end;
+            }
             if world_at.is_none() && now >= next_look {
                 next_look = now + LOOK_EVERY;
                 if in_world(&read_log(&err_log)) {
@@ -1314,10 +1420,10 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
                 None => say("loading", i, t0.elapsed().as_secs(), &runs),
             }
             std::thread::sleep(Duration::from_millis(500));
-        }
+        };
         let secs = t0.elapsed().as_secs();
         say(if stopped { "stopping" } else { "closing" }, i, 0, &runs);
-        end_game(
+        let close = end_game(
             cx.game,
             pid,
             if stopped {
@@ -1326,6 +1432,7 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
                 CLOSE_WAIT
             },
         );
+        let end = end.at_close(close);
         // A game the run's game started in its place (a title that starts itself again) ends with it.
         job.end_all();
         guard.note(None, None);
@@ -1336,7 +1443,9 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
             fps: r.fps,
             lines: r.lines,
             world: in_world(&text),
-            ended_early,
+            end,
+            close,
+            ended_early: end == RunEnd::EndedEarly,
             secs,
         };
         let done = reached(target, &run);
@@ -1361,10 +1470,18 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
     } else {
         guard.restore()
     };
+    stopped |= cx.stop.load(Ordering::SeqCst);
+    let outcome = final_outcome(
+        target,
+        &runs,
+        stopped,
+        failed.as_ref().map(|f| f.0.as_str()),
+        &restore_problems,
+        pending(root),
+    );
     drop(held);
     let _ = let_go(root);
     let _ = fs::remove_file(&script);
-    let outcome = decide(target, &runs);
     let picks = outcome
         .kept
         .map(|k| recommend(cx.hw.rtx, target, k))
@@ -1403,20 +1520,35 @@ fn read_log(p: &Path) -> String {
 }
 
 /// Closes the game as its window's close button would (`CloseMainWindow`), and ends it after `wait`.
-fn end_game(hold: &Mutex<Option<Child>>, pid: u32, wait: Duration) {
-    let Ok(mut g) = hold.lock() else { return };
-    let Some(mut c) = g.take() else { return };
-    if c.try_wait().ok().flatten().is_none() {
-        game::close_windows(pid);
-        let until = Instant::now() + wait;
-        while Instant::now() < until && c.try_wait().ok().flatten().is_none() {
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        if c.try_wait().ok().flatten().is_none() {
+fn end_game(hold: &Mutex<Option<Child>>, pid: u32, wait: Duration) -> Close {
+    let Ok(mut g) = hold.lock() else {
+        return Close::NotRunning;
+    };
+    let Some(mut c) = g.take() else {
+        return Close::NotRunning;
+    };
+    match c.try_wait() {
+        Ok(None) => {}
+        Ok(Some(_)) => return Close::NotRunning,
+        Err(_) => {
             let _ = c.kill();
+            let _ = c.wait();
+            return Close::NotRunning;
         }
     }
-    let _ = c.wait();
+    game::close_windows(pid);
+    let until = Instant::now() + wait;
+    loop {
+        let success = c.try_wait().ok().flatten().map(|status| status.success());
+        if let Some(close) = Close::after_request(success, Instant::now() >= until) {
+            if close == Close::TimedOut {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return close;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// The games of the runs, ended with the launcher however it ends (a Windows job object that kills what is in it
@@ -1649,9 +1781,145 @@ mod tests {
             fps,
             lines: 20,
             world: true,
+            end: RunEnd::Completed,
+            close: Close::Clean,
             ended_early: false,
             secs: 200,
         }
+    }
+
+    #[test]
+    fn teardown_warnings_preserve_mains_first_target_and_fastest_tie() {
+        let end = measurement_end(true, false, IN_WORLD, Some(IN_WORLD)).unwrap();
+        assert_eq!(Close::after_request(None, false), None);
+        for (exit, expected) in [
+            (Some(true), Close::Clean),
+            (None, Close::TimedOut),
+            (Some(false), Close::Failed),
+        ] {
+            let close = Close::after_request(exit, true).unwrap();
+            assert_eq!(close, expected);
+            let runs = [48.0, 60.0, 60.0]
+                .into_iter()
+                .enumerate()
+                .map(|(step, fps)| Run {
+                    end: end.at_close(close),
+                    close,
+                    ..run(step, Some(fps))
+                })
+                .collect::<Vec<_>>();
+            for target in [60, 90] {
+                let o = final_outcome(target, &runs, false, None, &[], false);
+                assert_eq!(o.kept, Some(1));
+                assert_eq!(o.fps, Some(60.0));
+                assert_eq!(o.reached, target == 60);
+                let text = report_text(target, &runs, &o, false, None, None);
+                match close {
+                    Close::Clean => assert!(!text.contains("warning")),
+                    Close::TimedOut => assert_eq!(text.matches("close timed out").count(), 3),
+                    Close::Failed => assert_eq!(text.matches("non-zero exit").count(), 3),
+                    Close::NotRunning => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_requires_the_full_window_and_a_live_child_at_close() {
+        let short = Some(IN_WORLD - Duration::from_secs(1));
+        assert_eq!(measurement_end(true, false, IN_WORLD, short), None);
+        assert_eq!(
+            measurement_end(true, false, MAX_RUN, None),
+            Some(RunEnd::WorldTimedOut)
+        );
+        assert_eq!(
+            measurement_end(true, false, MAX_RUN, short),
+            Some(RunEnd::SamplingTimedOut)
+        );
+        assert_eq!(
+            measurement_end(true, true, IN_WORLD, short),
+            Some(RunEnd::Stopped)
+        );
+        let early = measurement_end(false, false, IN_WORLD, short).unwrap();
+        assert_eq!(early, RunEnd::EndedEarly);
+        assert_eq!(RunEnd::Completed.at_close(Close::NotRunning), early);
+        let mut runs = [run(0, Some(60.0)), run(1, Some(60.0))];
+        runs[0].end = early;
+        for target in [60, 90] {
+            assert_eq!(decide(target, &runs).kept, Some(1));
+        }
+    }
+
+    #[test]
+    fn sampled_early_exit_cannot_stop_tune_or_win_the_fallback() {
+        let reading = measure(&run_log(10, 0, 0, 16, 95.0, 4000));
+        let early = Run {
+            end: RunEnd::EndedEarly,
+            ended_early: true,
+            lines: reading.lines,
+            ..run(0, reading.fps)
+        };
+        let runs = [early, run(1, Some(55.0))];
+        assert!(runs[0].fps.unwrap() > 90.0);
+        assert_eq!(runs[0].lines, MIN_READINGS);
+        assert!(!reached(60, &runs[0]));
+        assert_eq!(decide(60, &runs), decide(60, &runs[1..]));
+        assert_eq!(decide(50, &runs).kept, Some(1));
+    }
+
+    #[test]
+    fn no_pick_from_incomplete_runs_even_with_samples() {
+        let runs = [RunEnd::Stopped, RunEnd::WorldTimedOut, RunEnd::EndedEarly]
+            .into_iter()
+            .enumerate()
+            .map(|(step, end)| Run {
+                end,
+                ended_early: end == RunEnd::EndedEarly,
+                ..run(step, Some(90.0))
+            })
+            .collect::<Vec<_>>();
+        assert!(runs.iter().all(|r| !reached(60, r)));
+        assert_eq!(decide(60, &runs), Outcome::default());
+        assert_eq!(decide(120, &runs), Outcome::default());
+        let o = decide(60, &runs);
+        let text = report_text(60, &runs, &o, true, None, Some("preset"));
+        assert!(text.starts_with("Nothing to recommend.\r\n"));
+        assert!(text.contains("stopped by the user"));
+        assert!(text.contains("never reached the world"));
+        assert!(text.contains("game exited or could not be tracked"));
+        assert!(text.contains("90 fps"));
+        assert!(!text.contains("put back"));
+        assert!(!text.contains("offers"));
+        assert_eq!(
+            text,
+            report_shown(60, &runs, &o, true, None, Some("preset"))
+        );
+    }
+
+    #[test]
+    fn interrupted_session_or_incomplete_restore_suppresses_every_pick() {
+        let runs = [run(0, Some(65.0)), run(1, Some(70.0))];
+        for target in [60, 90] {
+            let finish = |stopped, problems: &[String], pending| {
+                final_outcome(target, &runs, stopped, None, problems, pending)
+            };
+            assert_eq!(finish(true, &[], false), Outcome::default());
+            let failed = Some("launch failed");
+            let o = final_outcome(target, &runs, false, failed, &[], false);
+            assert_eq!(o, Outcome::default());
+            assert!(report_text(target, &runs, &o, false, failed, None).contains("launch failed"));
+            for o in [
+                finish(false, &["locked".into()], false),
+                finish(false, &[], true),
+            ] {
+                assert_eq!(o.kept, None);
+                assert!(o.restore_failed);
+                assert!(report_text(target, &runs, &o, false, None, None).contains("restore"));
+            }
+            assert_eq!(finish(false, &[], false), decide(target, &runs));
+        }
+        assert_eq!(decide(60, &runs).kept, Some(0));
+        assert_eq!(decide(90, &runs).kept, Some(1));
     }
 
     #[test]
@@ -1664,7 +1932,8 @@ mod tests {
             Outcome {
                 kept: Some(2),
                 fps: Some(61.0),
-                reached: true
+                reached: true,
+                restore_failed: false,
             }
         );
         // Exactly the target reaches it.
@@ -1686,7 +1955,8 @@ mod tests {
             Outcome {
                 kept: Some(2),
                 fps: Some(41.5),
-                reached: false
+                reached: false,
+                restore_failed: false,
             }
         );
         // No reading at all: nothing (the classic launcher kept the first step at "0 fps").
@@ -1695,7 +1965,8 @@ mod tests {
             Outcome {
                 kept: None,
                 fps: None,
-                reached: false
+                reached: false,
+                restore_failed: false,
             }
         );
         assert_eq!(decide(60, &[]).kept, None);
@@ -1768,7 +2039,7 @@ mod tests {
             "Recommended: draw distance 0.75, grass 0.25, small objects 2 (reaches 60 fps).\r\n"
         ));
         assert!(t.contains("\r\nthe profile's detail: 48 fps\r\n"));
-        assert!(t.contains("\r\ndraw distance 0.75, grass 0.5: no reading\r\n"));
+        assert!(t.contains("grass 0.5: no reading (excluded: no usable samples)"));
         assert!(t.contains(": 61.25 fps\r\n"));
         let t = report_text(
             90,
