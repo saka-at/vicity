@@ -158,7 +158,9 @@ public class Fixture {
                 Start(typeof(Fixture).Assembly.Location, "delay " + args[1]);
                 return;
             }
-            if (args[0] == "late") {
+            if (args[0] == "holder") {
+                Start(typeof(Fixture).Assembly.Location, "");
+            } else if (args[0] == "late") {
                 Start(typeof(Fixture).Assembly.Location, "delay " + args[1]);
                 File.WriteAllText("waiting", "");
             } else {
@@ -229,6 +231,20 @@ public class Fixture {
     Assert-Restored
 
     New-Fixture -BeforeStage
+    $keep = Join-Path $Install '.gate-settings-keep'
+    New-Item -ItemType Directory -Path $keep | Out-Null
+    $foreign = Join-Path $keep 'player.txt'
+    [IO.File]::WriteAllText($foreign, 'player file')
+    Restore-Install -Retry
+    Save-GateSettings
+    Assert-GateTest (Exit-GateInstall) 'foreign file does not fail cleanup'
+    Assert-GateTest ([IO.File]::ReadAllText($foreign) -ceq 'player file') 'foreign file preserved'
+    Assert-GateTest (@($notes -eq "Left non-empty settings directory in place: $keep").Count -eq 1) 'one notice per run'
+    Remove-Item -LiteralPath $foreign
+    Retry-Fixture $false
+    Assert-Restored
+
+    New-Fixture -BeforeStage
     $Exe = $dummy
     $anyWorld = $false
     $savePreset = ''
@@ -251,23 +267,57 @@ public class Fixture {
     New-Fixture
     $state.Lock.Dispose()
     Remove-Item -LiteralPath $runDir -Recurse
-    # The fixture parent has exited, but its direct child could still launch a game.
-    $info = [Diagnostics.ProcessStartInfo]::new($dummy, 'orphan')
+    # A new holder of the recorded PID has its own live child.
+    $info = [Diagnostics.ProcessStartInfo]::new($dummy, 'holder')
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.WorkingDirectory = $Install
     $other = [Diagnostics.Process]::Start($info)
-    Write-GateRecord $fence "v2 $boot $($other.Id) $($other.StartTime.ToUniversalTime().ToFileTimeUtc())"
     Wait-Fixture "$Install\started"
-    Assert-GateTest ($other.WaitForExit(5000)) 'fixture gate exited'
-    $other.Dispose()
-    $other = $null
-    Retry-Fixture $true 'possible gate child'
-    Assert-GateTest ((Test-Path $fence) -and [IO.File]::ReadAllText($slot) -eq 'test') 'orphan launcher veto'
-    [IO.File]::WriteAllText("$Install\done", '')
-    Wait-FixtureExit "$processName-launch"
+    Write-GateRecord $fence "v2 $boot $($other.Id) $($other.StartTime.ToFileTimeUtc() - 1)"
+    & {
+        function Get-GateCreationTime($ownerId, $children) {
+            $time = [VicityGate.Job]::CreationTime($ownerId, $children)
+            if ($null -ne $children) { $children[0] = 0 }
+            $time
+        }
+        Retry-Fixture $true 'cannot verify process creation time'
+        Assert-GateTest ((Test-Path $fence) -and [IO.File]::ReadAllText($slot) -eq 'test') 'unreadable child time veto'
+    }
     Retry-Fixture $false
     Assert-Restored
+    Assert-GateTest (-not $other.HasExited -and -not (Test-Path "$Install\exiting")) 'new holder and child still live'
+    [IO.File]::WriteAllText("$Install\done", '')
+    Wait-FixtureExit "$processName-launch"
+    $other.Dispose()
+    $other = $null
+
+    foreach ($older in $true, $false) {
+        New-Fixture
+        $state.Lock.Dispose()
+        $info.Arguments = 'orphan'
+        $info.WorkingDirectory = $Install
+        $other = [Diagnostics.Process]::Start($info)
+        $created = $other.StartTime.ToFileTimeUtc()
+        Wait-Fixture "$Install\started"
+        Assert-GateTest ($other.WaitForExit(5000)) 'fixture gate exited'
+        # Simulate the same PID being assigned to a gate after the child started.
+        if ($older) { $created = [DateTime]::UtcNow.ToFileTimeUtc() + 1 }
+        Write-GateRecord $fence "v2 $boot $($other.Id) $created"
+        $other.Dispose()
+        $other = $null
+        if ($older) {
+            Retry-Fixture $false
+            Assert-GateTest (-not (Test-Path "$Install\exiting")) 'older child still live'
+        } else {
+            Retry-Fixture $true 'possible gate child'
+            Assert-GateTest ((Test-Path $fence) -and [IO.File]::ReadAllText($slot) -eq 'test') 'orphan launcher veto'
+        }
+        [IO.File]::WriteAllText("$Install\done", '')
+        Wait-FixtureExit "$processName-launch"
+        if (-not $older) { Retry-Fixture $false }
+        Assert-Restored
+    }
 
     New-Fixture
     $state.Lock.Dispose()

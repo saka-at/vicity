@@ -163,6 +163,9 @@ back: the lines above it say what and where its copy is). 1: the gate itself fai
 the preceding messages in `gate-lines.txt`. Paths below are relative to the affected install.
 Older installs use `jaxe` in place of `vicity-engine` and `jaxe.ps1` in place of `vicity.ps1`.
 
+If the gate was killed and the game is still running, close the game by hand or have the runner
+close it before the next start. The gate will never stop a game it cannot prove it started.
+
 | Message or detail | What to do |
 | --- | --- |
 | `a vicity-engine.exe runs` or `another game is running` | Close the game normally in every session, including other installs. Give a dump writer time to finish. Retry. |
@@ -174,6 +177,7 @@ Older installs use `jaxe` in place of `vicity-engine` and `jaxe.ps1` in place of
 | `install image changed` or `wrong install` | Check the title, path, junctions and build against `.gate-recovery.json`. Return to the original install before recovery. |
 | `invalid journal`, `missing recovery marker`, `missing or changed recovery material` or `missing or changed backup` | Restore intact copies from the same run if available. Otherwise follow manual recovery below. |
 | `THE SAVE WAS NOT PUT BACK`, `THE BUILD WAS NOT PUT BACK`, `SETTINGS NOT RESTORED`, `WORLD SCRIPT NOT REMOVED` or `install recovery incomplete` | Check the named file, locks, permissions and free space. Retry with the recovery files intact. |
+| `Left non-empty settings directory in place` | Other files remain in `.gate-settings-keep`. The gate leaves them alone. This message does not fail the run and requires no action. |
 
 **Check for writers first.** Pause scheduled runs. In PowerShell run
 `Get-Process vicity-engine,jaxe -ErrorAction SilentlyContinue`. Expect no output. In Task Manager,

@@ -889,7 +889,7 @@ public sealed class Job : IDisposable {
     // no special rights. Creation FILETIMEs don't move with the wall clock.
     // The System process survives hibernate (so can writers) and may survive
     // Fast Startup (conservative). A full restart creates a new System.
-    public static long CreationTime(int pid, bool checkChildren) {
+    public static long CreationTime(int pid, System.Collections.Generic.List<long> children) {
         for (int size = 1 << 20; size <= 64 << 20; size *= 2) {
             var info = new byte[size];
             int status = NtQuerySystemInformation(5, info, size, IntPtr.Zero);
@@ -898,18 +898,18 @@ public sealed class Job : IDisposable {
             int idOffset = IntPtr.Size == 8 ? 80 : 68;
             long created = 0;
             for (int pos = 0; ; ) {
-                if (BitConverter.ToInt32(info, pos + idOffset) == pid)
+                if (BitConverter.ToInt32(info, pos + idOffset) == pid) {
                     created = BitConverter.ToInt64(info, pos + 32);
-                // A gate killed during CreateProcess can leave a launcher
-                // about to start a game. Parent PID is only a veto, never
-                // authority to signal anything.
-                if (checkChildren && BitConverter.ToInt32(info, pos + idOffset + IntPtr.Size) == pid)
-                    throw new InvalidOperationException("possible gate child still running");
+                    if (created <= 0) throw new InvalidOperationException("cannot verify process creation time");
+                }
+                // Use one snapshot. The current PID holder can follow its children.
+                if (children != null && BitConverter.ToInt32(info, pos + idOffset + IntPtr.Size) == pid)
+                    children.Add(BitConverter.ToInt64(info, pos + 32));
                 int next = BitConverter.ToInt32(info, pos);
                 if (next == 0) break;
                 pos += next;
             }
-            if (created > 0 || checkChildren) return created;
+            if (created > 0 || children != null) return created; // zero only for an absent fence owner
             break;
         }
         throw new InvalidOperationException("cannot verify process creation time");
@@ -1130,11 +1130,12 @@ function Copy-GateBuild($stream, $file) {
     } finally { $source.Dispose() }
 }
 
-function Get-GateBoot { [VicityGate.Job]::CreationTime(4, $false) }
+function Get-GateCreationTime($ownerId, $children) { [VicityGate.Job]::CreationTime($ownerId, $children) }
+function Get-GateBoot { Get-GateCreationTime 4 }
 
 function Write-GateFence {
     $boot = Get-GateBoot
-    $created = [VicityGate.Job]::CreationTime($PID, $false)
+    $created = Get-GateCreationTime $PID
     Write-GateRecord $fence "v2 $boot $PID $created"
 }
 
@@ -1146,8 +1147,18 @@ function Resolve-GateFence {
         throw "invalid or legacy $fence. See README: If the gate refuses to start"
     }
     $boot, $ownerId, $created = [long]$Matches[1], [int]$Matches[2], [long]$Matches[3]
-    if ($boot -eq (Get-GateBoot) -and [VicityGate.Job]::CreationTime($ownerId, $true) -eq $created) {
-        throw "recorded gate still running: $fence"
+    if ($boot -eq (Get-GateBoot)) {
+        $children = [Collections.Generic.List[long]]::new()
+        $holder = Get-GateCreationTime $ownerId $children
+        if ($holder -eq $created) { throw "recorded gate still running: $fence" }
+        # A killed gate can leave a launcher about to start a game. Windows
+        # retains parent PIDs across reuse, so exclude children outside this gate's lifetime.
+        foreach ($child in $children) {
+            if ($child -le 0) { throw 'cannot verify process creation time' }
+            if ($child -ge $created -and ($holder -eq 0 -or $child -lt $holder)) {
+                throw 'possible gate child still running'
+            }
+        }
     }
     Assert-GateIdle -Recover
     Remove-GateFence
@@ -1283,7 +1294,14 @@ function Restore-Install([switch]$Retry) {
             $keep = Join-Path $Install '.gate-settings-keep'
             if (Test-Path -LiteralPath $keep) {
                 foreach ($name in 'settings.ini', 'launcher-wrote.ini') { Remove-Verified (Join-Path $keep $name) }
-                [IO.Directory]::Delete($keep)
+                try { [IO.Directory]::Delete($keep) }
+                catch [IO.IOException] {
+                    if (($_.Exception.HResult -band 0xffff) -ne 145) { throw } # ERROR_DIR_NOT_EMPTY
+                    if (-not $state.KeepReported) {
+                        Add-Line "Left non-empty settings directory in place: $keep"
+                        $state.KeepReported = $true
+                    }
+                }
             }
         }
     } finally {
