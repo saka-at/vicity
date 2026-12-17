@@ -779,12 +779,18 @@ pub(crate) fn refresh(
     }
     let mut copied = 0;
     for &(a, b, f) in &upload {
-        copied += copy(a, b);
-        held.mark(f, a, b);
+        let bytes = copy(a, b);
+        copied += bytes;
+        // A later release can make a skipped slice readable again.
+        if bytes == b - a {
+            held.mark(f, a, b);
+        }
         #[cfg(feature = "diagnostics")]
         {
-            counts::uploaded(f.class, path, b - a);
-            check::taken(f);
+            counts::uploaded(f.class, path, bytes);
+            if bytes == b - a {
+                check::taken(f);
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
