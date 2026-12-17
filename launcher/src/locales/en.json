@@ -1001,7 +1001,7 @@
   "ui.tune.why_none": "No run finished measuring the frame rate.",
   "ui.tune.why_stopped": "You stopped Tune.",
   "ui.tune.why_restore": "ViCity could not restore all your settings and files.",
-  "ui.tune.why_recovery": "The last Tune was interrupted. ViCity needs to finish undoing its changes first.",
+  "ui.tune.why_recovery": "ViCity found no errors while restoring your settings and files, but cleanup after Tune is incomplete. It will try again when you select Play, start Tune or reopen ViCity.",
   "ui.tune.why_target": "No run reached {target} fps.",
   "ui.tune.why_few": "There were too few frames to measure the frame rate.",
   "ui.tune.why_failed": "Tune could not start the game.",

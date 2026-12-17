@@ -1001,7 +1001,7 @@
   "ui.tune.why_none": "どの試行でもフレームレートの計測が完了しませんでした。",
   "ui.tune.why_stopped": "調整を手動で中止しました。",
   "ui.tune.why_restore": "ViCity は設定とファイルをすべて元に戻すことができませんでした。",
-  "ui.tune.why_recovery": "前回の調整が中断されました。先に ViCity が変更を元に戻す必要があります。",
+  "ui.tune.why_recovery": "ViCity は設定とファイルの復元時にエラーを検出しませんでしたが、調整後のクリーンアップは完了していません。「プレイ」を選ぶか、調整を開始するか、ViCity を開き直すと、再試行します。",
   "ui.tune.why_target": "どの試行でも {target} fps に達しませんでした。",
   "ui.tune.why_few": "フレームレートの計測に必要なフレーム数が足りませんでした。",
   "ui.tune.why_failed": "調整中にゲームを起動できませんでした。",

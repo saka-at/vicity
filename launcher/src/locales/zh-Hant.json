@@ -1001,7 +1001,7 @@
   "ui.tune.why_none": "所有測試都未能完成幀率測量。",
   "ui.tune.why_stopped": "你停止了調校。",
   "ui.tune.why_restore": "ViCity 未能還原你的所有設定和檔案。",
-  "ui.tune.why_recovery": "上次調校中斷了。ViCity 需要先復原上次的變更。",
+  "ui.tune.why_recovery": "ViCity 在還原你的設定和檔案時未偵測到錯誤，但調校後的清理工作尚未完成。當你選擇「開始遊戲」、啟動調校或重新開啟 ViCity 時會自動重試。",
   "ui.tune.why_target": "沒有一次測試達到 {target} fps。",
   "ui.tune.why_few": "幀數不足，無法測量幀率。",
   "ui.tune.why_failed": "調校時無法啟動遊戲。",

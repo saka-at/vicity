@@ -12,7 +12,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { detailState, type Presets } from "./detail";
-import { noPickReason, tuneRow, type TuneReport, type TuneRun } from "./tune";
+import { noPickHeading, noPickReason, tuneRow, type TuneReport, type TuneRun } from "./tune";
 import { displayPlan, outputModes, outputPatch } from "./display";
 import { logo } from "./logo";
 import guides from "./guides.json";
@@ -2839,8 +2839,7 @@ function tuneDiff(r: TuneReport): [string, string][] {
 function tuneHead(r: TuneReport): [string, string] {
   const o = r.outcome;
   if (o.kept === null) {
-    const head = r.failed ? "ui.tune.head_failed" : r.stopped ? "ui.tune.head_stopped" : "ui.tune.head_none";
-    return [t(head), t(noPickReason(r)!, { target: r.target })];
+    return [t(noPickHeading(r)), t(noPickReason(r)!, { target: r.target })];
   }
   if (o.reached) return [t("ui.tune.head_reached", { step: stepName(o.kept) }), t("ui.tune.why_reached", { target: r.target, fps: fps1(o.fps ?? 0) })];
   return [t("ui.tune.head_closest", { target: r.target }), t("ui.tune.why_closest", { step: stepName(o.kept), fps: fps1(o.fps ?? 0) })];
@@ -2872,6 +2871,7 @@ function tuneLayer(): string {
     r.stopped ? `<p>${esc(t("ui.tune.stopped_note", { done: r.runs.length, steps: r.steps }))}</p>` : "",
     r.failed ? `<p class="warnbox">${esc(t("ui.tune.failed_note", { error: r.failed }))}</p>` : "",
   ].join("");
+  // Both put_back and on_preset promise that the player's own save was restored.
   const put = r.restoreProblems.length
     ? `<div class="warnbox"><p>${esc(t("ui.tune.not_put_back"))}</p><ul class="changes">${r.restoreProblems.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`
     : r.outcome.restoreFailed ? "" : `<p class="fine">${esc(t("ui.tune.put_back"))}</p>`;

@@ -1001,7 +1001,7 @@
   "ui.tune.why_none": "所有测试都未能完成帧率测量。",
   "ui.tune.why_stopped": "你停止了调优。",
   "ui.tune.why_restore": "ViCity 未能恢复你的所有设置和文件。",
-  "ui.tune.why_recovery": "上次调优中断了。ViCity 需要先撤销上次的更改。",
+  "ui.tune.why_recovery": "ViCity 在恢复你的设置和文件时未检测到错误，但调优后的清理工作尚未完成。当你选择“开始游戏”、启动调优或重新打开 ViCity 时会自动重试。",
   "ui.tune.why_target": "没有一次测试达到 {target} fps。",
   "ui.tune.why_few": "帧数不足，无法测量帧率。",
   "ui.tune.why_failed": "调优时无法启动游戏。",

@@ -35,15 +35,21 @@ export function tuneRow(run: TuneRun, target: number) {
   return { fps, label, warning };
 }
 
+/** The backend lists Stop before a launch failure when both happen. */
+export function noPickHeading(r: TuneReport) {
+  return r.stopped ? "ui.tune.head_stopped" : r.failed ? "ui.tune.head_failed" : "ui.tune.head_none";
+}
+
 /** A below-target step can still be recommended. Only explain a missing pick. */
 export function noPickReason(r: TuneReport) {
   if (r.outcome.kept !== null) return null;
   if (r.restoreProblems.length) return "ui.tune.why_restore";
-  // With no file errors, restoreFailed means recovery is still pending.
+  // Restore reported no problems, but this Tune's journal was still present after cleanup.
   if (r.outcome.restoreFailed) return "ui.tune.why_recovery";
   if (r.stopped) return "ui.tune.why_stopped";
   if (r.failed) return "ui.tune.why_failed";
   const completed = r.runs.filter((run) => run.end === "completed");
   if (!completed.length) return "ui.tune.why_none";
+  // why_target is defensive: decide picks the best completed reading even below target.
   return completed.some((run) => run.fps !== null) ? "ui.tune.why_target" : "ui.tune.why_few";
 }

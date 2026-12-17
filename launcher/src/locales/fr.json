@@ -1001,7 +1001,7 @@
   "ui.tune.why_none": "Aucune mesure des FPS n'a pu aller jusqu'au bout.",
   "ui.tune.why_stopped": "Vous avez arrêté l'optimisation.",
   "ui.tune.why_restore": "ViCity n'a pas pu restaurer tous vos réglages et fichiers.",
-  "ui.tune.why_recovery": "La dernière optimisation a été interrompue. ViCity doit d'abord finir d'annuler les changements.",
+  "ui.tune.why_recovery": "ViCity n'a détecté aucune erreur lors de la restauration de vos réglages et fichiers, mais le nettoyage après l'optimisation reste inachevé. ViCity réessaiera quand vous choisirez Jouer, lancerez une optimisation ou rouvrirez ViCity.",
   "ui.tune.why_target": "Aucun essai n'a atteint {target} FPS.",
   "ui.tune.why_few": "Il y avait trop peu d'images pour mesurer les FPS.",
   "ui.tune.why_failed": "L'optimisation n'a pas pu lancer le jeu.",

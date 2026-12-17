@@ -1001,7 +1001,7 @@
   "ui.tune.why_none": "In keinem Durchlauf wurde die Bildrate bis zum Ende gemessen.",
   "ui.tune.why_stopped": "Du hast das Abstimmen gestoppt.",
   "ui.tune.why_restore": "ViCity konnte nicht alle deine Einstellungen und Dateien wiederherstellen.",
-  "ui.tune.why_recovery": "Das letzte Abstimmen wurde unterbrochen. ViCity muss die Änderungen erst rückgängig machen.",
+  "ui.tune.why_recovery": "ViCity hat beim Wiederherstellen deiner Einstellungen und Dateien keine Fehler festgestellt, konnte aber das Aufräumen nach dem Abstimmen nicht abschließen. ViCity versucht es erneut, wenn du „Spielen“ wählst, das Abstimmen startest oder ViCity erneut öffnest.",
   "ui.tune.why_target": "Kein Durchlauf erreichte {target} fps.",
   "ui.tune.why_few": "Für die Messung der Bildrate gab es zu wenige Bilder.",
   "ui.tune.why_failed": "Beim Abstimmen konnte das Spiel nicht gestartet werden.",

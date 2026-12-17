@@ -1001,7 +1001,7 @@
   "ui.tune.why_none": "Ninguna prueba terminó de medir los fps.",
   "ui.tune.why_stopped": "Detuviste el ajuste.",
   "ui.tune.why_restore": "ViCity no pudo restaurar todos tus ajustes y archivos.",
-  "ui.tune.why_recovery": "El último ajuste se interrumpió. ViCity debe terminar de deshacer los cambios primero.",
+  "ui.tune.why_recovery": "ViCity no detectó errores al restaurar tus ajustes y archivos, pero no pudo terminar la limpieza tras el ajuste. Lo volverá a intentar cuando elijas Jugar, inicies un ajuste o vuelvas a abrir ViCity.",
   "ui.tune.why_target": "Ninguna prueba alcanzó los {target} fps.",
   "ui.tune.why_few": "No hubo suficientes fotogramas para medir los fps.",
   "ui.tune.why_failed": "No se pudo iniciar el juego durante el ajuste.",

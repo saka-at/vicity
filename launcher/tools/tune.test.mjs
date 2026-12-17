@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { noPickReason, tuneRow } from "../src/tune.ts";
+import { noPickHeading, noPickReason, tuneRow } from "../src/tune.ts";
 import en from "../src/locales/en.json" with { type: "json" };
 
 const run = { step: 0, fps: 72, world: true, end: "completed", close: "clean", secs: 214 };
@@ -43,6 +43,18 @@ test("close warnings can accompany an exclusion or a completed run with too few 
 });
 
 const restore = { ...report.outcome, restoreFailed: true };
+test("a stop during a launch failure comes first in both the heading and reason", () => {
+  const both = { ...report, stopped: true, failed: "error" };
+  assert.equal(noPickHeading(both), "ui.tune.head_stopped");
+  assert.equal(noPickReason(both), "ui.tune.why_stopped");
+});
+
+test("pending cleanup takes priority over stop and launch failure without a file warning", () => {
+  const pending = { ...report, stopped: true, failed: "error", outcome: restore };
+  assert.equal(noPickReason(pending), "ui.tune.why_recovery");
+  assert.equal(noPickReason({ ...pending, restoreProblems: ["file"] }), "ui.tune.why_restore");
+});
+
 for (const [why, fields] of [
   ["why_none", { runs: [{ ...run, end: "samplingTimedOut" }] }],
   ["why_stopped", { runs: [run], stopped: true }],

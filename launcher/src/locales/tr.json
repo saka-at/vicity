@@ -1001,7 +1001,7 @@
   "ui.tune.why_none": "Hiçbir denemede kare hızı ölçümü tamamlanmadı.",
   "ui.tune.why_stopped": "Ayarlamayı durdurdun.",
   "ui.tune.why_restore": "ViCity tüm ayarlarını ve dosyalarını geri yükleyemedi.",
-  "ui.tune.why_recovery": "Son ayarlama yarıda kaldı. ViCity önce değişiklikleri geri almayı bitirmeli.",
+  "ui.tune.why_recovery": "ViCity, ayarlarını ve dosyalarını geri yüklerken hata algılamadı ancak ayarlama sonrası temizliği tamamlayamadı. Oyna’yı seçtiğinde, ayarlamayı başlattığında veya ViCity’yi yeniden açtığında tekrar deneyecek.",
   "ui.tune.why_target": "Hiçbir denemede {target} fps değerine ulaşılamadı.",
   "ui.tune.why_few": "Kare hızını ölçmek için yeterli kare yoktu.",
   "ui.tune.why_failed": "Ayarlama sırasında oyun başlatılamadı.",

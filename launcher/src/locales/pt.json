@@ -1001,7 +1001,7 @@
   "ui.tune.why_none": "Nenhuma etapa terminou de medir a taxa de quadros.",
   "ui.tune.why_stopped": "Você parou o teste.",
   "ui.tune.why_restore": "O ViCity não conseguiu restaurar todos os seus ajustes e arquivos.",
-  "ui.tune.why_recovery": "O último teste foi interrompido. O ViCity precisa terminar de desfazer as alterações primeiro.",
+  "ui.tune.why_recovery": "O ViCity não detectou erros ao restaurar seus ajustes e arquivos, mas a limpeza após o teste ficou incompleta. Ele tentará de novo quando você selecionar Jogar, iniciar um teste ou abrir o ViCity novamente.",
   "ui.tune.why_target": "Nenhuma etapa atingiu {target} FPS.",
   "ui.tune.why_few": "Não houve quadros suficientes para medir a taxa de quadros.",
   "ui.tune.why_failed": "Não foi possível iniciar o jogo durante o teste.",
