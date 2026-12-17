@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::json::Json;
-use crate::report::{FRAME_CAP_SETTING, PER_RUN_SETTINGS, SCHEMA};
+use crate::report::{FRAME_CAP_SETTING, FRAME_EVIDENCE_GAP_MS, PER_RUN_SETTINGS, SCHEMA};
 
 /// How far a run's time in gameplay may be from the median of all the runs
 /// compared (a run that played half as long measured something else).
@@ -326,13 +326,15 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
         let Json::Arr(edges) = span else { return None };
         let [a, b] = edges.as_slice() else { return None };
         let (a, b) = (integer(a)?, integer(b)?);
-        if a < skip.saturating_sub(501) || a >= b || b - a > 7500 || b > duration || frames.last().is_some_and(|&(_, end)| end != a) {
+        if a < skip.saturating_sub(501) || a >= b || b - a > FRAME_EVIDENCE_GAP_MS
+            || b > duration || frames.last().is_some_and(|&(_, end)| end != a) {
             return None;
         }
         frames.push((a, b));
     }
     if frames.is_empty() || integer(gameplay.get("windows")?)? != frames.len() as i64
-        || frames[0].0 > skip.saturating_add(7500) || duration - frames.last()?.1 > 7500
+        || frames[0].0 > skip.saturating_add(FRAME_EVIDENCE_GAP_MS)
+        || duration - frames.last()?.1 > FRAME_EVIDENCE_GAP_MS
     {
         return None;
     }
@@ -362,7 +364,7 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
             let (a, b) = (integer(a)?, integer(b)?);
             // inside() includes ends from start + 1 s. The previous row
             // ends before that cut, even if this row straddles the marker.
-            if !(998..=1500).contains(&(b - a)) || b > length
+            if !crate::perf::valid_row_span(b - a) || b > length
                 || if intervals.is_empty() { a > 1000 || b < 1000 } else { a != cursor }
             {
                 return None;
@@ -381,7 +383,7 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
             let Json::Arr(edges) = crossing else { return None };
             let [a, b] = edges.as_slice() else { return None };
             let (a, b) = (integer(a)?, integer(b)?);
-            if !(998..=1500).contains(&(b - a)) {
+            if !crate::perf::valid_row_span(b - a) {
                 return None;
             }
             if a <= 0 && b >= 0 && !start_crossing && (b == first.0 || (a, b) == (first.0, first.1)) {

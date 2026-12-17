@@ -411,7 +411,8 @@ wall-clock phase of frame lines may differ. The reporter still checks each run's
 windows, including the half-second start allowance and millisecond timestamp rounding.
 
 Spans above 1.5 periods suggest a missing sample (1500 ms per row, 7500 ms for frame
-lines). A row needs both draw counts and per-frame presents summing to its span within
+lines). Spans below 998 ms are shorter than the one-second timer even after allowing
+for timestamp precision. A row needs both draw counts and per-frame presents summing to its span within
 2 ms, one millisecond per recorded edge. Discarded CSV rows, clock discontinuities,
 missing or nonzero drop counts in measured rows or frame lines, estimated timings,
 empty boards and missing or obsolete evidence block scoring, including median FPS.

@@ -14,6 +14,10 @@ pub const MIN_PLAY_S: f64 = 300.0;
 /// The longest a run may go without a frame line in gameplay (`--max-gap-s`).
 /// The runtime writes one every ~5 s while frames are presented.
 pub const MAX_FRAME_GAP_S: f64 = 10.0;
+
+/// Evidence for comparisons needs continuity at the 5 s frame-line cadence.
+/// This limit does not affect the report verdict.
+pub(crate) const FRAME_EVIDENCE_GAP_MS: i64 = 7500;
 /// Without the gate's play clock, gameplay starts with the first
 /// [`SUSTAINED_WINDOWS`] frame lines in a row at [`SUSTAINED_DRAWS`] or more
 /// draws a frame less the work dropped a frame (the line's "N draws/frame,
@@ -1243,7 +1247,7 @@ impl Summary {
         let frames: Vec<_> = self.window.iter().map(|&i| {
             let frame = &self.frames[i];
             // host.rs emits a frame line on the first tick after 5 s.
-            if ms(frame.t) - ms(self.frames[i-1].t) > 7500 {
+            if ms(frame.t) - ms(self.frames[i-1].t) > FRAME_EVIDENCE_GAP_MS {
                 problems.insert("gap in frame lines");
             }
             if !frame.dropped_recorded || frame.dropped != 0.0 {
@@ -1268,7 +1272,7 @@ impl Summary {
             let mut any = false;
             for (row, keep) in eligibility(inside(&self.perf, &[(start, end)]), self.thresholds.min_draws) {
                 let (from, to) = (ms(row.t - row.span), ms(row.t));
-                if cursor.is_some_and(|last| from != last) || !(998..=1500).contains(&(to - from)) {
+                if cursor.is_some_and(|last| from != last) || !crate::perf::valid_row_span(to - from) {
                     problems.insert("gap or overlap");
                 }
                 if row.dropped != Some(0.0) {
@@ -1301,7 +1305,7 @@ impl Summary {
             let crossings: Vec<_> = self.perf.iter().filter_map(|row| {
                 let (from, to) = (ms(row.t - row.span), ms(row.t));
                 [start, end].iter().any(|&edge| row.t - row.span < edge && edge < row.t).then(|| {
-                    if !(998..=1500).contains(&(to - from)) {
+                    if !crate::perf::valid_row_span(to - from) {
                         problems.insert("gap at segment boundary");
                     }
                     Json::from(vec![Json::from((from - a) as f64), Json::from((to - a) as f64)])

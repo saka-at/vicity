@@ -57,7 +57,7 @@ impl Lab {
         gate(0., "build input=scenario:same");
         gate(0., "build save=same-save");
         gate(0., "setting VICITY_UPSCALER=fsr");
-        gate(60., "play clock starts at 60 s");
+        gate(if variant == "window" { 62.5 } else { 60. }, "play clock starts at 60 s");
         if variant == "reset" {
             gate(90., "play clock starts at 90 s");
         }
@@ -252,7 +252,7 @@ fn complete_rows_and_consistent_ordinals_required() {
             assert_eq!(b.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("unverified"), "{variant}");
         }
     }
-    for variant in ["1", "999", "round", "repeat"] {
+    for variant in ["1", "999", "round", "window", "repeat"] {
         let left = lab.report("a", 110, variant);
         let (_, result) = lab.compare(&clean(&left), &clean(&lab.report("b", 110, variant)), &[], false);
         if variant == "repeat" {
@@ -360,6 +360,8 @@ fn archived_row_phase_and_lost_evidence() {
         let Some(Json::Arr(board)) = result.get("board") else { panic!() };
         assert!(board.iter().all(|m| m.get("winner") == Some(&Json::Null)));
     }
+    // A phase change can cost one trailing kept row, without a gap.
+    lab.compare(&lab.report("a", 0, ""), &lab.report("b", 0, "500"), &["--intended", "build"], false);
     let low = lab.report("a", 105, "fixture");
     lab.compare(&low, &lab.report("b", 105, "fixture-jitter"), &[], false);
     for pos in [106, 110] {

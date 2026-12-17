@@ -18,6 +18,12 @@ use crate::report::percentile;
 /// before the steady one is taken: the steady one is written to the tenth.
 const STEADY_SLACK_S: f64 = 0.2;
 
+/// The layer samples after one second. Allow 1 ms timestamp error at
+/// each edge. Above 1.5 periods a lost row is indistinguishable from a stall.
+pub(crate) fn valid_row_span(ms: i64) -> bool {
+    (998..=1500).contains(&ms)
+}
+
 /// One second's row: what the report uses of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
