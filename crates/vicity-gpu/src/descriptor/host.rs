@@ -106,6 +106,39 @@ const REMADE_AWAY: u64 = u32::MAX as u64;
 /// progress must be checked under the lock by the ended-view sweep.
 const KEY_IN_PROGRESS: u64 = REMADE_AWAY - 1;
 
+/// Publish under the made lock, including when a remake uses the same key.
+fn publish_slot<T>(
+    made: &mut [u64],
+    index: usize,
+    fast: &std::sync::atomic::AtomicU64,
+    prepare: impl FnOnce(&mut [u64]) -> T,
+) -> T {
+    struct Publication<'a> {
+        made: &'a mut [u64],
+        index: usize,
+        fast: &'a std::sync::atomic::AtomicU64,
+        complete: bool,
+    }
+
+    impl Drop for Publication<'_> {
+        fn drop(&mut self) {
+            let key = &mut self.made[self.index];
+            if !self.complete {
+                // The descriptor may already have changed. Force a remake on
+                // both paths without claiming the slot was cleared to null.
+                *key = REMADE_AWAY;
+            }
+            self.fast.store(*key, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    let mut slot = Publication { made, index, fast, complete: false };
+    fast.store(KEY_IN_PROGRESS, std::sync::atomic::Ordering::Release);
+    let result = prepare(slot.made);
+    slot.complete = true;
+    result
+}
+
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum By {
@@ -1172,7 +1205,7 @@ impl HostHeap {
     /// the last pass, if the log still has them all; `None`: every slot is
     /// looked at.
     pub(super) fn reclaim_pool_views(&self, before: u64, ended: Option<&[u32]>) -> usize {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::SeqCst;
         let candidate = |key: u64| {
             key != 0
                 && key != REMADE_AWAY
@@ -1181,7 +1214,7 @@ impl HostHeap {
         };
         let mut reclaimed = 0;
         for (index, fast) in self.made_fast.iter().enumerate() {
-            let observed = fast.load(Relaxed);
+            let observed = fast.load(SeqCst);
             if observed != KEY_IN_PROGRESS && !candidate(observed) {
                 continue;
             }
@@ -1735,13 +1768,9 @@ impl HostHeap {
         // Mark before view_at: a release after that lookup can already
         // be in the sweep's ended log. It must recheck under made before
         // advancing its cursor, even when this slot started out null.
-        let published = &self.made_fast[index as usize];
-        published.store(KEY_IN_PROGRESS, std::sync::atomic::Ordering::Release);
-        let view = self.make_locked(&mut made, index, handle, by, again);
-        // A draw can bypass this lock only after the descriptor, shift and
-        // resource hold are complete, even on a remake with the same key.
-        published.store(made[index as usize], std::sync::atomic::Ordering::Release);
-        view
+        publish_slot(&mut made, index as usize, &self.made_fast[index as usize], |made| {
+            self.make_locked(made, index, handle, by, again)
+        })
     }
 
     fn make_locked(&self, made: &mut [u64], index: u32, handle: u64, by: By, again: bool) -> Option<View> {
@@ -3941,6 +3970,28 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    #[test]
+    fn interrupted_publication_invalidates_both_keys_until_retry() {
+        let old = 1u64 << 32;
+        let new = old + 1;
+        let fast = std::sync::atomic::AtomicU64::new(old);
+        let mut made = [old];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            publish_slot(&mut made, 0, &fast, |keys| {
+                keys[0] = new;
+                panic!("interrupted before resource hold");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(made[0], REMADE_AWAY);
+        assert_eq!(fast.load(Relaxed), REMADE_AWAY);
+        publish_slot(&mut made, 0, &fast, |keys| {
+            keys[0] = new;
+            assert_eq!(fast.load(Relaxed), KEY_IN_PROGRESS);
+        });
+        assert_eq!(fast.load(Relaxed), new);
+    }
 
     #[test]
     fn blackbox_null_views_said_once_each_then_full() {
