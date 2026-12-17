@@ -16,7 +16,7 @@
 //          admin page, /admin); X-ViCity-Tester counts where both are sent. A known key gets the tester
 //          limits instead of the address's, every report in full and its tester's name on the message; an
 //          unknown one is refused (bad_tester_key), so a tester notices a mistyped key.
-// Answers JSON: { ok: true, id, duplicate } or { ok: false, error }.
+// Answers JSON: { ok: true, id, duplicate, outcome } or { ok: false, error, id, outcome } (see README).
 
 import { ADMIN_CSS, ADMIN_HTML, ADMIN_JS } from './admin.js';
 
@@ -368,6 +368,13 @@ async function askLimiter(env, body) {
 
 // ---- the channel ----
 
+function reportReply(status, id, outcome, error) {
+    const legacy = error ? { ok: false, error } : { ok: true, duplicate: Boolean(outcome.duplicateKind) };
+    return json(status, { ...legacy, id, outcome: { version: 1, ...outcome } });
+}
+
+const rejectReport = (status, error) => reportReply(status, null, { state: 'rejected' }, error);
+
 export function renderMessage(meta, id, admit, hasLogs, tester = '') {
     if (admit.action === 'count') {
         return `**Crash \`${meta.signature}\`** reported **${admit.seen}x** today. Latest: ViCity ${meta.version}, ${meta.gpu || 'unknown card'}.`;
@@ -387,7 +394,11 @@ export function renderMessage(meta, id, admit, hasLogs, tester = '') {
     return text.slice(0, 3900);
 }
 
-async function postToChannel(env, content, file, fileName) {
+async function postToChannel(env, meta, id, admit, logs, tester) {
+    const milestone = admit.action === 'count';
+    const file = admit.action === 'full' ? logs : null;
+    const fileName = `vicity-${meta.kind}-${id}.zip`;
+    const content = renderMessage(meta, id, admit, Boolean(file), tester);
     const payload = { content, username: 'ViCity reports', allowed_mentions: { parse: [] } };
     const send = (withFile) => {
         const form = new FormData();
@@ -399,13 +410,30 @@ async function postToChannel(env, content, file, fileName) {
         }
         return fetch(env.FLUXER_WEBHOOK_URL, { method: 'POST', body: form });
     };
-    let res = await send(Boolean(file));
-    if (!res.ok && file && res.status >= 400 && res.status < 500 && res.status !== 429) {
-        // The channel refused the upload (too large for it, attachments off): the report still goes, without it.
-        payload.content = `${content}\n(logs not attached: the channel refused the file, HTTP ${res.status})`.slice(0, 3990);
-        res = await send(false);
+    const refused = (res) => res?.status >= 400 && res.status < 500;
+    let logState = file ? 'unknown' : 'omitted';
+    let res;
+    try {
+        res = await send(Boolean(file));
+        if (file && res.ok && !res.redirected) {
+            return reportReply(200, id, { state: 'posted-with-logs', logs: 'accepted' });
+        }
+        if (file && refused(res)) {
+            if (!res.redirected) logState = 'dropped';
+            if (res.status !== 429) {
+                payload.content = `${content}\n(logs not attached: the channel refused the file, HTTP ${res.status})`.slice(0, 3990);
+                res = await send(false);
+            }
+        }
+    } catch {
+        res = null;
     }
-    return res.ok;
+    // A redirect can turn the POST into a GET. Keep the legacy result but make no claim about the POST.
+    let state = 'unknown';
+    if (res?.ok && !res.redirected) state = milestone ? 'posted-milestone' : 'posted-text';
+    if (refused(res) && !res.redirected) state = 'rejected';
+    const outcome = milestone ? { state, duplicateKind: 'milestone' } : { state, logs: logState };
+    return res?.ok ? reportReply(200, id, outcome) : reportReply(502, id, outcome, 'upstream');
 }
 
 // ---- the admin page ----
@@ -467,17 +495,17 @@ export default {
         if (url.pathname !== '/v1/report') {
             return url.pathname === '/' ? new Response('ViCity report relay\n') : fail(404, 'not_found');
         }
-        if (request.method !== 'POST') return fail(405, 'method');
+        if (request.method !== 'POST') return rejectReport(405, 'method');
         // The launcher is no browser: a request a web page made (it carries Origin) is not one of ours.
-        if (request.headers.has('origin')) return fail(403, 'forbidden');
-        if (!/^(?:vicity|jaxe)-launcher\/[\w.+-]{1,32}$/.test(request.headers.get('user-agent') || '')) return fail(403, 'forbidden');
-        if (!env.FLUXER_WEBHOOK_URL) return fail(503, 'not_configured');
-        if (!(request.headers.get('content-type') || '').toLowerCase().startsWith('multipart/form-data')) return fail(415, 'content_type');
+        if (request.headers.has('origin')) return rejectReport(403, 'forbidden');
+        if (!/^(?:vicity|jaxe)-launcher\/[\w.+-]{1,32}$/.test(request.headers.get('user-agent') || '')) return rejectReport(403, 'forbidden');
+        if (!env.FLUXER_WEBHOOK_URL) return rejectReport(503, 'not_configured');
+        if (!(request.headers.get('content-type') || '').toLowerCase().startsWith('multipart/form-data')) return rejectReport(415, 'content_type');
 
         const lim = limits(env);
         const length = Number(request.headers.get('content-length'));
-        if (!Number.isFinite(length) || length <= 0) return fail(411, 'length_required');
-        if (length > lim.maxZipBytes + 65_536) return fail(413, 'too_large');
+        if (!Number.isFinite(length) || length <= 0) return rejectReport(411, 'length_required');
+        if (length > lim.maxZipBytes + 65_536) return rejectReport(413, 'too_large');
 
         const ip = request.headers.get('cf-connecting-ip') || 'unknown';
         const day = Math.floor(Date.now() / DAY_MS);
@@ -489,31 +517,31 @@ export default {
                 ? await askLimiter(env, { op: 'key', keyHash: await sha256Hex(key), ipHash, limits: lim })
                 : await askLimiter(env, { op: 'address', ipHash, limits: lim });
         } catch {
-            return fail(503, 'unavailable');
+            return rejectReport(503, 'unavailable');
         }
-        if (!admitted.ok) return fail(429, 'rate_limited');
+        if (!admitted.ok) return rejectReport(429, 'rate_limited');
         // (An unknown key was counted against the address, so guessing keys costs the same as sending reports.)
-        if (key && !admitted.known) return fail(403, 'bad_tester_key');
+        if (key && !admitted.known) return rejectReport(403, 'bad_tester_key');
         const tester = admitted.name || '';
 
         let form;
         try {
             form = await request.formData();
         } catch {
-            return fail(400, 'bad_form');
+            return rejectReport(400, 'bad_form');
         }
         const meta = parseMeta(form.get('meta'));
-        if (!meta) return fail(400, 'bad_meta');
+        if (!meta) return rejectReport(400, 'bad_meta');
 
         let logs = null;
         const part = form.get('logs');
         if (part && typeof part !== 'string') {
             logs = new Uint8Array(await part.arrayBuffer());
             const reason = checkZip(logs, lim.maxZipBytes);
-            if (reason) return fail(reason === 'too_large' ? 413 : 400, `logs_${reason}`);
+            if (reason) return rejectReport(reason === 'too_large' ? 413 : 400, `logs_${reason}`);
         }
         if (meta.kind === 'crash') {
-            if (!meta.summary && !logs) return fail(400, 'empty_report');
+            if (!meta.summary && !logs) return rejectReport(400, 'empty_report');
             if (!meta.signature) meta.signature = (await sha256Hex(meta.summary || 'no summary')).slice(0, 16);
         } else {
             meta.signature = '';
@@ -523,21 +551,12 @@ export default {
         try {
             admit = await askLimiter(env, { op: 'report', signature: meta.signature, limits: lim, tester: Boolean(tester) });
         } catch {
-            return fail(503, 'unavailable');
+            return rejectReport(503, 'unavailable');
         }
+        if (admit.action === 'closed') return rejectReport(429, 'daily_limit');
         const id = crypto.randomUUID().slice(0, 8);
-        if (admit.action === 'closed') return fail(429, 'daily_limit');
-        if (admit.action === 'quiet') return json(200, { ok: true, id, duplicate: true });
+        if (admit.action === 'quiet') return reportReply(200, id, { state: 'counted-only', duplicateKind: 'quiet' });
 
-        const withLogs = admit.action === 'full' ? logs : null;
-        const content = renderMessage(meta, id, admit, Boolean(withLogs), tester);
-        let sent = false;
-        try {
-            sent = await postToChannel(env, content, withLogs, `vicity-${meta.kind}-${id}.zip`);
-        } catch {
-            sent = false;
-        }
-        if (!sent) return fail(502, 'upstream');
-        return json(200, { ok: true, id, duplicate: admit.action === 'count' });
+        return postToChannel(env, meta, id, admit, logs, tester);
     },
 };
