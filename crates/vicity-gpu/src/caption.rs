@@ -1,10 +1,10 @@
 //! The game window's caption: ViCity, the facts of the session as they are in effect, then the
 //! frame rate and picture sizes, updated once a second (`host`'s meter), for example
 //! `ViCity | Series X | High end | RT on | FSR 4.1 Quality | 30 fps | 2560x1440 (render 1712x960)`.
-//! Output matches F3's Output row: the swap-chain picture size last recorded while an overlay
-//! panel was visible. Resizing the window or scaling the desktop can change how it is displayed.
-//! Both sizes are omitted until output is known. Render is the dispatch input or world viewport
-//! and is omitted if unknown.
+//! Each present supplies the swap-chain picture size used by F3's Output row, even when
+//! the overlay is hidden. The next caption refresh reflects any change in that size.
+//! Both sizes are omitted until the first present. Render is the dispatch input or world
+//! viewport and is omitted if unknown.
 //!
 //! Each fact is what the layer found in effect, not what was asked for: the console the title
 //! runs as (`--console`), host ray tracing as set up ([`crate::rt::state`]: said only once it is
@@ -226,11 +226,10 @@ pub(crate) fn mode_words(name: &str) -> String {
 }
 
 /// Sample the mode and render size from one successful dispatch, falling back to
-/// the world viewport as F3 does. Read F3's output once per caption refresh.
-pub(crate) fn picture_now() -> (Option<Upscaler>, Resolution) {
+/// the world viewport as F3 does. Output comes from the current present.
+pub(crate) fn picture_now(output: [u32; 2]) -> (Option<Upscaler>, Resolution) {
     let answer = crate::dlss::answering();
     let render = answer.as_ref().map_or_else(crate::draw::world_size, |a| [a.widths[0], a.heights[0]]);
-    let output = crate::overlay::output_size().map_or([0, 0], |(w, h)| [w, h]);
     (answer.as_ref().and_then(upscaler), Resolution { output, render })
 }
 
@@ -326,6 +325,19 @@ mod tests {
              draws/frame"
         );
         assert_eq!(text(Form::Off, "Americas", &f), None);
+    }
+
+    #[test]
+    fn present_supplies_output_without_an_overlay_even_after_resize() {
+        let mut f = facts(Console::SeriesX, None, None, "", fg(0.0, 1, None, false));
+        for (output, expected) in [([1920, 1080], "1920x1080"), ([2560, 1440], "2560x1440")] {
+            f.resolution = picture_now(output).1;
+            f.resolution.render = [1280, 720];
+            assert_eq!(
+                text(Form::Facts, "", &f).unwrap(),
+                format!("ViCity | Series X | 30 fps | {expected} (render 1280x720)")
+            );
+        }
     }
 
     #[test]
