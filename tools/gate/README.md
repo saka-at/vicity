@@ -1,11 +1,11 @@
 # The gate
 
-One command runs the game through a scenario with nobody at the PC, stops it, and says whether the run was good:
+Set `$installPath` to the install folder. One command runs the game through a scenario with nobody at the PC, stops it, and says whether the run was good:
 PASS, FAIL or ERROR, with the numbers, as text and as JSON.
 
 ```powershell
-tools\gate\gate.ps1 -Install D:\games\vicity -Scenario spin
-tools\gate\gate.ps1 -Install D:\games\vicity -Scenario spin -DryRun   # what it would do; starts nothing
+tools\gate\gate.ps1 -Install $installPath -Scenario spin
+tools\gate\gate.ps1 -Install $installPath -Scenario spin -DryRun   # what it would do; starts nothing
 ```
 
 The gate skips intro videos for a run by default. To test startup videos, use
@@ -51,7 +51,7 @@ for both sides of each pair.
 
 ```powershell
 $test = @{
-    Install = 'D:\games\vicity'
+    Install = $installPath
     Scenario = 'sunny'
     VerifyRender = 'Native1080'
     MaxBackgroundCpuPercent = 10
@@ -120,6 +120,39 @@ batch runner after the lab's normal preflight, ownership smoke and STOP checks.
 Keep the gate folder beside its matching prebuilt vicity-gate.exe. Use unique
 job and row names with simple absolute paths without spaces. Keep every failure.
 
+### Local suite lane
+
+Copy `suite-lane.example.json` to `suite-lane.local.json` beside the staged
+`gate.ps1`. Edit this private UTF-8 JSON file before any scout or Plan.
+The gate, Plan and Collect all read that file automatically. Keep it and
+both builds unchanged until collection. No runner or shell changes are needed.
+`-Lane` still labels the warm or cold cache.
+
+* Set `install` to the absolute bench folder. The scenario's `save` must
+  name `preset` under its `saves\presets` directory (folder or zip).
+* `more` lists every effective runner switch as an uppercase key and exact
+  string value except `VICITY_SHADER_REPLACE`. Include all five defaults
+  shown first in the example and any row overrides. Keep render audit on.
+  Use nonempty printable ASCII without spaces, quotes, semicolons or pipes.
+  Plan writes the switches into each row, encoding commas as semicolons.
+* `replacement_rule` is `beside-exe`. Field six must point to `shader-replace`
+  beside that row's `-Exe`. Both builds need the same `replacement_sha256`.
+  Include every regular file, even hidden and nested files. Empty trees and
+  links are refused. Sort relative paths by case-sensitive ordinal UTF-16
+  order using `/` separators. For each, concatenate the path, `|` and
+  lowercase hex SHA-256 of the file bytes. Join with LF, no trailing LF.
+  Hash the UTF-8 bytes without BOM using SHA-256. The example digest covers
+  `Z` containing ASCII `abc` and empty `vignette/a`. Compute the real digest
+  offline from the staged gate directory with `. .\suite.ps1` followed by
+  `Get-SuiteReplacementHash "$buildFolder\shader-replace"` for each build.
+
+Plan checks both trees. The gate checks the current row's tree before
+launch. Plan records the SHA-256 of the exact lane file bytes (including
+any BOM) and the tree digest. Collect requires both in every run's build
+identity and checks the actual replacement path in `settings.txt` against the
+row. Suite summary settings use `gate.replacement_sha256` for comparison
+across distinct build folders.
+
 ### Timing and observation limits
 
 * Do not compare suite numbers with ordinary gate runs. The observer runs
@@ -129,7 +162,8 @@ job and row names with simple absolute paths without spaces. Keep every failure.
 * The gate uses receipt times. It guards for 3 s after motion readiness and
   rejects a start 0.5 s or more late. During guard and timing, a sample older
   than 0.6 s aborts the run. Buffered VISE logs can cause false rejections.
-  Check receipt gaps against `tick_ms` in s93.log.
+  A `bin\*.log` vanishing or rotating before the gate pins the answering
+  log rejects the run. Check receipt gaps against `tick_ms` in s93.log.
 * The segment must span 30,000 through 30,499 ms. The script releases at
   36 s on its own clock after motion readiness. Early release fails. After
   the end marker the gate drains for at least 0.5 s and waits at most 10 s
@@ -137,28 +171,31 @@ job and row names with simple absolute paths without spaces. Keep every failure.
   3 s to release. It does not establish that the clocks agree.
 * Checkpoints use the first sample received 0 to 500 ms after each target.
   At 30 m/s that can mean 15 m of travel against a 5 m flight radius.
-  Sampling can cause a miss. Keep the rejection and inspect the trace.
+  Choose a flyover speed so 0.5 s times speed stays well under the checkpoint
+  radius. Sampling can cause a miss. Keep the rejection and inspect the trace.
 * The engine logs each non-plain Present result code only once per process.
   Even a boot warning can hide a repeat. Any `Present did not plainly succeed`
   through the exact end marker disqualifies the route. Later warnings do
   not affect this scene.
+* Plan refuses either engine executable without the literal ASCII text `Present did not plainly succeed`.
 
 ### First launch and discovery
 
 The following example assumes the lab supplies the reference executable and
 disposable seeded cache at the named paths. Substitute the actual approved
-paths. In a fresh local job directory create probe.scenario from
+paths for `<LAB>` and `<STAGE>` and the staged suite scenario directory
+for `<ROUTES>`. In a fresh local job directory create probe.scenario from
 scenarios\suite-v1\sunset.scenario, changing only `name` to `s93-scout-probe`,
 `segment` to `probe 30` and `time` to `12 0`. Use this single held batch row.
 
 ```text
-s93-probe01|D:\lab\A\vicity-engine.exe|native1440|off|VICITY_RENDER_AUDIT=1||D:\lab\probe.scenario|D:\lab\seeded|shot
+s93-probe01|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_SHADER_OPT=1011967,VICITY_ALIAS_SHARE=0|<LAB>\A\shader-replace|<LAB>\probe.scenario|<LAB>\seeded|shot
 ```
 
 Pass the following to held\batch21.ps1 for this and all subsequent jobs.
 
 ```powershell
--RunnerArgs "-Gate D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints-r2\gate\gate.ps1 -Reporter D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints-r2\vicity-gate.exe"
+-RunnerArgs "-Gate <STAGE>\gate\gate.ps1 -Reporter <STAGE>\vicity-gate.exe"
 ```
 
 The local probe requests the coast at noon, then the indoor metro negative at
@@ -166,7 +203,8 @@ The local probe requests the coast at noon, then the indoor metro negative at
 Check raw types, candidate units and handle equality on the staged VISE build.
 Look for the raw LOAD_SCENE_START_SPHERE result in s93-source.log. Only
 a true start requires scene-loaded confirmation. Collision must be ready
-within 20 s at each placement, including the metro move. The gate requires
+within 20 s at each placement. Slow collision at the far metro point can end
+the probe early with `collision/load timeout` before release. The gate requires
 `max_load_ms` in the script's world_done reply, so keep the two files together.
 An unoccupied actor cannot probe the driver getter safely. Repeat in an
 occupied discovery session. Use `s93-scout-<local-id>` with a single 30 s
@@ -224,21 +262,28 @@ for the staged save tree (gate build save), declared seed and reporter
 cache preparation and provenance. A cold label alone proves nothing.
 
 ```powershell
-$gate = 'D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints-r2\gate'
-$job = 'D:\lab\full01'
+$gate = '<STAGE>\gate'
+$lab = '<LAB>'
+$job = "$lab\full01"
 & "$gate\suite.ps1" Plan -Job $job -Size Full7 -Lane warm -Pairs 1 `
-  -A D:\lab\A\vicity-engine.exe -B D:\lab\B\vicity-engine.exe -Cache D:\lab\seeded `
+  -A "$lab\A\vicity-engine.exe" -B "$lab\B\vicity-engine.exe" -Cache "$lab\seeded" `
   -SeedSha $seedSha -SaveSha $saveSha -ReporterSha $reporterSha
 # Only the designated lab thread runs held\batch21.ps1 with the printed
 # -JobFile and -RunnerArgs. Wait for shutdown and restoration.
-& "$gate\suite.ps1" Collect -Job $job
+& "$gate\suite.ps1" Collect -Job $job -Lab $lab
+```
+
+With the example lane and job name `full01`, Plan's first row is
+
+```text
+full01-warm-first-1-A-house|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_RENDER_AUDIT=1,VICITY_SUBRENDER_WORKERS=5,VICITY_ANISOTROPY=16,VICITY_THEME_ACCENT=#FF802B,VICITY_THEME_BG=#101013,VICITY_SHADER_OPT=1011967,VICITY_ALIAS_SHARE=0|<LAB>\A\shader-replace|<ROUTES>\house.scenario|<LAB>\seeded
 ```
 
 Use -Repeat with identical hashes for A/A. Plan writes plan.json and
 full01.txt in the new job directory. Each row is a fresh first visit.
 Use independent job directories for different lanes. Collect expects one
-completed held batch per plan, default lab logs and gate output root. Pass
--Lab and -GateRoot for offline copies with matching runner paths. It preserves
+completed held batch per plan. Supply -Lab for the folder containing logs.
+Use -GateRoot for an offline copy with matching runner paths. It preserves
 run files and held logs under `<job>\<lane>\first\<pair>\<side>\<id>` and
 raw compare text/JSON beside the side directories as
 `<id>.diagnostic-only.txt` and `<id>.diagnostic-only.json`. Keep originals.
@@ -578,8 +623,8 @@ on both. (Not seen in the game yet: `-Exe` and `compare` are tested on a made-up
 
 ```powershell
 foreach ($i in 1..3) {
-    tools\gate\gate.ps1 -Install D:\games\vicity -Scenario spin -Label "a$i"
-    tools\gate\gate.ps1 -Install D:\games\vicity -Scenario spin -Label "b$i" -Exe D:\builds\b\vicity-engine.exe
+    tools\gate\gate.ps1 -Install $installPath -Scenario spin -Label "a$i"
+    tools\gate\gate.ps1 -Install $installPath -Scenario spin -Label "b$i" -Exe $candidateExe
 }
 $g = "$env:LOCALAPPDATA\vicity\vicity-gate"
 tools\vicity-gate\target\release\vicity-gate.exe compare `

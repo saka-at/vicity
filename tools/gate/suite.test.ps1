@@ -17,7 +17,8 @@ function Add-Line($message) { $notes.Add($message) }
 # Extract the gate's actual polling loop, excluding all launch, ownership and
 # shutdown statements. Substitute only the native memory/CPU counter provider.
 class SuiteTestCounters {
-    static [object] Read() { return $null }
+    static [object] $Memory
+    static [object] Read() { return [SuiteTestCounters]::Memory }
     static [double] Cpu([object]$handle) { return $handle.Elapsed.TotalSeconds }
 }
 $loops=@(foreach ($statement in $ast.EndBlock.Statements) {
@@ -35,10 +36,12 @@ function Invoke-TestLoop($case) {
     if ($case -ne 'missing') { [IO.File]::WriteAllText("$Bin\vise_core.dll",'stub') }
     [IO.File]::WriteAllText($vise,"old log`n")
     [IO.File]::WriteAllText($liveFile,'')
-    $id=if ($case -in 'append','retry') { 'city' } else { 'low-flyover' }
+    [SuiteTestCounters]::Memory=$null; $MemoryStopMB=100
+    $id=if ($case -in 'append','retry','missed') { 'city' } else { 'low-flyover' }
     $path="$tmp\$id.scenario"
     $sc=Read-Scenario $path
-    $suite=Get-SuiteRoute (Get-SuiteManifest $tmp) $tmp $path $sc
+    $suite=Get-SuiteRoute (Get-SuiteManifest $tmp) $tmp $path $sc $policy
+    if ($case -eq 'missed') { $sc.Segments[0].Steps[1].T=29.9 }
     $suite.Boot=if ($case -eq 'cap') { 2 } else { 4 }
     $clock=@{Elapsed=@{TotalSeconds=0.0}}
     $proc=@{HasExited=$false;Handle=$clock}
@@ -87,6 +90,11 @@ function Invoke-TestLoop($case) {
         }
     }
     function Read-NewLines {
+        if ($case -eq "device-$phase") { return 'host GPU device removed' }
+        if ($phase -eq 'segment') {
+            if ($case -eq 'quitTimed') { $proc.HasExited=$true; return }
+            if ($case -eq 'memory') { [SuiteTestCounters]::Memory=@(5,0) }
+        }
         if ($phase -eq 'boot') {
             # The second qualifying draw line coincides with a due press.
             $draws=if ($now -ge 7) { 1200 } else { 500 }
@@ -96,6 +104,7 @@ function Invoke-TestLoop($case) {
             if (!$fake.scriptLock) { $fake.scriptLock=[IO.File]::OpenRead($worldScript) }
             switch ($case) {
                 'exit' { $proc.HasExited=$true; return }
+                disappear { Remove-Item -LiteralPath $vise; return }
                 rotate { [IO.File]::WriteAllText($vise,''); return }
                 failure { Write-Reply 'failure actor lost'; return }
                 nonce {
@@ -114,12 +123,14 @@ function Invoke-TestLoop($case) {
             Write-Reply 'motion_ready'
             if ($case -eq 'duplicate') { $fake.seq--; Write-Reply 'motion_ready' }
             Write-Reply 'sample'
+            if ($case -eq 'stall') { return 'vicity_gpu::stall: no frame begun for 30 s (stub)' }
         } elseif ($phase -eq 'guard' -or $phase -eq 'segment') {
             if ($case -eq 'stale') { return }
             if ($case -eq 'early') { Write-Reply 'release'; return }
             if ($phase -eq 'guard' -and $now -ge $suite.Ready+3) {
                 # Log polling itself took 125 ms. Never timestamp at the deadline.
                 $clock.Elapsed.TotalSeconds+=0.125
+                if ($case -eq 'lateStart') { $clock.Elapsed.TotalSeconds+=0.375 }
                 if ($case -in 'append','retry') { $fake.padLock=[IO.File]::OpenRead($liveFile) }
             }
             Write-Reply 'sample'
@@ -141,16 +152,38 @@ $notes=New-Object Collections.Generic.List[string]
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
+    $LaneFile="$tmp\lane.json"
+    Reject { Read-SuiteLane $LaneFile } 'missing suite lane file'
+    [IO.File]::WriteAllText($LaneFile,'{broken')
+    Reject { Read-SuiteLane $LaneFile } 'unreadable suite lane file'
+    $example=[IO.File]::ReadAllText("$Here\suite-lane.example.json").Replace('<LAB>',$tmp.Replace('\','\\'))
+    [IO.File]::WriteAllText($LaneFile,$example.Replace('beside-exe','other'))
+    Reject { Read-SuiteLane $LaneFile } 'replacement rule'
+    [IO.File]::WriteAllText($LaneFile,$example)
+    $locked=[IO.File]::Open($LaneFile,'Open','Read','None')
+    try { Reject { Read-SuiteLane $LaneFile } 'unreadable suite lane file' } finally { $locked.Dispose() }
+    $policy=Read-SuiteLane $LaneFile
+    Check ($policy.Sha -ceq (Get-Sha256 $LaneFile)) 'lane hashes original bytes'
+    foreach ($side in 'A','B') {
+        $folder="$tmp\$side\shader-replace"
+        New-Item -ItemType Directory -Path "$folder\vignette" | Out-Null
+        [IO.File]::WriteAllText("$folder\vignette\a",'')
+        [IO.File]::WriteAllText("$folder\Z",'abc')
+        Check ((Get-SuiteReplacementHash $folder) -ceq $policy.Replacement) 'example ordinal relative names and file bytes'
+        [IO.File]::WriteAllText("$tmp\$side\vicity-engine.exe","$side Present did not plainly succeed")
+    }
     $src=$root93
     $m=Get-SuiteManifest $src
     $path="$src\sunset.scenario"
     $sc=Read-Scenario $path
-    Reject { Get-SuiteRoute $m $src $path $sc } 'unresolved'
+    Reject { Get-SuiteRoute $m $src $path $sc $policy } 'unresolved'
     $sc.Name='s93-scout-probe'; $sc.Segments[0].Time=@(12,0)
-    $r=Get-SuiteRoute $m $src $path $sc
+    $r=Get-SuiteRoute $m $src $path $sc $policy
     Check $r.Scout 'local probe'
+    $probe=([IO.File]::ReadAllText($path) -replace 'name s93-v1-sunset','name s93-scout-probe' -replace 'segment sunset 30','segment probe 30' -replace 'time \d+ \d+','time 12 0')
+    [IO.File]::WriteAllText("$tmp\probe.scenario",$probe)
     $sc.Save='other'
-    Reject { Get-SuiteRoute $m $src $path $sc } 'header'
+    Reject { Get-SuiteRoute $m $src $path $sc $policy } 'preset differs'
     $root93=$tmp
     $m.boot_presses=4; $m.getters_confirmed=$true
     foreach ($entry in $m.scenes) {
@@ -166,15 +199,15 @@ try {
         if ($entry.seat) { $entry.setup=@('0 press Y 100'); $entry.model='123' }
         $entry.heading_deg=0
         $entry.camera='test 0 0 60'
-        $route=Get-SuiteRoute $m $tmp $path $sc
+        $route=Get-SuiteRoute $m $tmp $path $sc $policy
         $lua=Get-SuiteLua $route $sc.Segments[0]
         Check ($lua -notmatch '@\w+@' -and !$route.Scout -and $lua.Contains($route.Nonce)) "render $id"
         if ($id -eq 'city') {
             $entry.pins[1]=@(0,0,0)
-            Reject { Get-SuiteRoute $m $tmp $path $sc } 'overlap'
+            Reject { Get-SuiteRoute $m $tmp $path $sc $policy } 'overlap'
             $entry.pins[1]=@(100,0,0)
             $entry.setup=@('1 trigger x 1')
-            Reject { Get-SuiteRoute $m $tmp $path $sc } 'neither'
+            Reject { Get-SuiteRoute $m $tmp $path $sc $policy } 'neither'
             $entry.setup=@('0 press Y 100')
         }
     }
@@ -183,8 +216,15 @@ try {
     Set-Content $reporter 'vicity-eligibility/2' -Encoding ascii
     $Job="$tmp\job"
     $cfg=[ordered]@{name='job';size='Smoke3';lane='warm';pairs=1;seed='a'*64;save='b'*64;reporter=Get-Sha256 $reporter
-        a=$path;b=$reporter;cache=$tmp;repeat=$false;shot=$false}
+        a="$tmp\A\vicity-engine.exe";b="$tmp\B\vicity-engine.exe";cache="$tmp\seeded";repeat=$false;shot=$false}
+    [IO.File]::WriteAllText($cfg.b,'old build')
+    Reject { New-Matrix $cfg } 'cannot report Present outcome'
+    [IO.File]::WriteAllText($cfg.b,'B Present did not plainly succeed')
+    [IO.File]::WriteAllText("$tmp\B\shader-replace\Z",'def')
+    Reject { New-Matrix $cfg } 'replacement digest differs'
+    [IO.File]::WriteAllText("$tmp\B\shader-replace\Z",'abc')
     $plan=New-Matrix $cfg
+    Check ($plan.lane_sha256 -ceq $policy.Sha -and $plan.replacement_sha256 -ceq $policy.Replacement) 'plan pins both digests'
     Check (($plan.rows.side -join '') -eq 'ABBAAB' -and $plan.rows.Count -eq 6) 'Smoke3 order'
     $cfg.size='Full7'
     $plan=New-Matrix $cfg
@@ -230,7 +270,10 @@ try {
     Assert-Terminal $s $runner '' $batch $row $dir
     Reject { Assert-Terminal $s "gate: $dir`nexit 3" '' $batch $row $dir } 'runner'
     Reject { Assert-Terminal $s "PASS`nRESTORE FAILED`ngate: $dir`nexit 3" '' $batch $row $dir } 'restoration'
-    Reject { Assert-Terminal $s $runner '' ($batch+'STOP file') $row $dir } 'batch'
+    # Held STOP is checked between rows. Even PASS plus a clean lock release
+    # cannot admit a batch that was stopped before the next row.
+    $stopped=$batch[0..3]+@('t STOP file present: batch ends')+$batch[4..5]
+    Reject { Assert-Terminal $s $runner '' $stopped $row $dir } 'batch'
     Reject { Assert-Terminal $s $runner '' ($batch+$batch) $row $dir } 'batch'
     $start=[DateTimeOffset]::Parse('2026-01-01T12:00:00Z')
     $nonce='a'*32
@@ -269,9 +312,10 @@ try {
     $s.person_input=$null
     $s.start=$s.segments[0].start
     $s.identity=@{label="L20-$label";scenario='s93-v1-city';build=@{vicity_sha256=$plan.builds.A;input="scenario:$($row.scenario)"
+        lane_sha256=$plan.lane_sha256;replacement_sha256=$plan.replacement_sha256
         save=$cfg.save;title_sha256='1'*64;launcher_sha256='2'*64}}
     $s.adapter=@{name='AMD Radeon RX 9070 XT'}
-    $s.settings=@{'gate.pictures'='off';'gate.audited_scene'='2560x1440 to 2560x1440';VICITY_CACHE_DIR=$tmp;'gate.max_background_cpu_percent'='12'}
+    $s.settings=@{'gate.pictures'='off';'gate.audited_scene'='2560x1440 to 2560x1440';VICITY_CACHE_DIR=$cfg.cache;'gate.max_background_cpu_percent'='12'}
     $s | ConvertTo-Json -Depth 10 | Set-Content "$dir\summary.json"
     @("gate: $dir",'exit 0') | Set-Content "$tmp\logs\$label.log"
     [IO.File]::WriteAllText("$tmp\logs\$label.err",'')
@@ -283,7 +327,10 @@ try {
     foreach ($key in 'texture_streaming_quality','directional_shadow_quality','reflection_quality','volumetrics_quality','particle_quality','hair_gpu_memory_budget','rt_directional_shadows') {
         $values+="game: $key = ultra"
     }
-    Reject { Assert-SuiteQuality ($values -replace 'ultra','low') } 'Ultra'
+    $actualFolder="$tmp\A\shader-replace"
+    $values+="VICITY_SHADER_REPLACE=$actualFolder"
+    Reject { Assert-SuiteQuality $values "$tmp\B\shader-replace" } 'effective VICITY_SHADER_REPLACE'
+    Reject { Assert-SuiteQuality ($values -replace 'ultra','low') $actualFolder } 'Ultra'
     $values | Set-Content "$dir\settings.txt"
     $trace | Set-Content "$dir\s93.log"
     $log=$lines+@("t  INFO gate.ps1: suite hashes $($plan.hashes)",
@@ -306,6 +353,16 @@ try {
     $log | Set-Content "$dir\vicity.log"
     $arm=Get-Arm $plan $row "$tmp\archive" $batch $entry
     Check ($arm.stream -eq 20 -and !$arm.why.Count) "held archive $($arm.why)"
+    foreach ($key in 'lane_sha256','replacement_sha256') {
+        foreach ($value in $null,('e'*64)) {
+            $s.identity.build[$key]=$value
+            $s | ConvertTo-Json -Depth 10 | Set-Content "$dir\summary.json"
+            $wrong=Get-Arm $plan $row "$tmp\$key-$([bool]$value)" $batch $entry
+            Check (!$wrong.summary -and $wrong.why -match $key) "reject missing or changed $key before compare"
+        }
+        $s.identity.build[$key]=$plan.$key
+    }
+    $s | ConvertTo-Json -Depth 10 | Set-Content "$dir\summary.json"
     $log+='2026-01-01T11:58:00Z Present did not plainly succeed'
     $log | Set-Content "$dir\vicity.log"
     $badArm=Get-Arm $plan $row "$tmp\bad-present" $batch $entry
@@ -322,19 +379,60 @@ try {
     Check ($reader.Seq -eq 1) 'complete line'
     [IO.File]::WriteAllText($logPath,'')
     Reject { Read-SuiteTrace $reader } 'rotated'
-    $Install='D:\GTA6\builds\jaxe-14\bench'
+    # Reproduce batch21 fields and run21 defaults/overrides without launching either.
+    $Install="$tmp\bench"
     $savePreset="$Install\saves\presets\progress-70"
-    $Exe='stub'; $Foreground=$true; $MaxBackgroundCpuPercent=12; $PlayLines=2; $PlayDraws=1000
-    $Set=@{CacheDir='C:\synthetic';Profile='Ultra'}
+    $Foreground=$true; $MaxBackgroundCpuPercent=12; $PlayLines=2; $PlayDraws=1000
     $iniSet=@{D_lod_scale='0.5'}; $over=@{}
-    $More=@{VICITY_RENDER_AUDIT='1';VICITY_SUBRENDER_WORKERS='5';VICITY_ANISOTROPY='16';VICITY_THEME_ACCENT='#FF802B'
-        VICITY_THEME_BG='#101013';VICITY_SHADER_REPLACE='D:\GTA6\vicity-run\bin\shader-replace'}
-    Assert-SuiteOptions
+    $docs=@(Get-Content -LiteralPath "$Here\README.md" | Where-Object { $_ -match '^(s93-probe01|full01-warm-first-1-A-house)\|' } |
+        ForEach-Object { $_.Replace('<LAB>',$tmp).Replace('<ROUTES>',$tmp) })
+    Check ($docs.Count -eq 2 -and $docs[1] -ceq $plan.rows[0].line.Replace('job-warm-','full01-warm-')) 'README Plan row matches generated row'
+    foreach ($line in ($docs+$plan.rows.line)) {
+        $fields=$line.Split('|')
+        $Exe=$fields[1]
+        Check ($fields[2] -ceq 'native1440' -and $fields[3] -ceq 'off' -and (Test-Path -LiteralPath $Exe)) 'held row mode and engine'
+        $Set=@{CacheDir=$fields[7];Profile='Ultra';Resolution='1440p'}
+        $More=@{VICITY_RENDER_AUDIT='1';VICITY_SUBRENDER_WORKERS='5';VICITY_ANISOTROPY='16';VICITY_THEME_ACCENT='#FF802B'
+            VICITY_THEME_BG='#101013';VICITY_SHADER_REPLACE=$fields[5]}
+        foreach ($kv in $fields[4].Split(',')) {
+            $k,$v=$kv -split '=',2
+            $More[$k]=$v.Replace(';',',')
+        }
+        $sc=Read-Scenario $fields[6]
+        $route=Get-SuiteRoute $m $tmp $fields[6] $sc $policy
+        Check ($route.Probe -eq ($fields[0] -eq 's93-probe01') -and $route.Probe -eq ($fields[8] -eq 'shot')) 'probe and timed row'
+        Assert-SuiteOptions $policy
+    }
     Check ($over.D_lod_scale -eq 'Profile') 'clear detail override'
     $Set.Profile='Low'
-    Reject { Assert-SuiteOptions } 'setting conflict'
-    $Set.Profile='Ultra'; $More.VICITY_SHADER_REPLACE='other'
-    Reject { Assert-SuiteOptions } 'switch conflict'
+    Reject { Assert-SuiteOptions $policy } 'setting conflict'
+    $Set.Profile='Ultra'
+    Reject { $Install="$tmp\wrong"; Assert-SuiteOptions $policy } 'install differs'
+    Reject { $savePreset="$tmp\progress-70"; Assert-SuiteOptions $policy } 'preset differs'
+    Reject { $More=$More.Clone(); $More.Remove('VICITY_ALIAS_SHARE'); Assert-SuiteOptions $policy } 'missing.*VICITY_ALIAS_SHARE'
+    Reject { $More=$More.Clone(); $More.VICITY_EXTRA='0'; Assert-SuiteOptions $policy } 'extra.*VICITY_EXTRA'
+    Reject { $More=$More.Clone(); $More.VICITY_THEME_BG='#10101a'; Assert-SuiteOptions $policy } 'value differs.*VICITY_THEME_BG'
+    Reject { $More=$More.Clone(); $More.Remove('VICITY_SHADER_REPLACE'); Assert-SuiteOptions $policy } 'missing.*VICITY_SHADER_REPLACE'
+    Reject { $More=$More.Clone(); $More.VICITY_SHADER_REPLACE='other'; Assert-SuiteOptions $policy } 'beside the exe'
+    Reject { $Exe="$tmp\missing.exe"; $More=$More.Clone(); $More.VICITY_SHADER_REPLACE="$tmp\shader-replace"; Assert-SuiteOptions $policy } 'missing replacement folder'
+    [IO.File]::WriteAllText("$($More.VICITY_SHADER_REPLACE)\vignette\a",'changed')
+    Reject { Assert-SuiteOptions $policy } 'replacement digest differs'
+    [IO.File]::WriteAllText("$($More.VICITY_SHADER_REPLACE)\vignette\a",'')
+    # A lane using just the held defaults, a different preset and no row extras.
+    $minimal=ConvertFrom-Json -InputObject $example
+    $minimal.preset='test-save'
+    foreach ($key in 'VICITY_SHADER_OPT','VICITY_ALIAS_SHARE') {
+        $minimal.more.psobject.Properties.Remove($key)
+        $More.Remove($key)
+    }
+    [IO.File]::WriteAllText("$tmp\minimal.json",($minimal | ConvertTo-Json))
+    $five=Read-SuiteLane "$tmp\minimal.json"
+    $sc=Read-Scenario "$tmp\probe.scenario"
+    $sc.Save='test-save'
+    $savePreset="$Install\saves\presets\test-save.zip"
+    $probeRoute=Get-SuiteRoute $m $tmp "$tmp\probe.scenario" $sc $five
+    Assert-SuiteOptions $five
+    Check ($probeRoute.Probe -and $five.More.Count -eq 5) 'five held defaults and lane-specific preset'
     $ok=Invoke-TestLoop happy
     Check ($ok.why -eq 'the scenario is done' -and !$ok.rejections.Count -and $ok.suite.Stage -eq 5) "complete flight with watched script locked against reload ($($ok.why))"
     $order=@($ok.notes -match '^route ready:|^segment ' )
@@ -349,9 +447,23 @@ try {
     $quit=Invoke-TestLoop 'exit'
     Check ($quit.ended -and $quit.phase -eq 'prepare' -and !$quit.ran.Count -and $quit.notes[-1] -like 'ended by itself*') 'exit while preparing'
     Check ($quit.rejections -like 'suite incomplete*') 'exit recorded as rejection'
+    $quit=Invoke-TestLoop quitTimed
+    Check ($quit.ended -and $quit.phase -eq 'segment' -and !$quit.ran.Count -and $quit.rejections -like 'suite incomplete*') 'exit mid-segment'
+    $miss=Invoke-TestLoop missed
+    Check ($miss.rejections -contains 'missed timed pad step' -and $miss.step -eq 1) 'unwritten timed step at end'
+    foreach ($phase in 'prepare','guard','segment','drain') {
+        $stop=Invoke-TestLoop "device-$phase"
+        Check ($stop.phase -eq $phase -and $stop.why -eq 'device-loss stop' -and $stop.rejections -like 'suite incomplete*') "device stop in $phase"
+    }
+    foreach ($case in 'memory','stall') {
+        $stop=Invoke-TestLoop $case
+        Check ($stop.phase -eq 'segment' -and $stop.why -eq "$case stop" -and $stop.rejections -like 'suite incomplete*') "$case stop during segment"
+    }
+    $gone=Invoke-TestLoop disappear
+    Check (!$gone.suite.Source -and $gone.why -match 'vise.log' -and $gone.rejections.Count) 'vanished log before pin'
     $vanished=Invoke-TestLoop vanished
     Check ($vanished.rejections -like 'VISE source archive failed:*') 'lost pinned log recorded after loop'
-    $failures=@{noEvidence='missing load evidence';timeout='release timeout';early='early release';missing='missing VISE';failure='failure actor lost'
+    $failures=@{lateStart='late start';noEvidence='missing load evidence';timeout='release timeout';early='early release';missing='missing VISE';failure='failure actor lost'
         nonce='readiness timeout';late='readiness timeout';duplicate='trace loss or duplicate';stale='stale trace'
         collision='collision/load timeout';rotate='VISE log rotated'}
     foreach ($case in $failures.Keys) {

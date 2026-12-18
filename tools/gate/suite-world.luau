@@ -130,12 +130,15 @@ local function clear()
     call("STREAMING::CLEAR_FOCUS","->")
 end
 local function release()
-    local ok = true
-    if cam then ok = pcall(call,"CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",false,false,0,true,false,0) end
-    if held then ok = pcall(call,"ENTITY::FREEZE_ENTITY_POSITION","h,b->",ped,false) and ok end
-    if loading then ok = pcall(call,"STREAMING::LOAD_SCENE_STOP","->") and ok end
-    ok = pcall(call,"STREAMING::CLEAR_FOCUS","->") and ok
-    if ok then emit("release") else emit("failure","release failed") end
+    local failed = {}
+    local function step(name, ...)
+        if not pcall(call, name, ...) then table.insert(failed, name) end
+    end
+    if cam then step("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",false,false,0,true,false,0) end
+    if held then step("ENTITY::FREEZE_ENTITY_POSITION","h,b->",ped,false) end
+    if loading then step("STREAMING::LOAD_SCENE_STOP","->") end
+    step("STREAMING::CLEAR_FOCUS","->")
+    if #failed == 0 then emit("release") else emit("failure","release failed "..table.concat(failed,",")) end
 end
 local function pose(seconds)
     local a,b = ROUTE.points[1],ROUTE.points[2]

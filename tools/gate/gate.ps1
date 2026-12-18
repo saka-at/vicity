@@ -1,9 +1,9 @@
 # The gate: one command runs the game through a scenario with nobody at the PC, stops it, and says whether the run
 # was good (PASS, FAIL or ERROR) with its numbers, as text and as JSON. tools\gate\README.md.
 #
-#   tools\gate\gate.ps1 -Install D:\games\vicity -Scenario spin              # one run, judged
-#   tools\gate\gate.ps1 -Install D:\games\vicity -Scenario spin -DryRun      # what it would do; starts nothing
-#   tools\gate\gate.ps1 -Install ... -Scenario spin -Exe D:\builds\b\vicity-engine.exe -Label b   # another build, for an A/B
+#   tools\gate\gate.ps1 -Install $installPath -Scenario spin              # one run, judged
+#   tools\gate\gate.ps1 -Install $installPath -Scenario spin -DryRun      # what it would do; starts nothing
+#   tools\gate\gate.ps1 -Install ... -Scenario spin -Exe $candidateExe -Label b   # another build, for an A/B
 #
 # The game is started through the install's own vicity.ps1 -NoGui, so the settings are the launcher's. What the run
 # changes in the install (the save, the build, the game's settings file) is put back when it ends.
@@ -514,8 +514,62 @@ function Get-WorldLua([string]$id, $g, [string]$mode = 'step', [bool]$afterRoute
 function Get-Heading($a, $b) { [Math]::Atan2(-($b[0] - $a[0]), $b[1] - $a[1]) * 180 / [Math]::PI }
 
 # Suite-only helpers. Plan imports the parser and these functions without running the gate.
-# Gate receipt time, in seconds. Revisit only with evidence of VISE flush cadence.
-$SuiteStaleSeconds = 0.6
+function Read-SuiteLane($path) {
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "missing suite lane file $path" }
+    try {
+        # Parse and hash the same bytes, including any UTF-8 BOM in the hash.
+        $bytes=[IO.File]::ReadAllBytes($path)
+        $json=[Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
+        $data=ConvertFrom-Json -InputObject $json
+    } catch { throw "unreadable suite lane file $path ($_)" }
+    if ($data.install -isnot [string] -or $data.install -notmatch '^[a-z]:\\[^;|\r\n]+$') { throw 'suite lane requires absolute install folder' }
+    if ($data.preset -isnot [string] -or $data.preset -cnotmatch '^[a-zA-Z0-9_-]+$') { throw 'invalid suite lane preset name' }
+    if ($data.replacement_rule -isnot [string] -or $data.replacement_rule -cne 'beside-exe') { throw 'suite replacement rule must be beside-exe' }
+    if ($data.replacement_sha256 -isnot [string] -or $data.replacement_sha256 -notmatch '^[a-f0-9]{64}$') { throw 'invalid suite replacement SHA-256' }
+    if ($data.more -isnot [pscustomobject]) { throw 'suite lane more must be an object' }
+    $switches=[ordered]@{}
+    foreach ($item in $data.more.psobject.Properties) {
+        # Held rows are ASCII tokens. run21 decodes semicolons as commas.
+        if ($item.Name -cnotmatch '^VICITY_[A-Z0-9_]+$' -or $item.Name -eq 'VICITY_SHADER_REPLACE' -or
+            $item.Value -isnot [string] -or $item.Value -cnotmatch '^[!-~]+$' -or $item.Value -match '[;"|]') {
+            throw "invalid suite lane switch $($item.Name)"
+        }
+        $switches.Add($item.Name,$item.Value)
+    }
+    if ($switches.VICITY_RENDER_AUDIT -cne '1') { throw 'suite requires VICITY_RENDER_AUDIT=1' }
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { $hash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() }
+    @{Install=$data.install.TrimEnd('\');Preset=$data.preset;More=$switches;Sha=$hash;Replacement=$data.replacement_sha256.ToLowerInvariant()}
+}
+function Get-SuiteReplacementHash($folder) {
+    if (!(Test-Path -LiteralPath $folder -PathType Container)) { throw "missing replacement folder $folder" }
+    $root=[IO.DirectoryInfo]::new($folder)
+    $pending=[Collections.Generic.Stack[IO.FileSystemInfo]]::new()
+    $pending.Push($root)
+    $files=[Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
+    while ($pending.Count) {
+        $item=$pending.Pop()
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "replacement link refused $item" }
+        if ($item -is [IO.DirectoryInfo]) {
+            foreach ($child in $item.EnumerateFileSystemInfos()) { $pending.Push($child) }
+        } else {
+            $name=$item.FullName.Substring($root.FullName.TrimEnd('\').Length+1).Replace('\','/')
+            $hash=Get-Sha256 $item.FullName
+            if (!$hash) { throw "unreadable replacement file $name" }
+            $files.Add($name,$hash)
+        }
+    }
+    if (!$files.Count) { throw "empty replacement folder $folder" }
+    $lines=foreach ($name in $files.Keys) { "$name|$($files[$name])" }
+    Get-TextSha256 ($lines -join "`n")
+}
+function Get-SuiteReplacement($policy,$engine,$requested) {
+    $folder=Join-Path (Split-Path -Parent $engine) 'shader-replace'
+    if ($null -ne $requested -and $requested -ne $folder) { throw "VICITY_SHADER_REPLACE must be beside the exe ($folder)" }
+    $actual=Get-SuiteReplacementHash $folder
+    if ($actual -cne $policy.Replacement) { throw "replacement digest differs for $folder (got $actual, expected $($policy.Replacement))" }
+    $folder
+}
 function Get-SuiteManifest($root) {
     $m = Get-Content -Raw -LiteralPath "$root\routes.json" | ConvertFrom-Json
     if ($m.version -cne 's93-v1' -or $m.validated -isnot [bool] -or $m.validated -or $m.guard_ms -ne 3000 -or
@@ -526,7 +580,8 @@ function Get-SuiteManifest($root) {
 function Get-SuiteDistance($a,$b) {
     [Math]::Sqrt([Math]::Pow($a[0]-$b[0],2)+[Math]::Pow($a[1]-$b[1],2)+[Math]::Pow($a[2]-$b[2],2))
 }
-function Get-SuiteRoute($m,$root,$path,$scenario) {
+function Get-SuiteRoute($m,$root,$path,$scenario,$policy) {
+    if (!$policy -or $scenario.Save -cne $policy.Preset) { throw "suite preset differs (expected $($policy.Preset), got $($scenario.Save))" }
     $g = $scenario.Segments[0]
     $id = $g.Name
     $probe = $scenario.Name -ceq 's93-scout-probe'
@@ -538,7 +593,7 @@ function Get-SuiteRoute($m,$root,$path,$scenario) {
     foreach ($k in $fixed.Keys) {
         if ($scenario.Set[$k] -cne $fixed[$k]) { throw "suite requires $k=$($fixed[$k])" }
     }
-    if ($scenario.Set.Count -ne $fixed.Count -or $scenario.Env.Count -or $scenario.Save -cne 'progress-70' -or
+    if ($scenario.Set.Count -ne $fixed.Count -or $scenario.Env.Count -or
         $scenario.Segments.Count -ne 1 -or $scenario.MenuButton -ne 'A' -or $scenario.MenuPeriod -ne 3 -or
         $scenario.Warmup -ne 10 -or !$g.Teleport -or !$g.Time -or !$g.Weather) { throw 'suite header or world' }
     $r = @{Probe=$probe;Scout=$scout;Boot=40;Setup=@();Kind='on-foot';Nonce=[guid]::NewGuid().ToString('N')
@@ -596,11 +651,14 @@ function Get-SuiteRoute($m,$root,$path,$scenario) {
     if ($g.Route -and ($g.Route.Points.Count -ne 2 -or (Get-SuiteDistance $g.Route.Points[0] $g.Route.Points[1]) -lt 38*$g.Route.Speed)) { throw 'need straight corridor through release' }
     $r
 }
-function Assert-SuiteOptions {
+function Assert-SuiteOptions($policy) {
     if (!$Reporter -or !$Exe -or !$Foreground -or $MaxBackgroundCpuPercent -ne 12 -or $AllowUnconfirmedWorld -or
         $NoStallStop -or $SkipSeconds -or $ActivityCheck -or $PlayLines -ne 2 -or $PlayDraws -ne 1000 -or
-        ($VerifyRender -and $VerifyRender -ne 'Native1440') -or $Install.TrimEnd('\') -ne 'D:\GTA6\builds\jaxe-14\bench' -or
-        $savePreset -notin "$Install\saves\presets\progress-70","$Install\saves\presets\progress-70.zip") { throw 'suite requires held bench and preset' }
+        ($VerifyRender -and $VerifyRender -ne 'Native1440')) { throw 'suite requires held runner options' }
+    if ($Install -ne $policy.Install) { throw "suite install differs (expected $($policy.Install), got $Install)" }
+    $preset="$Install\saves\presets\$($policy.Preset)"
+    if ($savePreset -notin $preset,"$preset.zip") { throw "suite preset differs (expected $preset or zip, got $savePreset)" }
+    if (!$Set.CacheDir) { throw 'missing suite CacheDir' }
     foreach ($k in $Set.Keys) {
         if ($k -eq 'CacheDir' -and $Set[$k] -match '^[a-z]:\\[\w.\\-]+$') { continue }
         if (!$sc.Set.Contains($k) -or $Set[$k] -cne $sc.Set[$k]) { throw "suite setting conflict $k" }
@@ -610,10 +668,15 @@ function Assert-SuiteOptions {
     foreach ($k in $iniSet.Keys) {
         if ($k -like 'D_*') { $over[$k]='Profile' }
     }
-    $allowed=@{VICITY_RENDER_AUDIT='1';VICITY_SUBRENDER_WORKERS='5';VICITY_ANISOTROPY='16';VICITY_THEME_ACCENT='#FF802B'
-        VICITY_THEME_BG='#101013';VICITY_SHADER_REPLACE='D:\GTA6\vicity-run\bin\shader-replace'}
-    if (!$Set.CacheDir -or $More.Count -ne $allowed.Count) { throw 'suite requires fixed held switches' }
-    foreach ($k in $allowed.Keys) { if ($More[$k] -ne $allowed[$k]) { throw "suite switch conflict $k" } }
+    foreach ($k in $policy.More.Keys) {
+        if (!$More.ContainsKey($k)) { throw "missing suite switch $k" }
+        if ([string]$More[$k] -cne $policy.More[$k]) { throw "suite switch value differs for $k" }
+    }
+    foreach ($k in $More.Keys) {
+        if ($k -cne 'VICITY_SHADER_REPLACE' -and $k -cnotin $policy.More.Keys) { throw "extra suite switch $k" }
+    }
+    if (!$More.VICITY_SHADER_REPLACE) { throw 'missing suite switch VICITY_SHADER_REPLACE' }
+    $null=Get-SuiteReplacement $policy $Exe $More.VICITY_SHADER_REPLACE
 }
 function Get-SuiteLua($r,$g) {
     $WorldLua=[IO.File]::ReadAllText("$Here\suite-world.luau")
@@ -710,6 +773,7 @@ function Receive-SuiteEvent($r,$line,$now) {
     }
 }
 function Get-SuitePhase($r,$phase,$now,$deadline) {
+    $SuiteStaleSeconds=0.6 # Gate receipt time, pending evidence of VISE flush cadence.
     if ($phase -eq 'prepare' -and $now -ge $deadline) { throw 'suite readiness timeout' }
     if ($r.Stage -lt 4) { return 'prepare' }
     if (!$r.Last -or $now-$r.Last -gt $SuiteStaleSeconds) { throw 'stale trace' }
@@ -718,7 +782,9 @@ function Get-SuitePhase($r,$phase,$now,$deadline) {
     if ($now -ge $r.Ready+3.5) { throw 'late start' }
     'settle'
 }
-function Assert-SuiteQuality($values) {
+function Assert-SuiteQuality($values,$replacement) {
+    $paths=@($values -match '^VICITY_SHADER_REPLACE=')
+    if ($paths.Count -ne 1 -or $paths[0] -ne "VICITY_SHADER_REPLACE=$replacement") { throw 'effective VICITY_SHADER_REPLACE differs' }
     # release/vicity.ps1 UltraGame. Detail entries can take precedence over a preset.
     $want=@{texture_detail='full';lod_scale='1.5';grass_lod='1.5';small_cull_threshold='0';rt_dynamic_shadows='on'
         texture_streaming_quality='ultra';directional_shadow_quality='ultra';reflection_quality='ultra'
@@ -830,7 +896,8 @@ $suite=$null
 if ($sc.Name -match '^s93-(v1|scout)-') {
     try {
         $root93="$Here\scenarios\suite-v1"
-        $suite=Get-SuiteRoute (Get-SuiteManifest $root93) $root93 (Resolve-Path -LiteralPath $file).Path $sc
+        $policy=Read-SuiteLane "$Here\suite-lane.local.json"
+        $suite=Get-SuiteRoute (Get-SuiteManifest $root93) $root93 (Resolve-Path -LiteralPath $file).Path $sc $policy
     } catch { Stop-NotStarted "$_" $null }
 }
 $nominal = [double](($sc.Segments | Measure-Object Seconds -Sum).Sum)
@@ -882,7 +949,7 @@ foreach ($kv in ([string]$(if ($over.Contains('Extra')) { $over['Extra'] } else 
 foreach ($k in $sc.Env.Keys) { $extra[$k] = [string]$sc.Env[$k] }
 foreach ($k in $More.Keys) { if ([string]$k -notmatch '^VICITY_\w+$' -or [string]$More[$k] -match ';') { Stop-NotStarted "-More $k=$($More[$k]): a VICITY_ name and a value without ;" $null }; $extra[[string]$k] = [string]$More[$k] }
 if ($suite) {
-    try { Assert-SuiteOptions } catch { Stop-NotStarted "$_" $null }
+    try { Assert-SuiteOptions $policy } catch { Stop-NotStarted "$_" $null }
     $VerifyRender='Native1440'
 }
 # A script of an earlier run's (the launcher's Tune) would press beside the gate's.
@@ -1767,6 +1834,8 @@ try {
     }
     if ($suite) {
         Add-Line "diagnostic only / validated=false / control=unknown consumption=unknown"
+        Add-Line "build lane_sha256=$($policy.Sha)"
+        Add-Line "build replacement_sha256=$($policy.Replacement)"
         Add-Line "suite hashes gate=$(Get-Sha256 "$Here\gate.ps1") script=$(Get-Sha256 "$Here\suite-world.luau") routes=$(Get-Sha256 "$root93\routes.json") reporter=$(Get-Sha256 $Reporter)"
         if ($suite.Scout -or !$NoPictures) { $rejections.Add('scout or visual job only') }
     }
@@ -2038,7 +2107,11 @@ try {
     if ($settings) {
         Copy-Item -LiteralPath $settings (Join-Path $runDir 'settings.txt') -Force
         foreach ($l in (Get-Content -LiteralPath $settings)) {
-            if ($l -match '^(VICITY_\w+)=(.*)$') { Add-Line "setting $($Matches[1])=$($Matches[2])" }
+            # The reporter compares settings literally. Keep the actual path in
+            # settings.txt and compare verified content across staged builds.
+            if ($suite -and $l -eq "VICITY_SHADER_REPLACE=$($More.VICITY_SHADER_REPLACE)") {
+                Add-Line "setting gate.replacement_sha256=$($policy.Replacement)"
+            } elseif ($l -match '^(VICITY_\w+)=(.*)$') { Add-Line "setting $($Matches[1])=$($Matches[2])" }
             elseif ($l -match '^game: (\w+) = (.*)$') { Add-Line "setting game.$($Matches[1])=$($Matches[2])" }
             elseif ($l -match '^command: (.*)$') { Add-Line "setting command=$($Matches[1])" }
         }
@@ -2047,7 +2120,7 @@ try {
         $values = if ($settings) { [IO.File]::ReadAllLines($settings) }
         $audit = @(Select-String -LiteralPath $errLog -SimpleMatch 'scene audit:' | ForEach-Object { $_.Line })
         if ($suite) {
-            try { Assert-SuiteQuality $values } catch { $rejections.Add("$_") }
+            try { Assert-SuiteQuality $values $More.VICITY_SHADER_REPLACE } catch { $rejections.Add("$_") }
         }
         $check = Test-GateRender $VerifyRender $values $audit
         if ($check.Error) { $rejections.Add($check.Error) }

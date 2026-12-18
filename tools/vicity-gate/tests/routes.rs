@@ -58,6 +58,11 @@ fn arm(build: &str, save: &str) -> (String, compare::Selection) {
     let mut gate = |t, msg: &str| line(t, "gate.ps1", msg);
     gate(0, "run label=synthetic seconds=30 scenario=s93-v1-city");
     gate(0, &format!("build vicity_sha256={}", build.repeat(64)));
+    let lane = "c".repeat(64);
+    let replacement = "d".repeat(64);
+    gate(0, &format!("build lane_sha256={lane}"));
+    gate(0, &format!("build replacement_sha256={replacement}"));
+    gate(0, &format!("setting gate.replacement_sha256={replacement}"));
     gate(0, &format!("build save={save}"));
     gate(0, "build input=scenario:same");
     gate(0, "setting VICITY_UPSCALER=off");
@@ -74,7 +79,11 @@ fn arm(build: &str, save: &str) -> (String, compare::Selection) {
         writeln!(csv, "{}000,{t},50,20,20,20,3000,0,{}", base + t, ["20000"; 50].join(" ")).unwrap();
     }
     s.perf = perf::parse(&csv).unwrap();
-    (build.into(), compare::summary_of(build, s.to_json(), None).unwrap())
+    let json = s.to_json();
+    for (key, hash) in [("lane_sha256", lane), ("replacement_sha256", replacement)] {
+        assert_eq!(json.at(&["identity", "build", key]).unwrap().str(), Some(hash.as_str()));
+    }
+    (build.into(), compare::summary_of(build, json, None).unwrap())
 }
 
 #[test]

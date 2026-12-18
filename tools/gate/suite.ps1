@@ -2,9 +2,10 @@
 param([string]$Action,[string]$Job,[string]$A,[string]$B,[string]$Cache,
     [string]$SeedSha,[string]$SaveSha,[string]$ReporterSha,[string]$Lane='warm',
     [string]$Size='Full7',[int]$Pairs=1,[switch]$Repeat,[switch]$Shot,
-    [string]$Lab='D:\GTA6\builds\lead-20',[string]$GateRoot="$env:LOCALAPPDATA\vicity\vicity-gate")
+    [string]$Lab,[string]$GateRoot="$env:LOCALAPPDATA\vicity\vicity-gate")
 $ErrorActionPreference='Stop'
 $Here=$PSScriptRoot
+$LaneFile="$Here\suite-lane.local.json"
 $Inv=[cultureinfo]::InvariantCulture
 $reporter=[IO.Path]::GetFullPath("$Here\..\vicity-gate.exe")
 $root93="$Here\scenarios\suite-v1"
@@ -13,7 +14,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile("$Here\gate.ps1",[ref]$t
 if ($errors) { throw "$errors" }
 foreach ($node in $ast.EndBlock.Statements) {
     if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -or
-        ($node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -in '$Buttons','$Weathers','$SuiteStaleSeconds')) {
+        ($node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -in '$Buttons','$Weathers')) {
         . ([scriptblock]::Create($node.Extent.Text))
     }
 }
@@ -29,6 +30,16 @@ function New-Matrix($config) {
         if ($hash -notmatch '^[a-f0-9]{64}$' -or !$hash) { throw 'need seed, save and reporter hashes' }
     }
     if ($c.shot -isnot [bool] -or $c.repeat -isnot [bool]) { throw 'declare shot and repeat' }
+    $policy=Read-SuiteLane $LaneFile
+    $switches=($policy.More.Keys | ForEach-Object { "$_=$($policy.More[$_].Replace(',',';'))" }) -join ','
+    $folders=@{}
+    foreach ($engine in $c.a,$c.b) {
+        if ($folders.ContainsKey($engine)) { continue }
+        if (![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($engine)).Contains('Present did not plainly succeed')) {
+            throw "build cannot report Present outcome (missing 'Present did not plainly succeed' in $engine)"
+        }
+        $folders[$engine]=Get-SuiteReplacement $policy $engine
+    }
     $m=Get-SuiteManifest $root93
     $count=if ($c.size -eq 'Smoke3') { 3 } else { 7 }
     $rows=@()
@@ -36,13 +47,13 @@ function New-Matrix($config) {
         $id=$m.scenes[$i].id
         $path="$root93\$id.scenario"
         $sc=Read-Scenario $path
-        $null=Get-SuiteRoute $m $root93 $path $sc
+        $null=Get-SuiteRoute $m $root93 $path $sc $policy
         for ($pair=1;$pair -le $c.pairs;$pair++) {
             $order=if (($i+$pair)%2) { 'AB' } else { 'BA' }
             foreach ($side in $order.ToCharArray()) {
                 $exe=$c."$side"
                 $label="$($c.name)-$($c.lane)-first-$pair-$side-$id"
-                $line="$label|$exe|native1440|off|VICITY_RENDER_AUDIT=1||$path|$($c.cache)"
+                $line="$label|$exe|native1440|off|$switches|$($folders[$exe])|$path|$($c.cache)"
                 if ($c.shot) { $line+='|shot' }
                 $rows+=[ordered]@{label=$label;pair=$pair;side="$side";id=$id;scenario=$sc.Sha;line=$line}
             }
@@ -53,7 +64,8 @@ function New-Matrix($config) {
     $builds=[ordered]@{A=Get-Sha256 $c.a; B=Get-Sha256 $c.b}
     if (!$builds.A -or !$builds.B -or (($builds.A -eq $builds.B) -ne $c.repeat)) { throw 'missing build or wrong A/A declaration' }
     $hashes="gate=$(Get-Sha256 "$Here\gate.ps1") script=$(Get-Sha256 "$Here\suite-world.luau") routes=$(Get-Sha256 "$root93\routes.json") reporter=$(Get-Sha256 $reporter)"
-    [ordered]@{validated=$false;config=$c;hashes=$hashes;builds=$builds;visit='first';rows=$rows}
+    [ordered]@{validated=$false;config=$c;hashes=$hashes;builds=$builds
+        lane_sha256=$policy.Sha;replacement_sha256=$policy.Replacement;visit='first';rows=$rows}
 }
 function Assert-Terminal($s,$runner,$err,$batch,$row,$dir) {
     if ($s.verdict -cne 'PASS' -or $s.exit.code -cne '0x00000000' -or $s.exit.requested_by_gate -ne $true -or
@@ -156,6 +168,9 @@ function Get-Arm($plan,$row,$dest,$batch,$entry) {
         foreach ($f in (Get-ChildItem -LiteralPath $dir -File)) { Copy-Item -LiteralPath $f.FullName -Destination $dest }
         $s=Get-Content -Raw -LiteralPath "$dest\summary.json" | ConvertFrom-Json
         $build=$s.identity.build
+        foreach ($key in 'lane_sha256','replacement_sha256') {
+            if ($build.$key -isnot [string] -or $build.$key -cne $plan.$key) { throw "missing or different build $key" }
+        }
         if ($s.identity.label -cne "L20-$label" -or $s.identity.scenario -cne "s93-v1-$id" -or
             $build.vicity_sha256 -ne $plan.builds.$side -or $build.input -ne "scenario:$($row.scenario)" -or
             $build.save -ne $plan.config.save -or $build.title_sha256 -notmatch '^[a-f0-9]{64}$' -or
@@ -173,7 +188,7 @@ function Get-Arm($plan,$row,$dest,$batch,$entry) {
         foreach ($file in 'vicity.log','gate-lines.txt','s93-source.log','settings.txt','background-cpu.json','input-live.txt','s93.log','perf.csv','suite.luau') {
             if (!(Get-Item -LiteralPath "$dest\$file").Length) { throw "missing $file" }
         }
-        Assert-SuiteQuality ([IO.File]::ReadAllLines("$dest\settings.txt"))
+        Assert-SuiteQuality ([IO.File]::ReadAllLines("$dest\settings.txt")) $row.line.Split('|')[5]
         $lines=[IO.File]::ReadAllLines("$dest\vicity.log") -replace "$([char]27)\[[0-9;]*[A-Za-z]", ''
         if (!($lines -like "* INFO gate.ps1: suite hashes $($plan.hashes)") -or !($lines -match 'measurement ends at .*: the scenario is done$') -or
             !($lines -match 'pad parsed=\d+ consumption=unknown') -or ($lines -match 'gate.ps1: (killed|timeout|person input|pad step not written)') -or
@@ -274,6 +289,7 @@ try {
         exit 0
     }
     if ($Action -ne 'Collect') { throw 'expected Plan or Collect' }
+    if (!$Lab) { throw 'supply -Lab for held logs' }
     $saved=Get-Content -Raw -LiteralPath "$Job\plan.json" | ConvertFrom-Json
     $plan=New-Matrix $saved.config
     if ($saved.config.name -cne $name -or ($plan | ConvertTo-Json -Depth 10) -cne ($saved | ConvertTo-Json -Depth 10) -or
