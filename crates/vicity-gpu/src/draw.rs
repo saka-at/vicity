@@ -440,6 +440,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
         let host = heap.host().unwrap();
         assert_eq!(state.heap_buffers(&list), host.strides_gpu());
+        assert_eq!(host.buffer_views_frame.load(Ordering::Acquire), crate::frame::current());
     }
     for heap in &heaps {
         assert!(list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
@@ -2370,8 +2371,41 @@ struct Span {
 /// to pass ([`Picks`]), by the host heap's address. A heap's entry goes
 /// with the heap ([`forget_heap`]): a later heap at the same address would
 /// otherwise take this one's passes, slots, spans and copies (upstream #1836).
-static HEAP_PICKS: std::sync::Mutex<Option<crate::host::FastMap<usize, Picks>>> =
-    std::sync::Mutex::new(None);
+type HeapPicks = Option<crate::host::FastMap<usize, Picks>>;
+static HEAP_PICKS: std::sync::Mutex<HeapPicks> = std::sync::Mutex::new(None);
+
+// Distinct from a new heap (u64::MAX). Count only readers that saw their own heap mid-pass.
+const HEAP_SWEEP_ACTIVE: u64 = u64::MAX - 1;
+static SWEEP_OVERLAPS: AtomicU64 = AtomicU64::new(0);
+
+/// A competing list may have finished the pass or the frame may have advanced
+/// while we waited. Only the owner publishes the frame, after all refreshes.
+fn begin_heap_sweep(published: &AtomicU64) -> Option<(u64, std::sync::MutexGuard<'static, HeapPicks>)> {
+    let kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = crate::frame::current();
+    if published.load(Ordering::Acquire) == frame {
+        return None;
+    }
+    published.store(HEAP_SWEEP_ACTIVE, Ordering::Release);
+    Some((frame, kept))
+}
+
+#[test]
+fn heap_sweep_rechecks_completion_per_heap() {
+    let first = AtomicU64::new(u64::MAX);
+    let second = AtomicU64::new(u64::MAX);
+    let (frame, held) = begin_heap_sweep(&first).unwrap();
+    assert_eq!(first.load(Ordering::Acquire), HEAP_SWEEP_ACTIVE);
+    assert_ne!(HEAP_SWEEP_ACTIVE, frame);
+    // A reader that saw ACTIVE before locking must skip the now-completed pass.
+    first.store(frame, Ordering::Release);
+    drop(held);
+    assert!(begin_heap_sweep(&first).is_none());
+    let (other_frame, _held) = begin_heap_sweep(&second).unwrap();
+    assert_eq!(other_frame, frame);
+    assert_eq!(first.load(Ordering::Acquire), frame);
+    assert_eq!(second.load(Ordering::Acquire), HEAP_SWEEP_ACTIVE);
+}
 
 /// Drops the per-heap buffer-view cache of a title descriptor heap's host
 /// heap that goes (`crate::descriptor::Heap::drop`).
@@ -4550,7 +4584,7 @@ impl State {
     /// its host slot and its memory brought up to date when `list` is
     /// submitted. Tables tell us which views a draw reads; nothing tells
     /// us which of the heap's a computed index names, so all of them are
-    /// made ready, once per list.
+    /// made ready, once per heap per frame.
     /// shortcut: the buffers are read, not written: what such a shader
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
@@ -4570,25 +4604,27 @@ impl State {
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         self.heap_tables[0] = (lid, self.heaps, gpu);
-        // The sweep is once per list, but every bound table must live until
-        // execution, including a second heap bound after the first sweep.
+        // Every bound table must live until execution, including a second
+        // heap bound after the first sweep.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
-        // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
-            return Some(gpu);
-        }
-        // The pass itself once per frame: per list it ran up to 51 times a
+        // One pass per heap per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        // As in Revive #87, readers must observe completion of this heap's pass.
+        let observed = host.buffer_views_frame.load(Ordering::Acquire);
+        if observed == crate::frame::current() {
             return Some(gpu);
+        }
+        if observed == HEAP_SWEEP_ACTIVE {
+            let total = SWEEP_OVERLAPS.fetch_add(1, Ordering::Relaxed) + 1;
+            if total.is_power_of_two() {
+                tracing::info!(frame = crate::frame::current(), sweep_overlaps = total,
+                    "descriptor guard: reader encountered an active heap refresh");
+            }
         }
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
@@ -4601,7 +4637,9 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((frame, mut kept)) = begin_heap_sweep(&host.buffer_views_frame) else {
+            return Some(gpu);
+        };
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -4800,8 +4838,8 @@ impl State {
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
+        let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = whole_guard.get_or_insert_with(Default::default);
         for (shadow, from, to) in spans {
             bytes += to - from;
             span_count += 1;
@@ -4820,6 +4858,9 @@ impl State {
             }
             shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        drop(whole_guard);
+        // Publish only after mirroring descriptors and recording all refreshes.
+        host.buffer_views_frame.store(frame, Ordering::Release);
         drop(kept);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(span_count as u64, Ordering::Relaxed);

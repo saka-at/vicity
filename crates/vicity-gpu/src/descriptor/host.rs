@@ -31,6 +31,8 @@ pub(crate) struct HostHeap {
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
     sampler: bool,
+    /// Last completed buffer-view sweep, or a sentinel while new or being swept.
+    pub(crate) buffer_views_frame: std::sync::atomic::AtomicU64,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
@@ -471,6 +473,7 @@ impl HostHeap {
             dynamic,
             dynamic_base,
             sampler,
+            buffer_views_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap_view: Default::default(),
             made: Mutex::new(vec![0; count as usize]),
             made_fast: (0..count as usize).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
