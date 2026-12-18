@@ -2,35 +2,19 @@
 //! LINE and the guest fence lock, use raw QPC. The writer never calls into
 //! the engine. See #114.
 //!
-//! r3 added a wall-clock partition of every thread: the existing
-//! `submitzones` place changes ([`zone`]), spans ([`begin`]) and the
-//! submission lock. r4 makes coverage provable from the file alone: every
-//! row carries its row number and the ring events it consumed (`n`); spans
-//! record their begin, so a span still running at the stop is written as
-//! open; submission and presenter lock asks, takes and releases are exact
-//! rows, never folded; and the stop closes admission and quiesces the
-//! producers before it takes its time stamp. The file ends with Stats,
-//! Clock, one ThreadEnd per thread (rows, events, open spans, open waits,
-//! open zone) and End (head, tail, flags, CRC-32 of every byte before it).
-//! Nothing here allocates, logs or locks on a producer; a producer
-//! suspended inside [`record`] only holds back the stop's bounded wait,
-//! which End then reports.
-//!
-//! r5 (format 5): a DXGI Present is never folded (a frame's path is the
-//! count of its DXGI Presents, so it must not depend on durations); End's
-//! check value is the CRC-32 of the whole file with that field written as
-//! 0, so End's own fields are covered; folded counts no longer include
-//! exact span pairs; the ring backlog is sampled inside and after each
-//! drain, and every write and flush that reaches the file is timed; the
-//! recorder state is one [`Recorder`] so tests drive the real admission
-//! and stop code with pause points.
+//! Format 6 is lossless at wait threshold zero. Fold us is metadata only.
+//! Every ring sequence number survives: raw points and zone transitions
+//! (seq opens the zone), span pairs (compute opens, seq closes), and opens
+//! at stop. Wait groups may be delayed but preserve every stage and seq.
+//! End checksums the entire file with its own CRC field set to decimal 0.
+//! Overflow, filtering, incomplete shutdown and anomalies invalidate it.
 
 use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufWriter, Write};
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::*};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::*;
@@ -39,28 +23,16 @@ const CAPACITY: usize = 1 << 18;
 const MAX_ROWS: u64 = 1 << 24;
 const WHY: u8 = crate::host::WHY_FENCE as u8;
 /// Anchor `why`: the CSV format the reader must understand.
-const FORMAT: u8 = 5;
+const FORMAT: u8 = 6;
 const UNKNOWN: i8 = -1;
-/// Writer-made rows: sub-threshold spans of one kind, thread and frame.
-const SUM: i8 = -2;
 /// Writer-made rows: a zone segment, span or wait still open at the stop.
 const OPEN: i8 = -3;
 /// A span end whose begin was not on top of its thread's stack (anomaly).
 const UNPAIRED: i8 = -4;
-/// A title Sleep loop of more than one call: an envelope, not one call.
-const LOOP: i8 = -5;
 /// A zone event's place outside every `submitzones` place.
 pub(crate) const OUTSIDE: u8 = u8::MAX;
 /// ThreadEnd `why` for a thread without an open zone segment.
 const NO_ZONE: u8 = 254;
-/// Places 0..=25 (`submitzones::place_idx`) and [`OUTSIDE`].
-const PLACES: usize = 27;
-/// Places never folded, however short: Lock, Queue (the title's
-/// ExecuteCommandLists entry and exit) and Present.
-const EXEMPT: [u8; 3] = [0, 17, 22];
-/// Spans never folded, however short: they define a frame's path (the
-/// reader counts them per frame number).
-const EXACT_SPANS: [Kind; 1] = [Kind::DxgiPresent];
 /// Locks for [`lock_ask`] / [`lock_taken`] / [`lock_free`] (target column).
 pub(crate) const LOCK_SUBMISSION: u64 = 0;
 pub(crate) const LOCK_PRESENTER: u64 = 1;
@@ -123,9 +95,8 @@ pub(crate) enum Kind {
     Present,
     Loss,
     // r3. Zone is a place change (why = place); the writer turns them into
-    // segment rows (fence = start, qpc = end) and ZoneShort runs.
+    // segment rows (fence = start, qpc = end).
     Zone,
-    ZoneShort,
     // Spans: fence = start, qpc = end.
     DxgiPresent,
     Ecl,
@@ -205,7 +176,7 @@ struct Ring<const N: usize> {
     head: AtomicU64,
     tail: AtomicU64,
     dropped: AtomicU64,
-    slots: [Slot; N],
+    slots: OnceLock<Box<[Slot]>>,
     #[cfg(test)]
     gates: Gates,
 }
@@ -226,6 +197,10 @@ const BEFORE_RECHECK: u32 = 1;
 const BEFORE_RESERVE: u32 = 2;
 #[cfg(test)]
 const BEFORE_READY: u32 = 3;
+#[cfg(test)]
+const BUSY: u32 = 4;
+#[cfg(test)]
+const ARMING: u32 = 5;
 
 #[cfg(test)]
 impl Gates {
@@ -248,19 +223,33 @@ impl Gates {
 const TRIES: u32 = 64;
 
 impl<const N: usize> Ring<N> {
-    const fn new() -> Self {
+    const fn empty() -> Self {
         Self {
             reading: AtomicBool::new(false),
             head: AtomicU64::new(0),
             tail: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
-            slots: [const { Slot {
-                ready: AtomicBool::new(false),
-                event: UnsafeCell::new(MaybeUninit::uninit()),
-            } }; N],
+            slots: OnceLock::new(),
             #[cfg(test)]
             gates: Gates::new(),
         }
+    }
+
+    // Eager on the startup thread only. No lazy initialization or waiting
+    // in push/pop. Retain the storage even after a producer timeout.
+    fn prepare(&self) {
+        let slots = (0..N).map(|_| Slot {
+            ready: AtomicBool::new(false),
+            event: UnsafeCell::new(MaybeUninit::uninit()),
+        }).collect::<Box<[_]>>();
+        assert!(self.slots.set(slots).is_ok());
+    }
+
+    #[cfg(test)]
+    fn new() -> Self {
+        let ring = Self::empty();
+        ring.prepare();
+        ring
     }
 
     fn push(&self, event: Event) -> bool {
@@ -280,7 +269,7 @@ impl<const N: usize> Ring<N> {
             }
             tries += 1;
         }
-        let slot = &self.slots[pos as usize % N];
+        let slot = &self.slots.get().unwrap()[pos as usize % N];
         // SAFETY: unique reservation, not yet published (see Slot).
         unsafe { (*slot.event.get()).write(event) };
         #[cfg(test)]
@@ -295,7 +284,7 @@ impl<const N: usize> Ring<N> {
             return None;
         }
         let pos = self.tail.load(Relaxed);
-        let slot = &self.slots[pos as usize % N];
+        let slot = &self.slots.get().unwrap()[pos as usize % N];
         if !slot.ready.load(Acquire) {
             self.reading.store(false, Release);
             return None;
@@ -314,8 +303,7 @@ impl<const N: usize> Ring<N> {
 struct Recorder<const N: usize, W: Write> {
     ring: Ring<N>,
     on: AtomicBool,
-    /// A writer exists and End is still to be written ([`finish`]).
-    started: AtomicBool,
+    lifecycle: Mutex<Lifecycle>,
     /// QPC read just before admission closed (stop or row cap): an end not
     /// recorded happened after it.
     closed: AtomicU64,
@@ -323,18 +311,40 @@ struct Recorder<const N: usize, W: Write> {
     /// Producers past the first enable check and not yet done ([`record`]).
     /// The stop waits (bounded, on the exiting thread) for zero.
     active: AtomicU32,
-    /// Boxed: `None` is then all zero bytes, so the engine's static (with
-    /// its 18 MiB ring) stays zero-initialized (.bss), not in the image.
     output: Mutex<Option<Box<Writer<W>>>>,
 }
 
+enum Lifecycle { Idle, Running, Stopped }
+
 impl<const N: usize, W: Write> Recorder<N, W> {
-    const fn new() -> Self {
+    const fn empty() -> Self {
         Self {
-            ring: Ring::new(), on: AtomicBool::new(false), started: AtomicBool::new(false),
+            ring: Ring::empty(), on: AtomicBool::new(false), lifecycle: Mutex::new(Lifecycle::Idle),
             closed: AtomicU64::new(0), present: AtomicU32::new(0), active: AtomicU32::new(0),
             output: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn new() -> Self {
+        let rec = Self::empty();
+        rec.ring.prepare();
+        rec
+    }
+
+    // Only the final timer arm and enable are serialized with stop.
+    // No I/O, allocation, producer or callback takes this mutex.
+    fn arm(&self, arm_timer: impl FnOnce()) -> bool {
+        let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*state, Lifecycle::Idle) {
+            return false;
+        }
+        arm_timer();
+        #[cfg(test)]
+        self.ring.gates.pause(ARMING);
+        self.on.store(true, SeqCst);
+        *state = Lifecycle::Running;
+        true
     }
 
     /// Stops admission once, keeping the time just before it in `closed`.
@@ -346,7 +356,7 @@ impl<const N: usize, W: Write> Recorder<N, W> {
     }
 }
 
-static REC: Recorder<CAPACITY, std::fs::File> = Recorder::new();
+static REC: Recorder<CAPACITY, std::fs::File> = Recorder::empty();
 static TIMER: AtomicIsize = AtomicIsize::new(0);
 static ONE_QUEUE: AtomicBool = AtomicBool::new(false);
 
@@ -720,75 +730,6 @@ impl<W: Write> Write for Timed<W> {
 
 type Bracket = Vec<(u64, Event)>;
 
-/// Consecutive sub-threshold zone segments of one thread: contiguous, so
-/// `end - start` is the sum of `ticks`.
-#[derive(Default)]
-struct Run {
-    start: u64,
-    end: u64,
-    count: u32,
-    ticks: [u64; PLACES],
-}
-
-impl Run {
-    fn add(&mut self, place: u8, start: u64, end: u64) {
-        if self.count == 0 {
-            self.start = start;
-        }
-        self.end = end;
-        self.count += 1;
-        self.ticks[usize::from(place).min(PLACES - 1)] += end.saturating_sub(start);
-    }
-
-    // target = ticks in places, graphics = ticks outside, why/compute = the
-    // largest place and its ticks, lists = segments (= events consumed).
-    fn event(&self, tid: u32) -> Event {
-        let outside = self.ticks[PLACES - 1];
-        let (top, most) = (0..PLACES - 1).map(|i| (i as u8, self.ticks[i])).max_by_key(|p| p.1)
-            .filter(|p| p.1 > 0).unwrap_or((OUTSIDE, 0));
-        Event {
-            kind: Kind::ZoneShort, queue: UNKNOWN, tid, fence: self.start, qpc: self.end,
-            target: self.end.saturating_sub(self.start).saturating_sub(outside), graphics: outside,
-            why: top, compute: most, lists: self.count, ..Event::default()
-        }
-    }
-}
-
-#[derive(Default)]
-struct Zones {
-    /// The active place, since when, the seq of the event that opened it.
-    now: Option<(u8, u64, u64)>,
-    run: Run,
-}
-
-/// Calls folded into one row: spans under the threshold per thread, kind
-/// and frame (queue [`SUM`]), or one place's `Sleep` loop.
-#[derive(Clone, Copy, Default)]
-struct Sum {
-    start: u64,
-    end: u64,
-    /// Ticks inside the calls.
-    ticks: u64,
-    count: u32,
-    place: u64,
-    frame: u32,
-    /// The last call's seq (a loop of one call is written as that span).
-    seq: u64,
-}
-
-impl Sum {
-    fn add(&mut self, seq: u64, e: &Event) {
-        if self.count == 0 {
-            self.start = e.fence;
-            self.frame = e.present;
-        }
-        self.end = e.qpc;
-        self.ticks += e.qpc.saturating_sub(e.fence);
-        self.count += 1;
-        self.seq = seq;
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 struct Thread {
     rows: u64,
@@ -812,8 +753,6 @@ struct Writer<W: Write> {
     flights: [u64; 2],
     issuing: BTreeMap<u32, Event>,
     deferred: VecDeque<Event>,
-    /// Spans, zone segments and Sleep loops shorter than this are folded.
-    min_ticks: u64,
     /// Wait events not written, below `ms` (End graphics).
     discarded: u64,
     /// Events consumed after the row cap (End compute).
@@ -821,14 +760,10 @@ struct Writer<W: Write> {
     capped: bool,
     /// Span ends whose begin was not on top of the thread's stack.
     anomalies: u32,
-    zones: BTreeMap<u32, Zones>,
+    zones: BTreeMap<u32, (u8, u64, u64)>,
     /// Per thread: the begins of spans still running (seq, kind, start).
     spans: BTreeMap<u32, Vec<(u64, u8, u64)>>,
-    sums: BTreeMap<(u32, u8, u32), (Kind, Sum)>,
-    sleeps: BTreeMap<u32, Sum>,
     threads: BTreeMap<u32, Thread>,
-    folded_rows: u64,
-    folded_events: u64,
     /// Exact span rows (a begin and an end): not folded.
     exact_spans: u64,
     drains: u64,
@@ -855,15 +790,14 @@ impl<W: Write> Writer<W> {
         let mut writer = Self {
             out: Counted { inner: file, crc: 0, bytes: 0 }, line: Vec::with_capacity(256), hz, ms, rows: 0, dropped: 0,
             pending: BTreeMap::new(), buffered: 0, flights: [0; 2], issuing: BTreeMap::new(),
-            deferred: VecDeque::new(), min_ticks: min_us.saturating_mul(hz) / 1_000_000, discarded: 0,
+            deferred: VecDeque::new(), discarded: 0,
             skipped: 0, capped: false, anomalies: 0, zones: BTreeMap::new(), spans: BTreeMap::new(),
-            sums: BTreeMap::new(), sleeps: BTreeMap::new(), threads: BTreeMap::new(), folded_rows: 0,
-            folded_events: 0, exact_spans: 0, drains: 0, drain_max: 0, drain_total: 0, high_water: 0, samples: 0,
+            threads: BTreeMap::new(), exact_spans: 0, drains: 0, drain_max: 0, drain_total: 0, high_water: 0, samples: 0,
             end_crc: 0, clock,
         };
         writer.out.write_all(HEADER.as_bytes())?;
         // One clock pair before enabling producers. Anchor is outside ring
-        // sequence space: why = format, compute = fold threshold in us.
+        // sequence space: why = format, compute = requested fold us (ignored).
         writer.put(u64::MAX, 0, Event {
             kind: Kind::Anchor, queue: UNKNOWN, qpc, target: unix_ms, compute: min_us, why: FORMAT, ..Event::default()
         }, true)?;
@@ -888,10 +822,7 @@ impl<W: Write> Writer<W> {
             t.rows += 1;
             t.events += n;
         }
-        if e.queue == SUM || e.queue == LOOP || e.kind == Kind::ZoneShort {
-            self.folded_rows += 1;
-            self.folded_events += n;
-        } else if e.kind.span() && e.queue == UNKNOWN {
+        if e.kind.span() && e.queue == UNKNOWN {
             self.exact_spans += 1;
         }
         self.format(seq, n, &e);
@@ -921,40 +852,9 @@ impl<W: Write> Writer<W> {
         self.samples += 1;
     }
 
-    fn sum(&mut self, seq: u64, e: &Event) {
-        self.sums.entry((e.tid, e.kind as u8, e.present)).or_insert((e.kind, Sum::default())).1.add(seq, e);
-    }
-
-    fn flush_sums(&mut self) -> io::Result<()> {
-        for ((tid, _, frame), (kind, s)) in std::mem::take(&mut self.sums) {
-            self.row(u64::MAX, 2 * u64::from(s.count), Event {
-                kind, queue: SUM, tid, present: frame, fence: s.start, qpc: s.end, target: s.ticks,
-                lists: s.count, ..Event::default()
-            })?;
-        }
-        Ok(())
-    }
-
-    // A place change closes the thread's previous segment. Each zone event
-    // is consumed by the segment it opens.
     fn zone(&mut self, seq: u64, e: Event) -> io::Result<()> {
-        let min = self.min_ticks;
-        let z = self.zones.entry(e.tid).or_default();
-        let Some((place, start, opened)) = z.now.replace((e.why, e.qpc, seq)) else { return Ok(()) };
-        let long = e.qpc.saturating_sub(start) >= min || EXEMPT.contains(&place);
-        if !long {
-            z.run.add(place, start, e.qpc);
-        }
-        let run = (z.run.count != 0 && (long || z.run.end - z.run.start >= min.saturating_mul(20)))
-            .then(|| std::mem::take(&mut z.run).event(e.tid));
-        if let Some(run) = run {
-            self.row(u64::MAX, u64::from(run.lists), run)?;
-        }
-        if long {
-            self.row(opened, 1, Event {
-                kind: Kind::Zone, queue: UNKNOWN, why: place, tid: e.tid, present: e.present,
-                fence: start, qpc: e.qpc, ..Event::default()
-            })?;
+        if let Some((place, start, opened)) = self.zones.insert(e.tid, (e.why, e.qpc, seq)) {
+            self.row(opened, 1, Event { why: place, fence: start, ..e })?;
         }
         Ok(())
     }
@@ -975,62 +875,10 @@ impl<W: Write> Writer<W> {
             self.anomalies += 1;
             return self.row(seq, 1 + u64::from(begun.is_some()), Event { queue: UNPAIRED, ..e });
         }
-        if e.kind == Kind::TitleSleep {
-            return self.sleep(seq, e);
-        }
-        if e.qpc.saturating_sub(e.fence) >= self.min_ticks || EXACT_SPANS.contains(&e.kind) {
-            self.row(seq, 2, e)
-        } else {
-            self.sum(seq, &e);
-            Ok(())
-        }
+        self.row(seq, 2, Event { compute: begun.unwrap(), ..e })
     }
 
-    // A loop of one call is that span; a longer loop is an envelope (LOOP)
-    // with the ticks inside Sleep; under the threshold both are folded.
-    fn sleep_row(&mut self, tid: u32, s: Sum) -> io::Result<()> {
-        let n = 2 * u64::from(s.count);
-        let long = s.end.saturating_sub(s.start) >= self.min_ticks;
-        let one = s.count == 1;
-        let e = Event {
-            kind: Kind::TitleSleep, queue: if one { UNKNOWN } else { LOOP }, tid, present: s.frame,
-            fence: s.start, qpc: s.end, target: s.place, graphics: s.ticks, lists: s.count, ..Event::default()
-        };
-        if long {
-            return self.row(if one { s.seq } else { u64::MAX }, n, e);
-        }
-        let entry = &mut self.sums.entry((tid, Kind::TitleSleep as u8, s.frame)).or_insert((Kind::TitleSleep, Sum::default())).1;
-        if entry.count == 0 {
-            entry.start = s.start;
-        }
-        entry.end = s.end;
-        entry.ticks += s.ticks;
-        entry.count += s.count;
-        Ok(())
-    }
-
-    // One place's Sleep loop (target = place) is one row: a Sleep(0) spin
-    // would otherwise be thousands. Any other record of the thread cuts it.
-    fn sleep(&mut self, seq: u64, e: Event) -> io::Result<()> {
-        let min = self.min_ticks.max(1);
-        if let Some(s) = self.sleeps.get_mut(&e.tid)
-            && s.place == e.target
-            && e.fence.saturating_sub(s.end) < min
-        {
-            s.add(seq, &e);
-            return Ok(());
-        }
-        let mut next = Sum { place: e.target, ..Sum::default() };
-        next.add(seq, &e);
-        match self.sleeps.insert(e.tid, next) {
-            Some(last) => self.sleep_row(e.tid, last),
-            None => Ok(()),
-        }
-    }
-
-    /// The last rows: open waits as far as they got (then WaitOpen), Sleep
-    /// loops, zone runs and open segments, open spans (innermost first),
-    /// the folded rest, Stats, Clock, ThreadEnd per thread, then End.
+    /// Flush pending waits, zones and spans, then Stats, Clock, ThreadEnds and End.
     /// `stop` is read after admission closed and producers left; `closed`
     /// just before admission closed.
     fn end<const N: usize>(&mut self, ring: &Ring<N>, stop: u64, closed: u64, quiet: bool) -> io::Result<()> {
@@ -1044,18 +892,9 @@ impl<W: Write> Writer<W> {
             }
         }
         self.buffered = 0;
-        for (tid, s) in std::mem::take(&mut self.sleeps) {
-            self.sleep_row(tid, s)?;
-        }
-        for (tid, z) in std::mem::take(&mut self.zones) {
-            if z.run.count != 0 {
-                let run = z.run.event(tid);
-                self.row(u64::MAX, u64::from(run.lists), run)?;
-            }
-            if let Some((place, start, opened)) = z.now {
-                self.row(opened, 1, Event { kind: Kind::Zone, queue: OPEN, why: place, tid, fence: start, qpc: stop, ..Event::default() })?;
-                self.threads.entry(tid).or_default().open_zone = Some((place, start));
-            }
+        for (tid, (place, start, opened)) in std::mem::take(&mut self.zones) {
+            self.row(opened, 1, Event { kind: Kind::Zone, queue: OPEN, why: place, tid, fence: start, qpc: stop, ..Event::default() })?;
+            self.threads.entry(tid).or_default().open_zone = Some((place, start));
         }
         for (tid, stack) in std::mem::take(&mut self.spans) {
             for &(seq, kind, start) in stack.iter().rev() {
@@ -1063,9 +902,8 @@ impl<W: Write> Writer<W> {
                 self.threads.entry(tid).or_default().open_spans += 1;
             }
         }
-        self.flush_sums()?;
         let bytes = self.out.bytes;
-        let (io_longest, _) = self.io();
+        let (io_longest, io_total) = self.io();
         self.put(u64::MAX, 0, Event {
             kind: Kind::Stats, queue: UNKNOWN, qpc: stop, fence: io_longest, target: bytes, completed: self.drains,
             graphics: self.drain_max, compute: self.drain_total, lists: self.high_water.min(u64::from(u32::MAX)) as u32,
@@ -1075,7 +913,10 @@ impl<W: Write> Writer<W> {
             let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
             (now(), unix.as_millis() as u64)
         });
-        self.put(u64::MAX, 0, Event { kind: Kind::Clock, queue: UNKNOWN, qpc, target: unix_ms, ..Event::default() }, true)?;
+        self.put(u64::MAX, 0, Event {
+            kind: Kind::Clock, queue: UNKNOWN, qpc, target: unix_ms,
+            compute: self.samples, graphics: io_total, ..Event::default()
+        }, true)?;
         for (tid, t) in self.threads.clone() {
             let (why, fence) = t.open_zone.unwrap_or((NO_ZONE, 0));
             self.put(u64::MAX, 0, Event {
@@ -1108,14 +949,6 @@ impl<W: Write> Writer<W> {
         // can refer to different signals. Preserve raw rows only.
         if self.dropped != 0 {
             return self.row(seq, 1, e);
-        }
-        // A title Sleep loop is cut by any other record of its thread.
-        if self.sleeps.contains_key(&e.tid)
-            && e.kind != Kind::TitleSleep
-            && !(e.kind == Kind::SpanBegin && e.why == Kind::TitleSleep as u8)
-            && let Some(s) = self.sleeps.remove(&e.tid)
-        {
-            self.sleep_row(e.tid, s)?;
         }
         match e.kind {
             Kind::Zone => return self.zone(seq, e),
@@ -1217,8 +1050,6 @@ impl<W: Write> Writer<W> {
             self.buffered = 0;
             self.zones.clear();
             self.spans.clear();
-            self.sums.clear();
-            self.sleeps.clear();
             // Detection time, not the instant of overflow. seq..target
             // bounds the queued reservations at detection.
             self.row(seq, 0, Event {
@@ -1246,7 +1077,6 @@ impl<W: Write> Writer<W> {
         }
         self.sample(ring);
         self.check_loss(ring, ring.tail.load(Relaxed))?;
-        self.flush_sums()?;
         self.out.flush()?;
         let done = now();
         self.drains += 1;
@@ -1256,16 +1086,16 @@ impl<W: Write> Writer<W> {
     }
 
     /// The exit log line, independent of the file: the reader's --log
-    /// compares rows (End included), bytes, CRC, events, quiet, head, tail.
+    /// also checks counters, timings and high water against Stats and Clock.
     fn report(&self, quiet: bool, head: u64, tail: u64) {
         let ms = |t: u64| t as f64 * 1000.0 / self.hz.max(1) as f64;
         let (io_longest, io_total) = self.io();
         tracing::info!(
-            "phone tail end: {} rows, {} bytes, crc {:08x}, {} ring events ({} folded into {} rows, {} exact span \
+            "phone tail end: {} rows, {} bytes, crc {:08x}, {} ring events (0 folded into 0 rows, {} exact span \
              rows), {} wait events below the threshold, row cap {} ({} events skipped), {} span anomalies, {} drains: \
              longest {:.3} ms, all {:.1} ms, writer I/O: longest {:.3} ms, all {:.3} ms, ring high water {} of {} \
              ({} samples), producers quiet {}, head {} tail {}, dropped {}",
-            self.rows, self.out.bytes, self.end_crc, tail, self.folded_events, self.folded_rows, self.exact_spans,
+            self.rows, self.out.bytes, self.end_crc, tail, self.exact_spans,
             self.discarded, if self.capped { "REACHED" } else { "not reached" }, self.skipped, self.anomalies,
             self.drains, ms(self.drain_max), ms(self.drain_total), ms(io_longest), ms(io_total), self.high_water,
             CAPACITY, self.samples, quiet, head, tail, self.dropped,
@@ -1328,7 +1158,11 @@ pub fn finish_phone_tail() {
 /// `busy_tries` waits of 2 ms. Returns the writer after End; None when not
 /// started, the writer stayed busy (no End) or the final drain failed.
 fn finish<const N: usize, W: Write>(rec: &Recorder<N, W>, quiet_tries: u32, busy_tries: u32, disarm: impl FnOnce()) -> Option<Writer<W>> {
-    if !rec.started.swap(false, SeqCst) {
+    let prior = {
+        let mut state = rec.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *state, Lifecycle::Stopped)
+    };
+    if !matches!(prior, Lifecycle::Running) {
         return None;
     }
     rec.close();
@@ -1348,6 +1182,8 @@ fn finish<const N: usize, W: Write>(rec: &Recorder<N, W>, quiet_tries: u32, busy
             output = Some(taken);
             break;
         }
+        #[cfg(test)]
+        rec.ring.gates.pause(BUSY);
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let Some(mut output) = output else {
@@ -1379,13 +1215,18 @@ fn path() -> PathBuf {
 
 /// Once, at host creation, before submissions. No loader or freeze hooks.
 pub(crate) fn start() {
-    if !std::env::var_os("VICITY_PHONE_TAIL").is_some_and(|s| s == "1") {
+    // Stack-only switch lookup, including an explicit OFF.
+    let mut value = [0u16; 2];
+    // SAFETY: NUL-terminated name and writable two-unit buffer.
+    let len = unsafe { windows_sys::Win32::System::Environment::GetEnvironmentVariableW(
+        windows_sys::w!("VICITY_PHONE_TAIL"), value.as_mut_ptr(), 2) };
+    if len != 1 || value[0] != u16::from(b'1') {
         return;
     }
     let ms = std::env::var("VICITY_PHONE_TAIL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let min_us = std::env::var("VICITY_PHONE_TAIL_FOLD_US").ok().and_then(|s| s.parse().ok()).unwrap_or(50);
     if std::env::var_os("VICITY_PHONE_TAIL_CPU").is_some_and(|s| s == "1") {
-        tracing::warn!("phone tail r5: VICITY_PHONE_TAIL_CPU is gone (thread cycles were unvalidated); wall time only");
+        tracing::warn!("phone tail r6: VICITY_PHONE_TAIL_CPU is gone (thread cycles were unvalidated); wall time only");
     }
     let mut hz = 0;
     // SAFETY: writable frequency and a zeroed callback environment with
@@ -1398,6 +1239,9 @@ pub(crate) fn start() {
         env.CallbackPriority = TP_CALLBACK_PRIORITY_LOW;
         let timer = CreateThreadpoolTimer(Some(flush), std::ptr::null_mut(), &env);
         if timer == 0 || hz <= 0 {
+            if timer != 0 {
+                CloseThreadpoolTimer(timer);
+            }
             tracing::warn!("phone tail disabled, no pool timer or QPC");
             return;
         }
@@ -1408,18 +1252,16 @@ pub(crate) fn start() {
             tracing::warn!(path = %file.display(), "phone tail disabled, cannot open CSV");
             return;
         };
-        // Touch every ring page now, before any producer: no first-touch
-        // page faults on producers during the capture.
-        for slot in &REC.ring.slots {
-            slot.ready.store(false, Relaxed);
-        }
+        REC.ring.prepare();
         *REC.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(writer));
         ONE_QUEUE.store(std::env::var_os("VICITY_ONE_QUEUE").is_some_and(|v| v == "1"), Relaxed);
-        TIMER.store(timer, SeqCst);
-        REC.started.store(true, SeqCst);
-        REC.on.store(true, SeqCst);
-        let due = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: (-1_000_000_i32) as u32, dwHighDateTime: u32::MAX };
-        SetThreadpoolTimer(timer, &due, 100, 0);
+        if !REC.arm(|| {
+            TIMER.store(timer, SeqCst);
+            let due = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: (-1_000_000_i32) as u32, dwHighDateTime: u32::MAX };
+            SetThreadpoolTimer(timer, &due, 100, 0);
+        }) {
+            CloseThreadpoolTimer(timer);
+        }
     }
 }
 
@@ -1606,7 +1448,7 @@ mod tests {
         let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
         assert_eq!(csv.lines().count(), 2);
         assert!((before..=now()).contains(&row[1].parse().unwrap()));
-        assert_eq!((row[2], row[3], row[6], row[14], row[16], row[17]), ("1000", "Anchor", "5", "7", "0", "0"));
+        assert_eq!((row[2], row[3], row[6], row[14], row[16], row[17]), ("1000", "Anchor", "6", "7", "0", "0"));
         assert!(row[9].parse::<u64>().unwrap() > 1_600_000_000_000);
     }
 
@@ -1673,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn zones_fold_only_short_unexempt_segments_and_count_every_event() {
+    fn zones_preserve_every_transition() {
         let ring = Ring::<32>::new();
         let mut w = writer(100);
         feed(&ring, &mut w, &[
@@ -1681,24 +1523,21 @@ mod tests {
             zone_at(7, 1010, 6),          // 10 us Plan, Steps
             zone_at(7, 1030, OUTSIDE),    // 20 us Steps
             zone_at(7, 1530, 17),         // 500 us outside: long; Queue
-            zone_at(7, 1540, 14),         // 10 us Queue: exempt, a row
-            zone_at(7, 1550, OUTSIDE),    // 10 us Execute: folded
+            zone_at(7, 1540, 14),         // 10 us Queue
+            zone_at(7, 1550, OUTSIDE),    // 10 us Execute
         ]);
         w.end(&ring, 2000, 1990, true).unwrap();
         let csv = csv(w);
         let rows = rows(&csv);
-        let short: Vec<_> = rows.iter().filter(|r| r[3] == "ZoneShort").collect();
-        assert_eq!((&*short[0][8], &*short[0][1], &*short[0][9], &*short[0][11], &*short[0][17]), ("1000", "1030", "30", "0", "2"));
-        let zones: Vec<_> = rows.iter().filter(|r| r[3] == "Zone").map(|r| (r[6].as_str(), r[8].as_str(), r[1].as_str(), r[7].as_str(), r[17].as_str())).collect();
-        assert_eq!(zones, [("255", "1030", "1530", "-1", "1"), ("17", "1530", "1540", "-1", "1"), ("255", "1550", "2000", "-3", "1")]);
-        assert_eq!((&*short[1][8], &*short[1][1], &*short[1][6]), ("1540", "1550", "14"));
+        let zones: Vec<_> = rows.iter().filter(|r| r[3] == "Zone").map(|r| (r[6].as_str(), r[8].as_str())).collect();
+        assert_eq!(zones, [("1", "1000"), ("6", "1010"), ("255", "1030"), ("17", "1530"), ("14", "1540"), ("255", "1550")]);
         let thread = rows.iter().find(|r| r[3] == "ThreadEnd").unwrap();
         assert_eq!((&*thread[6], &*thread[8]), ("255", "1550"));
         assert_eq!(check(&csv), (6, 6, 31));
     }
 
     #[test]
-    fn spans_pair_with_their_begins_and_short_ones_fold_per_frame() {
+    fn spans_preserve_both_sequences_however_short() {
         let ring = Ring::<32>::new();
         let mut w = writer(50);
         let mut events = vec![];
@@ -1716,8 +1555,8 @@ mod tests {
         let rows = rows(&csv);
         let make = rows.iter().find(|r| r[3] == "PsoMake").unwrap();
         assert_eq!((&*make[8], &*make[1], &*make[7], &*make[17]), ("310", "800", "-1", "2"));
-        let sums: Vec<_> = rows.iter().filter(|r| r[3] == "ListClose").map(|r| (r[5].as_str(), r[7].as_str(), r[9].as_str(), r[13].as_str(), r[17].as_str())).collect();
-        assert_eq!(sums, [("4", "-2", "40", "2", "4"), ("5", "-2", "10", "1", "2")]);
+        let pairs: Vec<_> = rows.iter().filter(|r| r[3] == "ListClose").map(|r| (r[12].as_str(), r[0].as_str())).collect();
+        assert_eq!(pairs, [("0", "1"), ("2", "3"), ("4", "5")]);
         assert_eq!(check(&csv), (10, 10, 31));
     }
 
@@ -1788,11 +1627,11 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_loop_is_an_envelope_cut_by_any_other_record() {
+    fn sleep_calls_leave_gaps_unclaimed() {
         let ring = Ring::<256>::new();
         let mut w = writer(50);
         let mut events = vec![];
-        // 40 calls, 5 us inside each, 5 us between: one envelope.
+        // 40 calls, 5 us inside each, 5 us between.
         for i in 0..40 {
             let start = 1000 + i * 10;
             events.push(begin_at(4, Kind::TitleSleep, start));
@@ -1806,8 +1645,9 @@ mod tests {
         w.end(&ring, 3000, 2900, true).unwrap();
         let csv = csv(w);
         let rows = rows(&csv);
-        let sleeps: Vec<_> = rows.iter().filter(|r| r[3] == "TitleSleep").map(|r| (r[7].as_str(), r[8].as_str(), r[1].as_str(), r[11].as_str(), r[13].as_str(), r[17].as_str())).collect();
-        assert_eq!(sleeps, [("-5", "1000", "1395", "200", "40", "80"), ("-1", "1500", "2600", "1100", "1", "2")]);
+        let sleeps: Vec<_> = rows.iter().filter(|r| r[3] == "TitleSleep").collect();
+        assert_eq!(sleeps.len(), 41);
+        assert!(sleeps.iter().all(|r| r[7] == "-1" && r[17] == "2"));
         assert_eq!(check(&csv), (83, 83, 31));
     }
 
@@ -1876,11 +1716,9 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_recorder_is_zero_initialized() {
-        // Option<Box<_>>::None is the null pointer: nothing in REC needs
-        // non-zero bytes, so the 18 MiB static stays out of the image.
-        // (The release exe's size shows it: r5 staged report.)
-        assert_eq!(size_of::<Option<Box<Writer<std::fs::File>>>>(), size_of::<usize>());
+    fn disabled_recorder_has_no_ring_storage() {
+        assert!(REC.ring.slots.get().is_none());
+        assert!(size_of_val(&REC) < 1024);
     }
 
     #[test]
@@ -1926,15 +1764,14 @@ mod tests {
         let ring = Ring::<8>::new();
         let mut w = writer(0);
         feed(&ring, &mut w, &[begin_at(3, Kind::PsoMake, 100), end_at(3, Kind::PsoMake, 100, 900)]);
-        assert_eq!((w.folded_rows, w.folded_events), (0, 0));
+        assert_eq!(w.exact_spans, 1);
     }
 
     /// A capture in progress: writer, started, admission open.
     fn armed<const N: usize>() -> Recorder<N, Vec<u8>> {
         let rec = Recorder::new();
         *rec.output.lock().unwrap() = Some(Box::new(writer(0)));
-        rec.started.store(true, SeqCst);
-        rec.on.store(true, SeqCst);
+        assert!(rec.arm(|| {}));
         rec
     }
 
@@ -2029,12 +1866,39 @@ mod tests {
         assert_ne!(record(&rec, || sample(1)), 0);
         let file = std::thread::scope(|s| {
             let held = rec.output.lock().unwrap();
+            rec.ring.gates.at.store(BUSY, SeqCst);
             let stopper = s.spawn(|| finish(&rec, 5, 1000, || {}));
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            while !rec.ring.gates.reached.load(SeqCst) {
+                std::thread::yield_now();
+            }
             drop(held);
+            rec.ring.gates.go.store(true, SeqCst);
             csv(stopper.join().unwrap().expect("End written"))
         });
         assert_eq!(check(&file), (1, 1, 31));
+    }
+
+    #[test]
+    fn stop_before_or_during_arm_is_terminal() {
+        let rec = Recorder::<8, Vec<u8>>::new();
+        assert!(finish(&rec, 5, 5, || {}).is_none());
+        assert!(!rec.arm(|| panic!("armed after stop")));
+        let rec = Recorder::<8, Vec<u8>>::new();
+        *rec.output.lock().unwrap() = Some(Box::new(writer(0)));
+        rec.ring.gates.at.store(ARMING, SeqCst);
+        std::thread::scope(|s| {
+            let start = s.spawn(|| rec.arm(|| {}));
+            while !rec.ring.gates.reached.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            assert!(rec.lifecycle.try_lock().is_err());
+            let stop = s.spawn(|| finish(&rec, 5, 5, || {}));
+            rec.ring.gates.go.store(true, SeqCst);
+            assert!(start.join().unwrap());
+            assert_eq!(check(&csv(stop.join().unwrap().unwrap())).2, 31);
+        });
+        assert!(!rec.on.load(SeqCst));
+        assert_ne!(rec.closed.load(SeqCst), 0);
     }
 
     #[test]
@@ -2069,9 +1933,184 @@ mod tests {
         assert!(w.io().1 >= w.io().0);
     }
 
-    /// The writer-to-reader fixture: a synthetic capture written by this
-    /// writer. With VICITY_PHONETAIL5_FIXTURE=<path> it is also saved there
-    /// (tools/phonetail5-fixture.csv, read by tools/test_phonetail5.py).
+    // Measure the actual CSV formatting, including realistic QPC and sequence
+    // widths, with no disk traffic by default. Optional full-size offline input.
+    #[test]
+    fn exact_volume() {
+        let path = std::env::var_os("VICITY_PHONETAIL6_VOLUME");
+        let frames = if path.is_some() { 5400 } else { 120 };
+        let out: Box<dyn Write> = match path {
+            Some(p) => Box::new(std::fs::File::create(p).unwrap()),
+            None => Box::new(io::sink()),
+        };
+        let start = 1_234_567_890_000;
+        let unix = 1_700_000_000_000;
+        let stop = start + frames * 185185 + 100;
+        let ring = Ring::<2048>::new();
+        let mut w = Writer::with_anchor(out, 10_000_000, 0, 50, start, unix,
+            Some((stop, unix + (stop - start) / 10000))).unwrap();
+        let tid = 12344;
+        let meter = |qpc, frame| Event { kind: Kind::Present, tid, qpc, present: frame, queue: UNKNOWN, ..Event::default() };
+        assert!(ring.push(meter(start, 1)));
+        for f in 0..frames {
+            let at = start + f * 185185;
+            let push = |mut e: Event| {
+                e.present = f as u32 + 1;
+                assert!(ring.push(e));
+            };
+            for i in 0..45 {
+                let t = at + i * 3900;
+                for place in 0..22 {
+                    push(zone_at(tid, t + place * 160, place as u8));
+                    if place == 0 {
+                        push(lock_at(Kind::LockAsk, tid, t + 10, LOCK_SUBMIT));
+                        push(lock_at(Kind::LockTaken, tid, t + 20, LOCK_SUBMIT));
+                    }
+                    if place == 14 {
+                        push(begin_at(tid, Kind::Ecl, t + 2250));
+                        push(Event { target: 2233445566, lists: 1, ..end_at(tid, Kind::Ecl, t + 2250, t + 2390) });
+                    }
+                }
+                let target = 100000 + f * 45 + i;
+                push(Event { kind: Kind::Submit, qpc: t + 3500, tid, target, lists: 1, ..Event::default() });
+                push(Event { kind: Kind::Flight, qpc: t + 3550, tid, target, ..Event::default() });
+                push(lock_at(Kind::LockFree, tid, t + 3600, LOCK_SUBMIT));
+            }
+            push(zone_at(tid, at + 176000, 22));
+            push(begin_at(tid, Kind::DxgiPresent, at + 177000));
+            push(end_at(tid, Kind::DxgiPresent, at + 177000, at + 184000));
+            assert!(ring.push(meter(at + 185185, f as u32 + 2)));
+            w.drain(&ring).unwrap();
+        }
+        w.end(&ring, stop, stop - 1, true).unwrap();
+        assert_eq!(w.rows, frames * 1263 + 6);
+        assert!(!w.capped);
+        println!("volume: {frames} frames {} rows {} bytes, {:.2} rows {:.2} bytes/frame",
+            w.rows, w.out.bytes, w.rows as f64 / frames as f64, w.out.bytes as f64 / frames as f64);
+    }
+
+    // Fixed historical counterexamples followed by pseudo-random multi-thread
+    // streams. Different drain boundaries for each fold setting.
+    #[test]
+    fn fold_invariant_through_reader() {
+        use Kind::*;
+        let dir = std::env::temp_dir().join(format!("phonetail6-{}-{}", std::process::id(), now()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut seed = 0x6acd_5112_u32;
+        let mut random = |bound| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            u64::from(seed) % bound
+        };
+        for case in 0..12 {
+            let mut ev = Vec::new();
+            let controls = if case == 1 { 3 } else { 5 };
+            let mut t = 1000;
+            let meter = |qpc, present| Event { kind: Present, tid: 100, qpc, present, queue: UNKNOWN, ..Event::default() };
+            ev.push(meter(t, 1));
+            ev.push(zone_at(100, t, 14));
+            for i in 0..=controls {
+                let hitch = i == controls;
+                let end = t + if hitch { 100000 } else { 20000 };
+                let mut span = |tid, k, at, n| {
+                    ev.push(begin_at(tid, k, at));
+                    ev.push(end_at(tid, k, at, at + n));
+                };
+                let dxgi = if case == 1 && i < 2 { 30 } else { 100 };
+                span(100, DxgiPresent, end - 200, dxgi);
+                match case {
+                    0 if hitch => {
+                        for at in [t + 500, t + 12000] {
+                            ev.push(lock_at(LockAsk, 300, at, LOCK_SUBMIT));
+                            ev.push(lock_at(LockTaken, 300, at + 1, LOCK_SUBMIT));
+                            ev.push(lock_at(LockFree, 300, at + 31, LOCK_SUBMIT));
+                        }
+                        ev.push(lock_at(LockAsk, 100, t + 1000, LOCK_SUBMIT));
+                        ev.push(lock_at(LockTaken, 100, t + 11000, LOCK_SUBMIT));
+                        ev.push(lock_at(LockFree, 100, t + 11100, LOCK_SUBMIT));
+                    }
+                    0 => (),
+                    1 => if i != 2 { span(100, PsoMake, t + 10, if hitch { 48000 } else { 12000 }); },
+                    2 | 3 => {
+                        let mut at = t + 1;
+                        for j in 0..45 {
+                            let n = if !hitch { if case == 2 { 49 } else { 51 } } else if j == 0 { 36600 } else { 100 };
+                            ev.push(Event { kind: Submit, tid: 100, qpc: at, ..Event::default() });
+                            ev.push(begin_at(100, Ecl, at));
+                            ev.push(end_at(100, Ecl, at, at + n));
+                            at += n + 5;
+                        }
+                        // Split the remainder across places so Ecl is the largest delta.
+                        for j in 1..=4 {
+                            ev.push(zone_at(100, at + (end - at) * j / 5, j as u8));
+                        }
+                        ev.push(zone_at(100, end - 1, 14));
+                    }
+                    _ => {
+                        for tid in [100, 200, 300] {
+                            for j in 0..14 {
+                                let at = t + 40 + j * 1100 + random(100);
+                                ev.push(zone_at(tid, at, random(26) as u8));
+                                ev.push(begin_at(tid, PsoMiss, at));
+                                let kind = [TitleSleep, Ecl, PsoMake, ListClose, HeapPass][random(5) as usize];
+                                ev.push(begin_at(tid, kind, at + 1));
+                                ev.push(end_at(tid, kind, at + 1, at + 1 + random(700)));
+                                ev.push(end_at(tid, PsoMiss, at, at + 800));
+                            }
+                        }
+                        // A delayed wait group around a contended acquisition,
+                        // plus a worker span crossing the meter.
+                        let free = t + 15400 + random(380);
+                        ev.push(lock_at(LockAsk, 300, t + 15300, LOCK_SETTLE));
+                        ev.push(lock_at(LockTaken, 300, t + 15301, LOCK_SETTLE));
+                        ev.push(Event { tid: 100, qpc: t + 15310, why: 4, ..wait(SubmissionWait) });
+                        ev.push(lock_at(LockAsk, 100, t + 15320, LOCK_SETTLE));
+                        ev.push(lock_at(LockFree, 300, free, LOCK_SETTLE));
+                        ev.push(lock_at(LockTaken, 100, free + 1, LOCK_SETTLE));
+                        ev.push(Event { tid: 100, qpc: free + 2, why: 4, ..wait(SubmittedLock) });
+                        ev.push(lock_at(LockFree, 100, free + 6, LOCK_SETTLE));
+                        ev.push(begin_at(200, ListOpen, end - 20));
+                        ev.push(end_at(200, ListOpen, end - 20, end + 20));
+                        if hitch {
+                            ev.push(begin_at(100, PsoMake, t + 16000));
+                            ev.push(end_at(100, PsoMake, t + 16000, t + 40000 + random(50000)));
+                        }
+                    }
+                }
+                if case == 1 {
+                    ev.push(zone_at(100, end - if hitch { 25000 } else { 4000 }, 3));
+                    ev.push(zone_at(100, end - 1, 14));
+                }
+                t = end;
+                ev.push(meter(t, i + 2));
+            }
+            ev.push(zone_at(100, t + 30, OUTSIDE));
+            ev.sort_by_key(|e| e.qpc);
+            let mut frame = 0;
+            for e in &mut ev {
+                if e.kind == Present { frame = e.present; } else { e.present = frame; }
+            }
+            for fold in [0, 50, 500] {
+                let mut w = writer(fold);
+                let ring = Ring::<256>::new();
+                for chunk in ev.chunks(1 + random(250) as usize) {
+                    feed(&ring, &mut w, chunk);
+                }
+                w.end(&ring, t + 100, t + 99, true).unwrap();
+                std::fs::write(dir.join(format!("{case}-{fold}.csv")), w.into_inner()).unwrap();
+            }
+        }
+        let status = std::process::Command::new("python").args(["-I", "-B", "../../tools/test_phonetail6.py", "--property"])
+            .arg(&dir).status().unwrap();
+        for case in 0..12 {
+            for fold in [0, 50, 500] {
+                std::fs::remove_file(dir.join(format!("{case}-{fold}.csv"))).unwrap();
+            }
+        }
+        std::fs::remove_dir(dir).unwrap();
+        assert!(status.success());
+    }
+
+    /// Save a small synthetic capture with VICITY_PHONETAIL6_FIXTURE=<path>.
     #[test]
     fn writer_fixture_for_the_reader() {
         const T: u32 = 100;
@@ -2084,12 +2123,12 @@ mod tests {
             zones.push((at - 50, 22));
             zones.push((at + 50, OUTSIDE));
         }
-        // Long frame 61000..161000: a 10 ms Lock wait with H holding 9.98 ms of it.
+        // Long frame 61000..161000: a 10 ms Lock wait with H holding 9.8 ms of it.
         zones.push((91000, 0));
         zones.push((101250, 1));
-        zones.push((101260, 6));   // 10 us Plan, folded
-        zones.push((101280, 14));  // 20 us Steps, folded
-        zones.push((101300, OUTSIDE));  // 20 us Execute, folded
+        zones.push((101260, 6));   // 10 us Plan
+        zones.push((101280, 14));  // 20 us Steps
+        zones.push((101300, OUTSIDE));  // 20 us Execute
         zones.sort();
         for &(at, place) in &zones {
             ev.push(zone_at(T, at, place));
@@ -2114,7 +2153,7 @@ mod tests {
             ev.push(begin_at(T, Kind::TitleSleep, start));
             ev.push(Event { target: 0x25a, ..end_at(T, Kind::TitleSleep, start, start + 5) });
         }
-        // Short list closes, folded for frame 4.
+        // Short list closes for frame 4.
         for start in [150000u64, 150100] {
             ev.push(Event { present: 4, ..begin_at(T, Kind::ListClose, start) });
             ev.push(Event { present: 4, ..end_at(T, Kind::ListClose, start, start + 10) });
@@ -2141,7 +2180,7 @@ mod tests {
         w.end(&ring, 190000, 189000, true).unwrap();
         let csv = csv(w);
         assert_eq!(check(&csv).2, 31);
-        if let Some(path) = std::env::var_os("VICITY_PHONETAIL5_FIXTURE") {
+        if let Some(path) = std::env::var_os("VICITY_PHONETAIL6_FIXTURE") {
             std::fs::write(path, &csv).unwrap();
         }
     }
