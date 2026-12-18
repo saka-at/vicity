@@ -4388,7 +4388,7 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes, &stage.shader) {
                     return false;
                 }
                 #[cfg(feature = "diagnostics")]
@@ -4470,7 +4470,8 @@ impl State {
     /// must be dropped.
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
-    fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
+    fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool,
+                shader: &crate::pipeline::Shader) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
@@ -4536,6 +4537,10 @@ impl State {
         };
         if let Some((a, s)) = &shadow {
             ready(&mut self.memo, *a, s);
+            // The one-view table is also reused. Count the resolved span on each bind.
+            if let Some(lab) = crate::hidden_cost::lab() {
+                lab.root(shader, s.gpu(*a), 9, s.left(*a));
+            }
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -5210,6 +5215,9 @@ impl State {
             return false;
         };
         let slots = [srv, uav].map(|i| (host.cpu(i), host.gpu_handle(i)));
+        if let Some(lab) = crate::hidden_cost::lab() {
+            for (cpu, _) in &slots { lab.clear(cpu.ptr); }
+        }
         crate::ambient::after(list, role, &image, depth.as_ref(), slots)
     }
 

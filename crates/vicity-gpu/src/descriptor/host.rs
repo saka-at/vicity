@@ -541,6 +541,9 @@ impl HostHeap {
                 filled += n;
             }
             let mut done = 0;
+            if let Some(lab) = crate::hidden_cost::lab() && !self.sampler {
+                lab.clear_heap(self.cpu, self.cpu(total).ptr);
+            }
             while done < total {
                 let n = BLOCK.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
@@ -1207,6 +1210,7 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        if let Some(lab) = crate::hidden_cost::lab() { lab.clear(self.cpu(index).ptr); }
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => null_for(&view, self.cpu(index)),
             None => null_view(self.cpu(index)),
@@ -1341,6 +1345,7 @@ impl HostHeap {
                     *taken = false;
                     released_slots += 1;
                     let idx = (self.dynamic_base + at) as usize + i;
+                    if let Some(lab) = crate::hidden_cost::lab() { lab.clear(self.cpu(idx as u32).ptr); }
                     if idx < self.kept.len() && self.kept_flag[idx].load(std::sync::atomic::Ordering::Relaxed) {
                         if let Some(o) = self.kept[idx].lock().unwrap_or_else(|e| e.into_inner()).take() {
                             old.push(o);
@@ -1948,6 +1953,8 @@ impl HostHeap {
             // Begun before every branch, so that a view left null by an
             // earlier making on this thread cannot mark this slot null.
             view_slot(index);
+            // Structure, event and deferred views bypass make's normal invalidation.
+            if let Some(lab) = crate::hidden_cost::lab() { lab.clear(self.cpu(index).ptr); }
             // With the bytes a raw buffer view begins early by.
             let kept = if later {
                 None
@@ -1979,7 +1986,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make(&view, self.cpu(index))
+                make_after_clear(&view, self.cpu(index))
             };
             // (Whether it is a buffer view left null; ended for every making.)
             let left_null = view_made();
@@ -2937,9 +2944,10 @@ fn buffer_srv_on(
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
     crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
-    if let Some(lab) = crate::hidden_cost::lab() && on_grid.is_none() && !typed {
+    if let Some(lab) = crate::hidden_cost::lab() && on_grid.is_none() {
         use windows::core::Interface;
-        lab.descriptor(at.ptr, shadow.buffer.as_raw() as usize, if title_raw { 3 } else { 4 },
+        let kind = if typed { 7 } else if title_raw { 3 } else { 4 };
+        lab.descriptor(at.ptr, shadow.buffer.as_raw() as usize, kind,
             (u64::from(count) * bytes).saturating_sub(u64::from(shift)));
     }
     #[cfg(feature = "diagnostics")]
@@ -3050,6 +3058,11 @@ fn buffer_uav(
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
+    if let Some(lab) = crate::hidden_cost::lab() {
+        use windows::core::Interface;
+        lab.descriptor(at.ptr, shadow.buffer.as_raw() as usize, 8,
+            (u64::from(count) * unit).saturating_sub(u64::from(shift)));
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         true,
@@ -3321,6 +3334,10 @@ fn constant_bytes(size: u32) -> u32 {
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     if let Some(lab) = crate::hidden_cost::lab() { lab.clear(at.ptr); }
+    make_after_clear(view, at)
+}
+
+fn make_after_clear(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {

@@ -1436,8 +1436,10 @@ impl Drop for Shadow {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
                 TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
             }
-        } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
-            SMALL[0].fetch_sub(1, Ordering::Relaxed);
+        } else if self.card.is_none() && !window && !self.mapped {
+            if self.len.next_multiple_of(1 << 16) < CARD_LEAST {
+                SMALL[0].fetch_sub(1, Ordering::Relaxed);
+            }
             if let Some(lab) = crate::hidden_cost::lab() {
                 use windows::core::Interface;
                 lab.mirror(self.gpu, self.buffer.as_raw() as usize, self.len, false);
@@ -4878,8 +4880,10 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     // A small one in the PC's memory alone: counted alive until its drop.
-    if card.is_none() && size < CARD_LEAST {
-        SMALL[0].fetch_add(1, Ordering::Relaxed);
+    if card.is_none() {
+        if size < CARD_LEAST {
+            SMALL[0].fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(lab) = crate::hidden_cost::lab() {
             use windows::core::Interface;
             lab.mirror(gpu, shadow.buffer.as_raw() as usize, len, true);

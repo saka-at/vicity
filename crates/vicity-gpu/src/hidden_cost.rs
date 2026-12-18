@@ -24,7 +24,7 @@ fn slots<T: Default>(count: usize) -> Box<[T]> {
 const STAGES: [&str; 4] = ["compute", "vertex", "mesh", "pixel"];
 const PROGRAMS: usize = 4096; // per stage
 const PROBES: usize = 32;
-const KINDS: usize = 7; // root CB, root SRV, table CB, raw, structured, vertex, index
+const KINDS: usize = 10; // root CB/SRV, table CB/raw/structured, VB, IB, typed SRV, table UAV, root UAV
 const BINS: usize = 5;
 const WIDTH: usize = KINDS * 2 + BINS;
 
@@ -74,6 +74,16 @@ pub(crate) enum Read {
     Recorder,
 }
 
+// HC1 lost columns, cumulative since startup (a missed registration can persist).
+enum Loss {
+    MirrorShape,
+    ViewProbes,
+    DistinctProbes,
+    ProgramIdentity,
+    ProgramProbes,
+    FrameOrSerial,
+}
+
 pub(crate) struct Lab {
     views: Box<[Entry]>,
     serial: A,
@@ -84,7 +94,7 @@ pub(crate) struct Lab {
     reads: [A; 3],
     twins: [A; 2],
     quad: [A; 16],
-    lost: A,
+    lost: [A; 6],
     frames: A,
     window_frames: A,
     top_frames: A,
@@ -97,7 +107,7 @@ impl Lab {
             views: slots(1 << 19), serial: A::new(0), seen: slots(1 << 17),
             programs: slots(PROGRAMS * STAGES.len()), totals: Counts::default(),
             widened: Default::default(), reads: Default::default(), twins: Default::default(),
-            quad: Default::default(), lost: A::new(0), frames: A::new(0),
+            quad: Default::default(), lost: Default::default(), frames: A::new(0),
             window_frames: A::new(0), top_frames: A::new(0), seconds: A::new(0),
         }
     }
@@ -126,7 +136,7 @@ impl Lab {
                 return;
             }
         }
-        self.lost.fetch_add(1, Relaxed);
+        self.lost[Loss::ViewProbes as usize].fetch_add(1, Relaxed);
     }
 
     fn remove(&self, key: u64) {
@@ -135,11 +145,11 @@ impl Lab {
         }
     }
 
-    // Only shadow::mirrored calls this, and only for the small, uncarded
-    // case. Committed buffers here have 64 KiB allocation granularity.
+    // Uncarded mirrors, including large fallbacks. Committed buffers here
+    // have 64 KiB allocation granularity. Length shares a word with the serial.
     pub(crate) fn mirror(&self, gpu: u64, resource: usize, len: u64, create: bool) {
-        if gpu & 65535 != 0 || len == 0 {
-            self.lost.fetch_add(1, Relaxed);
+        if gpu & 65535 != 0 || len == 0 || len > u32::MAX as u64 {
+            if create { self.lost[Loss::MirrorShape as usize].fetch_add(1, Relaxed); }
             return;
         }
         let pages = (gpu >> 16)..(gpu >> 16) + len.div_ceil(65536);
@@ -156,10 +166,21 @@ impl Lab {
         self.remove((at as u64) << 2 | 3);
     }
 
+    // A new heap's bulk null fill can reuse an old heap's handle range.
+    pub(crate) fn clear_heap(&self, start: usize, end: usize) {
+        if self.serial.load(Relaxed) == 0 { return; }
+        for e in &self.views {
+            let key = e.key.load(Relaxed);
+            if key & 3 == 3 && (start..end).contains(&((key >> 2) as usize)) {
+                let _ = e.key.compare_exchange(key, u64::MAX, Relaxed, Relaxed);
+            }
+        }
+    }
+
     pub(crate) fn descriptor(&self, at: usize, resource: usize, kind: usize, bytes: u64) {
         if let Some(e) = self.lookup((resource as u64) << 2 | 2) {
             let id = e.buffer.load(Relaxed);
-            self.put((at as u64) << 2 | 3, id, bytes.min(id & 0xffff_ffff) << 3 | kind as u64);
+            self.put((at as u64) << 2 | 3, id, bytes.min(id & 0xffff_ffff) << 4 | kind as u64);
         }
     }
 
@@ -168,7 +189,7 @@ impl Lab {
     fn first(&self, serial: u64, program: usize) -> bool {
         let frame = self.frames.load(Relaxed);
         if frame >= 1 << 20 || serial >= 1 << 29 {
-            self.lost.fetch_add(1, Relaxed);
+            self.lost[Loss::FrameOrSerial as usize].fetch_add(1, Relaxed);
             return false;
         }
         let key = frame << 44 | serial << 15 | program as u64;
@@ -184,7 +205,7 @@ impl Lab {
             }
             if found == key { return false; }
         }
-        self.lost.fetch_add(1, Relaxed);
+        self.lost[Loss::DistinctProbes as usize].fetch_add(1, Relaxed);
         false
     }
 
@@ -206,8 +227,10 @@ impl Lab {
                     return;
                 }
             }
+            self.lost[Loss::ProgramProbes as usize].fetch_add(1, Relaxed);
+        } else {
+            self.lost[Loss::ProgramIdentity as usize].fetch_add(1, Relaxed);
         }
-        self.lost.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn root(&self, shader: &crate::pipeline::Shader, gpu: u64, kind: usize, size: u64) {
@@ -220,9 +243,13 @@ impl Lab {
     }
 
     pub(crate) fn table(&self, shader: &crate::pipeline::Shader, at: usize, constant: bool) {
+        self.table_bind(shader.stage, &shader.hash, at, constant);
+    }
+
+    fn table_bind(&self, stage: &str, hash: &str, at: usize, constant: bool) {
         if let Some(e) = self.lookup((at as u64) << 2 | 3) {
             let v = e.value.load(Relaxed);
-            self.bind(shader.stage, &shader.hash, e.buffer.load(Relaxed), if constant { 2 } else { (v & 7) as usize }, v >> 3);
+            self.bind(stage, hash, e.buffer.load(Relaxed), if constant { 2 } else { (v & 15) as usize }, v >> 4);
         }
     }
 
@@ -256,7 +283,7 @@ impl Lab {
         let reads = means(&self.reads);
         let twins = means(&self.twins);
         let quad = means(&self.quad);
-        let lost = self.lost.load(Relaxed);
+        let lost = csv(self.lost.iter().map(|x| x.load(Relaxed)), 1.0);
         tracing::info!("HC1 frames={frames} binds={binds} widened={widened} reads={reads} twins={twins} quad={quad} lost={lost}");
         self.window_frames.fetch_add(frames as u64, Relaxed);
         self.top_frames.fetch_add(frames as u64, Relaxed);
@@ -318,7 +345,7 @@ mod tests {
         c.add(0, 256, false, 4096);
         let v = c.take();
         assert_eq!(sums(&v), [6, 306]);
-        assert_eq!(&v[14..], &[1; 5]);
+        assert_eq!(&v[2 * KINDS..], &[1; 5]);
         assert_eq!(c.take(), [0; WIDTH]);
         assert_eq!(csv([0, 1, 3], 2.0), "0,0.50000,1.50000");
     }
@@ -341,13 +368,51 @@ mod tests {
         l.bind("pixel", "abcdef0123456789", id, 1, 128);
         let all = l.totals.take();
         assert_eq!(sums(&all), [82, 2752]);
-        assert_eq!(all[14], 2);
+        assert_eq!(all[2 * KINDS], 2);
         let slot = start_index(0xabcdef0123456789, PROGRAMS);
         let pixel = l.programs[3 * PROGRAMS + slot].counts.take();
-        assert_eq!(pixel[14], 2);
+        assert_eq!(pixel[2 * KINDS], 2);
         assert_eq!(sums(&pixel), [81, 2688]);
-        assert_eq!(l.programs[PROGRAMS + slot].counts.take()[14], 1);
-        assert_eq!(l.lost.load(Relaxed), 0);
+        assert_eq!(l.programs[PROGRAMS + slot].counts.take()[2 * KINDS], 1);
+        assert_eq!(l.lost.each_ref().map(|x| x.load(Relaxed)), [0; 6]);
+    }
+
+    #[test]
+    fn slot_reuse_does_not_charge_a_previous_mirror() {
+        let l = Lab::new();
+        let read = |slot| l.table_bind("pixel", "abcdef0123456789", slot, false);
+        l.mirror(65536, 8, 1024, true);
+        l.descriptor(16, 8, 3, 512);
+        read(16);
+        l.clear(16); // placed texture, structure, deferred null or unmake
+        read(16);
+        l.descriptor(16, 42, 4, 512); // untracked resource
+        read(16);
+        assert_eq!(sums(&l.totals.take()), [1, 512]);
+
+        l.mirror(131072, 9, 2 << 20, true);
+        l.descriptor(16, 9, 7, 100);
+        read(16);
+        l.clear(16);
+        l.descriptor(16, 9, 8, 1025);
+        l.descriptor(32, 9, 8, 2061);
+        read(16);
+        l.clear_heap(16, 32);
+        read(16);
+        read(32);
+        assert_eq!(&l.totals.take()[14..18], &[1, 100, 2, 3086]);
+        l.mirror(131072, 9, 2 << 20, false);
+        assert!(l.lookup(33 << 2 | 1).is_none());
+    }
+
+    #[test]
+    fn oversized_mirrors_cannot_corrupt_serials() {
+        let l = Lab::new();
+        l.mirror(65536, 8, 1 << 32, true);
+        l.mirror(65536, 8, 1 << 32, false);
+        l.bind("unknown", "bad", 1 << 32, 9, 64);
+        assert!(l.lookup(8 << 2 | 2).is_none());
+        assert_eq!(l.lost.each_ref().map(|x| x.load(Relaxed)), [1, 0, 0, 1, 0, 0]);
     }
 
     #[test]
