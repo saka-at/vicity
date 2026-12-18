@@ -455,7 +455,9 @@ New summaries add `board.eligibility` (`vicity-eligibility/2`). The gate records
 segments by ID and name, their play-clock origins and durations, boundary crossings and
 each row's segment-relative `[start_ms, end_ms, eligible]`. The board still selects rows
 ending from start + 1 second through the end. Low draws exclude that row and the next,
-including when the low row precedes the segment. No rows are trimmed to make a match.
+including when the low row precedes the segment. The board itself is never trimmed. When
+the runs of a batch differ by one candidate row in a stretch, compare scores its verdict on
+the interior rows common to every run instead (see `tools/vicity-gate/SUITES.md`).
 
 The layer samples about once a second on a timer independent of the markers. Across every
 pair of runs, compare checks each segment separately.

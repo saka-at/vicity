@@ -35,6 +35,16 @@ impl Lab {
     /// presents a little: `jitter` more frames in the row ending at 140 s, and
     /// the slow rows' 40 ms frames 20 us shorter for each, one longer.
     fn run(&self, build: &str, low: usize, variant: &str, k: usize, jitter: usize) -> Json {
+        self.run_with(build, low, variant, k, jitter, b"", b"")
+    }
+
+    /// [`Lab::report`] with `mid` put after the log's first line and `tail` at its end.
+    fn report_with(&self, variant: &str, mid: &[u8], tail: &[u8]) -> Json {
+        self.run_with("b", 0, variant, 0, 0, mid, tail)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with(&self, build: &str, low: usize, variant: &str, k: usize, jitter: usize, mid: &[u8], tail: &[u8]) -> Json {
         let fixture = variant.starts_with("fixture");
         let base = if fixture { 1_796_904_324 } else { 1_900_000_000 + k * 1000 };
         let base = if variant == "midnight" || variant == "tomorrow" { 1_900_022_340 + k * 1000 } else { base };
@@ -198,7 +208,8 @@ impl Lab {
                     ("edge-start", 101) | ("edge-end", 102) => {
                         format!("{} {}", frames(49, 20000), 20000 + jitter)
                     }
-                    ("extra-start", 102) | ("extra-end", 159) => frames(5000, 200),
+                    (v, 102) if v.ends_with("extra-start") => frames(5000, 200),
+                    (v, 159) if v.ends_with("extra-end") => frames(5000, 200),
                     ("guard-start", 101) | ("guard-end", 160) => format!("{} 510000", frames(49, 10000)),
                     (_, 140) if jitter > 0 => {
                         let n = n + jitter;
@@ -276,6 +287,9 @@ impl Lab {
             "unrelated-byte" => log.extend_from_slice(b"unrelated \xff\n"),
             _ => {}
         }
+        let first = log.iter().position(|&b| b == b'\n').unwrap() + 1;
+        log.splice(first..first, mid.iter().copied());
+        log.extend_from_slice(tail);
         fs::write(self.0.join("log"), log).unwrap();
         fs::write(self.0.join("perf.csv"), csv).unwrap();
         let out = Command::new(BIN).current_dir(&self.0)
@@ -1366,4 +1380,192 @@ fn missing_and_nonfinite_headlines_refuse() {
             assert!(!out.status.success(), "{key} {token}");
         }
     }
+}
+
+// ---- Cold shader cache (g23 review of #138, L2 and N3) ----
+
+/// vicity-shader emit/sites.rs `note()` as a cold cache prints it: one line
+/// per listed program, with no time.
+fn rt_host(hash: u64, n: usize, counted: bool) -> String {
+    let mode = if counted { "in place of the walks (with candidate bodies; counted)" } else { "in place of the walks" };
+    format!("RT-HOST {hash:016x}: {n} sites as host ray queries, {mode}\n")
+}
+
+fn cold_notes() -> Vec<u8> {
+    [(0x0123_4567_89ab_cdef, 2, false), (0xffff_ffff_ffff_ffff, 1, true), (0, 12, false), (0x00a0_0000_0000_0001, 0, false)]
+        .into_iter().map(|(h, n, c)| rt_host(h, n, c)).collect::<String>().into_bytes()
+}
+
+const UNREADABLE: &str = "incomplete log: unreadable bytes, malformed line or non-finite value";
+
+fn problems(j: &Json) -> String {
+    j.at(&["board", "eligibility", "problems"]).unwrap().pretty()
+}
+
+#[test]
+fn whole_translator_notes_keep_a_log_complete() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let control = lab.report("b", 0, "");
+    for (mid, tail) in [(cold_notes(), Vec::new()), (Vec::new(), cold_notes()), (cold_notes(), cold_notes()),
+                        (rt_host(7, 3, true).into_bytes(), Vec::new())] {
+        let b = lab.report_with("", &mid, &tail);
+        assert_eq!(b.at(&["board", "eligibility", "problems"]), Some(&Json::Arr(vec![])), "{}", problems(&b));
+        assert_eq!(b.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("row"));
+        assert_eq!(b.at(&["board", "figures"]), control.at(&["board", "figures"]));
+        assert_eq!(b.at(&["board", "interior"]), control.at(&["board", "interior"]));
+        lab.compare(&a, &b, &[], false);
+    }
+}
+
+#[test]
+fn cut_damaged_or_joined_translator_notes_still_refuse() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let good = rt_host(0x0123_4567_89ab_cdef, 3, false);
+    let counted = rt_host(0x0123_4567_89ab_cdef, 3, true);
+    let line = good.trim_end();
+    let stamp = format_time(1_900_000_001.5);
+    let mut mid: Vec<(String, Vec<u8>)> = vec![
+        ("cut".into(), format!("{}\n", &line[..line.len() - 3]).into_bytes()),
+        ("cut counted".into(), format!("{}\n", &counted.trim_end()[..counted.len() - 10]).into_bytes()),
+        ("upper-case hash".into(), good.replace("abcdef", "ABCDEF").into_bytes()),
+        ("short hash".into(), good.replacen("0123", "123", 1).into_bytes()),
+        ("leading zero".into(), good.replace(": 3 ", ": 03 ").into_bytes()),
+        ("CR LF".into(), format!("{line}\r\n").into_bytes()),
+        ("trailing space".into(), format!("{line} \n").into_bytes()),
+        ("leading space".into(), format!(" {good}").into_bytes()),
+        ("byte-order mark".into(), format!("\u{feff}{good}").into_bytes()),
+        ("two joined".into(), format!("{line}{good}").into_bytes()),
+        ("joined to an engine line".into(), format!("{line}{stamp}  INFO vicity_gpu::host: harmless\n").into_bytes()),
+        ("walks kept".into(), b"RT-HOST 0123456789abcdef: translated with its walks: a wave64 program (the sites are read for wave32)\n".to_vec()),
+        ("walks kept, fixed text".into(), b"RT-HOST 0123456789abcdef: translated with its walks: a per-lane resource loop proven on the program is not proven with the queries\n".to_vec()),
+        ("other stderr".into(), b"placement changed 3 of 400 modules\n".to_vec()),
+    ];
+    let mut damaged = good.clone().into_bytes();
+    damaged[30] = 0xff;
+    mid.push(("damaged byte".into(), damaged));
+    for (what, bytes) in &mid {
+        for (m, t) in [(&bytes[..], &[][..]), (&cold_notes()[..], &bytes[..])] {
+            let b = lab.report_with("", m, t);
+            assert!(problems(&b).contains(UNREADABLE), "{what}: {}", problems(&b));
+            let (text, _) = lab.compare(&a, &b, &[], true);
+            assert!(text.contains(UNREADABLE), "{what}: {text}");
+        }
+    }
+    // The last line of the log without its LF, whole or not: it may be cut.
+    for tail in [line, counted.trim_end(), &counted.trim_end()[..line.len()]] {
+        let b = lab.report_with("", &cold_notes(), tail.as_bytes());
+        assert!(problems(&b).contains(UNREADABLE), "{tail}: {}", problems(&b));
+        lab.compare(&a, &b, &[], true);
+    }
+}
+
+#[test]
+fn translator_notes_hide_no_present_warning() {
+    let lab = Lab::new();
+    let notes = cold_notes();
+    for (variant, problem) in [
+        ("present-untimed", "Present did not plainly succeed"),
+        ("present-130", "Present did not plainly succeed"),
+        ("garbled", UNREADABLE),
+        ("broken-warning", UNREADABLE),
+        ("ansi-warning", UNREADABLE),
+        ("final-swap chain: Present did not plai", UNREADABLE),
+        ("final-swap chain: P", UNREADABLE),
+        ("final-swap chain:", UNREADABLE),
+        ("final-swap chain: Present did", UNREADABLE),
+    ] {
+        let b = lab.report_with(variant, &notes, b"");
+        assert!(problems(&b).contains(problem), "{variant}: {}", problems(&b));
+        assert_eq!(b.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("unverified"), "{variant}");
+    }
+    // A note joined to the warning, cut or whole, with or without its time.
+    let note = rt_host(1, 3, false);
+    let note = note.trim_end();
+    let stamp = format_time(1_900_000_001.5);
+    for (joined, problem) in [
+        (format!("{note}WARN vicity_gpu::host: swap chain: Present did not pl\n"), UNREADABLE),
+        (format!("{note}{stamp}  WARN vicity_gpu::host: swap chain: Present did not pl\n"), UNREADABLE),
+        (format!("{note}WARN vicity_gpu::host: swap chain: Present did not plainly succeed\n"), "Present did not plainly succeed"),
+        (format!("{note}{stamp}  WARN vicity_gpu::host: swap chain: Present did not plainly succeed (said once per result)\n"),
+         "Present did not plainly succeed"),
+    ] {
+        let b = lab.report_with("", joined.as_bytes(), b"");
+        assert!(problems(&b).contains(problem), "{joined}: {}", problems(&b));
+    }
+    // Complete ordinary final lines still need no LF.
+    for msg in ["swap chain: not resized", "ordinary message"] {
+        let b = lab.report_with(&format!("final-{msg}"), &notes, b"");
+        assert_eq!(b.at(&["board", "eligibility", "problems"]), Some(&Json::Arr(vec![])), "{msg}");
+    }
+}
+
+#[test]
+fn known_limit_a_cut_warning_joined_to_a_whole_line_is_not_seen() {
+    // Review L1 of #138, unchanged here: a host WARN cut in the middle of the
+    // log, with the next timestamped line joined to it and no damaged byte.
+    // Its message is no prefix of the warning and holds none of its words, so
+    // nothing refuses it. Bytes would have to be lost from inside the file
+    // with writing going on after them; the cut at the end is refused
+    // (final_present_prefix_is_incomplete). If this starts to refuse, the
+    // limit is gone: change this test and SUITES.md.
+    let lab = Lab::new();
+    let joined = format!("{}  WARN vicity_gpu::host: swap chain: Present did not pl{}  INFO vicity_gpu::host: harmless\n",
+        format_time(1_900_000_001.5), format_time(1_900_000_001.6));
+    let b = lab.report_with("", joined.as_bytes(), b"");
+    assert_eq!(b.at(&["board", "eligibility", "problems"]), Some(&Json::Arr(vec![])), "{}", problems(&b));
+}
+
+#[test]
+fn extreme_extra_on_the_b_side_cannot_flip_or_create_a_verdict() {
+    let lab = Lab::new();
+    for (b, winner) in [(["pin", "pin-extra-start", "pin-extra-end"], Some("B")), (["", "extra-start", "extra-end"], None)] {
+        let mut scores = Vec::new();
+        for b in b {
+            let runs = phase_batch(&lab, "short-phase", b);
+            let (code, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+            assert_eq!(code, Some(0), "{text}");
+            assert_eq!(json.get("common_rows"), Some(&Json::parse("[56]").unwrap()), "{b}: {text}");
+            assert_eq!(json.at(&["verdict", "source"]).and_then(Json::str), Some("common interior rows"), "{text}");
+            assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), winner, "{b}: {text}");
+            scores.push(json.get("interior").unwrap().clone());
+        }
+        assert!(scores.windows(2).all(|p| p[0] == p[1]));
+    }
+}
+
+#[test]
+fn verdict_source_names_the_rows_scored() {
+    let lab = Lab::new();
+    let runs = phase_batch(&lab, "", "pin-short-phase");
+    let (_, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    assert_eq!(json.at(&["verdict", "source"]).and_then(Json::str), Some("common interior rows"), "{text}");
+    assert!(text.contains("common kept interior rows per stretch: [56]"), "{text}");
+    let runs = phase_batch(&lab, "", "pin");
+    let (_, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{text}");
+    assert_eq!(json.at(&["verdict", "source"]).and_then(Json::str), Some("board.interior"), "{text}");
+    assert!(json.get("common_rows").is_none() && !text.contains("common kept interior rows"), "{text}");
+}
+
+#[test]
+fn mixed_counts_keep_every_batch_refusal() {
+    let lab = Lab::new();
+    let runs = phase_batch(&lab, "", "pin-short-phase");
+    let mixed = |code, text: &str, json: &Json, why| {
+        no_verdict(code, text, json, why);
+        assert_eq!(json.get("common_rows"), Some(&Json::parse("[56]").unwrap()), "{text}");
+        assert_eq!(json.at(&["verdict", "source"]).and_then(Json::str), Some("common interior rows"), "{text}");
+    };
+    // The same pair given three times.
+    let (code, text, json) = lab.compare_runs(&[&runs[0], &runs[1], &runs[0], &runs[1], &runs[0], &runs[1]], &[]);
+    mixed(code, &text, &json, "more than once");
+    // Two pairs.
+    let (code, text, json) = lab.compare_runs(&runs[..4].iter().collect::<Vec<_>>(), &[]);
+    mixed(code, &text, &json, "n too small");
+    // Every A run before every B run.
+    let late: Vec<Json> = (0..3).flat_map(|i| [lab.run("a", 0, "", i + 1, i), lab.run("b", 0, "pin-short-phase", i + 4, (i + 1) % 3)]).collect();
+    let (code, text, json) = lab.compare_runs(&late.iter().collect::<Vec<_>>(), &[]);
+    mixed(code, &text, &json, "not interleaved");
 }

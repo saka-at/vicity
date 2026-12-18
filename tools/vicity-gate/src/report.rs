@@ -298,6 +298,25 @@ fn present_prefix(p: &Parts<'_>) -> bool {
     INTRO.starts_with(p.msg) || PRESENT_NOT_OK.starts_with(p.msg.strip_prefix(INTRO).unwrap_or(p.msg))
 }
 
+/// The shader translator's note on a listed program whose structure walks it
+/// replaced with host ray queries (vicity-shader emit/sites.rs `note()`, an
+/// `eprintln!` of `RT-HOST {hash:016x}: {what}` with `what` from
+/// `substituted()`: `{} sites as host ray queries, {}` of `Plan::len()` and
+/// `Plan::mode()`). It has no time, so it is no evidence and proves nothing
+/// missing; a cold shader cache prints one per such program. Only that whole
+/// line is accepted: 16 lowercase hex digits, a decimal count as `usize`
+/// prints it, one of `mode()`'s two texts, nothing before or after. The notes
+/// of a program translated with its walks carry free text (an error's) and
+/// stay malformed lines, as does any cut, damaged or joined copy.
+fn rt_host_note(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("RT-HOST ") else { return false };
+    let Some((hash, rest)) = rest.split_once(": ") else { return false };
+    let Some((n, mode)) = rest.split_once(" sites as host ray queries, ") else { return false };
+    hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && n.parse::<u64>().is_ok_and(|v| v.to_string() == n)
+        && matches!(mode, "in place of the walks" | "in place of the walks (with candidate bodies; counted)")
+}
+
 /// The eligibility record's `present_results`: every line of a complete log
 /// (see [`Summary::eligibility_json`]) was searched for [`PRESENT_NOT_OK`]. A
 /// record without it, or with another value (an earlier rule's), proves
@@ -736,7 +755,11 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
             continue;
         }
         let parsed = split(line);
-        if !raw.is_empty() && (raw.contains('\u{fffd}') || line.chars().any(char::is_control)
+        // `eprintln!` ends the translator's note with LF: one at the end of
+        // the log without it, or with CR LF, may have lost its counted text.
+        let after = raw.as_ptr() as usize - text.as_ptr() as usize + raw.len();
+        let translator_note = text.as_bytes().get(after) == Some(&b'\n') && rt_host_note(raw);
+        if !raw.is_empty() && !translator_note && (raw.contains('\u{fffd}') || line.chars().any(char::is_control)
             || parsed.as_ref().is_none_or(|p| p.msg.is_empty() || p.target.is_empty()
                 || !p.target.bytes().all(|c| c.is_ascii_alphanumeric() || b"_:.-".contains(&c)))
             || (!line.contains(PRESENT_NOT_OK) && (line.contains("swap chain:") && line.contains("succeed")
@@ -2625,6 +2648,54 @@ mod tests {
         let s = summarise("x.log", &log, &Thresholds::default());
         assert!(s.reasons.iter().any(|r| r.contains("the gate recorded the run but no stop")), "{:?}", s.reasons);
         assert!(!s.reasons.iter().any(|r| r.contains("not a gate run")), "{:?}", s.reasons);
+    }
+
+    #[test]
+    fn only_the_whole_translator_note_is_accepted() {
+        const H: &str = "RT-HOST 0123456789abcdef: ";
+        for n in ["0", "3", "18446744073709551615"] {
+            for mode in ["in place of the walks", "in place of the walks (with candidate bodies; counted)"] {
+                assert!(rt_host_note(&format!("{H}{n} sites as host ray queries, {mode}")), "{n} {mode}");
+            }
+        }
+        let good = format!("{H}3 sites as host ray queries, in place of the walks");
+        let counted = format!("{H}3 sites as host ray queries, in place of the walks (with candidate bodies; counted)");
+        // No cut of either is accepted, but the short mode cut from the
+        // counted one: the line's LF tells them apart (see `summarise`).
+        for line in [&good, &counted] {
+            for i in 0..line.len() {
+                assert!(!rt_host_note(&line[..i]) || line[..i] == *good, "{}", &line[..i]);
+            }
+            for (before, after) in [(" ", ""), ("", " "), ("\u{feff}", ""), ("", "\r"), ("", "x"), ("x", ""), ("", "\n"),
+                ("", "2030-03-17T00:00:00.000000Z  INFO vicity_gpu::host: harmless"), ("", &good)] {
+                assert!(!rt_host_note(&format!("{before}{line}{after}")), "{before:?} {after:?}");
+            }
+        }
+        for bad in [
+            // The hash: case, length, not hex.
+            "RT-HOST 0123456789ABCDEF: 3 sites as host ray queries, in place of the walks",
+            "RT-HOST 0123456789abcde: 3 sites as host ray queries, in place of the walks",
+            "RT-HOST 0123456789abcdef0: 3 sites as host ray queries, in place of the walks",
+            "RT-HOST 0123456789abcdeg: 3 sites as host ray queries, in place of the walks",
+            // The count: not as usize prints it, or over it.
+            "RT-HOST 0123456789abcdef:  sites as host ray queries, in place of the walks",
+            "RT-HOST 0123456789abcdef: 03 sites as host ray queries, in place of the walks",
+            "RT-HOST 0123456789abcdef: +3 sites as host ray queries, in place of the walks",
+            "RT-HOST 0123456789abcdef: -3 sites as host ray queries, in place of the walks",
+            "RT-HOST 0123456789abcdef: 18446744073709551616 sites as host ray queries, in place of the walks",
+            "RT-HOST 0123456789abcdef: 3 sites as host ray queries, in place of the walks (with candidate bodies)",
+            // Damage and a lost space.
+            "RT-HOST 0123456789abcdef: 3 sites as host ray queries, in place of the w\u{fffd}lks",
+            "RT-HOST 0123456789abcdef: 3 sites as host ray queries,in place of the walks",
+            "RT-HOST 0123456789abcdef:3 sites as host ray queries, in place of the walks",
+            // The notes of a program translated with its walks: free text.
+            "RT-HOST 0123456789abcdef: translated with its walks: a wave64 program (the sites are read for wave32)",
+            "RT-HOST 0123456789abcdef: translated with its walks: a per-lane resource loop proven on the program is not proven with the queries",
+            // The Present warning behind a translator's prefix.
+            "RT-HOST 0123456789abcdef: 3 sites as host ray queries, in place of the walks WARN vicity_gpu::host: swap chain: Present did not pl",
+        ] {
+            assert!(!rt_host_note(bad), "{bad}");
+        }
     }
 
     #[test]
