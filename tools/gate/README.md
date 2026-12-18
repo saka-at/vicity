@@ -190,18 +190,17 @@ before Collect.
   not affect this scene.
 * Plan refuses either engine executable without the literal ASCII text `Present did not plainly succeed`.
 
-### First launch and discovery
+### Revision 8 lab probe (AMD, unscored)
 
-The following example assumes the lab supplies the reference executable and
-disposable seeded cache at the named paths. Substitute the actual approved
-paths for `<LAB>` and `<STAGE>` and the staged suite scenario directory
-for `<ROUTES>`. In a fresh local job directory create probe.scenario from
-scenarios\suite-v1\sunset.scenario, changing only `name` to `s93-scout-probe`,
-`segment` to `probe 30` and `time` to `12 0`. Use this single held batch row.
+Launch 1 uses the seven-row survey below in one process. Give the
+coordinator's private gate copy its lane file. Use the matching staged
+reporter. Generate the survey offline with the Scout command below.
+Replace the paths and lane switches in this held shot row with the
+approved reference, exact lane, disposable seed and new job path.
 
-```text
-s93-probe01|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_SHADER_OPT=1011967,VICITY_ALIAS_SHARE=0|<LAB>\A\shader-replace|<LAB>\probe.scenario|<LAB>\seeded|shot
-```
+~~~text
+s93r8a-survey|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_SHADER_OPT=1011967,VICITY_ALIAS_SHARE=0|<LAB>\A\shader-replace|<LAB>\survey01\survey.scenario|<LAB>\seeded|shot
+~~~
 
 Use fresh batch names and row labels every time. The held runner skips
 an existing row log and can still exit zero. Require a matching
@@ -213,14 +212,35 @@ Pass the following to held\batch21.ps1 for this and all subsequent jobs.
 -RunnerArgs "-Gate <STAGE>\gate\gate.ps1 -Reporter <STAGE>\vicity-gate.exe"
 ```
 
-The probe requests the sunset candidate at noon, then the metro negative at
-23:00 RAIN. Inspect both `event=probe placed` lines in s93.log and s93-source.log.
-The first fresh sample at least one script second after each placement gives
-`xy` = horizontal miss in metres and `dz` = actor Z minus requested Z
-**before** the +0.4 m ped or +0.8 m car lift. Ground snap and entity origin
-affect dz. Metro uses only the lift. Screen fixed feet at xy <= 1 m and
-|dz| <= 2 m separately. Neither proves settling. Frozen checkpoints still
-use **3D distance to the observed pin**.
+Require seven distinct nonces, ordered placements and releases, 28 distinct
+nonblank pictures, no host drops, gaps, skip, stale evidence, script errors
+or unexpected rejection. Check the segment duration, 500 ms maximum sample
+gap, pin delays and picture deadlines below. Require clean engine exit,
+no Present failures, interference, pad, quality or ownership errors, and
+verified restoration. Run Getters on the resulting folder. Stop on any
+failure. Keep the intentional scout FAIL/2 and every diagnostic.
+
+* Require the clock requested by each row, paused=1 and the weather and
+  held camera checks below. Inspect wet-night pavement and rain decay
+  against request age, interior, scene and puddles. No rain override.
+* At yard, wet and yard2 require first placement, loaded exterior ped,
+  water=oncar=interior=0, measured ground within 2 m, xy <= 1 m and
+  |dz| <= 2 m from the original seed before the 0.4 m lift. Check yaw
+  90/180/90. Yard positions must repeat within 0.01 m on each axis,
+  with identical rendered angles and FOV at corresponding pins to
+  0.01 degree and matching framing in all four pictures.
+* Metro is a second RAIN request. It read exterior in r7. Require a
+  stable positive interior ID and visual interior at interior-spawn,
+  oncar=1 atop the mixer and water=1 at water-surface. Compare each with
+  yard and inspect pictures. The interior candidate is the exact r6 w109
+  spawn with ID 126465 before placement. That observation alone cannot
+  confirm an interior. Keep controls unset and scoring blocked.
+* Launch 2 only after all of launch 1 passes. Copy low-flyover.scenario,
+  changing only name to s93-scout-flight. Use a fresh held shot row and
+  the same checks for one visit and four pictures. Require active=1,
+  noon CLEAR, yaw 0, pitch -8, FOV 60, loaded ped, x=-1100 and z=48
+  within 1 m, northward y increments of 40 +/-2 m per 10 s and visible
+  clearance. No replay, task, third launch, approval or timed run.
 
 One synthetic sample follows.
 
@@ -229,15 +249,20 @@ S93 run=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa seq=165 tick_ms=15089 event=sample x=-1
 ```
 
 Outside ProvenOnly, each sample has two preceding records with the same tick. `view` reports final
-rendered yaw, pitch and FOV in degrees, camera rendering, previous/next and
-requested weather hashes, freeze, rain and puddle levels, clock pause.
-Require both endpoints equal to the request, frozen=1 and positive
-rain for RAIN. Inspect wetness through settle in s93.log and wet pavement
-in the pictures. There is no puddle threshold.
-`surface` records hex actor identity, ped interior ID (zero is the exterior
-candidate), ped water and standing-on-vehicle flags, boat/car classification,
-estimated ground Z (actor Z minus height above ground), snap result, collision
-and optional accelerator response. Check the returned seat and driver -1 identity.
+rendered yaw, pitch and FOV in degrees, rendering state, requested weather
+name, previous and next IDs, freeze, rain, puddles, clock pause and script
+milliseconds since the weather request (age_ms). s=1 begins at settle.
+Require readable equal unsigned endpoints, constant from settle through
+the end pin, frozen=1, identical across visits for a name and distinct
+between names within that launch. The request uses vise.joaat. Its input
+hash need not be the observed ID. Every window sample including all four
+pins needs rain > 0 for RAIN and rain = 0 for CLEAR. No puddle threshold.
+
+The surface record includes actor identity, ped interior ID (zero is
+the exterior candidate), water and standing-on-vehicle flags, boat/car
+classification, estimated ground Z (actor Z minus height above ground),
+snap, collision, optional accelerator, camera handle and a separate
+guarded interior-scene flag. Check the returned seat and driver -1 identity.
 Speed is vector magnitude in presumed m/s. Exact units, flags, VISE revision
 and observer cost need a rig check. Optional calls are protected individually.
 A failed call emits `event=probe NAME=unavailable ok=0` once, including a
@@ -251,16 +276,32 @@ Loading and UI callbacks emit none. `tick_ms` is capture time even when
 delivery waits. A host drop reports `script log budget exceeded by host`
 separately from a sequence gap.
 
-After settle, gameplay scouts request relative heading zero and pitch -8
-degrees for five ticks. Check the packed `view_ready` request against the
-rendered `view` samples. A missing setter, explicit nil or false leaves
-`applied=0` even if a reading happens to match. A void return alone cannot
-prove success. Flight retains the scripted view 1.5 m above the actor and
-requires active=1. Gameplay has no script handle and shows active=?.
-Scouts leave FOV alone and use the first settled reading as the reference.
-Only a flight with an explicit scene FOV sets it. Check `cameraConfirmed`
-and `weatherConfirmed` on each card. Both need four on-time pins, with
-no drift through the end pin. These are diagnostic checks only.
+Standing visits create a camera at the first settle actor XYZ plus
+(0,0,1.5) m. Read the initial target in view_ready fields cx, cy and cz. Hold those world coordinates and reapply rotation and FOV
+every tick until release. Flight moves the same offset along the route.
+Scouts use the point heading, pitch -8 and FOV 60 degrees. Timed definitions
+supply their own view. Vehicle replay only observes the gameplay view.
+A void or nil return cannot establish the effect. Compare the view_ready
+request and applied=1 with every rendered sample, including marker, +10 s,
++20 s and end. Require circular yaw and pitch errors <= 2 degrees and FOV
+error <= 1 degree. Require a stable positive handle and reject active=0.
+Unknown rendering state is diagnostic on foot. Flight requires active=1.
+Check cameraConfirmed and weatherConfirmed on every card. Later identity
+conflicts and repeated point pin differences invalidate earlier cards too.
+
+| Native | AMD evidence and limits |
+|---|---|
+| CAMERA::CREATE_CAMERA, RENDER_SCRIPT_CAMS | Ordinary s106-fly-1/2/3 reported route camera, proving a nonzero handle and nonthrowing render-on request. No rendered-state proof. |
+| CAMERA::SET_CAM_COORD, SET_CAM_ROT | Attempted in those flights under pcall with ignored results. Unproven. |
+| CAMERA::SET_CAM_FOV, IS_CAM_RENDERING, DESTROY_CAM | Guarded, unproven in these runs. Stop rendering and attempt destruction even on errors. |
+| CAMERA::SET_GAMEPLAY_CAM_RELATIVE_HEADING, SET_GAMEPLAY_CAM_RELATIVE_PITCH | Each throws on all six r7 w111 visits. Removed from executable paths. |
+| CAMERA::GET_FINAL_RENDERED_CAM_ROT and GET_FINAL_RENDERED_CAM_FOV | Numeric readings at r6 w109 spawn and throughout r7 w111. Scripted framing remains unverified. |
+| MISC::GET_PREV_WEATHER_TYPE_HASH_NAME, GET_NEXT_WEATHER_TYPE_HASH_NAME, _GET_WEATHER_TYPE_FROZEN, GET_RAIN_LEVEL, _GET_RAIN_PUDDLE_LEVEL | Read in r7 w111. Two distinct weather IDs, only frozen=1, mixed rain at wet, wetness zero and positive. No documented rain setter in the scout evidence. |
+| INTERIOR::GET_INTERIOR_FROM_ENTITY, IS_INTERIOR_SCENE | First read positive at w109 spawn and zero at w111 pins, still one-sided. Second is a guarded guess with no arguments, diagnostic only. |
+
+A guarded call can still have an unsafe native signature. There is no
+dependency on idle or cinematic controls. Camera, clock and weather
+readings share sample ticks to expose drift while paused or frozen.
 
 Check against the [VISE 0.3.1 host and title profile](https://github.com/letilav0/VISE/tree/v0.3.1)
 before enabling any local getter set. An installed plugin can differ.
@@ -268,13 +309,17 @@ before enabling any local getter set. An installed plugin can differ.
 ### Survey and moving scouts
 
 Make an ASCII CSV from known candidates. Use 1 to 20 unique lowercase labels
-(letters, digits and hyphens, at most 32 characters). These two rows reproduce
-earlier requests, with no claim about what is visible.
+(letters, digits and hyphens, at most 32 characters). Use these documented candidates for launch 1.
 
 ```csv
 x,y,z,heading,time,weather,label
 -1118,791,6,90,12:00,CLEAR,yard
 -1108,820,6,180,23:00,RAIN,wet
+-1118,791,6,90,12:00,CLEAR,yard2
+-488,1252,6.5,90,23:00,RAIN,metro-negative
+-1102.213,789.837,5.5,180,12:00,CLEAR,mixer
+0,790,7,270,12:00,CLEAR,water-surface
+2004.827,1593.852,25.718,25.49,12:00,CLEAR,interior-spawn
 ```
 
 ```powershell
@@ -304,7 +349,7 @@ observed hazard or unresolved load the survey attempts to return the ped
 to the previous position on release. Roofs and changing traffic remain risks.
 
 Cards keep named failures in `unavailable`. Surface classification uses
-observed water, on-vehicle, collision and image evidence. `under water`
+observed water, on-vehicle, collision and image evidence. `in water`
 means the in-water flag was true. `blank or unstreamed` includes a possible
 gradient. Missing evidence and unconfirmed default readings stay `unknown`.
 Even `ok` is a surface screen only. Inspect the camera, issues and every
@@ -363,10 +408,12 @@ To extract getter evidence from a kept run without changing the manifest:
 & "$gate\suite.ps1" Getters -FromTrace $runFolder
 ```
 
-The command lists distinct sampled values (including preparation) from
+The command prints the launch weather name to observed ID table from
+settle through release, including conflicts. It also lists distinct sampled values (including preparation) from
 `s93.log`. For an incomplete visit it also reads matching lines from
 `s93-source.log` if present. Only complete continuous visits with a stable
 reading from motion readiness to release supply control candidates.
+For rain the sign must hold throughout, even if the positive amount varies.
 `both=True` means zero and positive readings on separate visits. Angles,
 hashes and other fields without binary controls show `n/a`. Inspect the
 reported nonces, cards and pictures before copying the final JSON member
@@ -375,7 +422,7 @@ For each of `interior`, `water` and `oncar`, replace both nulls with objects
 containing `run` (the 32-character lowercase hex visit nonce) and `value`
 (the observed integer). Require a zero from the dry outdoor yard and a
 positive from a different visit to an independently verified interior,
-submerged point or vehicle roof, respectively. Interior needs a positive
+water-surface swim or vehicle roof, respectively. Interior needs a positive
 ID, both flags need 1. Retain the traces and pictures and clear evidence
 when the host changes. The gate checks the recorded values and distinct
 visits. Only the lab can verify their provenance. Until then `verified=0`
@@ -767,7 +814,7 @@ back (up to six stars, as VISE's own scripts set it back); the route's camera is
 (a camera a route segment). Pad steps still play during a route; what they do to a held player
 under the route's camera is not known.
 
-Not seen in the game yet: nothing of the route has run. The natives are those the world step already uses and
+The ordinary low flight ran in the AMD discovery survey. The natives are those the world step already uses and
 those of VISE's own scripts for this title (`ENTITY::SET_ENTITY_INVINCIBLE`, `PLAYER::SET_MAX_WANTED_LEVEL`, the
 `CAMERA::` ones of its `vise_helpers.luau`); if the camera cannot be made, the answer says `camera: the game's`
 and the game's camera follows the player. The route starts when the mod menu has loaded its script, a moment after

@@ -87,13 +87,17 @@ function Assert-Checkpoint($entry,$index,$point,$speed) {
 }
 function Assert-Trace($trace,$nonce,$entry,$start,$end) {
     $last=$null; $index=0; $events=@(); $actor=$identity=$null
+    $weather=@{}
+    $name=if ($entry.id -eq 'wet-night') { 'RAIN' } else { 'CLEAR' }
+    $tracking=$false
+    $handle=$null
     $needsAxis=$entry.kind -in 'drive','boat' -and !$entry.task
     $axisSeen=$resetSeen=$false
     foreach ($frame in (Read-SuiteFrames $trace $nonce)) {
         if ($frame.event -eq 'world_done') { Assert-SuiteLoad $frame.detail }
         if ($frame.event -eq 'view_ready') {
             $request=Read-SuiteRequest $frame.detail
-            if ($request.applied -ne '1' -or $request.verified -ne '1' -or ($request.scripted -eq '1') -ne ($entry.kind -eq 'flyover')) {
+            if ($request.applied -ne '1' -or $request.verified -ne '1' -or ($request.scripted -eq '1') -ne ($entry.kind -in 'on-foot','flyover')) {
                 throw 'missing camera application or verification'
             }
         }
@@ -102,6 +106,11 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
         if ($needsAxis -and $at -ge $start -and $s.rt -ne '?') {
             if ($at -lt $start.AddSeconds(1) -and [double]$s.rt -gt 0) { $axisSeen=$true }
             if ($at -gt $end -and [double]$s.rt -eq 0) { $resetSeen=$true }
+        }
+        if ($index -lt 4 -and ($tracking -or $v.tracking -eq '1' -or $at -ge $start)) {
+            $tracking=$true
+            Add-SuiteWeather $weather $name $v
+            if ($weather[$name].invalid) { throw 'weather identity' }
         }
         if ($at -lt $start -or $index -eq 4) { continue }
         if ($last -and ($at-$last).TotalMilliseconds -gt 500) { throw 'sample gap' }
@@ -114,7 +123,7 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
             ($entry.kind -eq 'on-foot' -and ($s.ground -eq '?' -or [math]::Abs([double]$fields.z-[double]$s.ground) -gt 2)) -or
             ($entry.kind -in 'drive','boat' -and $s.snap -ne '1') -or ($entry.kind -eq 'drive' -and ($s.boat -ne '0' -or $s.car -ne '1')) -or
             ($entry.kind -eq 'boat' -and $s.boat -ne '1')) { throw 'interior, surface or load state' }
-        if (!(Test-SuiteWeather $v ($entry.id -eq 'wet-night')) -or $v.paused -ne '1' -or
+        if (!(Test-SuiteRain $v $name) -or $v.paused -ne '1' -or
             '?' -in $fields.hour,$fields.minute -or ([int]$fields.hour*60+[int]$fields.minute) -ne $entry.minute_of_day) { throw 'weather or clock' }
         if ($entry.kind -in 'boat','drive' -and ($actor -ne 'vehicle' -or $s.seat -ne '-1' -or $fields.driver -ne '1' -or
             $fields.model -cne $entry.model)) { throw 'seat/model lost' }
@@ -123,8 +132,9 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
         $yaw=ConvertTo-Number $fields.yaw 0 360 'yaw'
         $expected=[double]$entry.camera[0]
         if ($entry.kind -in 'drive','boat') { $expected+=$yaw-$entry.heading_deg }
-        if ($entry.kind -eq 'on-foot' -and !(Test-SuiteCamera $v ($expected+$yaw-$entry.heading_deg) $entry.camera[1] $entry.camera[2] $false)) {
-            throw 'relative camera drift'
+        if ($entry.kind -in 'on-foot','flyover') {
+            if ($null -eq $handle) { $handle=$s.cam }
+            if (!(Test-SuiteHeldCamera $frame $handle ($entry.kind -eq 'flyover'))) { throw 'camera handle or rendering' }
         }
         if (!(Test-SuiteCamera $v $expected $entry.camera[1] $entry.camera[2] ($entry.kind -eq 'flyover'))) { throw 'camera drift' }
         $xyz=@(foreach ($k in 'x','y','z') { ConvertTo-Number $fields[$k] -100000 100000 $k })
@@ -349,7 +359,7 @@ function Get-SuiteGetters($folder) {
     if (!$folder) { throw 'supply -FromTrace run folder' }
     $columns=[ordered]@{
         view='yaw','pitch','fov','active','prev','next','frozen','rain','wet','paused'
-        surface='interior','water','oncar','boat','car','seat','ground','snap','loaded','rt'
+        surface='scene','cam','interior','water','oncar','boat','car','seat','ground','snap','loaded','rt'
         sample='x','y','z','yaw','speed','hour','minute','driver','model'
     }
     $values=[ordered]@{}
@@ -360,12 +370,13 @@ function Get-SuiteGetters($folder) {
     $recorded=(Get-SuiteManifest $root93).'getters-confirmed'
     $source=Join-Path $folder 's93-source.log'
     $lines=Get-Content -LiteralPath (Join-Path $folder 's93.log')
-    $groups=@($lines | Group-Object {
-        if ($_ -cnotmatch '^\S+Z S93 run=([a-f0-9]{32}) ') { throw 'invalid trace header' }
-        $Matches[1]
-    })
+    $weather=@{}
+    foreach ($line in $lines) {
+        if ($line -cnotmatch '^\S+Z S93 run=[a-f0-9]{32} ') { throw 'invalid trace header' }
+    }
+    $groups=@($lines | Group-Object { $_.Split(' ')[2].Substring(4) })
     if (!$groups.Count) { throw 'empty trace' }
-    $binary='interior','water','oncar','active','frozen','paused','boat','car','snap','loaded','driver','rain','wet','speed','rt'
+    $binary='scene','interior','water','oncar','active','frozen','paused','boat','car','snap','loaded','driver','rain','wet','speed','rt'
     foreach ($group in $groups) {
         $run=$group.Name
         $visit=@{}
@@ -389,12 +400,21 @@ function Get-SuiteGetters($folder) {
             $event=$Matches[1]; $detail=$Matches[2]
             $obs=if ($event -eq 'sample') { Read-SuiteSample $detail -Scout -ProvenOnly:$legacy }
                 else { Read-SuiteObservation $event $detail }
+            if ($event -eq 'view' -and $obs.weather -and $obs.tracking -eq '1') {
+                Add-SuiteWeather $weather $obs.weather $obs
+                if (!$complete) { $weather[$obs.weather].invalid=$true }
+            }
             foreach ($field in $columns[$event]) {
                 $value=$obs[$field]
+                if ($null -eq $value) { continue }
                 $key="$event.$field"
                 if ($value -notin '?','unknown') { $values[$key][$value]=$true }
                 if ($complete -and $live) {
                     if (!$visit[$key]) { $visit[$key]=@{} }
+                    if ($key -eq 'view.rain' -and $value -ne '?' -and [double]$value -gt 0) {
+                        # Preserve the amounts above, group by sign for the control.
+                        $value='1'
+                    }
                     $visit[$key][$value]=$true
                 }
             }
@@ -414,6 +434,12 @@ function Get-SuiteGetters($folder) {
                 $controls[$key][$side]=[ordered]@{run=$run;value=$number}
             }
         }
+    }
+    foreach ($name in ($weather.Keys | Sort-Object)) {
+        $row=$weather[$name]
+        $ids=($row.values.Keys | Sort-Object) -join ','
+        if (!$ids) { $ids='unavailable' }
+        "weather $name -> $ids consistent=$(!$row.invalid)"
     }
     foreach ($key in $values.Keys) {
         $seen=($values[$key].Keys | Sort-Object) -join ','

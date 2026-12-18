@@ -16,7 +16,9 @@ local snap, origin, taskSent, latestView, unsafe
 local ground, attempts, unstreamed = nil, 0, false
 local applied, taskBlocked = false, false
 local relative = (VIEW[1]-START_YAW+180)%360-180
-local aimTicks, referenceFov = 0, VIEW[3]
+local mobile = KIND == "drive" or KIND == "boat"
+local anchor, cameraStarted, cameraMatches, lastFrozen
+local weatherAt, observed, weatherDrift
 local discover = SCOUT and not PROVEN and KIND == "on-foot"
 local loading, held = false, false
 local U = "unknown"
@@ -74,10 +76,10 @@ local function unavailable(name,reason)
 end
 local function command(name,sig,...)
     local result = table.pack(pcall(call,name,sig,...))
-    -- A void native may return no results. An explicit nil/false is
-    -- unavailable, not evidence that the host implemented the command.
-    if not result[1] or (result.n > 1 and not result[2]) then
-        local reason = if not result[1] then "throw" elseif result[2] == nil then "nil" else "false"
+    -- Explicit nil and no results are both normal for void commands.
+    -- Only the subsequent observation can establish the effect.
+    if not result[1] or result[2] == false then
+        local reason = if not result[1] then "throw" else "false"
         unavailable(name," return="..reason)
         return false
     end
@@ -162,21 +164,25 @@ end
 local function delta(a,b)
     return math.abs((a-b+180)%360-180)
 end
--- Only the existing flight uses a script camera. The two gameplay
--- signatures and radians are candidates. Require rendered read-back.
+-- Reuse the ordinary flight signatures. Keep the standing anchor fixed
+-- even if the actor moves later. Never steer the gameplay camera.
 local function aim(x,y,z)
     local pos = command("CAMERA::SET_CAM_COORD","i32,v3,b->",cam,x,y,z+1.5,true)
     local rot = command("CAMERA::SET_CAM_ROT","i32,v3,i32,b->",cam,math.rad(VIEW[2]),0,math.rad(VIEW[1]),2,true)
-    applied = applied and pos and rot
+    local field = not VIEW[3] or command("CAMERA::SET_CAM_FOV","i32,f32->",cam,VIEW[3])
+    applied = applied and pos and rot and field
 end
-local function alignGameplay()
-    local h = command("CAMERA::SET_GAMEPLAY_CAM_RELATIVE_HEADING","f32->",math.rad(relative))
-    local p = command("CAMERA::SET_GAMEPLAY_CAM_RELATIVE_PITCH","f32,f32->",math.rad(VIEW[2]),1.0)
-    applied = (aimTicks == 0 or applied) and h and p
-    aimTicks += 1
+local function startCamera(x,y,z)
+    cameraStarted = true
+    if not x then unavailable("camera_position") return end
+    local handle = read("CAMERA::CREATE_CAMERA","u32,b->i32","camera",0x397ED48C,true)
+    if not handle or handle <= 0 then unavailable("CAMERA::CREATE_CAMERA") return end
+    cam = handle
+    applied = true
+    anchor = {x,y,z}
+    aim(x,y,z)
+    applied = command("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",true,false,0,true,false,0) and applied
 end
--- VISE 0.3.1, title 1.0.2.1. No pointer outputs. A blend is unresolved
--- unless both endpoints agree. Never substitute the requested hash.
 local function observe(actor,model,x,y,z,yaw,paused)
     local pitch,_,rot = read("CAMERA::GET_FINAL_RENDERED_CAM_ROT","i32->v3","rad",2)
     local cy = heading(rot)
@@ -186,9 +192,11 @@ local function observe(actor,model,x,y,z,yaw,paused)
     local prev = read("MISC::GET_PREV_WEATHER_TYPE_HASH_NAME","->u32","hash32")
     local nextHash = read("MISC::GET_NEXT_WEATHER_TYPE_HASH_NAME","->u32","hash32")
     local frozen = read("MISC::_GET_WEATHER_TYPE_FROZEN","->b","bool")
+    lastFrozen = frozen
     local rain = read("MISC::GET_RAIN_LEVEL","->f32","level")
     local wet = read("MISC::_GET_RAIN_PUDDLE_LEVEL","->f32","level")
     local inside = read("INTERIOR::GET_INTERIOR_FROM_ENTITY","h->i32","id",ped)
+    local scene = read("INTERIOR::IS_INTERIOR_SCENE","->b","bool")
     local water = read("ENTITY::IS_ENTITY_IN_WATER","h->b","bool",ped)
     local onCar = read("PED::IS_PED_ON_VEHICLE","h,b->b","bool",ped,false)
     local height = read("ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND","h,b->f32","m",actor,false)
@@ -200,30 +208,29 @@ local function observe(actor,model,x,y,z,yaw,paused)
         boat = read("VEHICLE::IS_THIS_MODEL_A_BOAT","u64->b","bool",model)
         car = read("VEHICLE::IS_THIS_MODEL_A_CAR","u64->b","bool",model)
     end
-    local want = vise.joaat(WEATHER)
-    local match = prev ~= nil and prev == want and nextHash == want and fixed(want,4294967295,"%.0f") ~= "?"
-    emit("view",string.format("yaw=%s pitch=%s fov=%s active=%s prev=%s next=%s want=%s frozen=%s rain=%s wet=%s paused=%s",
-        degrees(cy),fixed(cp,180,"%.2f"),fixed(fov,180,"%.2f"),flag(active),
-        fixed(prev,4294967295,"%.0f"),fixed(nextHash,4294967295,"%.0f"),fixed(want,4294967295,"%.0f"),
-        flag(frozen),fixed(rain,100,"%.6g"),fixed(wet,100,"%.3f"),flag(paused)))
-    ground = if z and height and height >= 0 and coord(z-height) ~= "?" then z-height else nil
-    emit("surface",string.format("id=%s interior=%s water=%s oncar=%s boat=%s car=%s seat=%s ground=%s snap=%s loaded=%s rt=%s done",
-        probeText(actor,"handle"),fixed(inside,2147483647,"%d"),flag(water),flag(onCar),flag(boat),flag(car),fixed(seatIndex,99,"%.0f"),
-        coord(ground),flag(snap),flag(loaded),fixed(rt,1,"%.3f")))
-    local mobile = KIND == "drive" or KIND == "boat"
-    local desired = if mobile and yaw then yaw+relative else VIEW[1]
-    if SCOUT and not referenceFov and phase == "settle" and t-since >= SETTLE
-        and (cam or aimTicks == 5) and fov and fov > 0 and fov <= 180 then
-        referenceFov = fov
+    local tracking = phase == "settle" or phase == "lead" or phase == "live"
+    if tracking then
+        if not observed then observed = prev end
+        weatherDrift = weatherDrift or not prev or prev ~= nextHash or prev ~= observed or frozen ~= true
     end
+    emit("view",string.format("yaw=%s pitch=%s fov=%s active=%s prev=%s next=%s weather=%s frozen=%s rain=%s wet=%s paused=%s age_ms=%d s=%s",
+        degrees(cy),fixed(cp,180,"%.2f"),fixed(fov,180,"%.2f"),flag(active),
+        fixed(prev,4294967295,"%.0f"),fixed(nextHash,4294967295,"%.0f"),WEATHER,
+        flag(frozen),fixed(rain,100,"%.6g"),fixed(wet,100,"%.3f"),flag(paused),math.floor((t-weatherAt)*1000),flag(tracking)))
+    ground = if z and height and height >= 0 and coord(z-height) ~= "?" then z-height else nil
+    emit("surface",string.format("id=%s interior=%s water=%s oncar=%s boat=%s car=%s seat=%s ground=%s snap=%s loaded=%s rt=%s cam=%s scene=%s done",
+        probeText(actor,"handle"),fixed(inside,2147483647,"%d"),flag(water),flag(onCar),flag(boat),flag(car),fixed(seatIndex,99,"%.0f"),
+        coord(ground),flag(snap),flag(loaded),fixed(rt,1,"%.3f"),fixed(cam,2147483647,"%d"),flag(scene)))
+    local desired = if mobile and yaw then yaw+relative else VIEW[1]
     local grounded = if KIND == "on-foot" then ground ~= nil and math.abs(z-ground) <= 2 else snap == true
-    latestView = CONFIRMED and applied and not taskBlocked and not unstreamed
-        and (not ROUTE or active == true) and cy ~= nil and cp ~= nil and fov ~= nil and delta(cy,desired) <= 2
-        and (KIND ~= "on-foot" or (yaw ~= nil and delta(cy-yaw,relative) <= 2))
-        and math.abs(cp-VIEW[2]) <= 2 and referenceFov ~= nil and math.abs(fov-referenceFov) <= 1
-        and match and frozen == true and paused == true and inside == 0 and loaded == true and water == false and onCar == false
+    cameraMatches = (mobile or (cam ~= nil and applied and active ~= false and (not ROUTE or active == true)))
+        and cy ~= nil and cp ~= nil and fov ~= nil and delta(cy,desired) <= 2
+        and math.abs(cp-VIEW[2]) <= 2 and fov > 0 and math.abs(fov-VIEW[3]) <= 1
+    latestView = CONFIRMED and cameraMatches and not taskBlocked and not unstreamed
+        and tracking and not weatherDrift and paused == true and inside == 0 and loaded == true and water == false and onCar == false
         and (ROUTE ~= nil or grounded) and (not mobile or (seatIndex == -1 and boat == (KIND == "boat") and car == (KIND == "drive")))
         and (WEATHER ~= "RAIN" or (type(rain) == "number" and rain <= 100 and rain > 0))
+        and (WEATHER ~= "CLEAR" or rain == 0)
     if discover and phase ~= "load" then
         unsafe = unsafe or water == true or onCar == true or unstreamed
     end
@@ -312,13 +319,16 @@ end
 local function release()
     local failed = {}
     local function step(name, ...)
-        if not pcall(call,name,...) then table.insert(failed, name:match("::(.+)")) end
+        local ok,result = pcall(call,name,...)
+        if not ok or (not PROVEN and result == false) then table.insert(failed, name:match("::(.+)")) end
     end
     if SURVEY and unsafe and origin then
         step("ENTITY::SET_ENTITY_COORDS_NO_OFFSET","h,v3,b,b,b,f32->",ped,origin[1],origin[2],origin[3],false,false,false,0)
     end
     if cam then
-        step("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",false,false,0,true,false,0)
+        if not command("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",false,false,0,true,false,0) then
+            table.insert(failed,"RENDER_SCRIPT_CAMS")
+        end
         -- Rendering has already stopped. A missing optional destructor
         -- must not prevent unfreeze, focus cleanup or the next point.
         if not command("CAMERA::DESTROY_CAM","i32,b->",cam,false) then
@@ -337,11 +347,12 @@ local function pose(seconds)
     assert(f < 1,"flight exhausted")
     local x,y,z = a[1]+f*dx,a[2]+f*dy,a[3]+f*dz
     call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET","h,v3,b,b,b,f32->",ped,x,y,z,false,false,false,0)
-    aim(x,y,z)
+    if cam and applied then aim(x,y,z) end
 end
 local function environment(hour,minute,weather)
     call("CLOCK::SET_CLOCK_TIME","i32,i32,i32,b->",hour,minute,0,false)
     call("CLOCK::PAUSE_CLOCK","b->",true)
+    weatherAt, observed, weatherDrift = t, nil, false
     call("MISC::SET_WEATHER_TYPE","u32,b,b,b,f32,b,b->",vise.joaat(weather),true,true,false,0,false,false)
     call("MISC::_SET_WEATHER_TYPE_FROZEN","b->",true)
 end
@@ -367,10 +378,7 @@ local function tick()
         nextSample = math.max(nextSample+SAMPLE_SECONDS,t)
         actor,driver,model,speed,x,y,z,clock = state()
     end
-    if not PROVEN and not ROUTE and phase == "settle" and age >= SETTLE and aimTicks < 5 then
-        alignGameplay()
-        return -- only test a fresh read on a later tick
-    end
+    if anchor and not ROUTE and applied then aim(anchor[1],anchor[2],anchor[3]) end
     if ROUTE then
         if phase == "settle" and cam then pose(0)
         elseif phase == "lead" or phase == "live" then pose(t-moving) end
@@ -477,17 +485,10 @@ local function tick()
             else transition("settle") end
         else transition("settle") end
     elseif phase == "settle" then
-        if ROUTE and not cam then
-            local handle = read("CAMERA::CREATE_CAMERA","u32,b->i32","camera",0x397ED48C,true)
-            assert(handle and handle > 0,"camera fallback")
-            cam = handle
-            applied = true
-            aim(dest[1],dest[2],dest[3])
-            if VIEW[3] then applied = command("CAMERA::SET_CAM_FOV","i32,f32->",cam,VIEW[3]) and applied end
-            applied = command("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",true,false,0,true,false,0) and applied
+        if not PROVEN and not mobile and not cameraStarted then
+            startCamera(x,y,z)
             return
         end
-        if not PROVEN and not ROUTE and aimTicks < 5 then return end
         stable = if SCOUT or (latestView and speed < 0.5) then stable+1 else 0
         if not SCOUT and age >= SETTLE+5 and stable < 5 then
             latestView = false
@@ -495,9 +496,10 @@ local function tick()
         emit("world_done","max_load_ms="..tostring(maxLoadMs))
         if PROVEN then emit("view_ready","created_cam=unknown camera=unknown")
         else
-            emit("view_ready",string.format("created_cam=%s verified=%s applied=%s yaw=%s rel=%s pitch=%s fov=%s frozen=1",
-                flag(cam ~= nil),flag(latestView == true),flag(applied),degrees(VIEW[1]),degrees(relative),
-                fixed(VIEW[2],89,"%.2f"),fixed(referenceFov,180,"%.2f")))
+            emit("view_ready",string.format("created_cam=%s verified=%s applied=%s yaw=%s rel=%s pitch=%s fov=%s frozen=%s cx=%s cy=%s cz=%s",
+                flag(cam ~= nil),flag(latestView == true),flag(cameraMatches == true and (mobile or applied)),degrees(VIEW[1]),degrees(relative),
+                fixed(VIEW[2],89,"%.2f"),fixed(VIEW[3],180,"%.2f"),flag(lastFrozen),
+                coord(anchor and anchor[1]),coord(anchor and anchor[2]),coord(anchor and anchor[3]+1.5)))
         end
         moving = t
         transition("lead")
