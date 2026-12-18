@@ -21,7 +21,7 @@ set Vignette=On
 set Extra=
 warmup 10
 segment wet-night 30
-teleport <uncovered-street-X Y Z yaw>
+teleport -1108 820 6 180
 time 23 0
 weather RAIN
-settle 20
+settle 30

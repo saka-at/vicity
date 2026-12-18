@@ -21,7 +21,7 @@ set Vignette=On
 set Extra=
 warmup 10
 segment sunset 30
-teleport -1102.213 789.837 5.5 0
-time 18 30
+teleport -1111 798 6 240
+time 18 45
 weather CLEAR
 settle 10

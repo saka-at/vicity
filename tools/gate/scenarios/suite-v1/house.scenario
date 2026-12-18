@@ -21,7 +21,7 @@ set Vignette=On
 set Extra=
 warmup 10
 segment house 30
-teleport <porch-X Y Z yaw>
+teleport -1118 791 6 90
 time 12 0
 weather CLEAR
 settle 10

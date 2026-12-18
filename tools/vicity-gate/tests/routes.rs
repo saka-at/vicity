@@ -13,11 +13,8 @@ fn drafts_share_header_and_gate_canonical_text() {
         let mut lines = Vec::new();
         for line in raw.lines() {
             lines.push(match line {
-                "teleport <porch-X Y Z yaw>" | "teleport <flat-road-X Y Z yaw>"
-                | "teleport <straight-X Y Z yaw>" | "teleport <uncovered-street-X Y Z yaw>"
+                "teleport <flat-road-X Y Z yaw>" | "teleport <straight-X Y Z yaw>"
                 | "teleport <dry-dock-X Y Z yaw>" => "teleport 0 0 0 0",
-                "point <lead-in-X Y Z>" => "point 0 0 0",
-                "point <beyond-end-X Y Z>" => "point 0 1200 0",
                 "<recorded steering, throttle and braking>" | "<recorded steering and speed control>"
                 | "<recorded hull steering and speed control>" => "10 stick l 0 0",
                 _ => line,
@@ -31,6 +28,10 @@ fn drafts_share_header_and_gate_canonical_text() {
         assert_eq!(sc.name, format!("s93-v1-{id}"));
         assert_eq!(sc.save.as_deref(), Some("progress-70"));
         assert_eq!(prefix.get_or_insert(sc.set.clone()), &sc.set);
+        assert!(canonical.contains("set FrameGen=Off\n"));
+        assert!(canonical.contains("set Resolution=1440p\n"));
+        assert!(canonical.contains("set RayTracing=Profile\n"));
+        assert_eq!(canonical.contains("weather RAIN"), id == "wet-night");
         assert_eq!(sc.warmup, 10.);
         let [seg] = &sc.segments[..] else { panic!("{id}") };
         assert_eq!(seg.name, id);
