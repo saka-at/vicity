@@ -10,16 +10,16 @@ whole gameplay after the skip (unscored: diagnostic only, never a winner):
 segments' frame-line medians (unscored: diagnostic only, never a winner):
   segment spin: median fps A 50.0, B - A = +10.00 ± 0.00; 95% interval +10.00 to +10.00
 diagnostic leaderboard figures (per frame):
-  average fps: A 49.14, B - A = +48.27 ± 0.00; 95% interval +48.27 to +48.27: no verdict
-  median fps (of the frames): A 50.00, B - A = +50.00 ± 0.00; 95% interval +50.00 to +50.00: no verdict
-  1% low fps: A 25.00, B - A = +75.00 ± 0.00; 95% interval +75.00 to +75.00: no verdict
-  0.1% low fps: A 25.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
-  p95 frame ms: A 20.00, B - A = -10.00 ± 0.00; 95% interval -10.00 to -10.00: no verdict
-  p99 frame ms: A 40.00, B - A = -30.00 ± 0.00; 95% interval -30.00 to -30.00: no verdict
-  longest frame ms: A 40.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
-  frames within 16.667 ms (%): A 0.00, B - A = +99.12 ± 0.00; 95% interval +99.12 to +99.12: no verdict
-  frames over 50 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
-  frames over 100 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
-  ms a frame per 1,000 draws: A 6.78, B - A = -3.36 ± 0.00; 95% interval -3.36 to -3.36: no verdict
+  average fps: A 49.14, B - A = +48.27 ± 0.00; 95% interval +48.27 to +48.27: diagnostic
+  median fps (of the frames): A 50.00, B - A = +50.00 ± 0.00; 95% interval +50.00 to +50.00: diagnostic
+  1% low fps: A 25.00, B - A = +75.00 ± 0.00; 95% interval +75.00 to +75.00: diagnostic
+  0.1% low fps: A 25.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: diagnostic
+  p95 frame ms: A 20.00, B - A = -10.00 ± 0.00; 95% interval -10.00 to -10.00: diagnostic
+  p99 frame ms: A 40.00, B - A = -30.00 ± 0.00; 95% interval -30.00 to -30.00: diagnostic
+  longest frame ms: A 40.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: diagnostic
+  frames within 16.667 ms (%): A 0.00, B - A = +99.12 ± 0.00; 95% interval +99.12 to +99.12: diagnostic
+  frames over 50 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: diagnostic
+  frames over 100 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: diagnostic
+  ms a frame per 1,000 draws: A 6.78, B - A = -3.36 ± 0.00; 95% interval -3.36 to -3.36: diagnostic
 decision rule: at least 3 + 3 independent runs (the default 3 (the summaries carry no suite or scenario minimum; a route that needs more, the phone 6 + 6, is given with --min-pairs)), B differing from A, in play clock order consecutive blocks of two runs each holding one A and one B (pair k = block k), every run from one calendar day (UTC+00:00); interior d = B - A in hundredths, SE = sd(d) / sqrt(n), a side only when sd(d) exceeds one hundredth and |mean(d)| > max(t95(n - 1), historical cutoff) * SE; the verdict when average fps and p99 frame ms name the same side (a screening aid: a merge decision still needs the lab's predeclared reading rule)
 verdict (interior board: average fps and p99 frame ms): no verdict: the same run is given more than once (a = b = a = b = a = b): each run counts once, runs must be independent

@@ -184,7 +184,7 @@ trigger resets. A partial write or acknowledgement cannot claim that ID.
 | Workload | CSV `draws`, `dropped`, board exclusions and kept time. Optional activity check exports `rt-stream.csv` with frame, segment and triangle counts | Streamed triangles aligned to kept rows. The optional RT audit alone does not prove complete coverage. |
 | Replay and resets | Scenario requests, `pad step not written` failures in gate-lines, some input log lines (summary retains at most 16) | Complete ordered requested, written and consumed IDs including neutral reset acknowledgements. |
 | Interference | Pad changes in `input-recorded.txt`, reconstructed entry holds in `input-recorded-segments.txt`, `person_input` and report note when detected | Positive observation of no held/manual input across devices and no menu input after world control. Silence is insufficient. V1 conservatively rejects any recorded human pad use. |
-| Exact pacing | CSV `unix_ms`, `presents_us`, frame lines, `board.figures`, `board.interior` and `board.eligibility` v2 | Rebuild legacy summaries from complete logs. Require `present_results` equal to `strict log and interior rows`, `play_start` matching the gameplay clock and exact `scored_us` for every segment. See below. |
+| Exact pacing | CSV `unix_ms`, `presents_us`, frame lines, `board.figures`, `board.interior` and `board.eligibility` v2 | Rebuild legacy summaries from complete logs. Require `present_results` equal to `strict log with Present prefixes and interior rows`, `play_start` matching the gameplay clock and exact `scored_us` for every segment. See below. |
 | Completion | Reporter verdict, stop and exit lines, launcher rejection and restore fields when wrapped | `terminal_ok` after verified exit and restoration (#97). A reporter PASS can precede cleanup. This proposed field must come from the finalizer. |
 
 ## Results
@@ -230,7 +230,10 @@ with eight hex digits at or after that engine evidence. An optional exit
 description must match the code. A diagnostic PASS alone does not qualify.
 
 Scan raw and colour-stripped lines for `Present did not plainly succeed`
-anywhere, even without a timestamp. The engine logs each code only once,
+anywhere, even without a timestamp. Reject truncated host WARN messages
+that are prefixes of the swap-chain Present warning, even at end of file.
+Other complete swap-chain messages need no final newline.
+The engine logs each code only once,
 after the call. A warning at any time disqualifies the run. Only numeric
 ANSI SGR colours are stripped. Require a valid UTC timestamp, level, target
 and message on nonempty lines. Malformed lines, suspect warning fragments,
@@ -247,16 +250,46 @@ draw, drop and stall checks even on the first and last candidates.
 `board.figures`, the interval map and `scored_us` preserve this full
 measurement and its usual draw exclusions for diagnostics and suite checks.
 
-Standalone `compare` uses only `board.interior` for its screen. The CSV
+Standalone `compare` screens only interior rows. The CSV
 clock is truncated to milliseconds after the presenting thread cuts a row.
 Discard the first and last candidate of **each** stretch in every run,
 before applying the draw filter. The first guard begins at a recorded
 stamp at or after the marker. Its cut follows that stamp, so the next
 row starts inside. The last guard puts the preceding cut at least one
 row before the end stamp. Require at least one kept interior row per
-stretch. A difference in candidate counts precludes a verdict even when
-the diagnostic phase allowance permits comparison. Neither guard's
-presents, whole-gameplay medians nor segment frame-line medians can vote.
+stretch. Neither guard's presents, whole-gameplay medians nor segment
+frame-line medians can vote.
+
+Check the full interval maps before trimming. Apply the following rule
+separately to each stretch across **all** runs, regardless of pairing.
+Number interior candidates from 1, including excluded rows. Let m be the
+smallest interior count in that stretch.
+
+- Equal counts use positions 1 through m.
+- Counts m and m + 1 use positions 2 through m in every run. This drops
+  both possible extra edges of the longer interior and the first position
+  of the shorter one. For example, 59 and 60 candidates leave 57 and 58
+  interiors, then 56 common positions before draw exclusions.
+- A larger difference fails interval alignment.
+
+Apply the original keep flags at the selected positions. Alignment
+requires the flags to match. Never replace an exclusion with another
+row. An empty retained stretch prevents a verdict.
+
+The choice depends only on counts and ordinal positions. Swapping A and B
+or changing the frame times of either extra edge cannot select different
+rows. This matches row counts, without claiming identical wall-clock coverage.
+
+When all counts match, use the original `board.interior` headlines. For a
+mixed batch, `board.eligibility.segments[].interior_us` records each kept
+interior row as space-separated integer microseconds and each exclusion as
+`null`. Check row durations and reproduce the full interior frame count,
+duration and headlines before scoring. Pool all retained frames per run.
+Round FPS (frame count times one million divided by total microseconds)
+and p99 ms (zero-based sorted index `floor(99 * frames / 100)`) to the
+nearest hundredth, ties up, with integer arithmetic. Comparison JSON
+`common_rows` lists the kept count per stretch. Regenerate older summaries
+from complete logs and CSVs to establish the stricter warning check.
 
 ### Standalone comparison
 
@@ -286,8 +319,8 @@ start days require `--allow-multi-day`.
 
 For interior average FPS and p99 frame ms, quantise each input to
 hundredths before subtracting. Withhold a verdict outside the arithmetic
-range of ten million units per input. For each figure report paired
-`n`, mean difference, sample standard deviation (divisor `n - 1`),
+range of 10,000,000 fps or 10,000,000 ms per input. For each figure
+report paired `n`, mean difference, sample standard deviation (divisor `n - 1`),
 `SE = sd / sqrt(n)` and `t = mean / SE` when defined. A figure qualifies
 only if the sample deviation exceeds one hundredth and absolute t exceeds
 the two-sided 95% Student cutoff at `n - 1` degrees of freedom. Round the

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use crate::json::Json;
 use crate::report::{
@@ -193,7 +194,7 @@ fn summary_keys(j: &Json) -> Result<(), String> {
         }
         if let Some(proof) = board.get("eligibility") {
             for seg in list(proof, "segments").unwrap_or_default() {
-                unique_keys(seg, &["id", "name", "origin_ms", "duration_ms", "scored_us", "intervals", "crossings"])?;
+                unique_keys(seg, &["id", "name", "origin_ms", "duration_ms", "scored_us", "intervals", "crossings", "interior_us"])?;
             }
         }
     }
@@ -731,8 +732,10 @@ pub fn t95(df: usize) -> f64 {
 
 // Board::json publishes both headline values in hundredths. Bound inputs
 // before conversion so every squared product below fits in i128.
+const MAX_HUNDREDTHS: i128 = 1_000_000_000;
+
 fn hundredths(x: f64) -> Option<i128> {
-    (x.abs() <= 10_000_000.).then(|| (x * 100.).round() as i128)
+    (x.abs() <= (MAX_HUNDREDTHS / 100) as f64).then(|| (x * 100.).round() as i128)
 }
 
 struct Paired {
@@ -787,11 +790,80 @@ fn mean_se(d: &[f64]) -> (f64, f64, f64, f64) {
     (mean, se, mean - half, mean + half)
 }
 
+// Interior ordinals, after removing each stretch's two guards. The
+// alignment checks already require identical keep flags on shared rows
+// and at most one extra candidate. The extra could be at either edge:
+// discard both ends of a longer interior and use those same ordinals
+// in every shorter one. Never choose rows by their times or side.
+fn common_rows(verified: &[Vec<Stretch>]) -> Vec<Range<usize>> {
+    let Some(first) = verified.first() else { return Vec::new() };
+    (0..first.len()).map(|id| {
+        let counts = verified.iter().map(|run| run[id].intervals.len() - 2);
+        let min = counts.clone().min().unwrap();
+        let start = if counts.max().unwrap() == min { 0 } else { 1 };
+        start..min
+    }).collect()
+}
+
+// Rebuild the headlines from all retained frames pooled across stretches.
+// Check the full interior against the published board before trimming.
+fn common_score(j: &Json, stretches: &[Stretch], ranges: &[Range<usize>]) -> Option<[i128; 2]> {
+    let board = j.get("board")?;
+    let interior = board.get("interior")?;
+    let segments = list(board.get("eligibility")?, "segments")?;
+    let mut full = Vec::new();
+    let mut full_ms = 0.;
+    let mut times = Vec::new();
+    for ((segment, stretch), range) in segments.iter().zip(stretches).zip(ranges) {
+        let rows = list(segment, "interior_us")?;
+        if rows.len() + 2 != stretch.intervals.len() { return None; }
+        let before = times.len();
+        for (i, row) in rows.iter().enumerate() {
+            let (start, end, keep) = stretch.intervals[i + 1];
+            if !keep {
+                if row != &Json::Null { return None; }
+                continue;
+            }
+            let mut row_us = 0_i128;
+            let mut row_ms = 0.;
+            for value in row.str()?.split_ascii_whitespace() {
+                let us = value.parse::<u32>().ok()?;
+                row_us += i128::from(us);
+                let ms = f64::from(us) / 1000.;
+                full.push(ms);
+                row_ms += ms;
+                if range.contains(&i) { times.push(us); }
+            }
+            if (row_us - i128::from(end - start) * 1000).abs() > 2000 { return None; }
+            full_ms += row_ms;
+        }
+        if times.len() == before { return None; }
+    }
+    full.sort_by(f64::total_cmp);
+    let r2 = |x: f64| (x * 100.).round() / 100.;
+    if full.len() as i64 != integer(interior.get("frames")?)?
+        || r2(full_ms / 1000.) != interior.get("seconds")?.num()?
+        || r2(full.len() as f64 * 1000. / full_ms) != interior.at(&["fps", "average"])?.num()?
+        || r2(crate::board::nearest_rank(&full, 0.99)?) != interior.at(&["frame_ms", "p99"])?.num()?
+    {
+        return None;
+    }
+    // Exact hundredths, rounding half up. Neither a per-row FPS nor a
+    // rounded duration is an input to the pooled average.
+    let us: i128 = times.iter().copied().map(i128::from).sum();
+    let n = times.len() as i128;
+    if us == 0 || n * 100_000_000 > us * MAX_HUNDREDTHS { return None; }
+    let fps = (n * 100_000_000 + us / 2) / us;
+    let (_, p99, _) = times.select_nth_unstable((n * 99 / 100) as usize);
+    let ms = (i128::from(*p99) + 5) / 10;
+    (fps > 0 && ms <= MAX_HUNDREDTHS).then_some([fps, ms])
+}
+
 struct Admission {
     refusals: Vec<String>,
     notes: Vec<String>,
     stalls: Vec<String>,
-    equal_counts: bool,
+    verified: Vec<Vec<Stretch>>,
 }
 
 // The same checks apply to one standalone scene and to every paired comparison.
@@ -898,9 +970,7 @@ fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, suite
             ));
         }
     }
-    let equal_counts = verified.windows(2).all(|pair| pair[0].iter().zip(&pair[1])
-        .all(|(a, b)| a.intervals.len() == b.intervals.len()));
-    Admission { refusals, notes, stalls, equal_counts }
+    Admission { refusals, notes, stalls, verified }
 }
 
 /// Suite pairs may differ only in the engine build.
@@ -1009,7 +1079,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let by_time = blocks(&runs);
     let pairing: Vec<(usize, usize)> = by_time.clone().unwrap_or_else(|| (0..runs.len() / 2).map(|k| (2 * k, 2 * k + 1)).collect());
     let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = pairing.iter().map(|&(a, b)| (&runs[a], &runs[b])).unzip();
-    let Admission { mut refusals, mut notes, stalls, equal_counts } = admission(summaries, &runs, o, false);
+    let Admission { mut refusals, mut notes, stalls, verified } = admission(summaries, &runs, o, false);
     // Every A alike, every B alike.
     for (side, group) in [("A", &a_runs), ("B", &b_runs)] {
         // An ignored path cannot serve as a common baseline for two
@@ -1180,11 +1250,6 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     };
     let mut block = undecidable(&runs, !diff.is_empty(), min, &min_from, o.zone, o.allow_multi_day);
     let mut board = Vec::new();
-    // A one-row phase difference is still printable, but could change
-    // which row sits next to a guard. Do not screen unequal row sets.
-    if !equal_counts {
-        block.push("different numbers of rows between segment guards".into());
-    }
     let source = runs.first().and_then(|r| r.board.as_ref()).map_or("?", |b| b.0.as_str());
     let _ = writeln!(text, "diagnostic leaderboard figures ({source}):");
     for (i, &(_, name, _)) in BOARD.iter().enumerate() {
@@ -1198,8 +1263,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         let a_mean = a_runs.iter().filter_map(|r| value(r)).sum::<f64>() / pairs as f64;
         let (mean, se, lo, hi) = mean_se(&d);
         if pairs >= 2 {
-            let status = "no verdict";
-            let _ = writeln!(text, "  {name}: A {a_mean:.2}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}: {status}");
+            let _ = writeln!(text, "  {name}: A {a_mean:.2}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}: diagnostic");
         } else {
             let _ = writeln!(text, "  {name}: A {a_mean:.2}, B - A = {mean:+.2}");
         }
@@ -1218,9 +1282,31 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let mut stats = Vec::new();
     let mut sides = Vec::new();
     let mut failed = Vec::new();
+    let ranges = common_rows(&verified);
+    let trimmed = ranges.iter().any(|r| r.start != 0);
+    let scores = if trimmed {
+        let counts: Vec<_> = ranges.iter().zip(&verified[0]).map(|(range, stretch)| {
+            range.clone().filter(|i| stretch.intervals[i + 1].2).count()
+        }).collect();
+        let _ = writeln!(text, "common kept interior rows per stretch: {counts:?}");
+        let scores = summaries.iter().zip(&verified)
+            .map(|((_, j), stretches)| common_score(j, stretches, &ranges)).collect::<Option<Vec<_>>>();
+        if counts.contains(&0) {
+            block.push("no kept common interior row in at least one stretch".into());
+        } else if scores.is_none() {
+            block.push("invalid common row evidence (regenerate from complete logs)".into());
+        }
+        json = json.with("common_rows", Json::Arr(counts.into_iter().map(Json::from).collect()));
+        scores
+    } else {
+        None
+    };
     for (i, name) in VERDICT.iter().enumerate() {
-        let units = |r: &Run| hundredths(r.interior[i]?);
-        let d: Option<Vec<_>> = a_runs.iter().zip(&b_runs).map(|(a, b)| Some(units(b)? - units(a)?)).collect();
+        let units = |k: usize| {
+            let published = hundredths(runs[k].interior[i]?)?;
+            if trimmed { Some(scores.as_ref()?[k][i]) } else { Some(published) }
+        };
+        let d: Option<Vec<_>> = pairing.iter().map(|&(a, b)| Some(units(b)? - units(a)?)).collect();
         let Some(d) = d else {
             failed.push(format!("{name}: outside numeric range"));
             continue;
@@ -1266,7 +1352,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     json = json.with(
         "verdict",
         Json::obj()
-            .with("source", "board.interior")
+            .with("source", if trimmed { "common interior rows" } else { "board.interior" })
             .with("metrics", VERDICT.iter().map(|m| Json::from(*m)).collect::<Vec<_>>())
             .with("winner", verdict)
             .with("reason", why)
@@ -1299,7 +1385,7 @@ mod tests {
             .collect();
         let map = Json::parse(r#"{
             "schema":"vicity-eligibility/2","clock":"gate play clock",
-            "source":"unix_ms+presents_us","confidence":"row","present_results":"strict log and interior rows","play_start":"1970-01-01T00:00:00.000Z","problems":[],
+            "source":"unix_ms+presents_us","confidence":"row","present_results":"strict log with Present prefixes and interior rows","play_start":"1970-01-01T00:00:00.000Z","problems":[],
             "segments":[{"id":0,"name":"spin","origin_ms":40000,"duration_ms":3000,"scored_us":3000000,
                          "intervals":[[0,1000,true],[1000,2000,true],[2000,3000,true]],"crossings":[]}]
         }"#).unwrap().with("frame_windows_ms", frames);
@@ -1525,7 +1611,7 @@ mod tests {
         }
         // A record from before the Present results were looked for in a
         // complete log, or with the earlier rule's value.
-        for value in [Json::Null, Json::from("checked in the log")] {
+        for value in [Json::Null, Json::from("checked in the log"), Json::from("strict log and interior rows")] {
             let old = put(summary("y", "1", 25.0, 330.0), &["board", "eligibility", "present_results"], value);
             let out = compare(&pair(old), &Options::default()).unwrap();
             assert!(out.refused && out.text.contains("legacy interval evidence (regenerate from complete logs)"), "{}", out.text);
