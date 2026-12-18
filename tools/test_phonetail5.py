@@ -115,7 +115,7 @@ class Cap:
 
     def text(self, flags=31, tail_extra=0, head_extra=0, discarded=0, skipped=0, anomalies=0, end=True,
              stop=190000, closed=189000, high=40, clock=None, edit=None, after=None, end_edit=None,
-             crc_edit=None):
+             crc_edit=None, ring=True):
         """`edit(rows)` changes the body before numbering; `after(lines)` the numbered lines
         before Stats bytes and the CRC are computed; `end_edit(fields)` changes End's fields
         before its CRC; `crc_edit(fields)` after it (a stale CRC)."""
@@ -128,6 +128,11 @@ class Cap:
         for tid, at in last.items():
             rows.append([self.seq, stop, 1_000_000, "Zone", tid, 0, OUT, -3, at, 0, 0, 0, 0, 0, 0, 0, None, 1])
             self.seq += 1
+        if ring:
+            # Lock rows are raw rows: the file has them in ring order, which is time order per lock.
+            slots = [i for i, r in enumerate(rows) if r[3].startswith("Lock")]
+            for i, r in zip(slots, sorted((rows[i] for i in slots), key=lambda r: r[1])):
+                rows[i] = r
         if edit:
             edit(rows)
         per, open_spans, open_waits, open_zone = {}, {}, {}, {}
@@ -144,8 +149,9 @@ class Cap:
                 open_zone[r[4]] = (r[6], r[8])
         events = sum(r[17] for r in rows)
         rows.append([MAX, stop, 1_000_000, "Stats", 0, anomalies, 0, -1, 3, 0, 2, 5, 9, high, 0, 0, None, 0])
-        rows.append([MAX, stop if clock is None else clock, 1_000_000, "Clock", 0, 0, 0, -1, 0,
-                     1_700_000_000_190, 0, 0, 0, 0, 0, 0, None, 0])
+        at = stop if clock is None else clock
+        rows.append([MAX, at, 1_000_000, "Clock", 0, 0, 0, -1, 0, 1_700_000_000_000 + at // 1000, 0, 0, 0, 0, 0, 0,
+                     None, 0])
         for tid in sorted(per):
             why, fence = open_zone.get(tid, (254, 0))
             rows.append([MAX, stop, 1_000_000, "ThreadEnd", tid, 0, why, -1, fence, per[tid][1], per[tid][0],
@@ -385,12 +391,12 @@ class R4High3Locks(Base):
         c = Cap(holder=False)
         c.lock(300, 91100, 91150, 101100)
         c.lock(400, 91250, 91300, 101180)
-        self.fails(c.text(), "overlap")
+        self.fails(c.text(ring=False), "overlap")
 
     def test_free_before_its_own_take_fails(self):
         c = Cap(holder=False)
         c.lock(300, 91100, 95000, 94000)
-        self.fails(c.text(), "before")
+        self.fails(c.text(ring=False), "before")
 
     def test_disjoint_holders_are_credited_once_and_the_rest_is_unknown(self):
         c = Cap(holder=False)
@@ -489,11 +495,21 @@ class R4Medium(Base):
         self.assertIn("points on this thread: Present 1, Submit 1, Wake 1", out)
 
     def test_startup_partial_groups_are_flagged(self):
+        # A thread blocked since before the capture: its stages and Wake come before any other row of it.
         c = Cap()
-        c.put("Wake", 950, tid=H, why=FENCE)
-        code, out = run(c.text())
+
+        def early(rows):
+            for i, (kind, at) in enumerate((("WaitersLock", 70000), ("Checked", 70010), ("UnregisterLock", 70020),
+                                            ("Wake", 70030)), 1):
+                rows.insert(i, [c.seq + i - 1, at, 1_000_000, kind, H, 0, FENCE, -1, 0, 0, 0, 0, 0, 0, 0, 0, None, 1])
+        code, out = run(c.text(edit=early))
         self.assertEqual(code, 0, out)
-        self.assertIn("startup partial wait groups: 1", out)
+        self.assertIn("startup partial wait groups: 1 on threads [200] (4 stage rows", out)
+
+    def test_a_stray_wake_after_its_thread_recorded_fails(self):
+        c = Cap()
+        c.put("Wake", 170000, tid=H, why=FENCE)
+        self.fails(c.text(), "closes no wait")
 
 
 class R4Gates(Base):

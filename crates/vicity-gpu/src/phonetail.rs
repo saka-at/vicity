@@ -15,6 +15,15 @@
 //! Nothing here allocates, logs or locks on a producer; a producer
 //! suspended inside [`record`] only holds back the stop's bounded wait,
 //! which End then reports.
+//!
+//! r5 (format 5): a DXGI Present is never folded (a frame's path is the
+//! count of its DXGI Presents, so it must not depend on durations); End's
+//! check value is the CRC-32 of the whole file with that field written as
+//! 0, so End's own fields are covered; folded counts no longer include
+//! exact span pairs; the ring backlog is sampled inside and after each
+//! drain, and every write and flush that reaches the file is timed; the
+//! recorder state is one [`Recorder`] so tests drive the real admission
+//! and stop code with pause points.
 
 use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -30,7 +39,7 @@ const CAPACITY: usize = 1 << 18;
 const MAX_ROWS: u64 = 1 << 24;
 const WHY: u8 = crate::host::WHY_FENCE as u8;
 /// Anchor `why`: the CSV format the reader must understand.
-const FORMAT: u8 = 4;
+const FORMAT: u8 = 5;
 const UNKNOWN: i8 = -1;
 /// Writer-made rows: sub-threshold spans of one kind, thread and frame.
 const SUM: i8 = -2;
@@ -49,6 +58,9 @@ const PLACES: usize = 27;
 /// Places never folded, however short: Lock, Queue (the title's
 /// ExecuteCommandLists entry and exit) and Present.
 const EXEMPT: [u8; 3] = [0, 17, 22];
+/// Spans never folded, however short: they define a frame's path (the
+/// reader counts them per frame number).
+const EXACT_SPANS: [Kind; 1] = [Kind::DxgiPresent];
 /// Locks for [`lock_ask`] / [`lock_taken`] / [`lock_free`] (target column).
 pub(crate) const LOCK_SUBMISSION: u64 = 0;
 pub(crate) const LOCK_PRESENTER: u64 = 1;
@@ -194,6 +206,41 @@ struct Ring<const N: usize> {
     tail: AtomicU64,
     dropped: AtomicU64,
     slots: [Slot; N],
+    #[cfg(test)]
+    gates: Gates,
+}
+
+/// Test-only pause points in [`record`] and [`Ring::push`]: the first
+/// producer to reach the armed point waits there until released. Not
+/// compiled outside tests.
+#[cfg(test)]
+struct Gates {
+    at: AtomicU32,
+    reached: AtomicBool,
+    go: AtomicBool,
+}
+
+#[cfg(test)]
+const BEFORE_RECHECK: u32 = 1;
+#[cfg(test)]
+const BEFORE_RESERVE: u32 = 2;
+#[cfg(test)]
+const BEFORE_READY: u32 = 3;
+
+#[cfg(test)]
+impl Gates {
+    const fn new() -> Self {
+        Self { at: AtomicU32::new(0), reached: AtomicBool::new(false), go: AtomicBool::new(false) }
+    }
+
+    fn pause(&self, point: u32) {
+        if self.at.compare_exchange(point, 0, SeqCst, SeqCst).is_ok() {
+            self.reached.store(true, SeqCst);
+            while !self.go.load(SeqCst) {
+                std::thread::yield_now();
+            }
+        }
+    }
 }
 
 /// A producer gives up (the event counts as dropped, End fails) after this
@@ -211,6 +258,8 @@ impl<const N: usize> Ring<N> {
                 ready: AtomicBool::new(false),
                 event: UnsafeCell::new(MaybeUninit::uninit()),
             } }; N],
+            #[cfg(test)]
+            gates: Gates::new(),
         }
     }
 
@@ -234,6 +283,8 @@ impl<const N: usize> Ring<N> {
         let slot = &self.slots[pos as usize % N];
         // SAFETY: unique reservation, not yet published (see Slot).
         unsafe { (*slot.event.get()).write(event) };
+        #[cfg(test)]
+        self.gates.pause(BEFORE_READY);
         slot.ready.store(true, Release);
         true
     }
@@ -258,19 +309,44 @@ impl<const N: usize> Ring<N> {
     }
 }
 
-static RING: Ring<CAPACITY> = Ring::new();
-static ON: AtomicBool = AtomicBool::new(false);
-/// A writer exists and End is still to be written ([`finish_phone_tail`]).
-static STARTED: AtomicBool = AtomicBool::new(false);
-/// QPC read just before admission closed (stop or row cap): an end not
-/// recorded happened after it.
-static CLOSED: AtomicU64 = AtomicU64::new(0);
+/// One capture: the ring, admission and the writer. The engine has one
+/// ([`REC`]); tests make their own to drive the real admission and stop.
+struct Recorder<const N: usize, W: Write> {
+    ring: Ring<N>,
+    on: AtomicBool,
+    /// A writer exists and End is still to be written ([`finish`]).
+    started: AtomicBool,
+    /// QPC read just before admission closed (stop or row cap): an end not
+    /// recorded happened after it.
+    closed: AtomicU64,
+    present: AtomicU32,
+    /// Producers past the first enable check and not yet done ([`record`]).
+    /// The stop waits (bounded, on the exiting thread) for zero.
+    active: AtomicU32,
+    output: Mutex<Option<Writer<W>>>,
+}
+
+impl<const N: usize, W: Write> Recorder<N, W> {
+    const fn new() -> Self {
+        Self {
+            ring: Ring::new(), on: AtomicBool::new(false), started: AtomicBool::new(false),
+            closed: AtomicU64::new(0), present: AtomicU32::new(0), active: AtomicU32::new(0),
+            output: Mutex::new(None),
+        }
+    }
+
+    /// Stops admission once, keeping the time just before it in `closed`.
+    fn close(&self) {
+        let before = now();
+        if self.on.swap(false, SeqCst) {
+            let _ = self.closed.compare_exchange(0, before, SeqCst, SeqCst);
+        }
+    }
+}
+
+static REC: Recorder<CAPACITY, std::fs::File> = Recorder::new();
 static TIMER: AtomicIsize = AtomicIsize::new(0);
 static ONE_QUEUE: AtomicBool = AtomicBool::new(false);
-static PRESENT: AtomicU32 = AtomicU32::new(0);
-/// Producers past the first enable check and not yet done ([`record`]).
-/// The stop waits (bounded, on the exiting thread) for zero.
-static ACTIVE: AtomicU32 = AtomicU32::new(0);
 
 fn now() -> u64 {
     let mut ticks = 0;
@@ -279,40 +355,36 @@ fn now() -> u64 {
     ticks as u64
 }
 
-/// Stops admission once, keeping the time just before it in [`CLOSED`].
-fn close_admission() {
-    let before = now();
-    if ON.swap(false, SeqCst) {
-        let _ = CLOSED.compare_exchange(0, before, SeqCst, SeqCst);
-    }
-}
-
 // Admission: increment, then recheck with SeqCst against the stop's SeqCst
 // swap and load. Either the stop sees this producer or this producer sees
 // the stop. Lock-free and allocation-free; a suspended producer only holds
 // back the stop's bounded wait, which then marks the capture incomplete.
 // Returns the event's time stamp, 0 if it was not admitted.
 #[inline(always)]
-fn record<const N: usize>(enabled: &AtomicBool, ring: &Ring<N>, make: impl FnOnce() -> Event) -> u64 {
+fn record<const N: usize, W: Write>(rec: &Recorder<N, W>, make: impl FnOnce() -> Event) -> u64 {
     let mut at = 0;
-    if enabled.load(Relaxed) {
-        ACTIVE.fetch_add(1, SeqCst);
-        if enabled.load(SeqCst) {
+    if rec.on.load(Relaxed) {
+        rec.active.fetch_add(1, SeqCst);
+        #[cfg(test)]
+        rec.ring.gates.pause(BEFORE_RECHECK);
+        if rec.on.load(SeqCst) {
             let qpc = now();
             let mut event = make();
             event.qpc = qpc;
             // SAFETY: plain query, does not initialize Rust thread state.
             event.tid = unsafe { GetCurrentThreadId() };
             if event.kind == Kind::Present {
-                PRESENT.store(event.present, Relaxed);
+                rec.present.store(event.present, Relaxed);
             } else {
-                event.present = PRESENT.load(Relaxed);
+                event.present = rec.present.load(Relaxed);
             }
-            if ring.push(event) {
+            #[cfg(test)]
+            rec.ring.gates.pause(BEFORE_RESERVE);
+            if rec.ring.push(event) {
                 at = qpc;
             }
         }
-        ACTIVE.fetch_sub(1, Release);
+        rec.active.fetch_sub(1, Release);
     }
     at
 }
@@ -321,7 +393,7 @@ fn record<const N: usize>(enabled: &AtomicBool, ring: &Ring<N>, make: impl FnOnc
 /// feeds a record.
 #[inline]
 pub(crate) fn on() -> bool {
-    ON.load(Relaxed)
+    REC.on.load(Relaxed)
 }
 
 /// A `submitzones` place change on this thread: `place()` is the place now
@@ -433,7 +505,7 @@ impl Drop for Held {
 
 #[inline(always)]
 fn emit(make: impl FnOnce() -> Event) -> u64 {
-    record(&ON, &RING, make)
+    record(&REC, make)
 }
 
 fn wait(kind: Kind) -> Event {
@@ -584,6 +656,14 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
+fn crc_update(crc: u32, buf: &[u8]) -> u32 {
+    let mut c = !crc;
+    for &b in buf {
+        c = CRC_TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
 /// The file, counting and checksumming every byte handed to it.
 struct Counted<W> {
     inner: W,
@@ -594,17 +674,45 @@ struct Counted<W> {
 impl<W: Write> Write for Counted<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
-        let mut c = !self.crc;
-        for &b in &buf[..n] {
-            c = CRC_TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
-        }
-        self.crc = !c;
+        self.crc = crc_update(self.crc, &buf[..n]);
         self.bytes += n as u64;
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// The file under the buffer: every write and flush that reaches it is
+/// timed (QPC ticks), inside drains and at the final End alike.
+struct Timed<W> {
+    inner: W,
+    longest: u64,
+    total: u64,
+}
+
+impl<W> Timed<W> {
+    fn note(&mut self, began: u64) {
+        let took = now().saturating_sub(began);
+        self.longest = self.longest.max(took);
+        self.total += took;
+    }
+}
+
+impl<W: Write> Write for Timed<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let began = now();
+        let result = self.inner.write(buf);
+        self.note(began);
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let began = now();
+        let result = self.inner.flush();
+        self.note(began);
+        result
     }
 }
 
@@ -689,7 +797,9 @@ struct Thread {
 }
 
 struct Writer<W: Write> {
-    out: Counted<W>,
+    out: Counted<BufWriter<Timed<W>>>,
+    /// One row, formatted before it is written in one piece.
+    line: Vec<u8>,
     hz: u64,
     ms: u64,
     /// Rows written so far: the next row's number.
@@ -717,11 +827,16 @@ struct Writer<W: Write> {
     threads: BTreeMap<u32, Thread>,
     folded_rows: u64,
     folded_events: u64,
+    /// Exact span rows (a begin and an end): not folded.
+    exact_spans: u64,
     drains: u64,
     drain_max: u64,
     drain_total: u64,
-    flush_max: u64,
     high_water: u64,
+    /// Backlog samples taken (drain entry, every 4096 events, drain exit).
+    samples: u64,
+    /// End's check value, for the exit log.
+    end_crc: u32,
     clock: Option<(u64, u64)>,
 }
 
@@ -734,13 +849,15 @@ impl<W: Write> Writer<W> {
     /// `clock`: a fixed (qpc, Unix ms) for the closing Clock row (tests);
     /// None reads both clocks then.
     fn with_anchor(out: W, hz: u64, ms: u64, min_us: u64, qpc: u64, unix_ms: u64, clock: Option<(u64, u64)>) -> io::Result<Self> {
+        let file = BufWriter::with_capacity(1 << 20, Timed { inner: out, longest: 0, total: 0 });
         let mut writer = Self {
-            out: Counted { inner: out, crc: 0, bytes: 0 }, hz, ms, rows: 0, dropped: 0,
+            out: Counted { inner: file, crc: 0, bytes: 0 }, line: Vec::with_capacity(256), hz, ms, rows: 0, dropped: 0,
             pending: BTreeMap::new(), buffered: 0, flights: [0; 2], issuing: BTreeMap::new(),
             deferred: VecDeque::new(), min_ticks: min_us.saturating_mul(hz) / 1_000_000, discarded: 0,
             skipped: 0, capped: false, anomalies: 0, zones: BTreeMap::new(), spans: BTreeMap::new(),
             sums: BTreeMap::new(), sleeps: BTreeMap::new(), threads: BTreeMap::new(), folded_rows: 0,
-            folded_events: 0, drains: 0, drain_max: 0, drain_total: 0, flush_max: 0, high_water: 0, clock,
+            folded_events: 0, exact_spans: 0, drains: 0, drain_max: 0, drain_total: 0, high_water: 0, samples: 0,
+            end_crc: 0, clock,
         };
         writer.out.write_all(HEADER.as_bytes())?;
         // One clock pair before enabling producers. Anchor is outside ring
@@ -769,15 +886,37 @@ impl<W: Write> Writer<W> {
             t.rows += 1;
             t.events += n;
         }
-        if n > 1 || e.queue == SUM || e.queue == LOOP || e.kind == Kind::ZoneShort {
+        if e.queue == SUM || e.queue == LOOP || e.kind == Kind::ZoneShort {
             self.folded_rows += 1;
             self.folded_events += n;
+        } else if e.kind.span() && e.queue == UNKNOWN {
+            self.exact_spans += 1;
         }
-        writeln!(self.out, "{seq},{},{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{n}",
-            e.qpc, self.hz, e.kind, e.tid, e.present, e.why, e.queue, e.fence, e.target,
-            e.completed, e.graphics, e.compute, e.lists, self.ms, self.dropped, self.rows)?;
+        self.format(seq, n, &e);
+        self.out.write_all(&self.line)?;
         self.rows += 1;
         Ok(())
+    }
+
+    /// The row's line (row number = rows written so far) into `line`.
+    fn format(&mut self, seq: u64, n: u64, e: &Event) {
+        self.line.clear();
+        // Writing into a Vec cannot fail.
+        let _ = writeln!(self.line, "{seq},{},{},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{n}",
+            e.qpc, self.hz, e.kind, e.tid, e.present, e.why, e.queue, e.fence, e.target,
+            e.completed, e.graphics, e.compute, e.lists, self.ms, self.dropped, self.rows);
+    }
+
+    /// Longest single write or flush that reached the file, and all of them (QPC ticks).
+    fn io(&self) -> (u64, u64) {
+        let file = self.out.inner.get_ref();
+        (file.longest, file.total)
+    }
+
+    fn sample<const N: usize>(&mut self, ring: &Ring<N>) {
+        let backlog = ring.head.load(Relaxed).saturating_sub(ring.tail.load(Relaxed));
+        self.high_water = self.high_water.max(backlog);
+        self.samples += 1;
     }
 
     fn sum(&mut self, seq: u64, e: &Event) {
@@ -837,7 +976,7 @@ impl<W: Write> Writer<W> {
         if e.kind == Kind::TitleSleep {
             return self.sleep(seq, e);
         }
-        if e.qpc.saturating_sub(e.fence) >= self.min_ticks {
+        if e.qpc.saturating_sub(e.fence) >= self.min_ticks || EXACT_SPANS.contains(&e.kind) {
             self.row(seq, 2, e)
         } else {
             self.sum(seq, &e);
@@ -924,8 +1063,9 @@ impl<W: Write> Writer<W> {
         }
         self.flush_sums()?;
         let bytes = self.out.bytes;
+        let (io_longest, _) = self.io();
         self.put(u64::MAX, 0, Event {
-            kind: Kind::Stats, queue: UNKNOWN, qpc: stop, fence: self.flush_max, target: bytes, completed: self.drains,
+            kind: Kind::Stats, queue: UNKNOWN, qpc: stop, fence: io_longest, target: bytes, completed: self.drains,
             graphics: self.drain_max, compute: self.drain_total, lists: self.high_water.min(u64::from(u32::MAX)) as u32,
             present: self.anomalies, why: u8::from(self.capped), ..Event::default()
         }, true)?;
@@ -946,11 +1086,16 @@ impl<W: Write> Writer<W> {
         // drained, no loss, below the row cap, no span anomaly.
         let flags = u32::from(quiet) | u32::from(head == tail) << 1 | u32::from(self.dropped == 0) << 2
             | u32::from(!self.capped) << 3 | u32::from(self.anomalies == 0) << 4;
-        let crc = self.out.crc;
-        self.put(u64::MAX, 0, Event {
+        // End's check value: CRC-32 of the whole file with this field
+        // written as 0, so End's own fields are covered too.
+        let mut end = Event {
             kind: Kind::End, queue: UNKNOWN, qpc: stop, fence: closed, target: head, completed: tail,
-            graphics: self.discarded, compute: self.skipped, lists: flags, present: crc, ..Event::default()
-        }, true)?;
+            graphics: self.discarded, compute: self.skipped, lists: flags, present: 0, ..Event::default()
+        };
+        self.format(u64::MAX, 0, &end);
+        end.present = crc_update(self.out.crc, &self.line);
+        self.end_crc = end.present;
+        self.put(u64::MAX, 0, end, true)?;
         self.out.flush()
     }
 
@@ -1083,9 +1228,11 @@ impl<W: Write> Writer<W> {
 
     fn drain<const N: usize>(&mut self, ring: &Ring<N>) -> io::Result<()> {
         let began = now();
-        let backlog = ring.head.load(Relaxed).saturating_sub(ring.tail.load(Relaxed));
-        self.high_water = self.high_water.max(backlog);
-        for _ in 0..N {
+        self.sample(ring);
+        for i in 0..N {
+            if i % 4096 == 4095 {
+                self.sample(ring);
+            }
             let Some((seq, e)) = ring.pop() else { break };
             // Check after acquiring each slot, before a possible stale join.
             self.check_loss(ring, seq)?;
@@ -1095,50 +1242,64 @@ impl<W: Write> Writer<W> {
                 ring.dropped.fetch_add(held as u64, Relaxed);
             }
         }
+        self.sample(ring);
         self.check_loss(ring, ring.tail.load(Relaxed))?;
         self.flush_sums()?;
-        let flushing = now();
         self.out.flush()?;
         let done = now();
-        self.flush_max = self.flush_max.max(done - flushing);
         self.drains += 1;
         self.drain_max = self.drain_max.max(done - began);
         self.drain_total += done - began;
         Ok(())
     }
 
+    /// The exit log line, independent of the file: the reader's --log
+    /// compares rows (End included), bytes, CRC, events, quiet, head, tail.
     fn report(&self, quiet: bool, head: u64, tail: u64) {
         let ms = |t: u64| t as f64 * 1000.0 / self.hz.max(1) as f64;
+        let (io_longest, io_total) = self.io();
         tracing::info!(
-            "phone tail end: {} rows, {} bytes, {} ring events ({} folded into {} rows), {} wait events below the \
-             threshold, row cap {} ({} events skipped), {} span anomalies, {} drains: longest {:.3} ms, all {:.1} ms, \
-             longest flush {:.3} ms, ring high water {} of {}, producers quiet {}, head {} tail {}, dropped {}",
-            self.rows, self.out.bytes, tail, self.folded_events, self.folded_rows, self.discarded,
-            if self.capped { "REACHED" } else { "not reached" }, self.skipped, self.anomalies, self.drains,
-            ms(self.drain_max), ms(self.drain_total), ms(self.flush_max), self.high_water, CAPACITY, quiet, head,
-            tail, self.dropped,
+            "phone tail end: {} rows, {} bytes, crc {:08x}, {} ring events ({} folded into {} rows, {} exact span \
+             rows), {} wait events below the threshold, row cap {} ({} events skipped), {} span anomalies, {} drains: \
+             longest {:.3} ms, all {:.1} ms, writer I/O: longest {:.3} ms, all {:.3} ms, ring high water {} of {} \
+             ({} samples), producers quiet {}, head {} tail {}, dropped {}",
+            self.rows, self.out.bytes, self.end_crc, tail, self.folded_events, self.folded_rows, self.exact_spans,
+            self.discarded, if self.capped { "REACHED" } else { "not reached" }, self.skipped, self.anomalies,
+            self.drains, ms(self.drain_max), ms(self.drain_total), ms(io_longest), ms(io_total), self.high_water,
+            CAPACITY, self.samples, quiet, head, tail, self.dropped,
         );
+    }
+
+    #[cfg(test)]
+    fn into_inner(self) -> W {
+        self.out.inner.into_inner().ok().expect("flush").inner
     }
 }
 
-type Output = Writer<BufWriter<std::fs::File>>;
-static OUTPUT: Mutex<Option<Output>> = Mutex::new(None);
+/// One timer tick: a drain if the writer is free. At the row cap or an
+/// I/O error admission closes; returns whether the timer should stop.
+fn tick<const N: usize, W: Write>(rec: &Recorder<N, W>) -> bool {
+    let Ok(mut output) = rec.output.try_lock() else { return false };
+    let Some(writer) = output.as_mut() else { return false };
+    let result = writer.drain(&rec.ring);
+    if result.is_ok() && !writer.capped {
+        return false;
+    }
+    // At the cap the writer stays for End; after an I/O error nothing can be written.
+    rec.close();
+    if let Err(error) = result {
+        *output = None;
+        tracing::warn!(%error, "phone tail CSV stopped early");
+    }
+    true
+}
 
 // A low-priority callback on the existing Windows process pool. Never
 // change any engine thread's priority, wake it, or wait for another drain.
 unsafe extern "system" fn flush(_: PTP_CALLBACK_INSTANCE, _: *mut std::ffi::c_void, timer: PTP_TIMER) {
-    let Ok(mut output) = OUTPUT.try_lock() else { return };
-    let Some(writer) = output.as_mut() else { return };
-    let result = writer.drain(&RING);
-    if result.is_err() || writer.capped {
-        // At the cap the writer stays for End; after an I/O error nothing can be written.
-        close_admission();
+    if tick(&REC) {
         // SAFETY: disarm this timer. Already queued callbacks find None or a capped writer.
         unsafe { SetThreadpoolTimer(timer, std::ptr::null(), 0, 0) };
-        if let Err(error) = result {
-            *output = None;
-            tracing::warn!(%error, "phone tail CSV stopped early");
-        }
     }
 }
 
@@ -1152,27 +1313,36 @@ unsafe extern "system" fn flush(_: PTP_CALLBACK_INSTANCE, _: *mut std::ffi::c_vo
 /// exit) the capture is incomplete. No crash, loader, thread-freeze or
 /// process-detach hooks.
 pub fn finish_phone_tail() {
-    if !STARTED.swap(false, SeqCst) {
-        return;
+    let _ = finish(&REC, 100, 1000, || {
+        let timer = TIMER.swap(0, SeqCst);
+        if timer != 0 {
+            // SAFETY: the run's timer; disarming stops further callbacks.
+            unsafe { SetThreadpoolTimer(timer, std::ptr::null(), 0, 0) };
+        }
+    });
+}
+
+/// The stop of [`finish_phone_tail`]: at most `quiet_tries` and
+/// `busy_tries` waits of 2 ms. Returns the writer after End; None when not
+/// started, the writer stayed busy (no End) or the final drain failed.
+fn finish<const N: usize, W: Write>(rec: &Recorder<N, W>, quiet_tries: u32, busy_tries: u32, disarm: impl FnOnce()) -> Option<Writer<W>> {
+    if !rec.started.swap(false, SeqCst) {
+        return None;
     }
-    close_admission();
+    rec.close();
     let mut quiet = false;
-    for _ in 0..100 {
-        if ACTIVE.load(SeqCst) == 0 {
+    for _ in 0..quiet_tries {
+        if rec.active.load(SeqCst) == 0 {
             quiet = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let stop = now();
-    let timer = TIMER.swap(0, SeqCst);
-    if timer != 0 {
-        // SAFETY: the run's timer; disarming stops further callbacks.
-        unsafe { SetThreadpoolTimer(timer, std::ptr::null(), 0, 0) };
-    }
+    disarm();
     let mut output = None;
-    for _ in 0..1000 {
-        if let Ok(taken) = OUTPUT.try_lock() {
+    for _ in 0..busy_tries {
+        if let Ok(taken) = rec.output.try_lock() {
             output = Some(taken);
             break;
         }
@@ -1180,13 +1350,18 @@ pub fn finish_phone_tail() {
     }
     let Some(mut output) = output else {
         tracing::warn!("phone tail: the writer stayed busy, no End written");
-        return;
+        return None;
     };
-    if let Some(mut writer) = output.take() {
-        let closed = CLOSED.load(SeqCst);
-        match writer.drain(&RING).and_then(|()| writer.end(&RING, stop, closed, quiet)) {
-            Ok(()) => writer.report(quiet, RING.head.load(Acquire), RING.tail.load(Acquire)),
-            Err(error) => tracing::warn!(%error, "phone tail final drain failed"),
+    let mut writer = output.take()?;
+    let closed = rec.closed.load(SeqCst);
+    match writer.drain(&rec.ring).and_then(|()| writer.end(&rec.ring, stop, closed, quiet)) {
+        Ok(()) => {
+            writer.report(quiet, rec.ring.head.load(Acquire), rec.ring.tail.load(Acquire));
+            Some(writer)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "phone tail final drain failed");
+            None
         }
     }
 }
@@ -1208,7 +1383,7 @@ pub(crate) fn start() {
     let ms = std::env::var("VICITY_PHONE_TAIL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let min_us = std::env::var("VICITY_PHONE_TAIL_FOLD_US").ok().and_then(|s| s.parse().ok()).unwrap_or(50);
     if std::env::var_os("VICITY_PHONE_TAIL_CPU").is_some_and(|s| s == "1") {
-        tracing::warn!("phone tail r4: VICITY_PHONE_TAIL_CPU is gone (thread cycles were unvalidated); wall time only");
+        tracing::warn!("phone tail r5: VICITY_PHONE_TAIL_CPU is gone (thread cycles were unvalidated); wall time only");
     }
     let mut hz = 0;
     // SAFETY: writable frequency and a zeroed callback environment with
@@ -1225,7 +1400,7 @@ pub(crate) fn start() {
             return;
         }
         let file = path();
-        let writer = std::fs::File::create(&file).and_then(|f| Writer::new(BufWriter::with_capacity(1 << 20, f), hz as u64, ms, min_us));
+        let writer = std::fs::File::create(&file).and_then(|f| Writer::new(f, hz as u64, ms, min_us));
         let Ok(writer) = writer else {
             CloseThreadpoolTimer(timer);
             tracing::warn!(path = %file.display(), "phone tail disabled, cannot open CSV");
@@ -1233,14 +1408,14 @@ pub(crate) fn start() {
         };
         // Touch every ring page now, before any producer: no first-touch
         // page faults on producers during the capture.
-        for slot in &RING.slots {
+        for slot in &REC.ring.slots {
             slot.ready.store(false, Relaxed);
         }
-        *OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+        *REC.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
         ONE_QUEUE.store(std::env::var_os("VICITY_ONE_QUEUE").is_some_and(|v| v == "1"), Relaxed);
         TIMER.store(timer, SeqCst);
-        STARTED.store(true, SeqCst);
-        ON.store(true, SeqCst);
+        REC.started.store(true, SeqCst);
+        REC.on.store(true, SeqCst);
         let due = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: (-1_000_000_i32) as u32, dwHighDateTime: u32::MAX };
         SetThreadpoolTimer(timer, &due, 100, 0);
     }
@@ -1259,14 +1434,13 @@ mod tests {
     }
 
     fn crc32(bytes: &[u8]) -> u32 {
-        let mut c = Counted { inner: io::sink(), crc: 0, bytes: 0 };
-        c.write_all(bytes).unwrap();
-        c.crc
+        crc_update(0, bytes)
     }
 
     /// What the reader proves, here in short: contiguous row numbers, the
-    /// CRC before End, events consumed = drained tail, per-thread counts
-    /// against ThreadEnd. Returns End's columns (head, tail, flags).
+    /// CRC of the file with End's CRC field as 0, events consumed = drained
+    /// tail, per-thread counts against ThreadEnd. Returns End's columns
+    /// (head, tail, flags).
     fn check(csv: &str) -> (u64, u64, u32) {
         let rows = rows(csv);
         let mut per: BTreeMap<String, (u64, u64)> = BTreeMap::new();
@@ -1292,8 +1466,11 @@ mod tests {
         assert_eq!(per, ends, "per-thread counts");
         let end = rows.last().unwrap();
         assert_eq!(end[3], "End");
-        let before = &csv[..csv.trim_end_matches('\n').rfind('\n').unwrap() + 1];
-        assert_eq!(end[5].parse::<u32>().unwrap(), crc32(before.as_bytes()), "CRC");
+        let start = csv.trim_end_matches('\n').rfind('\n').unwrap() + 1;
+        let mut zeroed: Vec<&str> = csv[start..].trim_end().split(',').collect();
+        zeroed[5] = "0";
+        let file = format!("{}{}\n", &csv[..start], zeroed.join(","));
+        assert_eq!(end[5].parse::<u32>().unwrap(), crc32(file.as_bytes()), "CRC");
         let tail: u64 = end[10].parse().unwrap();
         let (discarded, skipped): (u64, u64) = (end[11].parse().unwrap(), end[12].parse().unwrap());
         assert_eq!(events + discarded + skipped, tail, "every drained event is in a row");
@@ -1305,7 +1482,7 @@ mod tests {
     }
 
     fn csv(w: Writer<Vec<u8>>) -> String {
-        String::from_utf8(w.out.inner).unwrap()
+        String::from_utf8(w.into_inner()).unwrap()
     }
 
     fn begin_at(tid: u32, kind: Kind, qpc: u64) -> Event {
@@ -1357,16 +1534,16 @@ mod tests {
 
     #[test]
     fn disabled_sites_do_not_even_read_arguments() {
-        let ring = Ring::<2>::new();
-        let off = AtomicBool::new(false);
-        assert_eq!(record(&off, &ring, || panic!("disabled")), 0);
-        assert_eq!(ring.head.load(Relaxed), 0);
-        assert_eq!(ring.pop(), None);
-        let on = AtomicBool::new(true);
-        assert_ne!(record(&on, &ring, || sample(1)), 0);
-        on.store(false, SeqCst);
-        assert_eq!(record(&on, &ring, || panic!("closed")), 0);
-        assert_eq!(ring.head.load(Relaxed), 1);
+        let rec = Recorder::<2, Vec<u8>>::new();
+        assert_eq!(record(&rec, || panic!("disabled")), 0);
+        assert_eq!(rec.ring.head.load(Relaxed), 0);
+        assert_eq!(rec.ring.pop(), None);
+        rec.on.store(true, SeqCst);
+        assert_ne!(record(&rec, || sample(1)), 0);
+        rec.on.store(false, SeqCst);
+        assert_eq!(record(&rec, || panic!("closed")), 0);
+        assert_eq!(rec.ring.head.load(Relaxed), 1);
+        assert_eq!(rec.active.load(Relaxed), 0);
     }
 
     #[test]
@@ -1381,7 +1558,7 @@ mod tests {
             writer.drain(&ring).unwrap();
         }
         assert_eq!(writer.discarded, 2);
-        let csv = String::from_utf8(writer.out.inner).unwrap();
+        let csv = csv(writer);
         let mut lines = csv.lines();
         let fields = lines.next().unwrap().split(',');
         assert!(lines.next().unwrap().contains(",Anchor,"));
@@ -1414,7 +1591,7 @@ mod tests {
         for (i, event) in events.into_iter().enumerate() {
             writer.event(i as u64, event).unwrap();
         }
-        let csv = String::from_utf8(writer.out.inner).unwrap();
+        let csv = csv(writer);
         assert!(csv.contains(",Publish,7,0,0,1,15,12,0,93,64,"));
         assert!(csv.contains(",Entry,9,0,10,1,15,11,"));
     }
@@ -1423,11 +1600,11 @@ mod tests {
     fn anchor_carries_the_clock_format_and_threshold() {
         let before = now();
         let writer = Writer::new(Vec::new(), 1000, 7, 0).unwrap();
-        let csv = String::from_utf8(writer.out.inner).unwrap();
+        let csv = csv(writer);
         let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
         assert_eq!(csv.lines().count(), 2);
         assert!((before..=now()).contains(&row[1].parse().unwrap()));
-        assert_eq!((row[2], row[3], row[6], row[14], row[16], row[17]), ("1000", "Anchor", "4", "7", "0", "0"));
+        assert_eq!((row[2], row[3], row[6], row[14], row[16], row[17]), ("1000", "Anchor", "5", "7", "0", "0"));
         assert!(row[9].parse::<u64>().unwrap() > 1_600_000_000_000);
     }
 
@@ -1442,7 +1619,7 @@ mod tests {
             writer.event(i as u64, Event { kind, why: 4, qpc: i as u64, tid: 1, ..Event::default() }).unwrap();
         }
         assert_eq!(writer.buffered, 0);
-        let csv = String::from_utf8(writer.out.inner).unwrap();
+        let csv = csv(writer);
         for kind in kinds {
             assert!(csv.contains(&format!(",{kind:?},")));
         }
@@ -1464,7 +1641,7 @@ mod tests {
         ring.push(sample(99));
         writer.drain(&ring).unwrap();
         assert!(writer.pending.is_empty() && writer.deferred.is_empty());
-        let csv = String::from_utf8(writer.out.inner).unwrap();
+        let csv = csv(writer);
         assert!(!csv.contains(",Entry,"));
         assert!(csv.contains(",Publish,0,0,0,-1,"));
         assert!(csv.find(",Loss,").unwrap() < csv.find(",Wake,").unwrap());
@@ -1683,7 +1860,7 @@ mod tests {
 
     #[test]
     fn spans_locks_and_zones_cost_nothing_when_off() {
-        let head = RING.head.load(Relaxed);
+        let head = REC.ring.head.load(Relaxed);
         let span = begin(Kind::Ecl);
         assert_eq!(span.start, 0);
         span.end_with(|| panic!("columns computed while off"));
@@ -1692,8 +1869,8 @@ mod tests {
         lock_ask(LOCK_SUBMISSION, LOCK_SUBMIT);
         drop(hold(LOCK_PRESENTER, LOCK_PRESENT));
         assert!(!on());
-        assert_eq!(RING.head.load(Relaxed), head);
-        assert_eq!(ACTIVE.load(Relaxed), 0);
+        assert_eq!(REC.ring.head.load(Relaxed), head);
+        assert_eq!(REC.active.load(Relaxed), 0);
     }
 
     #[test]
@@ -1742,9 +1919,149 @@ mod tests {
         assert_eq!((w.folded_rows, w.folded_events), (0, 0));
     }
 
+    /// A capture in progress: writer, started, admission open.
+    fn armed<const N: usize>() -> Recorder<N, Vec<u8>> {
+        let rec = Recorder::new();
+        *rec.output.lock().unwrap() = Some(writer(0));
+        rec.started.store(true, SeqCst);
+        rec.on.store(true, SeqCst);
+        rec
+    }
+
+    /// The real stop with a second producer paused at `point` until after
+    /// End is written. Returns the file and what the late producer's record
+    /// returned once released.
+    fn stopped_while_paused_at(point: u32) -> (String, u64) {
+        let rec = armed::<16>();
+        assert_ne!(record(&rec, || sample(1)), 0);
+        rec.ring.gates.at.store(point, SeqCst);
+        std::thread::scope(|s| {
+            let producer = s.spawn(|| record(&rec, || sample(2)));
+            while !rec.ring.gates.reached.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            // The stop's quiet wait times out (5 x 2 ms).
+            let file = csv(finish(&rec, 5, 5, || {}).expect("End written"));
+            rec.ring.gates.go.store(true, SeqCst);
+            let late = producer.join().unwrap();
+            // Nothing can repair or rewrite End after a late resume.
+            assert!(finish(&rec, 5, 5, || {}).is_none());
+            assert!(!tick(&rec));
+            assert!(rec.output.lock().unwrap().is_none());
+            (file, late)
+        })
+    }
+
+    #[test]
+    fn stop_with_a_producer_paused_before_the_recheck_is_incomplete() {
+        let (file, late) = stopped_while_paused_at(BEFORE_RECHECK);
+        assert_eq!(check(&file), (1, 1, 30));
+        assert_eq!(late, 0, "the recheck saw the stop");
+    }
+
+    #[test]
+    fn stop_with_a_producer_paused_before_its_reservation_is_incomplete() {
+        let (file, late) = stopped_while_paused_at(BEFORE_RESERVE);
+        assert_eq!(check(&file), (1, 1, 30));
+        assert_ne!(late, 0, "admitted before the stop, pushed after End: never in the file");
+    }
+
+    #[test]
+    fn stop_with_a_producer_paused_before_ready_is_incomplete() {
+        let (file, late) = stopped_while_paused_at(BEFORE_READY);
+        assert_eq!(check(&file), (2, 1, 28));
+        assert_ne!(late, 0);
+    }
+
+    #[test]
+    fn a_producer_released_during_the_stop_wait_leaves_it_quiet() {
+        for (point, events) in [(BEFORE_RECHECK, 1), (BEFORE_RESERVE, 2), (BEFORE_READY, 2)] {
+            let rec = armed::<16>();
+            assert_ne!(record(&rec, || sample(1)), 0);
+            rec.ring.gates.at.store(point, SeqCst);
+            let file = std::thread::scope(|s| {
+                let producer = s.spawn(|| record(&rec, || sample(2)));
+                while !rec.ring.gates.reached.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+                let stopper = s.spawn(|| finish(&rec, 1000, 5, || {}));
+                while rec.on.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                rec.ring.gates.go.store(true, SeqCst);
+                producer.join().unwrap();
+                csv(stopper.join().unwrap().expect("End written"))
+            });
+            assert_eq!(check(&file), (events, events, 31), "point {point}");
+        }
+    }
+
+    #[test]
+    fn a_writer_busy_past_the_wait_gets_no_end_ever() {
+        let rec = armed::<16>();
+        assert_ne!(record(&rec, || sample(1)), 0);
+        let held = rec.output.lock().unwrap();
+        let stopped = std::thread::scope(|s| s.spawn(|| finish(&rec, 5, 5, || {}).is_some()).join().unwrap());
+        assert!(!stopped);
+        drop(held);
+        // A later tick drains; nothing writes End any more.
+        assert!(!tick(&rec));
+        assert!(finish(&rec, 5, 5, || {}).is_none());
+        let w = rec.output.lock().unwrap().take().unwrap();
+        let file = csv(w);
+        assert!(file.contains(",Submit,") && !file.contains(",End,"));
+    }
+
+    #[test]
+    fn a_writer_busy_inside_the_wait_still_gets_end() {
+        let rec = armed::<16>();
+        assert_ne!(record(&rec, || sample(1)), 0);
+        let file = std::thread::scope(|s| {
+            let held = rec.output.lock().unwrap();
+            let stopper = s.spawn(|| finish(&rec, 5, 1000, || {}));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(held);
+            csv(stopper.join().unwrap().expect("End written"))
+        });
+        assert_eq!(check(&file), (1, 1, 31));
+    }
+
+    #[test]
+    fn the_row_cap_closes_admission_and_end_says_so() {
+        let rec = armed::<16>();
+        rec.output.lock().unwrap().as_mut().unwrap().rows = MAX_ROWS - 1;
+        for n in 1..=3 {
+            assert_ne!(record(&rec, || sample(n)), 0);
+        }
+        assert!(tick(&rec), "the cap stops the timer");
+        assert!(!rec.on.load(SeqCst));
+        assert_eq!(record(&rec, || panic!("admission closed at the cap")), 0);
+        let closed = rec.closed.load(SeqCst);
+        let file = csv(finish(&rec, 5, 5, || {}).expect("End written"));
+        let end = rows(&file).pop().unwrap();
+        assert_eq!((&*end[3], &*end[12], &*end[13]), ("End", "2", "23"));
+        assert_eq!(end[8].parse::<u64>().unwrap(), closed);
+        assert!(closed <= end[1].parse::<u64>().unwrap());
+    }
+
+    #[test]
+    fn the_backlog_is_sampled_inside_and_after_each_drain_and_io_is_timed() {
+        let ring = Ring::<8192>::new();
+        let mut w = writer(0);
+        for n in 0..5000 {
+            assert!(ring.push(sample(n)));
+        }
+        w.drain(&ring).unwrap();
+        // Entry, one inside (event 4096), exit.
+        assert_eq!((w.samples, w.high_water), (3, 5000));
+        w.end(&ring, u64::MAX / 2, 1, true).unwrap();
+        assert!(w.io().1 >= w.io().0);
+    }
+
     /// The writer-to-reader fixture: a synthetic capture written by this
-    /// writer. With VICITY_PHONETAIL4_FIXTURE=<path> it is also saved there
-    /// (tools/phonetail4-fixture.csv, read by tools/test_phonetail4.py).
+    /// writer. With VICITY_PHONETAIL5_FIXTURE=<path> it is also saved there
+    /// (tools/phonetail5-fixture.csv, read by tools/test_phonetail5.py).
     #[test]
     fn writer_fixture_for_the_reader() {
         const T: u32 = 100;
@@ -1814,7 +2131,7 @@ mod tests {
         w.end(&ring, 190000, 189000, true).unwrap();
         let csv = csv(w);
         assert_eq!(check(&csv).2, 31);
-        if let Some(path) = std::env::var_os("VICITY_PHONETAIL4_FIXTURE") {
+        if let Some(path) = std::env::var_os("VICITY_PHONETAIL5_FIXTURE") {
             std::fs::write(path, &csv).unwrap();
         }
     }
