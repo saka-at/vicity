@@ -213,9 +213,28 @@ fn run_compare(args: &[String]) -> Result<i32, String> {
     Ok(if outcome.refused { 2 } else { 0 })
 }
 
+fn run_suite(args: &[String]) -> Result<i32, String> {
+    let usage = "suite check <definition> <set> [--json <out>] or suite compare <definition> <A> <B> [--json <out>]";
+    let (mode, rest) = args.split_first().ok_or(usage)?;
+    let args = Args::read(rest, &[], &["json"])?;
+    let (file, a, b) = match (mode.as_str(), args.files.as_slice()) {
+        ("check", [file, a]) => (file, a, None),
+        ("compare", [file, a, b]) => (file, a, Some(b.as_path())),
+        _ => return Err(usage.into()),
+    };
+    let definition = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let outcome = vicity_gate::suite::Suite::parse(&definition)?.evaluate(a, b);
+    print!("{}", outcome.text);
+    if let Some(out) = args.option("json") {
+        write_json(Path::new(out), &outcome.json)?;
+    }
+    Ok(if outcome.refused { 2 } else { 0 })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
+        Some((cmd, rest)) if cmd == "suite" => run_suite(rest),
         Some((cmd, rest)) if cmd == "report" => run_report(rest),
         Some((cmd, rest)) if cmd == "compare" => run_compare(rest),
         Some((cmd, rest)) if cmd == "perf" => run_perf(rest),

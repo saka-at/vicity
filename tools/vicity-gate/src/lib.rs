@@ -11,3 +11,4 @@ pub mod json;
 pub mod perf;
 pub mod report;
 pub mod scenario;
+pub mod suite;
