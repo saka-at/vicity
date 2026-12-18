@@ -472,7 +472,7 @@ def main(argv=None):
     if cap.hz is None or len(cap.presents) < 2:
         print("need at least two Present rows")
         return 2
-    print(f"Capture complete: {cap.own} rows with seq, {cap.end.graphics if cap.end else '?'} folded, "
+    print(f"Capture {'INCOMPLETE' if cap.errors else 'complete'}: {cap.own} rows with seq, {cap.end.graphics if cap.end else '?'} folded, "
           f"{cap.end.done if cap.end else '?'} events; fold threshold {cap.anchor.compute if cap.anchor else '?'} us; "
           f"thread cycles {'on' if cap.tsc_hz else 'off'}")
     if cap.anchor is not None:
