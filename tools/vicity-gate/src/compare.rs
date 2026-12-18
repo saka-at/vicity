@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::json::Json;
-use crate::report::{FRAME_CAP_SETTING, FRAME_EVIDENCE_GAP_MS, PER_RUN_SETTINGS, SCHEMA};
+use crate::report::{
+    BOUNDARY_SLACK_MS, FRAME_CAP_SETTING, FRAME_EVIDENCE_GAP_MS, PER_RUN_SETTINGS, PRESENT_RESULTS_CHECKED, SCHEMA,
+};
 
 /// How far a run's time in gameplay may be from the median of all the runs
 /// compared (a run that played half as long measured something else).
@@ -128,7 +130,8 @@ fn summary_keys(j: &Json) -> Result<(), String> {
     }
     check(&["board"], &["measured", "min_draws", "figures", "segments", "eligibility"])?;
     check(&["board", "figures"], &["frame_times", "frames", "seconds", "rows", "rows_left_out"])?;
-    check(&["board", "eligibility"], &["schema", "clock", "source", "confidence", "problems", "stalls", "frame_windows_ms", "segments"])?;
+    check(&["board", "eligibility"], &["schema", "clock", "source", "confidence", "present_results", "problems", "stalls",
+        "frame_windows_ms", "segments"])?;
     if let Some(board) = j.get("board") {
         for seg in list(board, "segments").unwrap_or_default() {
             unique_keys(seg, &["name", "frame_times", "seconds", "rows", "rows_left_out"])?;
@@ -249,6 +252,16 @@ const BOARD: &[(&[&str], &str, bool)] = &[
     (&["ms_per_1000_draws"], "ms a frame per 1,000 draws", false),
 ];
 
+/// What the verdict is read from: the scored board's average fps and p99
+/// frame ms, both naming the same side past the noise. Nothing else decides.
+const VERDICT: [&str; 2] = ["average fps", "p99 frame ms"];
+
+/// The whole gameplay after the skip (the frame lines' medians) and the
+/// segments' per-second medians include time outside the scored rows: shown,
+/// never a winner (#119).
+const UNSCORED: &str = "whole gameplay after the skip (unscored: diagnostic only, never a winner)";
+const UNSCORED_SEGMENTS: &str = "segments' per-second medians (unscored: diagnostic only, never a winner)";
+
 /// Compare by segment-local ordinal. Phase can change the number of complete
 /// rows by one, but must never shift an exclusion or hide a missing row.
 struct Stretch {
@@ -314,6 +327,8 @@ fn interval_failure(summary: &Json) -> String {
     };
     if proof.get("schema").and_then(Json::str).is_some_and(|s| s != "vicity-eligibility/2")
         || list(proof, "segments").is_some_and(|segments| segments.iter().any(legacy_long_row))
+        // From before the Present results were looked for: no proof of them.
+        || proof.get("present_results").and_then(Json::str) != Some(PRESENT_RESULTS_CHECKED)
     {
         return "legacy interval evidence (regenerate from complete logs)".into();
     }
@@ -338,6 +353,7 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
         || gameplay.get("source")?.str()? != "gate play clock"
         || proof.get("source")?.str()? != "unix_ms+presents_us"
         || proof.get("confidence")?.str()? != "row"
+        || proof.get("present_results")?.str()? != PRESENT_RESULTS_CHECKED
         || !list(proof, "problems")?.is_empty()
         || figures.get("frame_times")?.str()? != "per frame"
         || integer(figures.get("frames")?)? <= 0
@@ -405,7 +421,9 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
             let (a, b) = (integer(a)?, integer(b)?);
             // inside() includes ends from start + 1 s. The previous row
             // ends before that cut, even if this row straddles the marker.
-            if b - a < crate::perf::MIN_ROW_MS || b > length
+            // A kept row that began before the marker scores time before
+            // the segment (report.rs refuses it too; this is for any record).
+            if b - a < crate::perf::MIN_ROW_MS || b > length || (*keep && a < -BOUNDARY_SLACK_MS)
                 || if intervals.is_empty() { a > 1000 || b < 1000 } else { a != cursor }
             {
                 return None;
@@ -851,8 +869,9 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
             let mut diagnostics = Vec::new();
             for r in &runs {
                 if let (Some(fps), Some(ms)) = (r.fps, r.ms) {
-                    let _ = writeln!(text, "diagnostic {}: median fps {fps:.1}, median frame ms {ms:.1}", r.file);
-                    diagnostics.push(Json::obj().with("file", r.file.as_str()).with("median_fps", fps).with("median_frame_ms", ms));
+                    let _ = writeln!(text, "diagnostic {}, {UNSCORED}: median fps {fps:.1}, median frame ms {ms:.1}", r.file);
+                    diagnostics.push(Json::obj().with("file", r.file.as_str()).with("scope", UNSCORED)
+                        .with("median_fps", fps).with("median_frame_ms", ms));
                 }
             }
             json = json.with("diagnostics", diagnostics);
@@ -865,8 +884,11 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let _ = writeln!(text, "A: {}  B: {}", a_runs[0].file, b_runs[0].file);
     let _ = writeln!(text, "B differs from A in: {diff_text}");
     let pairs = a_runs.len();
+    // Whole gameplay and the segments' per-second medians first, labelled:
+    // they include time outside the scored rows and never decide (#119).
     let dfps: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| b.fps.unwrap_or(f64::NAN) - a.fps.unwrap_or(f64::NAN)).collect();
     let dms: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| b.ms.unwrap_or(f64::NAN) - a.ms.unwrap_or(f64::NAN)).collect();
+    let _ = writeln!(text, "{UNSCORED}:");
     for (i, (a, b)) in a_runs.iter().zip(&b_runs).enumerate() {
         let _ = writeln!(
             text,
@@ -883,49 +905,45 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let mut json = base
         .with("difference", diff_text.as_str())
         .with("pairs", pairs);
-    let mut winners = Vec::new();
-    for (name, d, higher_better) in [("median fps", &dfps, true), ("median frame ms", &dms, false)] {
-        let (mean, se, lo, hi, winner) = self::winner(d, higher_better);
+    for (name, d, key) in [("median fps", &dfps, "fps"), ("median frame ms", &dms, "frame_ms")] {
+        let (mean, se, lo, hi) = mean_se(d);
         if pairs >= 2 {
-            let _ = writeln!(
-                text,
-                "{name}: B - A = {mean:+.2} ± {se:.2} (standard error, {pairs} pairs); 95% interval {lo:+.2} to {hi:+.2}: {}",
-                match winner {
-                    Some(w) => format!("{w} is better"),
-                    None => "no winner (the interval includes zero)".to_owned(),
-                }
-            );
+            let _ = writeln!(text, "  {name}: B - A = {mean:+.2} ± {se:.2} (standard error, {pairs} pairs); 95% interval {lo:+.2} to {hi:+.2}");
         } else {
-            let _ = writeln!(text, "{name}: B - A = {mean:+.2}");
+            let _ = writeln!(text, "  {name}: B - A = {mean:+.2}");
         }
-        winners.push(winner);
-        let key = if higher_better { "fps" } else { "frame_ms" };
+        // The same fields as before, with no winner and the scope said.
         json = json.with(
             key,
             Json::obj()
+                .with("scope", UNSCORED)
                 .with("mean_difference", mean)
                 .with("standard_error", se)
                 .with("ci95_low", lo)
                 .with("ci95_high", hi)
-                .with("winner", winner),
+                .with("winner", Json::Null),
         );
     }
     // Each segment every run has statistics for, the same way (median fps).
     let common: Vec<_> = runs[0].segments.keys().filter(|name| runs.iter().all(|r| r.segments.contains_key(*name))).collect();
+    if !common.is_empty() {
+        let _ = writeln!(text, "{UNSCORED_SEGMENTS}:");
+    }
     let mut segments = Vec::new();
     for key @ (id, name) in common {
         let d: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| b.segments[key] - a.segments[key]).collect();
         let (mean, se, lo, hi) = mean_se(&d);
         let a_mean = a_runs.iter().map(|r| r.segments[key]).sum::<f64>() / pairs as f64;
         if pairs >= 2 {
-            let _ = writeln!(text, "segment {name}: median fps A {a_mean:.1}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}");
+            let _ = writeln!(text, "  segment {name}: median fps A {a_mean:.1}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}");
         } else {
-            let _ = writeln!(text, "segment {name}: median fps A {a_mean:.1}, B - A = {mean:+.2}");
+            let _ = writeln!(text, "  segment {name}: median fps A {a_mean:.1}, B - A = {mean:+.2}");
         }
         segments.push(
             Json::obj()
                 .with("id", *id)
                 .with("name", name.as_str())
+                .with("scope", UNSCORED_SEGMENTS)
                 .with("a_mean_fps", a_mean)
                 .with("mean_difference", mean)
                 .with("standard_error", se)
@@ -934,9 +952,11 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         );
     }
     json = json.with("segments", segments);
+    // The scored board: the only figures that may name a side.
     let mut board = Vec::new();
+    let mut decided: BTreeMap<&str, Option<&str>> = BTreeMap::new();
     let source = runs.first().and_then(|r| r.board.as_ref()).map_or("?", |b| b.0.as_str());
-    let _ = writeln!(text, "leaderboard figures ({source}):");
+    let _ = writeln!(text, "scored leaderboard figures ({source}):");
     for (i, &(_, name, higher_better)) in BOARD.iter().enumerate() {
         let value = |r: &Run| r.board.as_ref().and_then(|b| b.2[i]);
         if !runs.iter().all(|r| value(r).is_some()) {
@@ -945,6 +965,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         let d: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| value(b).unwrap_or(f64::NAN) - value(a).unwrap_or(f64::NAN)).collect();
         let a_mean = a_runs.iter().filter_map(|r| value(r)).sum::<f64>() / pairs as f64;
         let (mean, se, lo, hi, winner) = winner(&d, higher_better);
+        decided.insert(name, winner);
         if pairs >= 2 {
             let _ = writeln!(
                 text,
@@ -966,15 +987,40 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         );
     }
     json = json.with("board", board);
+    let (verdict, why) = verdict(pairs, VERDICT.map(|name| decided.get(name).copied()));
+    let label = format!("verdict (scored board: {} and {})", VERDICT[0], VERDICT[1]);
+    match verdict {
+        Some(w) => { let _ = writeln!(text, "{label}: {w} is better"); }
+        None => { let _ = writeln!(text, "{label}: no verdict ({why})"); }
+    }
+    json = json.with(
+        "verdict",
+        Json::obj()
+            .with("source", "board")
+            .with("metrics", VERDICT.iter().map(|m| Json::from(*m)).collect::<Vec<_>>())
+            .with("winner", verdict)
+            .with("reason", why),
+    );
     if pairs < 2 {
         let _ = writeln!(text, "One pair proves nothing: runs of the same build differ by more than most changes. Run at least 3 A/B pairs (A B A B ...).");
-    } else if winners[0].is_some() && winners[1].is_some() && winners[0] != winners[1] {
-        let _ = writeln!(text, "fps and frame ms name different winners: look at the runs");
     }
     Ok(Outcome { refused, text, json })
 }
 
-#[cfg(test)]
+/// The side the scored board names: both [`VERDICT`] figures (None: a run
+/// lacks it) must name it. Any other case is no verdict, with why.
+fn verdict(pairs: usize, metrics: [Option<Option<&'static str>>; 2]) -> (Option<&'static str>, &'static str) {
+    match metrics {
+        _ if pairs < 2 => (None, "one pair"),
+        [Some(Some(x)), Some(Some(y))] if x == y => (Some(x), ""),
+        [Some(Some(_)), Some(Some(_))] => (None, "average fps and p99 frame ms name different winners: look at the runs"),
+        [Some(Some(_)), Some(None)] | [Some(None), Some(Some(_))] => (None, "only one of average fps and p99 frame ms names a winner"),
+        [Some(None), Some(None)] => (None, "no winner: the intervals include zero"),
+        _ => (None, "no scored average fps or p99 frame ms for every run"),
+    }
+}
+
+#[cfg(test)]#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -985,7 +1031,7 @@ mod tests {
             .collect();
         let map = Json::parse(r#"{
             "schema":"vicity-eligibility/2","clock":"gate play clock",
-            "source":"unix_ms+presents_us","confidence":"row","problems":[],
+            "source":"unix_ms+presents_us","confidence":"row","present_results":"checked in the log","problems":[],
             "segments":[{"id":0,"name":"spin","origin_ms":40000,"duration_ms":1000,
                          "intervals":[[0,1000,true]],"crossings":[]}]
         }"#).unwrap().with("frame_windows_ms", frames);
@@ -1052,21 +1098,99 @@ mod tests {
         assert!(out.text.contains("One pair proves nothing"), "{}", out.text);
         assert!(out.text.contains("build x -> y"), "{}", out.text);
         assert_eq!(out.json.at(&["fps", "winner"]), Some(&Json::Null));
+        assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null));
+        assert_eq!(out.json.at(&["verdict", "reason"]).and_then(Json::str), Some("one pair"));
+    }
+
+    /// `j` with the scored board's average fps and p99 frame ms (the verdict's figures).
+    fn scored(j: Json, average: f64, p99: f64) -> Json {
+        with_board(j, Json::obj().with("frame_times", "per frame")
+            .with("fps", Json::obj().with("average", average)).with("frame_ms", Json::obj().with("p99", p99)))
     }
 
     #[test]
-    fn several_pairs_name_a_winner_only_past_the_noise() {
+    fn unscored_medians_never_name_a_winner() {
+        // #119: B's whole-gameplay medians are clearly better, the scored
+        // board is the same. Before, this printed "median fps: ...: B is
+        // better" and set fps.winner and frame_ms.winner to B.
         let clear: Vec<Json> =
             [(25.0, 27.0), (25.5, 27.2), (24.8, 26.9)].iter().flat_map(|&(a, b)| [summary("x", "1", a, 330.0), summary("x", "0", b, 330.0)]).collect();
         let out = compare(&named(clear), &Options::default()).unwrap();
         assert!(!out.refused, "{}", out.text);
-        assert_eq!(out.json.at(&["fps", "winner"]).and_then(Json::str), Some("B"), "{}", out.text);
-        assert_eq!(out.json.at(&["frame_ms", "winner"]).and_then(Json::str), Some("B"));
-        let noisy: Vec<Json> =
-            [(25.0, 27.0), (27.0, 25.0), (26.0, 26.5)].iter().flat_map(|&(a, b)| [summary("x", "1", a, 330.0), summary("x", "0", b, 330.0)]).collect();
+        assert!(!out.text.contains("is better"), "{}", out.text);
+        for key in ["fps", "frame_ms"] {
+            assert_eq!(out.json.at(&[key, "winner"]), Some(&Json::Null), "{}", out.text);
+            assert_eq!(out.json.at(&[key, "scope"]).and_then(Json::str), Some(UNSCORED));
+        }
+        assert!(out.text.contains(&format!("{UNSCORED}:\n  pair 1: median fps 25.0 -> 27.0")), "{}", out.text);
+        assert!(out.text.contains(&format!("{UNSCORED_SEGMENTS}:\n  segment spin:")), "{}", out.text);
+        let Some(Json::Arr(segments)) = out.json.get("segments") else { panic!() };
+        assert_eq!(segments[0].get("scope").and_then(Json::str), Some(UNSCORED_SEGMENTS));
+        assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null));
+        assert_eq!(out.json.at(&["verdict", "source"]).and_then(Json::str), Some("board"));
+        assert!(out.text.contains("verdict (scored board: average fps and p99 frame ms): no verdict (no winner: the intervals include zero)"), "{}", out.text);
+
+        // The scored board decides, whatever the medians say: here they favour A.
+        let board = [(50.0, 20.0, 55.0, 18.0), (50.5, 20.2, 55.2, 18.1), (49.8, 19.9, 54.9, 17.9)];
+        let runs: Vec<Json> = board.iter().flat_map(|&(a, ap, b, bp)| {
+            [scored(summary("x", "1", 27.0, 330.0), a, ap), scored(summary("y", "1", 25.0, 330.0), b, bp)]
+        }).collect();
+        let out = compare(&named(runs), &Options::default()).unwrap();
+        assert!(!out.refused, "{}", out.text);
+        assert_eq!(out.json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{}", out.text);
+        assert_eq!(out.json.at(&["fps", "winner"]), Some(&Json::Null));
+        assert!(out.text.contains("verdict (scored board: average fps and p99 frame ms): B is better"), "{}", out.text);
+
+        // The two scored figures disagree: no verdict.
+        let runs: Vec<Json> = board.iter().flat_map(|&(a, ap, b, _)| {
+            [scored(summary("x", "1", 25.0, 330.0), a, ap), scored(summary("y", "1", 25.0, 330.0), b, ap + 5.0)]
+        }).collect();
+        let out = compare(&named(runs), &Options::default()).unwrap();
+        assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null), "{}", out.text);
+        assert!(out.text.contains("no verdict (average fps and p99 frame ms name different winners"), "{}", out.text);
+
+        // Noise on the board: no verdict.
+        let noisy: Vec<Json> = [(50.0, 52.0), (52.0, 50.0), (51.0, 51.5)].iter()
+            .flat_map(|&(a, b)| [scored(summary("x", "1", 25.0, 330.0), a, 20.0), scored(summary("x", "0", 27.0, 330.0), b, 20.0)]).collect();
         let out = compare(&named(noisy), &Options::default()).unwrap();
-        assert_eq!(out.json.at(&["fps", "winner"]), Some(&Json::Null), "{}", out.text);
-        assert!(out.text.contains("no winner"));
+        assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null), "{}", out.text);
+        assert!(!out.text.contains("is better"), "{}", out.text);
+    }
+
+    #[test]
+    fn the_verdict_needs_both_scored_figures() {
+        let (b, none) = (Some(Some("B")), Some(None));
+        assert_eq!(verdict(3, [b, b]).0, Some("B"));
+        assert_eq!(verdict(1, [b, b]).0, None);
+        assert_eq!(verdict(3, [b, Some(Some("A"))]).0, None);
+        assert_eq!(verdict(3, [b, none]).0, None);
+        assert_eq!(verdict(3, [none, b]).0, None);
+        assert_eq!(verdict(3, [none, none]).0, None);
+        // A run without the scored figure: no fallback to anything else.
+        assert_eq!(verdict(3, [None, b]), (None, "no scored average fps or p99 frame ms for every run"));
+        assert_eq!(verdict(3, [b, None]).0, None);
+    }
+
+    #[test]
+    fn a_scored_row_before_the_marker_or_unchecked_presents_refuse() {
+        let first = |j: Json, a: i64| {
+            let segments = Json::parse(&format!(
+                r#"[{{"id":0,"name":"spin","origin_ms":40000,"duration_ms":1000,"intervals":[[{a},1000,true]],"crossings":[[{a},1000]]}}]"#
+            )).unwrap();
+            put(j, &["board", "eligibility", "segments"], segments)
+        };
+        let pair = |b: Json| named(vec![summary("x", "1", 25.0, 330.0), b]);
+        for a in [0, -2] {
+            let out = compare(&pair(first(summary("y", "1", 25.0, 330.0), a)), &Options::default()).unwrap();
+            assert!(!out.refused, "{a}: {}", out.text);
+        }
+        // Even with no problem recorded (a summary from before the rule).
+        let out = compare(&pair(first(summary("y", "1", 25.0, 330.0), -3)), &Options::default()).unwrap();
+        assert!(out.refused && out.text.contains("interval evidence failed"), "{}", out.text);
+        // A record from before the Present results were looked for.
+        let old = put(summary("y", "1", 25.0, 330.0), &["board", "eligibility", "present_results"], Json::Null);
+        let out = compare(&pair(old), &Options::default()).unwrap();
+        assert!(out.refused && out.text.contains("legacy interval evidence (regenerate from complete logs)"), "{}", out.text);
     }
 
     #[test]
@@ -1109,13 +1233,20 @@ mod tests {
     }
 
     /// `j` with `value` at `path` (objects on the way exist).
-    fn set(mut j: Json, path: &[&str], value: &str) -> Json {
+    fn set(j: Json, path: &[&str], value: &str) -> Json {
+        put(j, path, Json::from(value))
+    }
+
+    /// `j` with `value` at `path`; Null takes the key away.
+    fn put(mut j: Json, path: &[&str], value: Json) -> Json {
         let mut at = &mut j;
         for (i, key) in path.iter().enumerate() {
             let Json::Obj(fields) = at else { panic!("not an object at {key}") };
             if i + 1 == path.len() {
                 fields.retain(|(k, _)| k != key);
-                fields.push(((*key).to_owned(), Json::from(value)));
+                if !matches!(value, Json::Null) {
+                    fields.push(((*key).to_owned(), value));
+                }
                 return j;
             }
             at = &mut fields.iter_mut().find(|(k, _)| k == key).unwrap().1;
@@ -1279,6 +1410,7 @@ mod tests {
         assert_eq!(low.get("winner").and_then(Json::str), Some("B"));
         let p99 = list.iter().find(|f| f.get("name").and_then(Json::str) == Some("p99 frame ms")).unwrap();
         assert_eq!(p99.get("winner").and_then(Json::str), Some("B"), "fewer ms is better");
+        assert_eq!(out.json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{}", out.text);
         // Made up from the seconds on one side, every frame on the other: not compared.
         let mixed = named(vec![with(summary("x", "1", 25.0, 330.0), "per frame", 40.0, 30.0, None), with(summary("y", "1", 25.5, 330.0), "estimated from the seconds' percentiles", 42.0, 33.0, None)]);
         let out = compare(&mixed, &Options::default()).unwrap();

@@ -269,7 +269,27 @@ pub struct Summary {
     /// When it was not followed by a frame line: the title stalled to the
     /// end of the log (or to the gate's stall stop).
     pub stalled: Option<(f64, String)>,
+    /// When the engine said a swap chain Present did not plainly succeed
+    /// ([`PRESENT_NOT_OK`]). It says so once for each result, so a later
+    /// Present with the same result is not in the log.
+    pub present_not_ok: Vec<f64>,
 }
+
+/// vicity-gpu host.rs `presented()`: a Present whose result was not S_OK. The
+/// performance log's meter still counts that call as a frame, and the line
+/// comes once per result code, so it proves only the first of each.
+pub const PRESENT_NOT_OK: &str = "Present did not plainly succeed";
+
+/// How far a scored row may begin before its segment's start marker: the
+/// millisecond of uncertainty of each of the two clocks (the same slack as
+/// the presents' sum against the row's span). More is time before the marker,
+/// scored as if it were inside.
+pub const BOUNDARY_SLACK_MS: i64 = 2;
+
+/// The eligibility record's `present_results`: the log was searched for
+/// [`PRESENT_NOT_OK`] through the end of scored time. A record without it is
+/// from before that rule and proves nothing of the Presents' results.
+pub const PRESENT_RESULTS_CHECKED: &str = "checked in the log";
 
 /// What an exit code of `vicity-engine.exe` means.
 pub fn exit_meaning(code: u32) -> &'static str {
@@ -604,6 +624,7 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
         no_device: None,
         hang_last: None,
         stalled: None,
+        present_not_ok: Vec::new(),
     };
     // The times the title's end began, by what began it.
     let mut ended_at: Option<f64> = None;
@@ -643,6 +664,9 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
             continue;
         }
         mentions(p.msg, &mut s.mentioned);
+        if p.msg.contains(PRESENT_NOT_OK) {
+            s.present_not_ok.push(p.t);
+        }
         if let Some(i) = p.msg.find("no frame begun for ") {
             let what = &p.msg[i..];
             s.hang_last = Some((p.t, what[..what.find(')').map_or(what.len(), |e| e + 1)].to_owned()));
@@ -1264,6 +1288,14 @@ impl Summary {
                             Json::from((ms(frame.t) - origin) as f64)])
         }).collect();
 
+        // Said once per result: one said before the end of the scored time
+        // can hide a repeat inside it, so that is refused too.
+        let scored_end = self.measured().0.iter().map(|&(_, b)| b).reduce(f64::max);
+        if let Some(end) = scored_end
+            && self.present_not_ok.iter().any(|&t| ms(t) <= ms(end))
+        {
+            problems.insert("Present did not plainly succeed by the end of scored time");
+        }
         let mut segments = Vec::new();
         let mut stalls = Vec::new();
         let mut previous_end = origin;
@@ -1283,6 +1315,11 @@ impl Summary {
                 let (from, to) = (ms(row.t - row.span), ms(row.t));
                 if cursor.is_some_and(|last| from != last) || to - from < crate::perf::MIN_ROW_MS {
                     problems.insert("gap or overlap");
+                }
+                // inside() takes a row by its end. One that began before the
+                // marker would score time before the segment as inside it.
+                if keep && from < a - BOUNDARY_SLACK_MS {
+                    problems.insert("scored row begins before its segment");
                 }
                 if row.dropped != Some(0.0) {
                     problems.insert("missing CSV drop count or dropped work");
@@ -1341,6 +1378,7 @@ impl Summary {
             .with("clock", self.play_source)
             .with("source", "unix_ms+presents_us")
             .with("confidence", if problems.is_empty() { "row" } else { "unverified" })
+            .with("present_results", PRESENT_RESULTS_CHECKED)
             .with("stalls", stalls)
             .with("problems", problems.into_iter().map(Json::from).collect::<Vec<_>>())
             .with("frame_windows_ms", frames)

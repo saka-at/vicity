@@ -1,12 +1,14 @@
 A: a  B: b
 B differs from A in: build aaaaaaaaaaaa -> bbbbbbbbbbbb
+whole gameplay after the skip (unscored: diagnostic only, never a winner):
   pair 1: median fps 50.0 -> 60.0 (+10.00), median frame ms 20.0 -> 16.7 (-3.30)
   pair 2: median fps 50.0 -> 60.0 (+10.00), median frame ms 20.0 -> 16.7 (-3.30)
   pair 3: median fps 50.0 -> 60.0 (+10.00), median frame ms 20.0 -> 16.7 (-3.30)
-median fps: B - A = +10.00 ± 0.00 (standard error, 3 pairs); 95% interval +10.00 to +10.00: B is better
-median frame ms: B - A = -3.30 ± 0.00 (standard error, 3 pairs); 95% interval -3.30 to -3.30: B is better
-segment spin: median fps A 50.0, B - A = +10.00 ± 0.00; 95% interval +10.00 to +10.00
-leaderboard figures (per frame):
+  median fps: B - A = +10.00 ± 0.00 (standard error, 3 pairs); 95% interval +10.00 to +10.00
+  median frame ms: B - A = -3.30 ± 0.00 (standard error, 3 pairs); 95% interval -3.30 to -3.30
+segments' per-second medians (unscored: diagnostic only, never a winner):
+  segment spin: median fps A 50.0, B - A = +10.00 ± 0.00; 95% interval +10.00 to +10.00
+scored leaderboard figures (per frame):
   average fps: A 49.14, B - A = +48.27 ± 0.00; 95% interval +48.27 to +48.27: B is better
   median fps (of the frames): A 50.00, B - A = +50.00 ± 0.00; 95% interval +50.00 to +50.00: B is better
   1% low fps: A 25.00, B - A = +75.00 ± 0.00; 95% interval +75.00 to +75.00: B is better
@@ -18,3 +20,4 @@ leaderboard figures (per frame):
   frames over 50 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no winner
   frames over 100 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no winner
   ms a frame per 1,000 draws: A 6.78, B - A = -3.36 ± 0.00; 95% interval -3.36 to -3.36: B is better
+verdict (scored board: average fps and p99 frame ms): B is better

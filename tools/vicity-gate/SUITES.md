@@ -124,7 +124,7 @@ trigger resets. A partial write or acknowledgement cannot claim that ID.
 | Workload | CSV `draws`, `dropped`, board exclusions and kept time. Optional activity check exports `rt-stream.csv` with frame, segment and triangle counts | Streamed triangles aligned to kept rows. The optional RT audit alone does not prove complete coverage. |
 | Replay and resets | Scenario requests, `pad step not written` failures in gate-lines, some input log lines (summary retains at most 16) | Complete ordered requested, written and consumed IDs including neutral reset acknowledgements. |
 | Interference | Pad changes in `input-recorded.txt`, reconstructed entry holds in `input-recorded-segments.txt`, `person_input` and report note when detected | Positive observation of no held/manual input across devices and no menu input after world control. Silence is insufficient. V1 conservatively rejects any recorded human pad use. |
-| Exact pacing | CSV `unix_ms`, `presents_us`, frame lines, summary `board.figures`, `board.eligibility` v2 including stalls and `scored_us` | Available with complete current logs. Legacy or estimated data cannot score. |
+| Exact pacing | CSV `unix_ms`, `presents_us`, frame lines, summary `board.figures`, `board.eligibility` v2 including stalls and `scored_us` | Available with complete current logs. Legacy or estimated data cannot score. Neither can a run whose log says `Present did not plainly succeed` at or before the end of scored time (the engine says it once per result code, so an earlier line can hide a repeat), nor a scored row that begins more than 2 ms before its segment's start marker. Records without `board.eligibility.present_results` are legacy. |
 | Completion | Reporter verdict, stop and exit lines, launcher rejection and restore fields when wrapped | `terminal_ok` after verified exit and restoration (#97). A reporter PASS can precede cleanup. This proposed field must come from the finalizer. |
 
 ## Results
@@ -152,6 +152,11 @@ average FPS or higher p99 ms, >50 or >100 ms frames per minute, or maximum
 ms is worse. For p99, `board.rs` sorts frame times from fastest to slowest
 and takes zero-based index `floor(n * 0.99)`, capped at the last index.
 With 100 frames this is the longest frame.
+
+Only the scored board can decide. The whole-gameplay medians and per-second
+segment medians include time outside the scored rows. `compare` prints them
+labelled unscored and never names a winner from them. Its verdict needs the
+board's average fps and p99 frame ms to name the same side past the noise.
 
 A single pair per scene is an observation. The tool names no winner and
 uses no significance threshold. Repeats are needed to distinguish a
