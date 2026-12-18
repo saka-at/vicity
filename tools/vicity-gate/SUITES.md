@@ -34,8 +34,10 @@ The fixtures show all required fields. The top-level `schema` is
 | `full7-v1` | Smoke3 then `sunset` exterior RT on foot, `wet-night` outdoor reflections on foot, `low-flyover` scripted flyover, `water` boat |
 
 All scenes inherit `lane` (cold or warm), `traversal` (first or revisit),
-`render` (actual input width x height), `preset`, `rt` (true for Full7)
-and `fg` (false). Pin the title, save tree and settings by SHA-256,
+`render_policy`, `render`, `output`, `preset`, `rt` (true for Full7)
+and `fg` (false). Both fixtures declare native 1440p. Older definitions
+must explicitly declare the policy and both sizes before use.
+Pin the title, save tree and settings by SHA-256,
 and each scene's scenario separately. Use the gate's normalized scenario
 text (`Scenario::hashed_text`). Write UTF-8 with LF or CRLF line endings.
 Remove comments from `#` onward, trim and skip empty lines, collapse
@@ -71,6 +73,63 @@ a proof-reported `streamed_triangles` of at least `min_streamed_triangles`.
 The producer must sum triangles over kept rows. The validator checks only
 the reported total and does not reconstruct it from the optional RT audit.
 
+### Scored checkpoint coverage
+
+Keep each entire inclusive window within
+`1000 <= from_ms <= to_ms <= duration_ms - 1500`. For a 10 s route the
+first permitted time is 1000 ms and the last is 8500 ms. The parser
+rejects windows beyond those limits because the CSV clock can be out
+of phase with the markers. Ordinary admission allows the first row to
+start up to 1000 ms late and the last row to end strictly less than
+1500 ms (`perf::STALL_MS`) early. These bounds ensure that every allowed
+sample has a row in an admitted run. That row can still be excluded.
+
+Each observed `checkpoints[].at_ms` must also fall in a kept row of that
+run's only `board.eligibility.segments[].intervals` array. The checker
+uses the same segment-relative clock for both. A row `[start, end, true]`
+covers `start <= at_ms < end`. The row starting at a shared boundary owns
+the sample. A false keep flag or missing row invalidates that
+checkpoint, even if both arms omit the same work and meet the time minimum.
+An exclusion elsewhere still has to pass ordinary admission and matching.
+CSV drops invalidate the run independently of the keep flag.
+
+Step B must map observed sample times to the marker clock. The diagnostic
+trace's script ticks and log receipt times alone cannot establish that
+mapping. Withhold proof if timing uncertainty could change row membership.
+This check covers only the observed instant at row precision. A sample
+in the last millisecond before an exclusion can pass. The route owner
+still needs to specify required bands or minimum retained times around
+critical checkpoints and a terminal band ending at the marker (#130).
+The timing windows above describe when a checkpoint may be reached. They
+impose no minimum workload. A crossing row ending after the marker is
+outside the board. Its extent cannot locate a hitch relative to the marker.
+
+### Render policy and observed sizes
+
+The definition requires `render_policy` and two exact `widthxheight` strings
+(positive decimal u32 dimensions without signs or leading zeros).
+
+| `render_policy` | Example `render` | Example `output` | Required settings |
+| --- | --- | --- | --- |
+| `native` | `2560x1440` | `2560x1440` | Identical sizes, `VICITY_UPSCALER=off`, `game.scaling_mode=1/1` |
+| `upscaled` | `2560x1440` | `3840x2160` | Active `VICITY_UPSCALER` of `fsr`, `dlss` or `xess` |
+
+Each scene's proof must match the declared `render` and `output` separately.
+An aligned FSR input such as `1920x1088` must be pinned exactly. Equal-size
+FSR still requires `upscaled`. Missing or malformed observations fail.
+Step B must observe the actual scene input and the Present back buffer
+respectively, covering all kept work including any pre-marker portion
+of the first row. Check the initial and final modes
+and track changes between them, including changes with the same viewport.
+Emit each value only for a single verified size throughout. Omit it on a
+mode change, missing coverage or unknown size. Either omission fails.
+
+Both policies require the exact `settings.gate.audited_scene` string
+`<render> to <output>`, `VICITY_RESOLUTION` equal to `output` and
+`game.frame_generation=off`. The audit uses the configured display mode
+and cannot supply the proof's `output`. The checker trusts the producer's
+observations and cannot detect an unreported mode switch.
+
 ## Evidence contract and gaps
 
 For a flyover require exactly one gate message for that segment with
@@ -103,7 +162,8 @@ trigger resets. A partial write or acknowledgement cannot claim that ID.
     {"id": "late", "at_ms": 8000, "position": [120, 1, 0], "distance_m": 120}
   ],
   "end": [150, 1, 0], "end_distance_m": 150,
-  "render": "2560x1440", "fg": false, "rt": true, "preset": "Ultra",
+  "render": "2560x1440", "output": "2560x1440",
+  "fg": false, "rt": true, "preset": "Ultra",
   "streamed_triangles": 120,
   "requested": ["accelerate-1", "neutral"],
   "written": ["accelerate-1", "neutral"],
@@ -120,11 +180,11 @@ trigger resets. A partial write or acknowledgement cannot claim that ID.
 | Start, duration and readiness | `segments[].start/end/world_step`, `board.eligibility.segments[].origin_ms/duration_ms`, play clock, gate-lines world confirmation and delayed route acknowledgement | Independent world, camera and route readiness times. Bind proof to segment start in Unix ms and observed route duration. |
 | Camera and environment | Scenario directives, world-step status, optional clock-held and route camera messages in gate-lines and VISE log | Observed camera throughout, explicit no-fallback result, weather, local time and interior state. A successful native call alone cannot verify them. |
 | Geometry and progress | Requested teleport and flight points in scenario text | Observed XYZ and heading at start, ordered IDs with elapsed ms, XYZ and cumulative metres, actual end XYZ and distance. |
-| Render and quality | Requested settings including `game.frame_generation`. Optional `-VerifyRender` six-target audit in log and `settings.gate.audited_scene` | Scene-wide actual input dimensions, active RT and preset, runtime FG-off confirmation. A conflicting audit or FG setting fails. |
+| Render and quality | Requested settings and six-target audit via `-VerifyRender` in log and `settings.gate.audited_scene` | Require the audit plus observed `render` and `output` as above, active RT and preset, runtime FG-off confirmation. |
 | Workload | CSV `draws`, `dropped`, board exclusions and kept time. Optional activity check exports `rt-stream.csv` with frame, segment and triangle counts | Streamed triangles aligned to kept rows. The optional RT audit alone does not prove complete coverage. |
 | Replay and resets | Scenario requests, `pad step not written` failures in gate-lines, some input log lines (summary retains at most 16) | Complete ordered requested, written and consumed IDs including neutral reset acknowledgements. |
 | Interference | Pad changes in `input-recorded.txt`, reconstructed entry holds in `input-recorded-segments.txt`, `person_input` and report note when detected | Positive observation of no held/manual input across devices and no menu input after world control. Silence is insufficient. V1 conservatively rejects any recorded human pad use. |
-| Exact pacing | CSV `unix_ms`, `presents_us`, frame lines, summary `board.figures`, `board.eligibility` v2 including stalls and `scored_us` | Available with complete current logs. Legacy or estimated data cannot score. |
+| Exact pacing | CSV `unix_ms`, `presents_us`, frame lines, `board.figures`, `board.interior` and `board.eligibility` v2 | Rebuild legacy summaries from complete logs. Require `present_results` equal to `strict log with Present prefixes and interior rows`, `play_start` matching the gameplay clock and exact `scored_us` for every segment. See below. |
 | Completion | Reporter verdict, stop and exit lines, launcher rejection and restore fields when wrapped | `terminal_ok` after verified exit and restoration (#97). A reporter PASS can precede cleanup. This proposed field must come from the finalizer. |
 
 ## Results
@@ -140,7 +200,15 @@ No scoring is possible with today's logs alone.
 Exit 0 means complete, 2 incomplete and 1 invalid command, definition or
 output error. Human output and optional `vicity-suite-result/1` JSON include
 every required scene, reasons, notes, tested and required counts. The
-header and JSON report `validated`, `definition_sha256` over the exact
+header and JSON always carry the definition's `render_policy`, `render`
+and `output`. A complete result applies only to that policy. For the
+1440p milestone (#92/#135), consumers must require a complete `native`
+result with both sizes `2560x1440`. Reject absent policy and all
+`upscaled` results even when the sizes match. The suite command does
+not certify the milestone. That also requires approved routes, verified
+quality settings, independent driver FG checks and real Windows coverage.
+
+The header and JSON also report `validated`, `definition_sha256` over the exact
 definition file bytes (including whitespace and any BOM), the shared hashes,
 each scene's scenario hash, adapter name, launcher hash and each side's
 engine hash. Unavailable or conflicting pins appear as unavailable (JSON
@@ -153,7 +221,133 @@ ms is worse. For p99, `board.rs` sorts frame times from fastest to slowest
 and takes zero-based index `floor(n * 0.99)`, capped at the last index.
 With 100 frames this is the longest frame.
 
-A single pair per scene is an observation. The tool names no winner and
-uses no significance threshold. Repeats are needed to distinguish a
-difference from run-to-run spread. There is no cross-scene aggregate or
-ranking.
+### Log coverage and segment boundaries
+
+A complete log needs an INFO host device selection with adapter, vendor
+and VRAM strictly before play, a complete INFO host frame or recognized
+title ending strictly after the last measured stretch, and a gate INFO exit
+with eight hex digits at or after that engine evidence. An optional exit
+description must match the code. A diagnostic PASS alone does not qualify.
+
+Scan raw and colour-stripped lines for `Present did not plainly succeed`
+anywhere, even without a timestamp. Reject truncated host WARN messages
+that are prefixes of the swap-chain Present warning, even at end of file.
+Other complete swap-chain messages need no final newline.
+The engine logs each code only once,
+after the call. A warning at any time disqualifies the run. Only numeric
+ANSI SGR colours are stripped. Require a valid UTC timestamp, level, target
+and message on nonempty lines. Malformed lines, suspect warning fragments,
+non-finite numbers and replacement characters invalidate coverage. The one
+exception after a verified exit is an isolated ASCII word of one to ten
+letters, one space and one replacement character. That line is too short
+to contain a marker or warning and never supplies evidence. The other is
+the shader translator's note on a program whose structure walks became host
+ray queries, which a cold shader cache prints with no time: `RT-HOST`, 16
+lowercase hex digits, `: `, a decimal count without leading zeros,
+` sites as host ray queries, ` and `in place of the walks`, optionally
+followed by ` (with candidate bodies; counted)`, the whole line and ending
+in LF. Its other notes (a program translated with its walks) carry free text
+and stay malformed, as does any cut, damaged or joined copy.
+
+A known limit: a host warning cut inside the log with the next timestamped
+line joined to it, and no damaged byte, is read as one line whose message
+is no prefix of the warning and holds none of the fragments checked, so it
+is not refused. Bytes would have to be lost inside the file with writing
+going on after them; a cut at the end of the file is refused.
+
+For each segment (or gameplay after the skip), take rows ending from one
+second after the start through the end, inclusive. Reject a candidate
+starting before the exact start or extending past the end. Reject total
+present time over the segment duration. Require the existing continuity,
+draw, drop and stall checks even on the first and last candidates.
+`board.figures`, the interval map and `scored_us` preserve this full
+measurement and its usual draw exclusions for diagnostics and suite checks.
+
+Standalone `compare` screens only interior rows. The CSV
+clock is truncated to milliseconds after the presenting thread cuts a row.
+Discard the first and last candidate of **each** stretch in every run,
+before applying the draw filter. The first guard begins at a recorded
+stamp at or after the marker. Its cut follows that stamp, so the next
+row starts inside. The last guard puts the preceding cut at least one
+row before the end stamp. Require at least one kept interior row per
+stretch. Neither guard's presents, whole-gameplay medians nor segment
+frame-line medians can vote.
+
+Check the full interval maps before trimming. Apply the following rule
+separately to each stretch across **all** runs, regardless of pairing.
+Number interior candidates from 1, including excluded rows. Let m be the
+smallest interior count in that stretch.
+
+- Equal counts use positions 1 through m.
+- Counts m and m + 1 use positions 2 through m in every run. This drops
+  both possible extra edges of the longer interior and the first position
+  of the shorter one. For example, 59 and 60 candidates leave 57 and 58
+  interiors, then 56 common positions before draw exclusions.
+- A larger difference fails interval alignment.
+
+Apply the original keep flags at the selected positions. Alignment
+requires the flags to match. Never replace an exclusion with another
+row. An empty retained stretch prevents a verdict.
+
+The choice depends only on counts and ordinal positions. Swapping A and B
+or changing the frame times of either extra edge cannot select different
+rows. This matches row counts, without claiming identical wall-clock coverage.
+
+When all counts match, use the original `board.interior` headlines. For a
+mixed batch, `board.eligibility.segments[].interior_us` records each kept
+interior row as space-separated integer microseconds and each exclusion as
+`null`. Check row durations and reproduce the full interior frame count,
+duration and headlines before scoring. Pool all retained frames per run.
+Round FPS (frame count times one million divided by total microseconds)
+and p99 ms (zero-based sorted index `floor(99 * frames / 100)`) to the
+nearest hundredth, ties up, with integer arithmetic. Only for such a
+mixed batch does the comparison JSON have `common_rows`, the kept count per
+stretch, and `verdict.source` `common interior rows` (otherwise
+`board.interior`). Regenerate older summaries
+from complete logs and CSVs to establish the stricter warning check.
+
+### Standalone comparison
+
+Require one valid 64-digit engine SHA-256 per run, compared without regard
+to hex case. Check every within-side pair and a consistent set of A/B
+differences even under `--other-pc`. A path cannot mask conflicting
+non-path values. A/A measures noise. Require unique, non-overlapping play
+clocks and 3 to 32 pairs. Use `--min-pairs` for a higher minimum, including
+6 for the phone route. The summaries carry no scenario minimum.
+
+Pairing. The files are given as `a1 b1 a2 b2 ...`: A is every file at an
+odd place, B every file at an even place. The runs, ordered by their play
+clock starts (`gameplay.start`), must form consecutive blocks of two runs,
+each block holding one A and one B. Pair k is block k, and its `d` is B
+minus A of that block, whatever order the files were given in. So
+`A B A B ...`, the lab's balanced `A B B A A B B A ...` and `B A A B ...`
+qualify; `A A B B ...`, `A A A B B B` or any block holding two runs of one
+side do not (`no verdict: the runs are not interleaved in time`). The output
+lists the pairs as blocks (`pairs (blocks of two in play clock order): 1 a1
+b1, 2 b2 a2, ...`, each block's runs in play order). Runs that form no blocks
+are paired as given, for the numbers only.
+
+Read each play start at UTC microsecond precision, converted to this PC's
+local day or the specified `--utc-offset`. A run crossing midnight counts
+on its start day. Unknown local offsets prevent a verdict. Different
+start days require `--allow-multi-day`.
+
+For interior average FPS and p99 frame ms, quantise each input to
+hundredths before subtracting. Withhold a verdict outside the arithmetic
+range of 10,000,000 fps or 10,000,000 ms per input. For each figure
+report paired `n`, mean difference, sample standard deviation (divisor `n - 1`),
+`SE = sd / sqrt(n)` and `t = mean / SE` when defined. A figure qualifies
+only if the sample deviation exceeds one hundredth and absolute t exceeds
+the two-sided 95% Student cutoff at `n - 1` degrees of freedom. Round the
+cutoff up to six decimal places and retain any stricter historical cutoff.
+The comparison uses squared integer sums, independently of display rounding.
+
+Both figures must favor the same side (higher FPS, lower p99). Only the
+joint screen can name a side. Otherwise read `no verdict` and the reason.
+JSON `verdict.rule` records the files, pairing, days and zone. The lab
+applies its own predeclared rule for merge decisions.
+
+`suite compare` takes a single pair per scene: an observation. It names no
+winner and uses no significance threshold. Repeats are needed to
+distinguish a difference from run-to-run spread. There is no cross-scene
+aggregate or ranking.

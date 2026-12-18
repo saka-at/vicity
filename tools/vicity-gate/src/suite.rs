@@ -4,6 +4,7 @@ mod sha256;
 use crate::{board, compare, json::Json, perf, report};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, String>;
@@ -182,6 +183,14 @@ impl Scene {
             {
                 return Err(format!("invalid checkpoint {name}"));
             }
+            // compare::windows admits a first start <= 1000 and a final
+            // end > duration - STALL_MS. Rows are half-open, windows inclusive.
+            let latest = duration - perf::STALL_MS as u64;
+            if from < 1000 || to > latest {
+                return Err(format!(
+                    "checkpoint {name} window must be within 1000..={latest} ms to avoid partial CSV rows"
+                ));
+            }
             previous_end = Some(to);
             let point = position(cp, "position")?;
             points.push(point);
@@ -249,12 +258,21 @@ impl Suite {
             return Err("invalid RT state (Full7 requires RT)".into());
         }
         string(&spec, "preset")?;
-        let valid_size = |s: &str| s.parse::<u32>().is_ok_and(|v| v > 0);
-        if !string(&spec, "render")?
-            .split_once('x')
-            .is_some_and(|(x, y)| valid_size(x) && valid_size(y))
-        {
-            return Err("expected render widthxheight".into());
+        let valid_size = |s: &str| !s.starts_with(['+', '0']) && s.parse::<u32>().is_ok();
+        for key in ["render", "output"] {
+            if !string(&spec, key)?
+                .split_once('x')
+                .is_some_and(|(x, y)| valid_size(x) && valid_size(y))
+            {
+                return Err(format!("expected {key} widthxheight"));
+            }
+        }
+        match string(&spec, "render_policy")? {
+            "native" if spec.get("render") != spec.get("output") => {
+                return Err("native requires identical render and output".into());
+            }
+            "native" | "upscaled" => {}
+            _ => return Err("expected native or upscaled render_policy".into()),
         }
         let entries = array(&spec, "scenes")?;
         if entries.len() != n {
@@ -279,7 +297,7 @@ fn near(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
 }
 
 impl Scene {
-    fn progress(&self, proof: &Json, duration: u64) -> Result<()> {
+    fn progress(&self, proof: &Json, duration: u64, intervals: &[(Range<f64>, bool)]) -> Result<()> {
         let spec = &self.spec;
         let radius = number(spec, "position_tolerance_m")?;
         let slack = number(spec, "distance_tolerance_m")?;
@@ -315,6 +333,16 @@ impl Scene {
                     cp.id
                 ));
             }
+            // Both clocks are relative to the segment marker. At a shared
+            // boundary the new row owns the sample, as in the gate collector.
+            let at = time as f64;
+            let index = intervals.partition_point(|(row, _)| row.end <= at);
+            let Some((_, kept)) = intervals.get(index).filter(|(row, _)| row.contains(&at)) else {
+                return Err(format!("checkpoint {} at {time} ms has no scored interval", cp.id));
+            };
+            if !kept {
+                return Err(format!("checkpoint {} at {time} ms in excluded interval", cp.id));
+            }
             last_time = time;
             last_distance = distance;
         }
@@ -330,7 +358,8 @@ impl Scene {
 
     fn evidence(&self, suite: &Json, summary: &Json, proof: &Json) -> Result<()> {
         expect(proof, "schema", "vicity-scene-proof/1")?;
-        for key in ["suite", "lane", "traversal", "render", "fg", "rt", "preset"] {
+        // The audit's configured output cannot replace a Present observation.
+        for key in ["suite", "lane", "traversal", "render", "output", "fg", "rt", "preset"] {
             expect(proof, key, field(suite, key)?.clone())?;
         }
         for key in ["id", "kind", "weather", "minute_of_day", "indoors", "camera"] {
@@ -359,17 +388,25 @@ impl Scene {
             return Err("expected one eligibility segment".into());
         };
         let origin = count(span, "origin_ms")? as f64;
+        // Admission checks row order and continuity. measure() independently
+        // rebuilds the entire map from the log and CSV before a scene counts.
+        let intervals = array(span, "intervals")?
+            .iter()
+            .map(|row| {
+                if let Json::Arr(parts) = row
+                    && let [Json::Num(start), Json::Num(end), Json::Bool(keep)] = parts.as_slice()
+                    && start < end
+                {
+                    return Ok((*start..*end, *keep));
+                }
+                Err("invalid eligibility interval".into())
+            })
+            .collect::<Result<Vec<_>>>()?;
         // A kept row can straddle the start marker. Its presents also need
         // readiness, even when the marker itself came late enough.
-        let first = array(span, "intervals")?
+        let first = intervals
             .iter()
-            .find_map(|row| match row {
-                Json::Arr(parts) => match parts.as_slice() {
-                    [Json::Num(start), _, Json::Bool(true)] => Some(*start),
-                    _ => None,
-                },
-                _ => None,
-            })
+            .find_map(|(row, keep)| keep.then_some(row.start))
             .ok_or("no kept intervals")?;
         for key in ["world_ready_ms", "camera_ready_ms", "route_ready_ms"] {
             if count(proof, key)? as f64 >= origin + first.min(0.) {
@@ -386,10 +423,11 @@ impl Scene {
         if count(proof, "duration_ms")? != duration {
             return Err("truncated route or wrong duration".into());
         }
+        self.progress(proof, duration, &intervals)?;
         if count(span, "scored_us")? < count(&self.spec, "min_scored_ms")? * 1000 {
             return Err("insufficient scored time".into());
         }
-        self.progress(proof, duration)
+        Ok(())
     }
 
     fn identity(&self, suite: &Json, summary: &Json) -> Result<()> {
@@ -407,10 +445,17 @@ impl Scene {
         string(field(summary, "adapter")?, "name")?;
         let settings = field(summary, "settings")?;
         expect(settings, "game.frame_generation", "off")?;
-        if let Some(audit) = settings.get("gate.audited_scene") {
-            if audit.str().and_then(|s| s.split_once(" to ")).map(|(size, _)| size) != Some(string(suite, "render")?) {
-                return Err("conflicting audited render dimensions".into());
-            }
+        let render = string(suite, "render")?;
+        let output = string(suite, "output")?;
+        if string(settings, "gate.audited_scene")? != format!("{render} to {output}") {
+            return Err("conflicting audited render dimensions".into());
+        }
+        expect(settings, "VICITY_RESOLUTION", output)?;
+        if string(suite, "render_policy")? == "native" {
+            expect(settings, "VICITY_UPSCALER", "off")?;
+            expect(settings, "game.scaling_mode", "1/1")?;
+        } else if !matches!(string(settings, "VICITY_UPSCALER")?, "fsr" | "dlss" | "xess") {
+            return Err("wrong VICITY_UPSCALER".into());
         }
         if summary.get("person_input") != Some(&Json::Null) {
             return Err("manual input or missing person_input".into());
@@ -697,6 +742,12 @@ impl Suite {
         for key in ["suite", "lane", "traversal"] {
             let value = self.spec.get(key).and_then(Json::str).unwrap();
             let _ = write!(text, "{value} ");
+            json = json.with(key, value);
+        }
+        // Equal sizes can still mean FSR. Always report the checked policy.
+        for key in ["render_policy", "render", "output"] {
+            let value = self.spec.get(key).and_then(Json::str).unwrap();
+            let _ = write!(text, "{key}={value} ");
             json = json.with(key, value);
         }
         let _ = writeln!(text, "{status} {tested}/{required}");
