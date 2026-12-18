@@ -179,6 +179,8 @@ before Collect.
   for release. This allows roughly 7 s of extra lag beyond the expected
   3 s to release. It does not establish that the clocks agree.
 * Checkpoints use the first sample received 0 to 500 ms after each target.
+  Several samples can share a receipt timestamp. The actual sample may
+  precede the target by a polling or flush interval.
   At 30 m/s that can mean 15 m of travel against a 5 m flight radius.
   Choose a flyover speed so 0.5 s times speed stays well under the checkpoint
   radius. Sampling can cause a miss. Keep the rejection and inspect the trace.
@@ -222,7 +224,7 @@ One synthetic sample follows.
 S93 run=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa seq=165 tick_ms=15089 event=sample x=-1102.213 y=789.837 z=5.900 yaw=0.00 speed=0.00 hour=12 minute=0 actor=ped driver=0 model=0x6B13B6B43F959856
 ```
 
-Each sample has two preceding records with the same tick. `view` reports final
+Outside ProvenOnly, each sample has two preceding records with the same tick. `view` reports final
 rendered yaw, pitch and FOV in degrees, camera rendering, previous/next and
 requested weather hashes, freeze, rain and puddle levels, clock pause.
 Only equal endpoints matching the request support stable weather. A transition
@@ -232,8 +234,12 @@ candidate), ped water and standing-on-vehicle flags, boat/car classification,
 estimated ground Z (actor Z minus height above ground), snap result, collision
 and optional accelerator response. Check the returned seat and driver -1 identity.
 Speed is vector magnitude in presumed m/s. Exact units, flags, VISE revision
-and observer cost need a rig check. Missing values use ? or unknown. Missing
-XYZ fails as `missing position`. A malformed sample fails as `truncated trace`.
+and observer cost need a rig check. Optional calls are protected individually.
+A failed call emits `event=probe NAME=unavailable ok=0` once, including a
+failure after a successful read. Repeated fields use `?` or `unknown` for
+unavailable or inapplicable values. A signed hash or negative FOV is unusable.
+Scouts retain missing XYZ. Timed runs reject it as `missing position`.
+An incomplete record fails as `truncated trace`.
 The camera uses a fixed script view, 3 m behind on foot, 7 m following vehicle
 heading, or 1.5 m above the flight actor. Scouts request pitch -8 and FOV 60.
 Check against the [VISE 0.3.1 host and title profile](https://github.com/letilav0/VISE/tree/v0.3.1)
@@ -252,19 +258,44 @@ x,y,z,heading,time,weather,label
 ```
 
 ```powershell
-& "$gate\suite.ps1" Scout -Points "$lab\points.csv" -Job "$lab\survey01"
+& "$gate\suite.ps1" Scout -Lab $lab -Points "$lab\points.csv" -Job "$lab\survey01"
 & "$gate\suite.ps1" Check -Scene house
 ```
 
-Scout only writes `survey01\survey.scenario`. Use that path in field seven
+Use simple absolute paths inside the existing workspace selected by `-Lab`
+(default current directory). Supply a regular CSV and a new job folder with
+an existing parent. Traversal, links, wildcards and device names are refused.
+Scout writes only `survey01\survey.scenario`. Use that path in field seven
 of the held shot row above. One process visits the points in order, one script
 reload per point after release, with 10 s settle (30 for rain/thunder),
-3 s guard and a 30 s segment each. A 20 s load timeout skips the point.
-A bad snap, water, standing on a vehicle, missing surface data or suspect
-height at placement requests a return to the previous position and skips
-the point. A roof at the expected height cannot be ruled out. Use plausible
-street elevations and inspect every burst. Other errors abort the survey.
-Keep the unvisited cards. Never use a survey for timing.
+3 s guard and a 30 s segment each.
+
+Leave unknown Z empty or use `?` to seed the search at zero. A placement
+scout or survey can try three heights, with a new streaming request each
+time (up to 20 s each) and a second after each placement. It estimates
+ground from the observed actor Z and height, then retries one metre above
+that estimate when needed. A low seed without a usable height may need a
+higher probe. Inspect `groundProbes` and `placement`. The final `dz` stays
+relative to the original seed. Missing readings, large offsets, water and
+vehicles still get pictures. A load timeout can leave the actor over empty
+space. Never treat a placement attempt as evidence of collision. After an
+observed hazard or unresolved load the survey attempts to return the ped
+to the previous position on release. Roofs and changing traffic remain risks.
+
+Cards keep named failures in `unavailable`. Surface classification uses
+observed water, on-vehicle, collision and image evidence. `under water`
+means the in-water flag was true. `blank or unstreamed` includes a possible
+gradient. Missing evidence and unconfirmed default readings stay `unknown`.
+Even `ok` is a surface screen only. Inspect the camera, issues and every
+burst. Keep unvisited cards. Never use a survey for timing.
+
+For the r4 placement path use `Scout -ProvenOnly` with explicit heights.
+The generated name `s93-scout-proven-survey` selects it under the held
+runner. For a single placement use `s93-scout-proven` or for the two-place
+probe use `s93-scout-proven-probe`. The gate also accepts `-ProvenOnly`
+on placement scouts. This uses the r4 sample, `d` and `camera=unknown`
+records, without camera changes, extra getters, ground retries or tasks.
+It cannot select a flight, vehicle replay or timed route.
 
 For a single location or a flight, copy its scenario, change only `name` to
 `s93-scout-<local-id>` and use the same held runner. Use the checked-in
@@ -305,7 +336,17 @@ guard_ms=3000 and validated=false. Set boot_presses to the scouted maximum
 (1..40 A presses at 3 s intervals, stopping at play detection). Set
 getters_confirmed=true on each verified scene and finally the suite only after
 checking camera, weather, exterior, clock, geometry, class and seat on the rig.
-This enables timed observation. It never certifies a route.
+Also fill `getters-confirmed` in that private manifest from real scout cards.
+For each of `interior`, `water` and `oncar`, replace both nulls with objects
+containing `run` (the 32-character lowercase hex visit nonce) and `value`
+(the observed integer). Require a zero from the dry outdoor yard and a
+positive from a different visit to an independently verified interior,
+submerged point or vehicle roof, respectively. Interior needs a positive
+ID, both flags need 1. Retain the traces and pictures and clear evidence
+when the host changes. The gate checks the recorded values and distinct
+visits. Only the lab can verify their provenance. Until then `verified=0`
+is expected, and Check, Plan, timed routes and Collect remain blocked.
+The record never certifies a route.
 
 * `pins` is four numerical [x,y,z] arrays for the observed actor at the marker,
   10 s, 20 s and end. Use actual vehicle centres for car and boat. Tighten

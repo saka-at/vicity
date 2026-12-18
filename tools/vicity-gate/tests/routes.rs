@@ -88,6 +88,32 @@ fn arm(build: &str, save: &str) -> (String, compare::Selection) {
 }
 
 #[test]
+fn survey_skip_has_no_segment_and_minimum_uses_elapsed_play() {
+    for (end, short) in [(57, true), (58, false)] {
+        let mut log = String::new();
+        let mut line = |t, target: &str, msg: &str| {
+            let stamp = report::format_time(1_900_000_000.0 + f64::from(t));
+            writeln!(log, "{stamp}  INFO {target}: {msg}").unwrap();
+        };
+        line(0, "gate.ps1", "run label=survey seconds=60 scenario=s93-scout-survey");
+        line(0, "gate.ps1", "play clock starts");
+        line(20, "gate.ps1", "survey first unstreamed");
+        line(25, "gate.ps1", "segment second starts");
+        line(end, "vicity_gpu::host", "50.0 fps, 20.0 ms/frame (1.3 ms preparing: copies 0.0 ms 0.3 MB; 9.5 ms on the GPU; 0.0 ms copying back 0.0 MB), 3000 draws/frame; dropped per frame: 0 without a host pipeline (7 being made), 0 indirect executions");
+        line(55, "gate.ps1", "segment second ends");
+        line(end, "gate.ps1", "measurement ends");
+        line(end, "gate.ps1", "setting gate.measurement_error=scout or visual job only");
+        let s = report::summarise("survey", &log, &report::Thresholds { min_play_s: 58., ..Default::default() });
+        assert_eq!(s.gate.seconds, Some(60.));
+        assert_eq!(s.gate.segments.len(), 1);
+        assert_eq!(s.gate.segments[0].name, "second");
+        assert_eq!(s.play_s, f64::from(end));
+        assert_eq!(s.reasons.iter().any(|r| r.contains("--min-play-s")), short, "{:?}", s.reasons);
+        assert!(s.reasons.iter().any(|r| r.contains("scout or visual job only")));
+    }
+}
+
+#[test]
 fn ordinary_comparison_still_controls_admission() {
     let options = compare::Options { intended: Some("build".into()), ..Default::default() };
     let pair = |save| compare::compare(&[arm("a", "same"), arm("b", save)], &options).unwrap();
