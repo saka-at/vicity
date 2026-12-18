@@ -269,7 +269,32 @@ pub struct Summary {
     /// When it was not followed by a frame line: the title stalled to the
     /// end of the log (or to the gate's stall stop).
     pub stalled: Option<(f64, String)>,
+    /// The lines that say a swap chain Present did not plainly succeed
+    /// ([`PRESENT_NOT_OK`]), with a time or not, the engine's or quoted.
+    pub present_not_ok: usize,
+    /// When the engine said which host device it made (`host device:
+    /// selected`, vicity-gpu host.rs): no Present comes before it.
+    pub device_at: Option<f64>,
+    /// Positive coverage evidence, separate from the diagnostic log bounds.
+    engine_through: Option<f64>,
+    exit_at: Option<f64>,
+    /// Damaged or unclassifiable lines.
+    pub unreadable: usize,
 }
+
+/// vicity-gpu host.rs `presented()`: a Present whose result was not S_OK. The
+/// performance log's meter still counts that call as a frame, and the line
+/// comes once per result code, so it proves only the first of each. Its time
+/// bounds that Present only from above (the line follows the call), and the
+/// CSV's rows carry no such count, so no time in the log proves that Present
+/// outside the scored rows: any such line in the log refuses the run.
+pub const PRESENT_NOT_OK: &str = "Present did not plainly succeed";
+
+/// The eligibility record's `present_results`: every line of a complete log
+/// (see [`Summary::eligibility_json`]) was searched for [`PRESENT_NOT_OK`]. A
+/// record without it, or with another value (an earlier rule's), proves
+/// nothing of the Presents' results.
+pub const PRESENT_RESULTS_CHECKED: &str = "strict log and interior rows";
 
 /// What an exit code of `vicity-engine.exe` means.
 pub fn exit_meaning(code: u32) -> &'static str {
@@ -310,18 +335,39 @@ pub fn parse_time(s: &str) -> Option<f64> {
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !s.ends_with('Z') {
         return None;
     }
-    let n = |r: std::ops::Range<usize>| s.get(r).and_then(|t| t.parse::<i64>().ok());
+    let n = |r: std::ops::Range<usize>| {
+        let digits = s.get(r)?;
+        digits.bytes().all(|c| c.is_ascii_digit()).then(|| digits.parse::<i64>().ok())?
+    };
     let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
     let frac = match b[19] {
-        b'.' => format!("0{}", &s[19..s.len() - 1]).parse::<f64>().ok()?,
-        b'Z' => 0.0,
+        b'.' if (22..=27).contains(&b.len()) => n(20..b.len()-1)? * 10_i64.pow(27 - b.len() as u32),
+        b'Z' if b.len() == 20 => 0,
         _ => return None,
     };
     let days = days_from_civil(y, mo, d);
-    Some((days * 86_400 + h * 3600 + mi * 60 + se) as f64 + frac)
+    if civil_from_days(days) != (y, mo, d) || h >= 24 || mi >= 60 || se >= 60 {
+        return None;
+    }
+    let us = (days * 86_400 + h * 3600 + mi * 60 + se) * 1_000_000 + frac;
+    // Keep a single reversible microsecond clock through the seconds API.
+    if us.unsigned_abs() >= 1 << 52 { return None; }
+    let t = us as f64 / 1e6;
+    ((t * 1e6).round() as i64 == us).then_some(t)
 }
 
-/// `2026-12-02T05:22:00.546Z` of seconds since 1970.
+fn precise_time(t: f64) -> String {
+    let us = (t * 1e6).round() as i64;
+    let ms = us.div_euclid(1000);
+    let mut time = format_time(ms as f64 / 1000.);
+    if us.rem_euclid(1000) != 0 {
+        time.pop();
+        time.push_str(&format!("{:03}Z", us.rem_euclid(1000)));
+    }
+    time
+}
+
+/// UTC to milliseconds for display.
 pub fn format_time(t: f64) -> String {
     let ms = (t * 1000.0).round() as i64;
     let (days, rest) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
@@ -330,7 +376,7 @@ pub fn format_time(t: f64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{f:03}Z")
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -339,7 +385,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -369,28 +415,81 @@ fn from_old_names(line: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// The line without its terminal colour codes (`ESC [ ... letter`).
+/// Only SGR colour sequences are formatting. Leave malformed bytes visible
+/// to the diagnostic parser and reject the line as eligibility evidence.
 fn strip_ansi(line: &str) -> std::borrow::Cow<'_, str> {
-    if !line.contains('\u{1b}') {
+    if !line.contains('\x1b') {
         return line.into();
     }
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.clone().next() == Some('[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
+    let mut parts = line.split('\x1b');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let Some((args, text)) = part.strip_prefix('[').and_then(|s| s.split_once('m')) else {
+            return line.into();
+        };
+        if !args.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+            return line.into();
         }
-        out.push(c);
+        out.push_str(text);
     }
     out.into()
+}
+
+fn selected_device(msg: &str) -> bool {
+    let Some((kind, fields)) = msg.split_once(" adapter=") else { return false };
+    let Some((name, fields)) = fields.split_once(" vendor=") else { return false };
+    let Some((vendor, mb)) = fields.split_once(" vram_mb=") else { return false };
+    matches!(kind, "host device: selected high-performance adapter" | "host device: selected adapter")
+        && !name.trim().is_empty()
+        && (vendor == "0" || vendor.strip_prefix("0x").is_some_and(|v| v.len() == 4 && v.bytes().all(|b| b.is_ascii_hexdigit())))
+        && !mb.is_empty() && mb.bytes().all(|b| b.is_ascii_digit()) && mb.parse::<u64>().is_ok()
+}
+
+fn driver_exit(msg: &str) -> Option<u32> {
+    let value = msg.strip_prefix("vicity-engine.exe exited with 0x")?;
+    let hex = value.get(..8)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let code = u32::from_str_radix(hex, 16).ok()?;
+    (value.len() == 8 || value[8..] == format!(" ({})", exit_meaning(code))).then_some(code)
+}
+
+// Unlike the diagnostic parser, coverage needs the complete message.
+// The short form omits copy and pipeline details.
+fn complete_frame(msg: &str) -> bool {
+    fn fields(mut msg: &str, delimiters: &[&str]) -> bool {
+        for &delimiter in delimiters {
+            let Some((number, rest)) = msg.split_once(delimiter) else { return false };
+            if !number.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                || !number.parse::<f64>().is_ok_and(f64::is_finite) {
+                return false;
+            }
+            msg = rest;
+        }
+        msg.is_empty()
+    }
+    fields(msg, &[" fps, ", " ms/frame (", " ms preparing; ", " ms on the GPU), ",
+        " draws/frame; dropped per frame: ", " without a host pipeline"])
+    || fields(msg, &[" fps, ", " ms/frame (", " ms preparing: copies ", " ms ", " MB; ",
+        " ms on the GPU; ", " ms copying back ", " MB), ", " draws/frame; dropped per frame: ",
+        " without a host pipeline (", " being made), ", " indirect executions"])
+}
+
+fn play_marker(msg: &str) -> bool {
+    let Some((at, rest)) = msg.strip_prefix("play clock starts at ").and_then(|s| s.split_once(" s")) else {
+        return false;
+    };
+    if !at.parse::<f64>().is_ok_and(|t| t.is_finite() && t >= 0.) { return false; }
+    if rest.is_empty() { return true; }
+    let Some((lines, tail)) = rest.strip_prefix(" (").and_then(|s| s.split_once(" frame lines in a row at ")) else {
+        return false;
+    };
+    let Some(draws) = tail.strip_suffix(" draws or more, less those dropped)") else { return false };
+    lines.parse::<u32>().is_ok() && draws.parse::<u32>().is_ok()
+}
+
+fn nonfinite_token(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '+'))
+        .any(|token| token.parse::<f64>().is_ok_and(|n| !n.is_finite()))
 }
 
 /// One of the gate's own lines as `gate.ps1` writes it (`Add-Line`): `<time>  INFO gate.ps1: <msg>`, the time to
@@ -604,6 +703,11 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
         no_device: None,
         hang_last: None,
         stalled: None,
+        present_not_ok: 0,
+        device_at: None,
+        engine_through: None,
+        exit_at: None,
+        unreadable: 0,
     };
     // The times the title's end began, by what began it.
     let mut ended_at: Option<f64> = None;
@@ -611,21 +715,54 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
         let line = strip_ansi(raw);
         let line = from_old_names(&line);
         // (PowerShell may start what it appends with a byte-order mark.)
-        let line = line.trim_start_matches('\u{feff}').trim_end();
-        let Some(p) = split(line) else {
+        let line = line.trim_start_matches('\u{feff}');
+        if raw.contains(PRESENT_NOT_OK) || line.contains(PRESENT_NOT_OK) {
+            s.present_not_ok += 1;
+        }
+        // A single short word after a verified exit cannot contain a
+        // timestamp, target or warning. Never use such a line as evidence.
+        if s.exit_at.is_some() && raw.strip_suffix(" \u{fffd}").is_some_and(|word|
+            (1..=10).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphabetic())
+                && !nonfinite_token(word) && !PRESENT_NOT_OK.to_ascii_lowercase().contains(&word.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        let parsed = split(line);
+        if !raw.is_empty() && (raw.contains('\u{fffd}') || line.chars().any(char::is_control)
+            || parsed.as_ref().is_none_or(|p| p.msg.is_empty() || p.target.is_empty()
+                || !p.target.bytes().all(|c| c.is_ascii_alphanumeric() || b"_:.-".contains(&c)))
+            || (!line.contains(PRESENT_NOT_OK) && (line.contains("swap chain:") && line.contains("succeed")
+                || line.contains("did not plainly") || line.contains("plainly succeed")))
+            || nonfinite_token(line))
+        {
+            s.unreadable += 1;
+        }
+        let Some(p) = parsed else {
             // A line of a crash report, or of the title's own output.
             count_events(line, &mut s.events);
             continue;
         };
         let own = p.target == "gate.ps1";
         if !own {
+            if p.target.starts_with("gate.") || p.msg.starts_with("vicity-engine.exe exited with")
+                || p.msg.starts_with("play clock starts") || p.msg.starts_with("segment ") {
+                s.unreadable += 1;
+            }
             start = Some(start.map_or(p.t, |s: f64| s.min(p.t)));
             end = Some(end.map_or(p.t, |e: f64| e.max(p.t)));
         }
         if own {
             gate_line(p.t, p.msg, &mut s);
-            if let Some(hex) = p.msg.strip_prefix("vicity-engine.exe exited with 0x") {
-                s.exit_code = u32::from_str_radix(hex.get(..8).unwrap_or(""), 16).ok();
+            if p.level != "INFO" || (p.msg.starts_with("play clock starts") && !play_marker(p.msg)) {
+                s.unreadable += 1;
+            }
+            if p.msg.starts_with("vicity-engine.exe exited") {
+                // Keep reporting nonzero codes even with a damaged suffix.
+                s.exit_code = p.msg.strip_prefix("vicity-engine.exe exited with 0x")
+                    .and_then(|hex| u32::from_str_radix(hex.get(..8)?, 16).ok());
+                if driver_exit(p.msg).is_none() || s.exit_at.replace(p.t).is_some() {
+                    s.unreadable += 1;
+                }
             }
         }
         // (The gate's copy of what the crash log gained is searched too.)
@@ -643,6 +780,11 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
             continue;
         }
         mentions(p.msg, &mut s.mentioned);
+        if p.target == "vicity_gpu::host" && p.msg.starts_with("host device: selected ") {
+            if p.level != "INFO" || !selected_device(p.msg) || s.device_at.replace(p.t).is_some() {
+                s.unreadable += 1;
+            }
+        }
         if let Some(i) = p.msg.find("no frame begun for ") {
             let what = &p.msg[i..];
             s.hang_last = Some((p.t, what[..what.find(')').map_or(what.len(), |e| e + 1)].to_owned()));
@@ -650,6 +792,9 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
         match p.target {
             "vicity_gpu::host" => {
                 if let Some(f) = frame(p.t, p.msg, thresholds.min_p5_fps.is_some()) {
+                    if p.level == "INFO" && complete_frame(p.msg) {
+                        s.engine_through = Some(p.t);
+                    }
                     frames.push(f);
                 } else if let Some(x) = pace(p.t, p.msg) {
                     paces.push(x);
@@ -666,6 +811,10 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
             // "title: suspending (window closed)", then "title: ending
             // (suspended)" (lifecycle.rs).
             "vicity_hle::modules::lifecycle" => {
+                if p.level == "INFO" && matches!(p.msg, "title: ending (suspended)"
+                    | "title: ending (did not finish suspending in time)") {
+                    s.engine_through = Some(p.t);
+                }
                 if let Some(why) = p.msg.strip_prefix("title: suspending (") {
                     ended_at.get_or_insert(p.t);
                     s.end_how.get_or_insert_with(|| why.split(')').next().unwrap_or("").to_owned());
@@ -819,10 +968,10 @@ fn gate_line(t: f64, msg: &str, s: &mut Summary) {
     } else if let Some(rest) = msg.strip_prefix("segment ") {
         // "segment <name> starts" / "segment <name> ends" (a name has no spaces).
         match rest.split_once(' ') {
-            Some((name, what)) if what.starts_with("starts") && g.segments.len() < 256 => {
+            Some((name, what)) if what == "starts" && g.segments.len() < 256 => {
                 g.segments.push(Segment { name: name.to_owned(), start: t, end: None, world_confirmed: None });
             }
-            Some((name, what)) if what.starts_with("ends") => {
+            Some((name, what)) if what == "ends" => {
                 if let Some(seg) = g.segments.iter_mut().rev().find(|s| s.name == name && s.end.is_none()) {
                     seg.end = Some(t);
                 } else {
@@ -1226,7 +1375,7 @@ impl Summary {
 
     /// Record the actual observations, never a clipped intersection. The
     /// play clock is common to all stretches, including repeated names.
-    fn eligibility_json(&self) -> Json {
+    fn eligibility_json(&self) -> (Json, Json) {
         use crate::board::{eligibility, inside};
         let ms = |t: f64| (t * 1000.0).round() as i64;
         let origin = ms(self.play_start.unwrap_or_default());
@@ -1264,25 +1413,56 @@ impl Summary {
                             Json::from((ms(frame.t) - origin) as f64)])
         }).collect();
 
+        // Complete evidence: the whole log read, from the host device (no
+        // Present before it) to past the scored time and the driver's exit line.
+        let scored_end = self.measured().0.iter().map(|&(_, b)| b).reduce(f64::max);
+        if self.unreadable > 0 {
+            problems.insert("incomplete log: unreadable bytes, malformed line or non-finite value");
+        }
+        if self.device_at.zip(self.play_start).is_none_or(|(device, play)| device >= play) {
+            problems.insert("incomplete log: no host device line before the play clock");
+        }
+        if self.exit_code.is_none() || scored_end.zip(self.engine_through).zip(self.exit_at)
+            .is_none_or(|((scored, last), exit)| last <= scored || exit < last) {
+            problems.insert("incomplete log: no engine line after the scored time or no exit line");
+        }
+        if self.present_not_ok > 0 {
+            problems.insert("Present did not plainly succeed (said in the log)");
+        }
         let mut segments = Vec::new();
         let mut stalls = Vec::new();
-        let mut previous_end = origin;
+        let mut previous_end = self.play_start.unwrap_or_default();
+        let mut interior = Vec::new();
         let mut names = self.gate.segments.iter().filter(|g| g.end.is_some());
         for (id, (start, end)) in self.measured().0.into_iter().enumerate() {
             let name = names.next().map_or("gameplay", |g| g.name.as_str());
             let (a, b) = (ms(start), ms(end));
-            if a < previous_end || a >= b || self.play_end.is_none_or(|t| b > ms(t)) {
+            // The marker to the microsecond, as the log has it.
+            let marker_us = (start * 1e6).round() as i64;
+            let duration_us = (end * 1e6).round() as i64 - marker_us;
+            if start < previous_end || a >= b || self.play_end.is_none_or(|t| end > t) {
                 problems.insert("invalid segment order or bounds");
             }
-            previous_end = b;
+            previous_end = end;
             let mut cursor = None;
             let mut intervals = Vec::new();
             let mut scored_us = 0_i64;
+            let mut total_us = 0_i64;
             let mut any = false;
-            for (row, keep) in eligibility(inside(&self.perf, &[(start, end)]), self.thresholds.min_draws) {
+            let rows = inside(&self.perf, &[(start, end)]);
+            let count = rows.len();
+            let mut has_interior = false;
+            for (i, (row, keep)) in eligibility(rows, self.thresholds.min_draws).enumerate() {
                 let (from, to) = (ms(row.t - row.span), ms(row.t));
                 if cursor.is_some_and(|last| from != last) || to - from < crate::perf::MIN_ROW_MS {
                     problems.insert("gap or overlap");
+                }
+                // inside() takes a row by its end. One that began before the
+                // marker, by any amount, would score time before the segment
+                // as inside it: no tolerance (#119 review). Its start is the
+                // previous row's unix_ms, a whole millisecond.
+                if (((row.t - row.span) * 1e6).round() as i64) < marker_us {
+                    problems.insert("scored row begins before its segment");
                 }
                 if row.dropped != Some(0.0) {
                     problems.insert("missing CSV drop count or dropped work");
@@ -1297,8 +1477,14 @@ impl Summary {
                     // unix_ms has one millisecond of uncertainty at each edge.
                     problems.insert("incomplete present evidence");
                 }
-                if keep {
-                    scored_us += (present_ms * 1000.0).round() as i64;
+                let present_us = (present_ms * 1000.0).round() as i64;
+                total_us += present_us;
+                if keep { scored_us += present_us; }
+                // The presenting thread stamps each row after cutting it.
+                // Keep one guard on BOTH ends, before draw exclusions.
+                if i > 0 && i + 1 < count {
+                    interior.push(row);
+                    has_interior |= keep;
                 }
                 any |= keep;
                 intervals.push(Json::from(vec![
@@ -1306,6 +1492,10 @@ impl Summary {
                 ]));
                 cursor = Some(to);
             }
+            if total_us > duration_us && !problems.contains("scored row begins before its segment") {
+                problems.insert("present time exceeds segment duration");
+            }
+            if !has_interior { problems.insert("no kept interior row between segment guards"); }
             // The timer is independent of the markers. A partial trailing
             // period is normal. A whole missing second needs a crossing row.
             if !any || cursor.is_none_or(|last| b - last >= 1000 && !self.perf.iter().any(|r| {
@@ -1336,15 +1526,23 @@ impl Summary {
                 .with("scored_us", scored_us as f64)
                 .with("intervals", intervals).with("crossings", crossings));
         }
-        Json::obj()
+        let score = if problems.is_empty() {
+            crate::board::board(&interior, self.thresholds.min_draws).map_or(Json::Null, |b| b.json())
+        } else {
+            Json::Null
+        };
+        let proof = Json::obj()
             .with("schema", "vicity-eligibility/2")
             .with("clock", self.play_source)
             .with("source", "unix_ms+presents_us")
             .with("confidence", if problems.is_empty() { "row" } else { "unverified" })
+            .with("present_results", PRESENT_RESULTS_CHECKED)
+            .with("play_start", self.play_start.map(precise_time))
             .with("stalls", stalls)
             .with("problems", problems.into_iter().map(Json::from).collect::<Vec<_>>())
             .with("frame_windows_ms", frames)
-            .with("segments", segments)
+            .with("segments", segments);
+        (proof, score)
     }
 
     fn board_json(&self) -> Json {
@@ -1352,11 +1550,13 @@ impl Summary {
             return Json::Null;
         }
         let (_, what) = self.measured();
+        let (proof, score) = self.eligibility_json();
         let segments = self.board_segments().into_iter().map(|(name, b)| b.json().with("name", name)).collect();
         Json::obj()
             .with("measured", what.as_str())
-            .with("eligibility", self.eligibility_json())
+            .with("eligibility", proof)
             .with("min_draws", self.thresholds.min_draws)
+            .with("interior", score)
             .with("figures", self.board_measured().map_or(Json::Null, |b| b.json()))
             .with("segments", Json::Arr(segments))
     }
@@ -1464,8 +1664,8 @@ impl Summary {
                 "gameplay",
                 Json::obj()
                     .with("source", self.play_source)
-                    .with("start", self.play_start.map(format_time))
-                    .with("end", self.play_end.map(format_time))
+                    .with("start", self.play_start.map(precise_time))
+                    .with("end", self.play_end.map(precise_time))
                     .with("seconds", self.play_s)
                     .with("windows", self.window.len())
                     .with("measurement_end_by_gate", g.measure_end.map(format_time)),
@@ -1492,8 +1692,8 @@ impl Summary {
                         let world = seg.world_confirmed.map(|c| if c { "confirmed" } else { "not confirmed" });
                         let j = Json::obj()
                             .with("name", seg.name.as_str())
-                            .with("start", format_time(seg.start))
-                            .with("end", seg.end.map(format_time))
+                            .with("start", precise_time(seg.start))
+                            .with("end", seg.end.map(precise_time))
                             .with("world_step", world);
                         match st {
                             None => j,

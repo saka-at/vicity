@@ -27,16 +27,36 @@ impl Lab {
     }
 
     fn report(&self, build: &str, low: usize, variant: &str) -> Json {
+        self.run(build, low, variant, 0, 0)
+    }
+
+    /// Run `k` (its own times: 1000 s after run k - 1, so runs given in k
+    /// order are interleaved) with `jitter` (0: none) changing its scored
+    /// presents a little: `jitter` more frames in the row ending at 140 s, and
+    /// the slow rows' 40 ms frames 20 us shorter for each, one longer.
+    fn run(&self, build: &str, low: usize, variant: &str, k: usize, jitter: usize) -> Json {
         let fixture = variant.starts_with("fixture");
-        let base = if fixture { 1_796_904_324 } else { 1_900_000_000 };
+        let base = if fixture { 1_796_904_324 } else { 1_900_000_000 + k * 1000 };
+        let base = if variant == "midnight" || variant == "tomorrow" { 1_900_022_340 + k * 1000 } else { base };
         let mut log = String::new();
         let mut line = |t: f64, target: &str, msg: &str| {
             let time = format_time(base as f64 + t);
             log.push_str(&format!("{time}  INFO {target}: {msg}\n"));
         };
-        let fps = if matches!(variant, "pin" | "fast" | "short" | "empty") { 60 } else { 50 };
+        // "outside": the frame lines (whole gameplay) twice as fast, the scored presents the same.
+        let fps = match variant {
+            "pin" | "fast" | "short" | "empty" => 60,
+            "outside" => 100,
+            _ => 50,
+        };
+        // The adapter: every Present comes after it (the start of a complete log).
+        if variant != "truncated" {
+            line(if variant == "equal-device" { 60. } else { 1. }, "vicity_gpu::host", "host device: selected adapter adapter=Synthetic vendor=0 vram_mb=123");
+        }
         for t in (2..420).step_by(5) {
             if matches!(variant, "frame-hole" | "stall-frame-hole") && t == 122 { continue; }
+            // A log cut at its start: the engine's lines through 60 s are gone.
+            if variant == "truncated" && t <= 60 { continue; }
             let draws = if t < 60 { 12 } else { 3000 };
             let dropped = match (variant, t) {
                 ("dropped", 122) => "1",
@@ -73,10 +93,20 @@ impl Lab {
             gate(edge, "segment c02 starts");
             gate(edge + 8.060, "segment c02 ends");
         } else {
-            gate(100. + shift, "segment spin starts");
+            // Markers 480 ms into a second: the timer's rows then cross them.
+            let marked = variant.starts_with("straddle") || variant.starts_with("end-");
+            let start = match variant {
+                _ if variant.starts_with("straddle") => 100.48,
+                // 2 ms after the timer's row began (#119 review): that row is [-2, 1000] ms.
+                _ if variant.starts_with("pre2") => 100.002,
+                _ => 100. + shift,
+            };
+            gate(start, "segment spin starts");
             let end = match variant {
+                "edge-start" | "edge-end" => 102.,
                 "longer-499" => 160.499,
                 "longer-500" => 160.500,
+                _ if marked => 160.48,
                 _ if fixture => 115. + shift,
                 _ => 160. + shift,
             };
@@ -87,7 +117,9 @@ impl Lab {
             gate(175., "segment spin ends");
         }
         gate(420., "stop requested (the window's close) at 420 s");
-        gate(422., "vicity-engine.exe exited with 0x00000000 (ended normally)");
+        if variant != "no-exit" {
+            gate(422., "vicity-engine.exe exited with 0x00000000 (ended normally)");
+        }
         gate(422., "commit left lowest 3500 MB at 100.0 s into the run");
 
         let mut csv = "unix_ms,seconds,fps,present_p50_ms,present_p99_ms,present_max_ms,draws,dropped,presents_us\n".to_owned();
@@ -136,6 +168,9 @@ impl Lab {
                 let (n, ms) = if slow { (25, 40) } else if variant == "pin" { (100, 10) } else { (50, 20) };
                 let shift: usize = variant.strip_prefix("move").and_then(|v| v.parse().ok()).unwrap_or_default();
                 let offset = |end: usize| match end {
+                    // The row ending at 101.49 began at 100.000, 480 ms before the marker.
+                    101.. if variant.starts_with("straddle") => 490,
+                    101.. if variant.starts_with("pre2") => 2,
                     106.. if variant == "churn-stall" => 610,
                     _ if variant.starts_with("churn") => if end < 106 { 10 } else { 15 },
                     120.. if matches!(variant, "stall-three" | "stall-frame-hole") => 2000,
@@ -146,7 +181,28 @@ impl Lab {
                     _ => 0,
                 };
                 let span = 1000 + offset(t) - offset(t - 1);
+                let frames = |n: usize, us: u32| vec![us.to_string(); n].join(" ");
                 let times = match (variant, t) {
+                    // 480 ms before the start marker, then 1010 ms after it.
+                    ("straddle-even", 101) => format!("{} {}", frames(24, 20000), frames(50, 20200)),
+                    ("straddle-hitch", 101) => format!("480000 {}", frames(50, 20200)),
+                    ("straddle-post", 101) => format!("{} 480000 {} 10000", frames(24, 20000), frames(26, 20000)),
+                    // A hitch right after a marker on a row's edge: scored.
+                    ("first-hitch", 101) => format!("480000 {}", frames(26, 20000)),
+                    // 480 ms before the end marker, then 520 ms after it.
+                    ("end-hitch", 161) => format!("{} 520000", frames(24, 20000)),
+                    // Before the marker: one 2 ms frame, or two 1 ms frames. The same frames after it.
+                    ("pre2-one", 101) => format!("2000 {}", frames(50, 20000)),
+                    ("pre2-two", 101) => format!("1000 1000 {}", frames(50, 20000)),
+                    ("edge-start", 101) | ("edge-end", 102) => {
+                        format!("{} {}", frames(49, 20000), 20000 + jitter)
+                    }
+                    ("guard-start", 101) | ("guard-end", 160) => format!("{} 510000", frames(49, 10000)),
+                    (_, 140) if jitter > 0 => {
+                        let n = n + jitter;
+                        (0..n).map(|k| (1_000_000 / n + usize::from(k < 1_000_000 % n)).to_string()).collect::<Vec<_>>().join(" ")
+                    }
+                    (_, 130 | 131) if jitter > 0 => format!("{} {}", frames(24, 40000 - 20 * jitter as u32), 40000 + 480 * jitter),
                     ("stall-empty", 120) => String::new(),
                     ("stall-short", 120) => "1597999".to_owned(),
                     ("stall", 120) => "998000 600000".to_owned(),
@@ -162,16 +218,63 @@ impl Lab {
                 csv.push_str(&format!("{unix_ms},{seconds},{n},{ms},{ms},{ms},{draws},0,{times}\n"));
             }
         }
-        if variant == "round" {
+        // host.rs presented(): said once per result code.
+        if let Some(at) = variant.strip_prefix("present-") {
+            // "untimed": the same line with its time taken away (#119 review).
+            let time = match at {
+                "untimed" => String::new(),
+                _ => format!("{}  ", format_time(base as f64 + at.parse::<f64>().unwrap())),
+            };
+            log.push_str(&format!("{time}WARN vicity_gpu::host: swap chain: Present did not plainly succeed \
+                (said once per result) result=0x087a0001 message=\"The window content is not visible.\"\n"));
+        }
+        if variant.starts_with("round") {
             for (at, fraction) in [(100., "000400"), (160., "999800"), (60., "000600"), (420., "000400")] {
                 let stamp = format_time(base as f64 + at);
+                if at == 100. && variant == "round-early" {
+                    // The start marker 0.4 ms before the row that begins at 100 s.
+                    log = log.replace(&stamp, &format_time(base as f64 + 99.999).replace("999Z", "999600Z"));
+                    continue;
+                }
                 log = log.replace(&stamp, &stamp.replace("000Z", &format!("{fraction}Z")));
             }
+        }
+        if variant == "midnight" {
+            let time = format_time(base as f64 + 60.);
+            log = log.replace(&time, &format_time(base as f64 + 59.999).replace("999Z", "999600Z"));
+        }
+        if variant == "bad-target" {
+            log = log.lines().filter(|l| l.contains("gate.ps1") || *l < format_time(base as f64 + 160.).as_str())
+                .map(|l| format!("{l}\n")).collect();
+            log.push_str(&format!("{}  INFO vicity_gpu::host: end\n", format_time(base as f64 + 160.)));
+        }
+        if variant == "bad-play" { log = log.replace("play clock starts at 60 s", "play clock starts at 60 s garbage"); }
+        if variant == "bad-date" { log = log.replacen("2030-03-17", "2030-02-31", 1); }
+        if variant == "bad-level" { log = log.replacen("INFO gate.ps1: vicity-engine", "WARN gate.ps1: vicity-engine", 1); }
+        if variant == "bad-ansi" { log.push_str("\x1b[33xWARN vicity_gpu::host: swap chain: Present did not plainly succeed\n"); }
+        if variant == "bad-exit" { log = log.replace("(ended normally)", "(ended normally)junk"); }
+        if variant == "bad-device" { log = log.replace("vram_mb=123", "vram_mb=123junk"); }
+        if variant == "csv-inf" {
+            csv = csv.replace("draws,", "unused,draws,").replace(",3000,0,", ",1e999,3000,0,");
+        }
+        let mut log = log.into_bytes();
+        // A byte that is no UTF-8 in a line that could be the warning, or in another line.
+        match variant {
+            "ansi-warning" => log.extend_from_slice(b"WARN vicity_gpu::host: swap chain: \x1b[33\xffPresent did not plainly succeed\n"),
+            "bad-target" => {
+                log.extend_from_slice(format!("{}  INFO gate.ps", format_time(base as f64 + 161.)).as_bytes());
+                log.extend_from_slice(b"\xff: commit left lowest 3500 MB at 100.0 s into the run\n");
+            }
+            "broken-warning" => log.extend_from_slice(b"WARN vicity_gpu::host: swap chain: Prexent did not plainly succeed\n"),
+            "garbled" => log.extend_from_slice(b"WARN vicity_gpu::host: swap chain: Present did not pl\xffainly succeed\n"),
+            "unrelated-byte" => log.extend_from_slice(b"unrelated \xff\n"),
+            _ => {}
         }
         fs::write(self.0.join("log"), log).unwrap();
         fs::write(self.0.join("perf.csv"), csv).unwrap();
         let out = Command::new(BIN).current_dir(&self.0)
-            .args(["report", "log", "--perf", "perf.csv", "--json", "summary.json"]).output().unwrap();
+            .args(if variant == "bad-target" { &["report", "--min-play-s", "90"][..] } else { &["report"][..] })
+            .args(["log", "--perf", "perf.csv", "--json", "summary.json"]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         Json::parse(&fs::read_to_string(self.0.join("summary.json")).unwrap()).unwrap()
     }
@@ -185,19 +288,48 @@ impl Lab {
         }
         let out = Command::new(BIN).current_dir(&self.0)
             .args(["compare", "a", "b", "a", "b", "a", "b", "--json", "out.json"])
-            .args(flags).output().unwrap();
+            .args(utc(flags)).output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         assert_eq!(out.status.code(), Some(if refused { 2 } else { 0 }), "{text} {:?}", String::from_utf8_lossy(&out.stderr));
         let json = Json::parse(&fs::read_to_string(result).unwrap()).unwrap();
         assert_eq!(json.get("refused"), Some(&Json::Bool(refused)), "{text}");
         if refused {
-            assert!(!text.contains("is better"), "{text}");
+            assert!(!text.contains("screen favors") && !text.contains("is better"), "{text}");
             assert!(text.contains("REFUSED") || text.contains("warning (--force)"));
             assert!(!json.pretty().contains("\"winner\""));
             assert!(json.get("board").is_none() && json.get("fps").is_none());
         }
         (text, json)
     }
+
+    /// `vicity-gate compare` of `runs` as given (a1 b1 a2 b2 ...), each its own file: exit code, output, JSON.
+    fn compare_runs(&self, runs: &[&Json], flags: &[&str]) -> (Option<i32>, String, Json) {
+        let result = self.0.join("out.json");
+        if result.exists() {
+            fs::remove_file(&result).unwrap();
+        }
+        let mut names = Vec::new();
+        for (i, run) in runs.iter().enumerate() {
+            let name = format!("{}{}", if i % 2 == 0 { "a" } else { "b" }, i / 2 + 1);
+            fs::write(self.0.join(&name), run.pretty()).unwrap();
+            names.push(name);
+        }
+        let out = Command::new(BIN).current_dir(&self.0)
+            .arg("compare").args(&names).args(["--json", "out.json"]).args(utc(flags)).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap() + &String::from_utf8_lossy(&out.stderr);
+        let json = fs::read_to_string(&result).ok().map_or(Json::Null, |t| Json::parse(&t).unwrap());
+        (out.status.code(), text, json)
+    }
+}
+
+/// `flags`, the runs' days read in UTC unless they name a zone (the tests'
+/// days must not depend on this PC's zone).
+fn utc<'a>(flags: &[&'a str]) -> Vec<&'a str> {
+    let mut all = flags.to_vec();
+    if !flags.contains(&"--utc-offset") {
+        all.extend(["--utc-offset", "+00:00"]);
+    }
+    all
 }
 
 fn pass(name: &str, summary: &Json, issue: Option<&str>) -> Json {
@@ -274,7 +406,9 @@ fn complete_rows_and_consistent_ordinals_required() {
             assert_eq!(b.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("unverified"), "{variant}");
         }
     }
-    for variant in ["1", "999", "round", "window", "repeat"] {
+    // "round": the start marker at 100.0004 s (the row ending at 101 s is not
+    // inside, the first kept row begins at 101 s); "round-early": at 99.9996 s.
+    for variant in ["1", "999", "round", "round-early", "window", "repeat"] {
         let left = lab.report("a", 110, variant);
         let (_, result) = lab.compare(&clean(&left), &clean(&lab.report("b", 110, variant)), &[], false);
         if variant == "repeat" {
@@ -380,14 +514,14 @@ fn excluded_stall_is_reported_but_unscored() {
 }
 
 #[test]
-fn old_summary_without_scored_us_requires_short_rows() {
+fn missing_exact_time_requires_regeneration() {
     let lab = Lab::new();
     let a = lab.report("a", 0, "");
     let old = |variant| {
         let b = lab.report("b", 0, variant).pretty();
         Json::parse(&b.lines().filter(|line| !line.contains("\"scored_us\"")).collect::<String>()).unwrap()
     };
-    lab.compare(&a, &old(""), &[], false);
+    lab.compare(&a, &old(""), &[], true);
     let (text, _) = lab.compare(&a, &old("stall"), &[], true);
     assert!(text.contains("legacy interval evidence (regenerate from complete logs)"), "{text}");
 }
@@ -438,11 +572,22 @@ fn verified_stall_is_scored_but_lost_second_and_edge_stalls_refuse() {
 fn legacy_and_malformed_evidence_cannot_win() {
     let lab = Lab::new();
     let a = lab.report("a", 110, "");
-    let b = lab.report("b", 110, "fast");
+    // "fast" differs from "" only in the frame lines (whole gameplay), so it
+    // won only on unscored medians before #119. "pin" changes the scored presents.
+    let (text, json) = lab.compare(&clean(&a), &clean(&lab.report("b", 110, "fast")), &[], false);
+    no_winner_anywhere(&text, &json);
+    let b = lab.report("b", 110, "pin");
     let left = clean(&a);
-    let (text, win) = lab.compare(&left, &clean(&b), &[], false);
-    assert!(text.contains("B is better"));
-    assert_eq!(win.at(&["fps", "winner"]).and_then(Json::str), Some("B"));
+    // One pair given three times names no side; independent, interleaved runs do.
+    let (text, json) = lab.compare(&left, &clean(&b), &[], false);
+    assert!(!text.contains("screen favors") && !text.contains("is better") && json.at(&["verdict", "winner"]) == Some(&Json::Null), "{text}");
+    let runs: Vec<Json> = [(0, 1), (1, 2), (2, 0)].iter().enumerate()
+        .flat_map(|(i, &(ja, jb))| [clean(&lab.run("a", 110, "", 2 * i + 1, ja)), clean(&lab.run("b", 110, "pin", 2 * i + 2, jb))]).collect();
+    let (code, text, win) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("screen favors B"), "{text}");
+    assert_eq!(win.at(&["verdict", "winner"]).and_then(Json::str), Some("B"));
+    assert_eq!(win.at(&["fps", "winner"]), Some(&Json::Null));
     let valid = pass("standard", &b, None);
     let old = Json::obj().with("pass", "standard").with("summary", b.clone());
     lab.compare(&left, &wrap(vec![old.clone()]), &[], true);
@@ -568,6 +713,540 @@ fn matching_numbers_match_main() {
     let a = lab.report("a", 110, "");
     let b = lab.report("b", 110, "pin");
     let (text, _) = lab.compare(&a, &b, &[], false);
-    // Captured by running this fixture against the gate at origin/main 06114b1.
+    // Captured by running this fixture against the gate at origin/main 06114b1. The numbers are still those; #119
+    // relabelled the unscored lines (no winner) and added the scored verdict, which names no side here: the pair is
+    // one run given three times (both summaries share one play clock start).
     assert_eq!(text, include_str!("fixtures/compare-06114b1.txt").replace("\r\n", "\n"));
+}
+
+fn no_winner_anywhere(text: &str, json: &Json) {
+    assert!(!text.contains("screen favors") && !text.contains("is better"), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]), Some(&Json::Null), "{text}");
+    for key in ["fps", "frame_ms"] {
+        assert_eq!(json.at(&[key, "winner"]), Some(&Json::Null), "{text}");
+    }
+    let Some(Json::Arr(board)) = json.get("board") else { panic!("{text}") };
+    assert!(!board.is_empty());
+    for metric in board {
+        assert_eq!(metric.get("winner"), Some(&Json::Null), "{text}");
+        assert_eq!(metric.get("mean_difference").and_then(Json::num), Some(0.), "{text}");
+    }
+}
+
+#[test]
+fn whole_gameplay_pacing_names_no_winner() {
+    // #119: only the frame lines (whole gameplay, outside the scored rows)
+    // differ, 50 against 100 fps. Before, compare said "screen favors B" on
+    // the medians and set fps.winner to B.
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let b = lab.report("b", 0, "outside");
+    assert_eq!(b.at(&["fps", "median"]).and_then(Json::num), Some(100.));
+    assert_eq!(a.at(&["board", "figures"]), b.at(&["board", "figures"]));
+    let (text, json) = lab.compare(&a, &b, &[], false);
+    assert!(text.contains("median fps 50.0 -> 100.0"), "{text}");
+    assert!(text.contains("whole gameplay after the skip (unscored: diagnostic only, never a winner):"), "{text}");
+    no_winner_anywhere(&text, &json);
+    assert!(text.contains("no verdict: the same run is given more than once"), "{text}");
+    // Independent, interleaved runs with a little noise: still no winner.
+    let jitter = [(0, 1), (1, 2), (2, 0)];
+    let runs: Vec<Json> = jitter.iter().enumerate()
+        .flat_map(|(i, &(ja, jb))| [lab.run("a", 0, "", 2 * i + 1, ja), lab.run("b", 0, "outside", 2 * i + 2, jb)]).collect();
+    let (code, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("screen favors") && !text.contains("is better"), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]), Some(&Json::Null), "{text}");
+    assert!(text.contains("no verdict: average fps: does not clear"), "{text}");
+    // Positive control: changed scored presents decide.
+    let runs: Vec<Json> = jitter.iter().enumerate()
+        .flat_map(|(i, &(ja, jb))| [lab.run("a", 0, "", 2 * i + 1, ja), lab.run("b", 0, "pin", 2 * i + 2, jb)]).collect();
+    let (_, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{text}");
+}
+
+#[test]
+fn any_present_not_ok_in_the_log_refuses() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    assert_eq!(a.at(&["board", "eligibility", "present_results"]).and_then(Json::str), Some("strict log and interior rows"));
+    // Inside the segment, before it (said once per result, it can hide a
+    // repeat inside), at the end marker itself, 0.6 ms and 500 ms after it
+    // (the line only bounds its Present from above, and the rows carry no
+    // count), and without a time.
+    for at in ["130", "70", "160", "160.0006", "160.5", "untimed"] {
+        let b = lab.report("b", 0, &format!("present-{at}"));
+        assert_eq!(b.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("unverified"), "{at}");
+        let (text, _) = lab.compare(&a, &b, &[], true);
+        assert!(text.contains("interval evidence failed (Present did not plainly succeed (said in the log)"), "{at}: {text}");
+        assert_eq!(text.contains("incomplete log"), at == "untimed", "{at}: {text}");
+        // The numbers themselves are not changed, only refused.
+        assert_eq!(a.at(&["board", "figures"]), b.at(&["board", "figures"]), "{at}");
+    }
+}
+
+#[test]
+fn a_scored_row_across_the_start_marker_refuses() {
+    // #126: the first scored row spans 480 ms before the marker and 1010 ms
+    // after. Only the part before the marker differs. Before, compare
+    // admitted the pair and gave A a higher average fps.
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "straddle-even");
+    for variant in ["straddle-even", "straddle-hitch", "straddle-post"] {
+        let b = lab.report("b", 0, variant);
+        let problems = b.at(&["board", "eligibility", "problems"]).unwrap().pretty();
+        assert!(problems.contains("scored row begins before its segment"), "{variant}: {problems}");
+        let (text, _) = lab.compare(&a, &b, &[], true);
+        assert!(text.contains("scored row begins before its segment"), "{variant}: {text}");
+        // compare refuses such a row on its own too (a record without the problem).
+        let unflagged = Json::parse(&b.pretty()
+            .replace("\"scored row begins before its segment\"", "")
+            .replace("\"unverified\"", "\"row\"")).unwrap();
+        assert_eq!(unflagged.at(&["board", "eligibility", "problems"]), Some(&Json::Arr(vec![])), "{variant}");
+        let (text, _) = lab.compare(&unflagged, &unflagged, &[], true);
+        assert!(text.contains("interval evidence failed (inconsistent board, clock or row map)"), "{variant}: {text}");
+    }
+    // A hitch on the guard remains in full board diagnostics
+    // (one pair given three times: the numbers, no side named).
+    let (text, json) = lab.compare(&lab.report("a", 0, ""), &lab.report("b", 0, "first-hitch"), &[], false);
+    let Some(Json::Arr(board)) = json.get("board") else { panic!("{text}") };
+    let longest = board.iter().find(|m| m.get("name").and_then(Json::str) == Some("longest frame ms")).unwrap();
+    assert_eq!(longest.get("mean_difference").and_then(Json::num), Some(440.), "{text}");
+    assert_eq!(longest.get("winner"), Some(&Json::Null), "{text}");
+}
+
+#[test]
+fn a_difference_after_the_end_marker_is_a_tie() {
+    // Mirror: the row across the end marker differs only after it. It is
+    // not scored (the board takes rows ending by the end), in both runs.
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "end-even");
+    let b = lab.report("b", 0, "end-hitch");
+    assert_eq!(a.at(&["board", "figures"]), b.at(&["board", "figures"]));
+    let (text, json) = lab.compare(&a, &b, &[], false);
+    no_winner_anywhere(&text, &json);
+}
+
+// ---- #119 review (g23-119-r2): one test per finding, with the reviewer's inputs ----
+
+#[test]
+fn a_scored_row_two_ms_before_the_start_marker_refuses() {
+    // Finding 1: a kept row [-2, 1000] ms around the start marker. Before the
+    // marker A has one 2 ms frame, B two 1 ms frames; every later frame is the
+    // same. The scored figures differ on that alone, so it may not be scored.
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "pre2-one");
+    let b = lab.report("b", 0, "pre2-two");
+    let frames = |j: &Json| j.at(&["board", "figures", "frames"]).and_then(Json::num).unwrap();
+    assert_eq!(frames(&b), frames(&a) + 1.);
+    for run in [&a, &b] {
+        let problems = run.at(&["board", "eligibility", "problems"]).unwrap().pretty();
+        assert!(problems.contains("scored row begins before its segment"), "{problems}");
+    }
+    let (text, _) = lab.compare(&a, &b, &[], true);
+    assert!(text.contains("scored row begins before its segment"), "{text}");
+    // compare refuses a negative offset by itself (a record without the problem).
+    let unflagged = |j: &Json| Json::parse(&j.pretty()
+        .replace("\"scored row begins before its segment\"", "")
+        .replace("\"unverified\"", "\"row\"")).unwrap();
+    assert_eq!(unflagged(&a).at(&["board", "eligibility", "problems"]), Some(&Json::Arr(vec![])));
+    let (text, _) = lab.compare(&unflagged(&a), &unflagged(&b), &[], true);
+    assert!(text.contains("interval evidence failed (inconsistent board, clock or row map)"), "{text}");
+}
+
+#[test]
+fn an_untimed_present_warning_or_an_incomplete_log_refuses() {
+    // Finding 2: the warning with its time taken away; a log whose engine
+    // lines through 60 s are gone (first engine line at 62 s, play from
+    // 60 s); a log without the exit line.
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    assert_eq!(a.at(&["board", "eligibility", "problems"]), Some(&Json::Arr(vec![])));
+    for (variant, problem) in [
+        ("present-untimed", "Present did not plainly succeed"),
+        ("garbled", "incomplete log: unreadable bytes"),
+        ("truncated", "incomplete log"),
+        ("no-exit", "incomplete log"),
+    ] {
+        let b = lab.report("b", 0, variant);
+        assert_eq!(b.get("verdict").and_then(Json::str), Some("PASS"), "{variant}");
+        let problems = b.at(&["board", "eligibility", "problems"]).unwrap().pretty();
+        assert!(problems.contains(problem), "{variant}: {problems}");
+        let (text, _) = lab.compare(&a, &b, &[], true);
+        assert!(text.contains(problem), "{variant}: {text}");
+        // The numbers themselves are not changed, only refused.
+        assert_eq!(a.at(&["board", "figures"]), b.at(&["board", "figures"]), "{variant}");
+    }
+    // An unreadable byte in an unrelated line loses nothing judged here.
+    let b = lab.report("b", 0, "unrelated-byte");
+    assert_eq!(b.at(&["board", "eligibility", "problems"]), Some(&Json::Arr(vec![])));
+    lab.compare(&a, &b, &[], false);
+}
+
+/// The comparison printed its numbers and named no side, for `why`.
+fn no_verdict(code: Option<i32>, text: &str, json: &Json, why: &str) {
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("screen favors") && !text.contains("is better"), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]), Some(&Json::Null), "{text}");
+    let reason = json.at(&["verdict", "reason"]).and_then(Json::str).unwrap_or_default();
+    assert!(reason.contains(why), "{why}: {reason}\n{text}");
+    assert!(text.contains(&format!("no verdict: {}", reason.strip_prefix("no verdict: ").unwrap_or(reason))), "{text}");
+    let Some(Json::Arr(board)) = json.get("board") else { panic!("{text}") };
+    assert!(!board.is_empty(), "{text}");
+    for metric in board {
+        assert_eq!(metric.get("winner"), Some(&Json::Null), "{text}");
+        assert!(metric.get("mean_difference").and_then(Json::num).is_some(), "{text}");
+    }
+}
+
+#[test]
+fn duplicated_runs_name_no_winner() {
+    // Finding 3: one pair given three times (Lab::compare: a b a b a b), and
+    // two files twice. Before, both said "screen favors B".
+    let lab = Lab::new();
+    let a = lab.report("a", 110, "");
+    let b = lab.report("b", 110, "pin");
+    let (text, json) = lab.compare(&a, &b, &[], false);
+    no_verdict(Some(0), &text, &json, "more than once");
+    let (code, text, json) = lab.compare_runs(&[&a, &b, &a, &b], &[]);
+    no_verdict(code, &text, &json, "more than once");
+    // The same run on both sides.
+    let other = lab.run("a", 110, "", 1, 0);
+    let (code, text, json) = lab.compare_runs(&[&a, &other, &other, &a, &lab.run("a", 110, "", 2, 1), &a], &[]);
+    no_verdict(code, &text, &json, "more than once");
+}
+
+#[test]
+fn an_a_a_comparison_names_no_winner() {
+    // Finding 3: three independent, interleaved A/A pairs whose differences are
+    // all the same tiny amount (+fps, -0.02 ms p99). Before, "screen favors B".
+    let lab = Lab::new();
+    let runs: Vec<Json> = (0..3).flat_map(|i| [lab.run("a", 110, "", 2 * i + 1, 0), lab.run("a", 110, "", 2 * i + 2, 1)]).collect();
+    let p99 = |j: &Json| j.at(&["board", "figures", "frame_ms", "p99"]).and_then(Json::num).unwrap();
+    assert_eq!(p99(&runs[0]), 40.);
+    assert_eq!(p99(&runs[1]), 39.98);
+    let refs: Vec<&Json> = runs.iter().collect();
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    no_verdict(code, &text, &json, "A/A");
+    assert!(text.contains("B differs from A in: nothing"), "{text}");
+    // The same differences between two builds: no spread, so the noise is
+    // not measured and no side is named either.
+    let runs: Vec<Json> = (0..3).flat_map(|i| [lab.run("a", 110, "", 2 * i + 1, 0), lab.run("b", 110, "", 2 * i + 2, 1)]).collect();
+    let refs: Vec<&Json> = runs.iter().collect();
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    no_verdict(code, &text, &json, "no spread");
+}
+
+#[test]
+fn a_verdict_needs_three_independent_interleaved_pairs() {
+    // Finding 3: the decision rule. Pairs (A jitter, B jitter) vary a little.
+    let lab = Lab::new();
+    let jitter = [(0, 1), (1, 2), (2, 0)];
+    let runs: Vec<Json> = jitter.iter().enumerate()
+        .flat_map(|(i, &(ja, jb))| [lab.run("a", 110, "", 2 * i + 1, ja), lab.run("b", 110, "pin", 2 * i + 2, jb)]).collect();
+    let refs: Vec<&Json> = runs.iter().collect();
+    // Positive control: 3 + 3 independent, interleaved runs.
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{text}");
+    assert!(text.contains("verdict (interior board: average fps and p99 frame ms): screen favors B"), "{text}");
+    assert_eq!(json.at(&["verdict", "rule", "min_pairs"]).and_then(Json::num), Some(3.), "{text}");
+    // Fewer pairs: the numbers, and "no verdict: n too small".
+    for n in [1, 2] {
+        let (code, text, json) = lab.compare_runs(&refs[..2 * n], &[]);
+        no_verdict(code, &text, &json, "n too small");
+        assert!(text.contains("average fps: A "), "{text}");
+    }
+    let (code, text, json) = lab.compare_runs(&refs, &["--min-pairs", "7"]);
+    no_verdict(code, &text, &json, "n too small");
+    // A route that needs more (phone: 6 + 6).
+    let (code, text, json) = lab.compare_runs(&refs, &["--min-pairs", "6"]);
+    no_verdict(code, &text, &json, "n too small");
+    // Never fewer than 3.
+    let (code, text, _) = lab.compare_runs(&refs, &["--min-pairs", "2"]);
+    assert_eq!(code, Some(1), "{text}");
+    // Not interleaved: every A run before every B run.
+    let late: Vec<Json> = jitter.iter().enumerate()
+        .flat_map(|(i, &(ja, jb))| [lab.run("a", 110, "", i + 1, ja), lab.run("b", 110, "pin", i + 4, jb)]).collect();
+    let refs: Vec<&Json> = late.iter().collect();
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    no_verdict(code, &text, &json, "not interleaved");
+}
+
+#[test]
+fn segment_medians_are_labelled_frame_line_medians() {
+    // Finding 4: the segments' medians are of the frame lines, not of the seconds.
+    let lab = Lab::new();
+    let (text, json) = lab.compare(&lab.report("a", 0, ""), &lab.report("b", 0, "outside"), &[], false);
+    assert!(text.contains("segments' frame-line medians (unscored: diagnostic only, never a winner):"), "{text}");
+    assert!(!text.contains("per-second"), "{text}");
+    let Some(Json::Arr(segments)) = json.get("segments") else { panic!("{text}") };
+    assert!(segments[0].get("scope").and_then(Json::str).unwrap().starts_with("segments' frame-line medians"), "{text}");
+}
+
+/// Runs played in the order `pattern` gives (`A B B A ...`, run k at k * 1000
+/// s), given as a1 b1 a2 b2 ... (the i-th A with the i-th B); B builds `b`
+/// with the pin variant, and each pair's jitter varies a little.
+fn played(lab: &Lab, pattern: &str) -> Vec<Json> {
+    let jitter = [(0, 1), (1, 2), (2, 0)];
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for (k, side) in pattern.chars().filter(|c| !c.is_whitespace()).enumerate() {
+        match side {
+            'A' => { let j = jitter[a.len() % 3].0; a.push(lab.run("a", 110, "", k + 1, j)); }
+            'B' => { let j = jitter[b.len() % 3].1; b.push(lab.run("b", 110, "pin", k + 1, j)); }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(a.len(), b.len());
+    a.into_iter().zip(b).flat_map(|(a, b)| [a, b]).collect()
+}
+
+#[test]
+fn balanced_interleavings_decide_and_blocks_of_one_side_do_not() {
+    // Round three: the lab's balanced batches (A B B A A B B A ...) form, in
+    // play clock order, blocks of two with one A and one B each; pair k is block k.
+    let lab = Lab::new();
+    for pattern in ["A B B A A B B A A B B A", "A B A B A B", "A B B A A B", "B A A B B A"] {
+        let runs = played(&lab, pattern);
+        let refs: Vec<&Json> = runs.iter().collect();
+        let (code, text, json) = lab.compare_runs(&refs, &[]);
+        assert_eq!(code, Some(0), "{pattern}: {text}");
+        assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{pattern}: {text}");
+        assert_eq!(json.at(&["verdict", "rule", "pairing"]).and_then(Json::str), Some("play clock blocks"), "{text}");
+        assert!(text.contains("pairs (blocks of two in play clock order): 1 "), "{text}");
+        assert!(text.contains("day of the runs (UTC+00:00): 2030-03-17\n"), "{text}");
+    }
+    // A B B A: the second block plays b2 before a2.
+    let runs = played(&lab, "A B B A A B");
+    let refs: Vec<&Json> = runs.iter().collect();
+    let (_, text, _) = lab.compare_runs(&refs, &[]);
+    assert!(text.contains("pairs (blocks of two in play clock order): 1 a1 b1, 2 b2 a2, 3 a3 b3\n"), "{text}");
+    // A block of two runs of one side: no verdict, the numbers still printed.
+    for pattern in ["A A B B A A B B", "A A B B A B", "A B A A B B", "A A A B B B"] {
+        let runs = played(&lab, pattern);
+        let refs: Vec<&Json> = runs.iter().collect();
+        let (code, text, json) = lab.compare_runs(&refs, &[]);
+        no_verdict(code, &text, &json, "not interleaved");
+        assert_eq!(json.at(&["verdict", "rule", "pairing"]).and_then(Json::str), Some("as given (no play clock blocks)"), "{text}");
+    }
+}
+
+#[test]
+fn runs_of_more_than_one_day_are_not_pooled() {
+    // At UTC+05:45 the first run (18:03:20 UTC, 23:48:20 there) is on one
+    // day and the others (from 00:05:00) the next: no verdict without
+    // --allow-multi-day.
+    let lab = Lab::new();
+    let runs = played(&lab, "A B B A A B");
+    let refs: Vec<&Json> = runs.iter().collect();
+    let (code, text, json) = lab.compare_runs(&refs, &["--utc-offset", "+05:45"]);
+    no_verdict(code, &text, &json, "more than one day (2030-03-17, 2030-03-18, UTC+05:45)");
+    assert!(text.contains("days of the runs (UTC+05:45): 2030-03-17, 2030-03-18\n"), "{text}");
+    assert!(text.contains("every run from one calendar day (UTC+05:45)"), "{text}");
+    let (code, text, json) = lab.compare_runs(&refs, &["--utc-offset", "+05:45", "--allow-multi-day"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{text}");
+    assert_eq!(json.at(&["verdict", "rule", "allow_multi_day"]), Some(&Json::Bool(true)), "{text}");
+    let Some(Json::Arr(days)) = json.at(&["verdict", "rule", "days"]) else { panic!("{text}") };
+    assert_eq!(days.len(), 2, "{text}");
+    // One day in UTC: decided.
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{text}");
+    // A bad zone is an error.
+    for bad in ["6", "+6:00", "+15:00", "+06:60", "06:00"] {
+        let (code, text, _) = lab.compare_runs(&refs, &["--utc-offset", bad]);
+        assert_eq!(code, Some(1), "{bad}: {text}");
+    }
+}
+
+#[test]
+fn identical_reported_deltas_at_different_baselines() {
+    let lab = Lab::new();
+    let runs: Vec<_> = [1, 2, 2, 3, 4, 5].into_iter().enumerate()
+        .map(|(i, j)| lab.run(if i % 2 == 0 { "a" } else { "b" }, 0, "", i, j)).collect();
+    let (code, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    no_verdict(code, &text, &json, "no spread");
+    let Some(Json::Arr(board)) = json.get("board") else { panic!() };
+    for m in board.iter().filter(|m| matches!(m.get("name").and_then(Json::str), Some("average fps" | "p99 frame ms"))) {
+        assert_eq!(m.get("standard_error").and_then(Json::num), Some(0.));
+    }
+}
+
+fn excess_at(edge: &str) {
+    let lab = Lab::new();
+    let runs: Vec<_> = [580, 700, 820].into_iter().enumerate().flat_map(|(i, extra)| [
+        lab.run("a", 0, edge, i * 2, extra), lab.run("b", 0, edge, i * 2 + 1, 0)
+    ]).collect();
+    let (code, text, _) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("exceeds segment"), "{text}");
+}
+
+#[test]
+fn excess_at_start() { excess_at("edge-start"); }
+#[test]
+fn excess_at_end() { excess_at("edge-end"); }
+
+#[test]
+fn changing_frames_at_either_edge_leaves_interior_identical() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    for variant in ["guard-start", "guard-end"] {
+        let b = lab.report("b", 0, variant);
+        assert_ne!(a.at(&["board", "figures"]), b.at(&["board", "figures"]));
+        assert!(a.at(&["board", "interior"]).is_some());
+        assert_eq!(a.at(&["board", "interior"]), b.at(&["board", "interior"]));
+        let controls = played(&lab, "ABABAB");
+        let mut shifted = controls.clone();
+        for i in [0, 2, 4] {
+            shifted[i] = lab.run("a", 110, variant, i + 1, i / 2);
+        }
+        let (_, _, before) = lab.compare_runs(&controls.iter().collect::<Vec<_>>(), &[]);
+        let (_, _, after) = lab.compare_runs(&shifted.iter().collect::<Vec<_>>(), &[]);
+        assert_eq!(before.at(&["verdict", "winner"]).and_then(Json::str), Some("B"));
+        assert_eq!(before.get("interior"), after.get("interior"));
+        assert_eq!(before.get("verdict"), after.get("verdict"));
+    }
+}
+
+fn rejects_damage(variant: &str) {
+    let lab = Lab::new();
+    let b = lab.report("b", 0, variant);
+    assert_eq!(b.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("unverified"), "{variant}");
+    lab.compare(&lab.report("a", 0, ""), &b, &[], true);
+}
+#[test]
+fn damaged_ansi_warning() { rejects_damage("ansi-warning"); }
+#[test]
+fn damaged_gate_is_not_engine() { rejects_damage("bad-target"); }
+#[test]
+fn strict_exit() { rejects_damage("bad-exit"); }
+#[test]
+fn strict_device() { rejects_damage("bad-device"); }
+#[test]
+fn device_must_precede_play() { rejects_damage("equal-device"); }
+#[test]
+fn malformed_warning() { rejects_damage("broken-warning"); }
+#[test]
+fn nonfinite_optional_csv() { rejects_damage("csv-inf"); }
+
+#[test]
+fn duplicate_cannot_move_a_microsecond() {
+    let lab = Lab::new();
+    let mut runs = played(&lab, "BAABAB");
+    let start = runs[0].at(&["gameplay", "start"]).unwrap().str().unwrap();
+    let copy = runs[0].pretty().replacen(start, &start.replace(".000Z", ".000001Z"), 1);
+    runs[2] = Json::parse(&copy).unwrap();
+    let (code, text, _) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    assert_eq!(code, Some(2), "{text}");
+}
+
+#[test]
+fn before_midnight_is_not_tomorrow() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "midnight");
+    assert!(a.at(&["gameplay","start"]).unwrap().str().unwrap().ends_with("23:59:59.999600Z"));
+    let mut runs = vec![a];
+    for i in 1..6 {
+        runs.push(lab.run(if i % 2 == 0 { "a" } else { "b" }, 0, "tomorrow", i, i));
+    }
+    let (code, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    no_verdict(code, &text, &json, "more than one day (2030-03-17, 2030-03-18");
+}
+
+#[test]
+fn path_between_real_settings_cannot_hide_a_difference() {
+    let lab = Lab::new();
+    let mut runs = played(&lab, "ABABAB");
+    runs.swap(0, 2);
+    for (i, value) in [(2, "C:/tmp"), (4, "xess")] {
+        runs[i] = Json::parse(&runs[i].pretty().replace("fsr", value)).unwrap();
+    }
+    let (code, text, _) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &["--other-pc"]);
+    assert_eq!(code, Some(2), "{text}");
+}
+
+#[test]
+fn sha_case_is_not_a_change() {
+    let lab = Lab::new();
+    let mut runs = played(&lab, "ABABAB");
+    for b in runs.iter_mut().skip(1).step_by(2) {
+        *b = Json::parse(&b.pretty().replace(&"b".repeat(64), &"A".repeat(64))).unwrap();
+    }
+    let (code, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    no_verdict(code, &text, &json, "A/A");
+}
+
+#[test]
+fn missing_or_malformed_build_cannot_win() {
+    let lab = Lab::new();
+    let b = lab.report("b", 0, "pin").pretty();
+    for bad in ["", "abc", &"g".repeat(64)] {
+        lab.compare(&lab.report("a", 0, ""), &Json::parse(&b.replace(&"b".repeat(64), bad)).unwrap(), &[], true);
+    }
+}
+
+#[test]
+fn numeric_overflow_anywhere_refuses_even_in_wrapper() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let s = a.pretty();
+    let score = a.at(&["board","figures","fps","average"]).unwrap().pretty();
+    fs::write(lab.0.join("a"), &s).unwrap();
+    for bad in [s.replace(score.trim(), "1e999"), clean(&a).pretty().replacen('{', "{\"unread\":[-1e999],", 1)] {
+        fs::write(lab.0.join("b"), bad).unwrap();
+        let out = Command::new(BIN).current_dir(&lab.0).args(["compare","a","b"]).output().unwrap();
+        assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+}
+
+#[test]
+fn thirty_two_pairs_use_df_thirty_one() {
+    let t = 0.4 * 31_f64.sqrt() / 1.1;
+    let cutoff = vicity_gate::compare::t95(31);
+    assert!(t < cutoff && (cutoff - 2.039513).abs() < 0.00001);
+}
+
+#[test]
+fn damaged_completeness_markers_and_truncated_warnings() {
+    for variant in ["bad-date", "bad-level", "bad-ansi", "bad-play"] {
+        rejects_damage(variant);
+    }
+}
+
+#[test]
+fn too_many_pairs_refuse_and_near_duplicate_clocks_do_not_decide() {
+    let lab = Lab::new();
+    let runs = played(&lab, "BAABAB");
+    let (code, text, _) = lab.compare_runs(&[&runs[0]; 66], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("at most 32 pairs"));
+    let mut copies = runs.clone();
+    let start = runs[0].at(&["gameplay", "start"]).unwrap().str().unwrap();
+    copies[2] = Json::parse(&runs[0].pretty().replace(start, &start.replace(".000Z", ".000001Z"))).unwrap();
+    let (code, text, json) = lab.compare_runs(&copies.iter().collect::<Vec<_>>(), &[]);
+    no_verdict(code, &text, &json, "overlapping play clocks");
+}
+
+#[test]
+fn missing_and_nonfinite_headlines_refuse() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let s = a.pretty();
+    fs::write(lab.0.join("a"), &s).unwrap();
+    for key in ["average", "p99"] {
+        for token in ["null", "\"\"", "NaN", "inf", "1e999", "-1e999"] {
+            let mut changed = 0;
+            let bad: String = s.lines().map(|line| {
+                if line.trim_start().starts_with(&format!("\"{key}\": ")) {
+                    changed += 1;
+                    format!("\"{key}\": {token}{}", if line.ends_with(',') { "," } else { "" })
+                } else { line.into() }
+            }).collect();
+            assert!(changed >= 2);
+            fs::write(lab.0.join("b"), bad).unwrap();
+            let out = Command::new(BIN).current_dir(&lab.0).args(["compare", "a", "b"]).output().unwrap();
+            assert!(!out.status.success(), "{key} {token}");
+        }
+    }
 }
