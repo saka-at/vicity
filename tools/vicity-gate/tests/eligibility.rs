@@ -27,8 +27,16 @@ impl Lab {
     }
 
     fn report(&self, build: &str, low: usize, variant: &str) -> Json {
+        self.run(build, low, variant, 0, 0)
+    }
+
+    /// Run `k` (its own times: 1000 s after run k - 1, so runs given in k
+    /// order are interleaved) with `jitter` (0: none) changing its scored
+    /// presents a little: `jitter` more frames in the row ending at 140 s, and
+    /// the slow rows' 40 ms frames 20 us shorter for each, one longer.
+    fn run(&self, build: &str, low: usize, variant: &str, k: usize, jitter: usize) -> Json {
         let fixture = variant.starts_with("fixture");
-        let base = if fixture { 1_796_904_324 } else { 1_900_000_000 };
+        let base = if fixture { 1_796_904_324 } else { 1_900_000_000 + k * 1000 };
         let mut log = String::new();
         let mut line = |t: f64, target: &str, msg: &str| {
             let time = format_time(base as f64 + t);
@@ -40,8 +48,14 @@ impl Lab {
             "outside" => 100,
             _ => 50,
         };
+        // The adapter: every Present comes after it (the start of a complete log).
+        if variant != "truncated" {
+            line(1., "vicity_gpu::host", "host device: selected adapter adapter=Synthetic vendor=0 vram_mb=123");
+        }
         for t in (2..420).step_by(5) {
             if matches!(variant, "frame-hole" | "stall-frame-hole") && t == 122 { continue; }
+            // A log cut at its start: the engine's lines through 60 s are gone.
+            if variant == "truncated" && t <= 60 { continue; }
             let draws = if t < 60 { 12 } else { 3000 };
             let dropped = match (variant, t) {
                 ("dropped", 122) => "1",
@@ -80,7 +94,13 @@ impl Lab {
         } else {
             // Markers 480 ms into a second: the timer's rows then cross them.
             let marked = variant.starts_with("straddle") || variant.starts_with("end-");
-            gate(if variant.starts_with("straddle") { 100.48 } else { 100. + shift }, "segment spin starts");
+            let start = match variant {
+                _ if variant.starts_with("straddle") => 100.48,
+                // 2 ms after the timer's row began (#119 review): that row is [-2, 1000] ms.
+                _ if variant.starts_with("pre2") => 100.002,
+                _ => 100. + shift,
+            };
+            gate(start, "segment spin starts");
             let end = match variant {
                 "longer-499" => 160.499,
                 "longer-500" => 160.500,
@@ -95,7 +115,9 @@ impl Lab {
             gate(175., "segment spin ends");
         }
         gate(420., "stop requested (the window's close) at 420 s");
-        gate(422., "vicity-engine.exe exited with 0x00000000 (ended normally)");
+        if variant != "no-exit" {
+            gate(422., "vicity-engine.exe exited with 0x00000000 (ended normally)");
+        }
         gate(422., "commit left lowest 3500 MB at 100.0 s into the run");
 
         let mut csv = "unix_ms,seconds,fps,present_p50_ms,present_p99_ms,present_max_ms,draws,dropped,presents_us\n".to_owned();
@@ -146,6 +168,7 @@ impl Lab {
                 let offset = |end: usize| match end {
                     // The row ending at 101.49 began at 100.000, 480 ms before the marker.
                     101.. if variant.starts_with("straddle") => 490,
+                    101.. if variant.starts_with("pre2") => 2,
                     106.. if variant == "churn-stall" => 610,
                     _ if variant.starts_with("churn") => if end < 106 { 10 } else { 15 },
                     120.. if matches!(variant, "stall-three" | "stall-frame-hole") => 2000,
@@ -166,6 +189,14 @@ impl Lab {
                     ("first-hitch", 101) => format!("480000 {}", frames(26, 20000)),
                     // 480 ms before the end marker, then 520 ms after it.
                     ("end-hitch", 161) => format!("{} 520000", frames(24, 20000)),
+                    // Before the marker: one 2 ms frame, or two 1 ms frames. The same frames after it.
+                    ("pre2-one", 101) => format!("2000 {}", frames(50, 20000)),
+                    ("pre2-two", 101) => format!("1000 1000 {}", frames(50, 20000)),
+                    (_, 140) if jitter > 0 => {
+                        let n = n + jitter;
+                        (0..n).map(|k| (1_000_000 / n + usize::from(k < 1_000_000 % n)).to_string()).collect::<Vec<_>>().join(" ")
+                    }
+                    (_, 130 | 131) if jitter > 0 => format!("{} {}", frames(24, 40000 - 20 * jitter as u32), 40000 + 480 * jitter),
                     ("stall-empty", 120) => String::new(),
                     ("stall-short", 120) => "1597999".to_owned(),
                     ("stall", 120) => "998000 600000".to_owned(),
@@ -183,8 +214,12 @@ impl Lab {
         }
         // host.rs presented(): said once per result code.
         if let Some(at) = variant.strip_prefix("present-") {
-            let time = format_time(base as f64 + at.parse::<f64>().unwrap());
-            log.push_str(&format!("{time}  WARN vicity_gpu::host: swap chain: Present did not plainly succeed \
+            // "untimed": the same line with its time taken away (#119 review).
+            let time = match at {
+                "untimed" => String::new(),
+                _ => format!("{}  ", format_time(base as f64 + at.parse::<f64>().unwrap())),
+            };
+            log.push_str(&format!("{time}WARN vicity_gpu::host: swap chain: Present did not plainly succeed \
                 (said once per result) result=0x087a0001 message=\"The window content is not visible.\"\n"));
         }
         if variant == "round" {
@@ -222,6 +257,25 @@ impl Lab {
             assert!(json.get("board").is_none() && json.get("fps").is_none());
         }
         (text, json)
+    }
+
+    /// `vicity-gate compare` of `runs` as given (a1 b1 a2 b2 ...), each its own file: exit code, output, JSON.
+    fn compare_runs(&self, runs: &[&Json], flags: &[&str]) -> (Option<i32>, String, Json) {
+        let result = self.0.join("out.json");
+        if result.exists() {
+            fs::remove_file(&result).unwrap();
+        }
+        let mut names = Vec::new();
+        for (i, run) in runs.iter().enumerate() {
+            let name = format!("{}{}", if i % 2 == 0 { "a" } else { "b" }, i / 2 + 1);
+            fs::write(self.0.join(&name), run.pretty()).unwrap();
+            names.push(name);
+        }
+        let out = Command::new(BIN).current_dir(&self.0)
+            .arg("compare").args(&names).args(["--json", "out.json"]).args(flags).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap() + &String::from_utf8_lossy(&out.stderr);
+        let json = fs::read_to_string(&result).ok().map_or(Json::Null, |t| Json::parse(&t).unwrap());
+        (out.status.code(), text, json)
     }
 }
 
@@ -696,4 +750,154 @@ fn a_difference_after_the_end_marker_is_a_tie() {
     assert_eq!(a.at(&["board", "figures"]), b.at(&["board", "figures"]));
     let (text, json) = lab.compare(&a, &b, &[], false);
     no_winner_anywhere(&text, &json);
+}
+
+// ---- #119 review (g23-119-r2): one test per finding, with the reviewer's inputs ----
+
+#[test]
+fn a_scored_row_two_ms_before_the_start_marker_refuses() {
+    // Finding 1: a kept row [-2, 1000] ms around the start marker. Before the
+    // marker A has one 2 ms frame, B two 1 ms frames; every later frame is the
+    // same. The scored figures differ on that alone, so it may not be scored.
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "pre2-one");
+    let b = lab.report("b", 0, "pre2-two");
+    let frames = |j: &Json| j.at(&["board", "figures", "frames"]).and_then(Json::num).unwrap();
+    assert_eq!(frames(&b), frames(&a) + 1.);
+    for run in [&a, &b] {
+        let problems = run.at(&["board", "eligibility", "problems"]).unwrap().pretty();
+        assert!(problems.contains("scored row begins before its segment"), "{problems}");
+    }
+    let (text, _) = lab.compare(&a, &b, &[], true);
+    assert!(text.contains("scored row begins before its segment"), "{text}");
+    // compare refuses a negative offset by itself (a record without the problem).
+    let unflagged = |j: &Json| Json::parse(&j.pretty()
+        .replace("\"scored row begins before its segment\"", "")
+        .replace("\"unverified\"", "\"row\"")).unwrap();
+    assert_eq!(unflagged(&a).at(&["board", "eligibility", "problems"]), Some(&Json::Arr(vec![])));
+    let (text, _) = lab.compare(&unflagged(&a), &unflagged(&b), &[], true);
+    assert!(text.contains("interval evidence failed (inconsistent board, clock or row map)"), "{text}");
+}
+
+#[test]
+fn an_untimed_present_warning_or_an_incomplete_log_refuses() {
+    // Finding 2: the warning with its time taken away; a log whose engine
+    // lines through 60 s are gone (first engine line at 62 s, play from
+    // 60 s); a log without the exit line.
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    assert_eq!(a.at(&["board", "eligibility", "problems"]), Some(&Json::Arr(vec![])));
+    for (variant, problem) in [
+        ("present-untimed", "Present did not plainly succeed"),
+        ("truncated", "incomplete log"),
+        ("no-exit", "incomplete log"),
+    ] {
+        let b = lab.report("b", 0, variant);
+        assert_eq!(b.get("verdict").and_then(Json::str), Some("PASS"), "{variant}");
+        let problems = b.at(&["board", "eligibility", "problems"]).unwrap().pretty();
+        assert!(problems.contains(problem), "{variant}: {problems}");
+        let (text, _) = lab.compare(&a, &b, &[], true);
+        assert!(text.contains(problem), "{variant}: {text}");
+        // The numbers themselves are not changed, only refused.
+        assert_eq!(a.at(&["board", "figures"]), b.at(&["board", "figures"]), "{variant}");
+    }
+}
+
+/// The comparison printed its numbers and named no side, for `why`.
+fn no_verdict(code: Option<i32>, text: &str, json: &Json, why: &str) {
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("is better"), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]), Some(&Json::Null), "{text}");
+    let reason = json.at(&["verdict", "reason"]).and_then(Json::str).unwrap_or_default();
+    assert!(reason.contains(why), "{why}: {reason}\n{text}");
+    assert!(text.contains(&format!("no verdict: {}", reason.strip_prefix("no verdict: ").unwrap_or(reason))), "{text}");
+    let Some(Json::Arr(board)) = json.get("board") else { panic!("{text}") };
+    assert!(!board.is_empty(), "{text}");
+    for metric in board {
+        assert_eq!(metric.get("winner"), Some(&Json::Null), "{text}");
+        assert!(metric.get("mean_difference").and_then(Json::num).is_some(), "{text}");
+    }
+}
+
+#[test]
+fn duplicated_runs_name_no_winner() {
+    // Finding 3: one pair given three times (Lab::compare: a b a b a b), and
+    // two files twice. Before, both said "B is better".
+    let lab = Lab::new();
+    let a = lab.report("a", 110, "");
+    let b = lab.report("b", 110, "pin");
+    let (text, json) = lab.compare(&a, &b, &[], false);
+    no_verdict(Some(0), &text, &json, "more than once");
+    let (code, text, json) = lab.compare_runs(&[&a, &b, &a, &b], &[]);
+    no_verdict(code, &text, &json, "more than once");
+    // The same run on both sides.
+    let other = lab.run("a", 110, "", 1, 0);
+    let (code, text, json) = lab.compare_runs(&[&a, &other, &other, &a, &lab.run("a", 110, "", 2, 1), &a], &[]);
+    no_verdict(code, &text, &json, "more than once");
+}
+
+#[test]
+fn an_a_a_comparison_names_no_winner() {
+    // Finding 3: three independent, interleaved A/A pairs whose differences are
+    // all the same tiny amount (+fps, -0.02 ms p99). Before, "B is better".
+    let lab = Lab::new();
+    let runs: Vec<Json> = (0..3).flat_map(|i| [lab.run("a", 110, "", 2 * i + 1, 0), lab.run("a", 110, "", 2 * i + 2, 1)]).collect();
+    let p99 = |j: &Json| j.at(&["board", "figures", "frame_ms", "p99"]).and_then(Json::num).unwrap();
+    assert_eq!(p99(&runs[0]), 40.);
+    assert_eq!(p99(&runs[1]), 39.98);
+    let refs: Vec<&Json> = runs.iter().collect();
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    no_verdict(code, &text, &json, "A/A");
+    assert!(text.contains("B differs from A in: nothing"), "{text}");
+    // The same differences between two builds: no spread, so the noise is
+    // not measured and no side is named either.
+    let runs: Vec<Json> = (0..3).flat_map(|i| [lab.run("a", 110, "", 2 * i + 1, 0), lab.run("b", 110, "", 2 * i + 2, 1)]).collect();
+    let refs: Vec<&Json> = runs.iter().collect();
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    no_verdict(code, &text, &json, "no spread");
+}
+
+#[test]
+fn a_verdict_needs_three_independent_interleaved_pairs() {
+    // Finding 3: the decision rule. Pairs (A jitter, B jitter) vary a little.
+    let lab = Lab::new();
+    let jitter = [(0, 1), (1, 2), (2, 0)];
+    let runs: Vec<Json> = jitter.iter().enumerate()
+        .flat_map(|(i, &(ja, jb))| [lab.run("a", 110, "", 2 * i + 1, ja), lab.run("b", 110, "pin", 2 * i + 2, jb)]).collect();
+    let refs: Vec<&Json> = runs.iter().collect();
+    // Positive control: 3 + 3 independent, interleaved runs.
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{text}");
+    assert!(text.contains("verdict (scored board: average fps and p99 frame ms): B is better"), "{text}");
+    assert_eq!(json.at(&["verdict", "rule", "min_pairs"]).and_then(Json::num), Some(3.), "{text}");
+    // Fewer pairs: the numbers, and "no verdict: n too small".
+    for n in [1, 2] {
+        let (code, text, json) = lab.compare_runs(&refs[..2 * n], &[]);
+        no_verdict(code, &text, &json, "n too small");
+        assert!(text.contains("average fps: A "), "{text}");
+    }
+    // A route that needs more (phone: 6 + 6).
+    let (code, text, json) = lab.compare_runs(&refs, &["--min-pairs", "6"]);
+    no_verdict(code, &text, &json, "n too small");
+    // Never fewer than 3.
+    let (code, text, _) = lab.compare_runs(&refs, &["--min-pairs", "2"]);
+    assert_eq!(code, Some(1), "{text}");
+    // Not interleaved: every A run before every B run.
+    let late: Vec<Json> = jitter.iter().enumerate()
+        .flat_map(|(i, &(ja, jb))| [lab.run("a", 110, "", i + 1, ja), lab.run("b", 110, "pin", i + 4, jb)]).collect();
+    let refs: Vec<&Json> = late.iter().collect();
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    no_verdict(code, &text, &json, "not interleaved");
+}
+
+#[test]
+fn segment_medians_are_labelled_frame_line_medians() {
+    // Finding 4: the segments' medians are of the frame lines, not of the seconds.
+    let lab = Lab::new();
+    let (text, json) = lab.compare(&lab.report("a", 0, ""), &lab.report("b", 0, "outside"), &[], false);
+    assert!(text.contains("segments' frame-line medians (unscored: diagnostic only, never a winner):"), "{text}");
+    assert!(!text.contains("per-second"), "{text}");
+    let Some(Json::Arr(segments)) = json.get("segments") else { panic!("{text}") };
+    assert!(segments[0].get("scope").and_then(Json::str).unwrap().starts_with("segments' frame-line medians"), "{text}");
 }
