@@ -1275,16 +1275,28 @@ def detail(cap, f, parts, first):
     else:
         start, end = f.start, f.end
         print("  No graphics Submit stretch. Showing full frame.")
-    old = Frame(f.tid, f.number, start, end)
+    # The longest Submit gap may lie entirely inside a recorded upload.
+    # Also locate the actual r7 outside time anywhere in this frame.
+    old = Frame(f.tid, f.number, f.start, f.end)
     old.items = [it for it in f.items if it[3] != "hook"]
-    outside = [(a, b) for a, b, label, _ in partition(cap, old) if label == OUTSIDE_LABEL]
-    print(f"  Former outside intervals in stretch {sum(b-a for a,b in outside)} ticks. "
+    outside = []
+    for a, b, label, _ in partition(cap, old):
+        if label == OUTSIDE_LABEL:
+            if outside and outside[-1][1] == a:
+                outside[-1] = outside[-1][0], b
+            else:
+                outside.append((a, b))
+    longest = [max(outside, key=lambda span: span[1]-span[0])] if outside else []
+    print(f"  Former outside across frame {sum(b-a for a,b in outside)} ticks. "
           "Recorded scopes only. CPU execution, scheduling and cause unknown.")
+    if longest:
+        a, b = longest[0]
+        print(f"  Longest former outside QPC {a}..{b} ({cap.ms(b-a):.4f} ms)")
     for tid in sorted(cap.thread_rows):
         if tid == f.tid:
             timeline_parts, role = parts, "presenter"
         else:
-            peer = Frame(tid, f.number, start, end)
+            peer = Frame(tid, f.number, f.start, f.end)
             peer.items = f.peers.get(tid, [])
             timeline_parts = partition(cap, peer)
             role = cap.roles.get(tid, "peer")
@@ -1292,7 +1304,7 @@ def detail(cap, f, parts, first):
             ticks = interval_ticks(timeline_parts, windows)
             return ", ".join(f"{k}={n}" for k, n in sorted(ticks.items(), key=lambda x: -x[1])) or "empty"
         print(f"    tid={tid} {role} stretch ticks [{describe([(start,end)])}] "
-              f"former outside ticks [{describe(outside)}]")
+              f"longest outside ticks [{describe(longest)}] all former outside ticks [{describe(outside)}]")
 
 
 

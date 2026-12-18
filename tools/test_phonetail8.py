@@ -401,6 +401,23 @@ class Revision8(unittest.TestCase):
                 self.assertIn(expected, out)
             self.assertIn("Recorder tid=400 calls=4", out)
 
+    def test_outside_can_precede_a_longer_recorded_submit_gap(self):
+        # A long upload can hide the actual blind spot if only the longest
+        # Submit gap is inspected (as on the first phone2 hitch in r7).
+        frame = reader.Frame(100, 8, 100, 1000)
+        frame.items = [(400, 1000, "engine TextureSend", "zone", None),
+                       (100, 400, "hook RtBuild", "hook", None)]
+        frame.peers[200] = [(100, 350, "hook ReadFile", "hook", None)]
+        frame.points = [SimpleNamespace(kind="Submit", seq=i, qpc=qpc, queue=0)
+                        for i, qpc in enumerate((400, 1000))]
+        cap = SimpleNamespace(by_number={8: (SimpleNamespace(target=1, lists=5), 0)}, version=7,
+                              route=None, thread_rows={100: 1, 200: 1}, roles={}, ms=float)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            reader.detail(cap, frame, reader.partition(cap, frame), 100)
+        self.assertIn("Submit, QPC 400..1000", out.getvalue())
+        self.assertIn("Longest former outside QPC 100..400", out.getvalue())
+        self.assertIn("longest outside ticks [hook ReadFile=250, cause unknown=50]", out.getvalue())
+
     def test_invalid_r8_even_with_good_checksum(self):
         for kind, field, value in (("Hook", 9, "0"), ("Present", 10, "7"), ("Present", 18, ""),
                                    ("ThreadEnd", 5, "0"), ("ThreadEnd", 18, "1:2"), ("Commands", 9, "1"),
