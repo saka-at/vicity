@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use crate::json::Json;
 use crate::report::{
-    BOUNDARY_SLACK_MS, FRAME_CAP_SETTING, FRAME_EVIDENCE_GAP_MS, PER_RUN_SETTINGS, PRESENT_RESULTS_CHECKED, SCHEMA,
+    FRAME_CAP_SETTING, FRAME_EVIDENCE_GAP_MS, PER_RUN_SETTINGS, PRESENT_RESULTS_CHECKED, SCHEMA,
 };
 
 /// How far a run's time in gameplay may be from the median of all the runs
@@ -30,7 +30,16 @@ pub struct Options {
     /// save by content not asked to be the same (each PC has its own launcher program and its own profile in the
     /// save), and settings that name a place on the PC (a folder, a file) not counted as differences.
     pub other_pc: bool,
+    /// The fewest A/B pairs a verdict needs (`--min-pairs`, never under
+    /// [`MIN_PAIRS`]): a route that needs more says so. None: [`MIN_PAIRS`].
+    pub min_pairs: Option<usize>,
 }
+
+/// The fewest independent, interleaved A/B pairs (3 + 3 runs) for a verdict:
+/// the lab's rule when nothing asks for more. The summaries carry no suite or
+/// scenario minimum, so a route that needs more is named with `--min-pairs`
+/// (the phone route: 6).
+pub const MIN_PAIRS: usize = 3;
 
 /// The launcher's Benchmark report (`launcher/src-tauri/src/bench.rs`): each of its passes holds the gate summary
 /// of its run.
@@ -256,11 +265,12 @@ const BOARD: &[(&[&str], &str, bool)] = &[
 /// frame ms, both naming the same side past the noise. Nothing else decides.
 const VERDICT: [&str; 2] = ["average fps", "p99 frame ms"];
 
-/// The whole gameplay after the skip (the frame lines' medians) and the
-/// segments' per-second medians include time outside the scored rows: shown,
+/// The whole gameplay after the skip and the segments, each by the medians of
+/// its frame lines (report.rs `segment_stats`: one line every 5 s, not the
+/// performance log's seconds), include time outside the scored rows: shown,
 /// never a winner (#119).
 const UNSCORED: &str = "whole gameplay after the skip (unscored: diagnostic only, never a winner)";
-const UNSCORED_SEGMENTS: &str = "segments' per-second medians (unscored: diagnostic only, never a winner)";
+const UNSCORED_SEGMENTS: &str = "segments' frame-line medians (unscored: diagnostic only, never a winner)";
 
 /// Compare by segment-local ordinal. Phase can change the number of complete
 /// rows by one, but must never shift an exclusion or hide a missing row.
@@ -421,9 +431,10 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
             let (a, b) = (integer(a)?, integer(b)?);
             // inside() includes ends from start + 1 s. The previous row
             // ends before that cut, even if this row straddles the marker.
-            // A kept row that began before the marker scores time before
-            // the segment (report.rs refuses it too; this is for any record).
-            if b - a < crate::perf::MIN_ROW_MS || b > length || (*keep && a < -BOUNDARY_SLACK_MS)
+            // A kept row that began before the marker, by any amount, scores
+            // time before the segment (report.rs refuses it to the
+            // microsecond; this is for any record).
+            if b - a < crate::perf::MIN_ROW_MS || b > length || (*keep && a < 0)
                 || if intervals.is_empty() { a > 1000 || b < 1000 } else { a != cursor }
             {
                 return None;
@@ -506,6 +517,9 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
 /// What of a summary the comparison needs.
 struct Run {
     file: String,
+    /// Which run it is: its play clock's start (gameplay.start), to the
+    /// microsecond. Two files of one run have the same.
+    identity: Option<i64>,
     verdict: String,
     build: Option<String>,
     title: Option<String>,
@@ -553,6 +567,7 @@ impl Run {
         };
         Ok(Run {
             file: file.to_owned(),
+            identity: s(&["gameplay", "start"]).and_then(|t| crate::report::parse_time(&t)).map(|t| (t * 1e6).round() as i64),
             verdict: s(&["verdict"]).unwrap_or_default(),
             // (`jaxe_sha256`: a run's from before the rename to ViCity.)
             build: s(&["identity", "build", "vicity_sha256"]).or_else(|| s(&["identity", "build", "jaxe_sha256"])),
@@ -645,10 +660,12 @@ pub fn t95(df: usize) -> f64 {
 }
 
 /// Which side the pairs' differences `d` (B - A) favour, past the noise:
-/// none with one pair, or when the 95 % interval holds zero.
-fn winner(d: &[f64], higher_better: bool) -> (f64, f64, f64, f64, Option<&'static str>) {
+/// none unless `decidable` (see [`undecidable`]), none with one pair, none
+/// without spread (the standard error is then unmeasured, not zero), and none
+/// when the 95 % interval `mean +- t95(n - 1) * SE` holds zero.
+fn winner(d: &[f64], higher_better: bool, decidable: bool) -> (f64, f64, f64, f64, Option<&'static str>) {
     let (mean, se, lo, hi) = mean_se(d);
-    let w = if d.len() < 2 || !lo.is_finite() {
+    let w = if !decidable || d.len() < 2 || !lo.is_finite() || se.is_nan() || se <= 0.0 {
         None
     } else if lo > 0.0 {
         Some(if higher_better { "B" } else { "A" })
@@ -660,7 +677,8 @@ fn winner(d: &[f64], higher_better: bool) -> (f64, f64, f64, f64, Option<&'stati
     (mean, se, lo, hi, w)
 }
 
-/// Mean, standard error and 95 % interval of `d`.
+/// Mean, standard error `SE = sd(d) / sqrt(n)` (`sd` with `n - 1`) and the
+/// 95 % interval `mean +- t95(n - 1) * SE` of `d`.
 fn mean_se(d: &[f64]) -> (f64, f64, f64, f64) {
     let n = d.len() as f64;
     let mean = d.iter().sum::<f64>() / n;
@@ -802,9 +820,55 @@ pub(crate) fn admit_scene(summaries: &[(String, Selection)]) -> Result<(Vec<Stri
     Ok((refusals, stalls))
 }
 
+/// Why no side may be named at all (empty: the runs can decide). The lab's
+/// rule: every run independent (no run given twice, on one side or both),
+/// B differing from A in something (an A/A comparison measures the noise),
+/// at least `min` pairs, and the pairs interleaved in time.
+fn undecidable(runs: &[Run], a_b_differ: bool, min: usize, min_from: &str) -> Vec<String> {
+    let mut why = Vec::new();
+    let mut by_identity: BTreeMap<i64, Vec<&str>> = BTreeMap::new();
+    for r in runs {
+        match r.identity {
+            Some(id) => by_identity.entry(id).or_default().push(&r.file),
+            None => {
+                why.push(format!("{}: which run it is (its play clock start) is not recorded", r.file));
+            }
+        }
+    }
+    let repeated: Vec<String> = by_identity.values().filter(|files| files.len() > 1).map(|files| files.join(" = ")).collect();
+    if !repeated.is_empty() {
+        why.push(format!("the same run is given more than once ({}): each run counts once, runs must be independent", repeated.join(", ")));
+    }
+    if !a_b_differ {
+        why.push("A/A: B differs from A in nothing (it measures the noise)".into());
+    }
+    let pairs = runs.len() / 2;
+    if pairs < min {
+        why.push(format!("n too small ({pairs} pair{}; at least {min} + {min} independent, interleaved runs: {min_from})",
+            if pairs == 1 { "" } else { "s" }));
+    }
+    if why.is_empty() && !interleaved(runs) {
+        why.push("the runs are not interleaved in time (A B A B ..., each pair's two runs one after the other)".into());
+    }
+    why
+}
+
+/// In the order of their play clocks, the runs alternate sides and each pair's
+/// two runs follow one another (a1 b1 a2 b2 ..., or b1 a1 b2 a2 ...).
+fn interleaved(runs: &[Run]) -> bool {
+    let mut order: Vec<(i64, usize)> = runs.iter().enumerate().filter_map(|(i, r)| Some((r.identity?, i))).collect();
+    order.sort_unstable();
+    order.len() == runs.len()
+        && order.windows(2).all(|w| w[0].1 % 2 != w[1].1 % 2)
+        && order.chunks(2).all(|c| c.len() == 2 && c[0].1 / 2 == c[1].1 / 2)
+}
+
 pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome, String> {
     if summaries.len() < 2 || !summaries.len().is_multiple_of(2) {
         return Err(format!("give A/B pairs: a1 b1 [a2 b2 ...] ({} files given)", summaries.len()));
+    }
+    if o.min_pairs.is_some_and(|n| n < MIN_PAIRS) {
+        return Err(format!("--min-pairs: at least {MIN_PAIRS} (the lab's rule: {MIN_PAIRS} + {MIN_PAIRS} runs)"));
     }
     let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
     let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = (runs.iter().step_by(2).collect(), runs.iter().skip(1).step_by(2).collect());
@@ -952,9 +1016,18 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         );
     }
     json = json.with("segments", segments);
-    // The scored board: the only figures that may name a side.
+    // The scored board: the only figures that may name a side, and only
+    // under the decision rule.
+    let min = o.min_pairs.unwrap_or(MIN_PAIRS);
+    let min_from = if o.min_pairs.is_some() {
+        "--min-pairs".to_owned()
+    } else {
+        format!("the default {MIN_PAIRS} (the summaries carry no suite or scenario minimum; a route that needs more, the phone 6 + 6, is given with --min-pairs)")
+    };
+    let block = undecidable(&runs, !diff.is_empty(), min, &min_from);
     let mut board = Vec::new();
     let mut decided: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    let mut no_spread = false;
     let source = runs.first().and_then(|r| r.board.as_ref()).map_or("?", |b| b.0.as_str());
     let _ = writeln!(text, "scored leaderboard figures ({source}):");
     for (i, &(_, name, higher_better)) in BOARD.iter().enumerate() {
@@ -964,14 +1037,18 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         }
         let d: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| value(b).unwrap_or(f64::NAN) - value(a).unwrap_or(f64::NAN)).collect();
         let a_mean = a_runs.iter().filter_map(|r| value(r)).sum::<f64>() / pairs as f64;
-        let (mean, se, lo, hi, winner) = winner(&d, higher_better);
+        let (mean, se, lo, hi, winner) = winner(&d, higher_better, block.is_empty());
         decided.insert(name, winner);
+        let flat = se == 0.0;
+        no_spread |= flat && VERDICT.contains(&name);
         if pairs >= 2 {
-            let _ = writeln!(
-                text,
-                "  {name}: A {a_mean:.2}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}: {}",
-                winner.map_or("no winner".to_owned(), |w| format!("{w} is better"))
-            );
+            let status = match winner {
+                _ if !block.is_empty() => "no verdict".to_owned(),
+                Some(w) => format!("{w} is better"),
+                None if flat => "no winner (no spread in the paired differences)".to_owned(),
+                None => "no winner".to_owned(),
+            };
+            let _ = writeln!(text, "  {name}: A {a_mean:.2}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}: {status}");
         } else {
             let _ = writeln!(text, "  {name}: A {a_mean:.2}, B - A = {mean:+.2}");
         }
@@ -987,11 +1064,22 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         );
     }
     json = json.with("board", board);
-    let (verdict, why) = verdict(pairs, VERDICT.map(|name| decided.get(name).copied()));
+    let (verdict, why) = if block.is_empty() {
+        verdict(VERDICT.map(|name| decided.get(name).copied()), no_spread)
+    } else {
+        (None, block.join("; "))
+    };
+    let _ = writeln!(
+        text,
+        "decision rule: at least {min} + {min} independent runs ({min_from}), interleaved, B differing from A; \
+         per figure d = B - A of each pair, SE = sd(d) / sqrt(n), a side only when sd(d) > 0 and \
+         |mean(d)| > t95(n - 1) * SE; the verdict when {} and {} name the same side",
+        VERDICT[0], VERDICT[1]
+    );
     let label = format!("verdict (scored board: {} and {})", VERDICT[0], VERDICT[1]);
     match verdict {
         Some(w) => { let _ = writeln!(text, "{label}: {w} is better"); }
-        None => { let _ = writeln!(text, "{label}: no verdict ({why})"); }
+        None => { let _ = writeln!(text, "{label}: no verdict: {why}"); }
     }
     json = json.with(
         "verdict",
@@ -999,7 +1087,13 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
             .with("source", "board")
             .with("metrics", VERDICT.iter().map(|m| Json::from(*m)).collect::<Vec<_>>())
             .with("winner", verdict)
-            .with("reason", why),
+            .with("reason", why)
+            .with("rule", Json::obj()
+                .with("pairs", pairs)
+                .with("min_pairs", min)
+                .with("min_pairs_from", if o.min_pairs.is_some() { "--min-pairs" } else { "default" })
+                .with("standard_error", "sd(d) / sqrt(n), d = B - A of each pair, sd with n - 1")
+                .with("side", "sd(d) > 0 and |mean(d)| > t95(n - 1) * SE")),
     );
     if pairs < 2 {
         let _ = writeln!(text, "One pair proves nothing: runs of the same build differ by more than most changes. Run at least 3 A/B pairs (A B A B ...).");
@@ -1007,17 +1101,20 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     Ok(Outcome { refused, text, json })
 }
 
-/// The side the scored board names: both [`VERDICT`] figures (None: a run
-/// lacks it) must name it. Any other case is no verdict, with why.
-fn verdict(pairs: usize, metrics: [Option<Option<&'static str>>; 2]) -> (Option<&'static str>, &'static str) {
-    match metrics {
-        _ if pairs < 2 => (None, "one pair"),
-        [Some(Some(x)), Some(Some(y))] if x == y => (Some(x), ""),
-        [Some(Some(_)), Some(Some(_))] => (None, "average fps and p99 frame ms name different winners: look at the runs"),
-        [Some(Some(_)), Some(None)] | [Some(None), Some(Some(_))] => (None, "only one of average fps and p99 frame ms names a winner"),
-        [Some(None), Some(None)] => (None, "no winner: the intervals include zero"),
-        _ => (None, "no scored average fps or p99 frame ms for every run"),
-    }
+/// The side the scored board names, once [`undecidable`] has nothing to say:
+/// both [`VERDICT`] figures (None: a run lacks it) must name it. Any other
+/// case is no verdict, with why (`no_spread`: a [`VERDICT`] figure's paired
+/// differences were all the same).
+fn verdict(metrics: [Option<Option<&'static str>>; 2], no_spread: bool) -> (Option<&'static str>, String) {
+    let why = match metrics {
+        [Some(Some(x)), Some(Some(y))] if x == y => return (Some(x), String::new()),
+        [Some(Some(_)), Some(Some(_))] => "average fps and p99 frame ms name different winners: look at the runs",
+        [Some(Some(_)), Some(None)] | [Some(None), Some(Some(_))] => "only one of average fps and p99 frame ms names a winner",
+        [Some(None), Some(None)] if no_spread => "no winner: no spread in the paired differences (the noise is not measured)",
+        [Some(None), Some(None)] => "no winner: the 95% intervals include zero",
+        _ => "no scored average fps or p99 frame ms for every run",
+    };
+    (None, why.to_owned())
 }
 
 #[cfg(test)]#[cfg(test)]
@@ -1031,7 +1128,7 @@ mod tests {
             .collect();
         let map = Json::parse(r#"{
             "schema":"vicity-eligibility/2","clock":"gate play clock",
-            "source":"unix_ms+presents_us","confidence":"row","present_results":"checked in the log","problems":[],
+            "source":"unix_ms+presents_us","confidence":"row","present_results":"every line of a complete log","problems":[],
             "segments":[{"id":0,"name":"spin","origin_ms":40000,"duration_ms":1000,
                          "intervals":[[0,1000,true]],"crossings":[]}]
         }"#).unwrap().with("frame_windows_ms", frames);
@@ -1086,8 +1183,12 @@ mod tests {
         }
     }
 
+    /// Each its own run, interleaved: run `i`'s times `i` days on.
     fn named(v: Vec<Json>) -> Vec<(String, Selection)> {
-        v.into_iter().enumerate().map(|(i, j)| (format!("{}{}.json", if i % 2 == 0 { "a" } else { "b" }, i / 2 + 1), admitted(j))).collect()
+        v.into_iter().enumerate().map(|(i, j)| {
+            let own = Json::parse(&j.pretty().replace("1970-01-01T", &format!("1970-01-{:02}T", i + 1))).unwrap();
+            (format!("{}{}.json", if i % 2 == 0 { "a" } else { "b" }, i / 2 + 1), admitted(own))
+        }).collect()
     }
 
     #[test]
@@ -1099,7 +1200,9 @@ mod tests {
         assert!(out.text.contains("build x -> y"), "{}", out.text);
         assert_eq!(out.json.at(&["fps", "winner"]), Some(&Json::Null));
         assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null));
-        assert_eq!(out.json.at(&["verdict", "reason"]).and_then(Json::str), Some("one pair"));
+        let reason = out.json.at(&["verdict", "reason"]).and_then(Json::str).unwrap();
+        assert!(reason.starts_with("n too small (1 pair; at least 3 + 3 independent, interleaved runs"), "{reason}");
+        assert!(out.text.contains("no verdict: n too small"), "{}", out.text);
     }
 
     /// `j` with the scored board's average fps and p99 frame ms (the verdict's figures).
@@ -1128,7 +1231,7 @@ mod tests {
         assert_eq!(segments[0].get("scope").and_then(Json::str), Some(UNSCORED_SEGMENTS));
         assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null));
         assert_eq!(out.json.at(&["verdict", "source"]).and_then(Json::str), Some("board"));
-        assert!(out.text.contains("verdict (scored board: average fps and p99 frame ms): no verdict (no winner: the intervals include zero)"), "{}", out.text);
+        assert!(out.text.contains("verdict (scored board: average fps and p99 frame ms): no verdict: no winner: no spread in the paired differences"), "{}", out.text);
 
         // The scored board decides, whatever the medians say: here they favour A.
         let board = [(50.0, 20.0, 55.0, 18.0), (50.5, 20.2, 55.2, 18.1), (49.8, 19.9, 54.9, 17.9)];
@@ -1142,12 +1245,12 @@ mod tests {
         assert!(out.text.contains("verdict (scored board: average fps and p99 frame ms): B is better"), "{}", out.text);
 
         // The two scored figures disagree: no verdict.
-        let runs: Vec<Json> = board.iter().flat_map(|&(a, ap, b, _)| {
-            [scored(summary("x", "1", 25.0, 330.0), a, ap), scored(summary("y", "1", 25.0, 330.0), b, ap + 5.0)]
+        let runs: Vec<Json> = board.iter().zip([5.0, 5.2, 4.9]).flat_map(|(&(a, ap, b, _), worse)| {
+            [scored(summary("x", "1", 25.0, 330.0), a, ap), scored(summary("y", "1", 25.0, 330.0), b, ap + worse)]
         }).collect();
         let out = compare(&named(runs), &Options::default()).unwrap();
         assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null), "{}", out.text);
-        assert!(out.text.contains("no verdict (average fps and p99 frame ms name different winners"), "{}", out.text);
+        assert!(out.text.contains("no verdict: average fps and p99 frame ms name different winners"), "{}", out.text);
 
         // Noise on the board: no verdict.
         let noisy: Vec<Json> = [(50.0, 52.0), (52.0, 50.0), (51.0, 51.5)].iter()
@@ -1160,15 +1263,51 @@ mod tests {
     #[test]
     fn the_verdict_needs_both_scored_figures() {
         let (b, none) = (Some(Some("B")), Some(None));
-        assert_eq!(verdict(3, [b, b]).0, Some("B"));
-        assert_eq!(verdict(1, [b, b]).0, None);
-        assert_eq!(verdict(3, [b, Some(Some("A"))]).0, None);
-        assert_eq!(verdict(3, [b, none]).0, None);
-        assert_eq!(verdict(3, [none, b]).0, None);
-        assert_eq!(verdict(3, [none, none]).0, None);
+        assert_eq!(verdict([b, b], false).0, Some("B"));
+        assert_eq!(verdict([b, Some(Some("A"))], false).0, None);
+        assert_eq!(verdict([b, none], false).0, None);
+        assert_eq!(verdict([none, b], false).0, None);
+        assert_eq!(verdict([none, none], false), (None, "no winner: the 95% intervals include zero".into()));
+        assert!(verdict([none, none], true).1.contains("no spread"));
         // A run without the scored figure: no fallback to anything else.
-        assert_eq!(verdict(3, [None, b]), (None, "no scored average fps or p99 frame ms for every run"));
-        assert_eq!(verdict(3, [b, None]).0, None);
+        assert_eq!(verdict([None, b], false), (None, "no scored average fps or p99 frame ms for every run".into()));
+        assert_eq!(verdict([b, None], false).0, None);
+    }
+
+    #[test]
+    fn a_side_needs_spread_past_the_standard_error() {
+        // The same difference in every pair: no spread, the noise unmeasured.
+        assert_eq!(winner(&[0.02, 0.02, 0.02], true, true).4, None);
+        // Past t95(2) * SE: named; inside it: not.
+        assert_eq!(winner(&[0.9, 1.0, 1.1], true, true).4, Some("B"));
+        assert_eq!(winner(&[0.9, 1.0, 1.1], false, true).4, Some("A"));
+        assert_eq!(winner(&[-0.5, 1.0, 1.1], true, true).4, None);
+        // Not decidable (see undecidable): never.
+        assert_eq!(winner(&[0.9, 1.0, 1.1], true, false).4, None);
+        assert_eq!(winner(&[1.0], true, true).4, None);
+    }
+
+    #[test]
+    fn the_runs_must_be_independent_and_interleaved() {
+        let run = |file: &str, t: Option<i64>| Run {
+            file: file.into(), identity: t, verdict: String::new(), build: None, title: None, launcher: None,
+            input: None, save: None, adapter: None, segments: BTreeMap::new(), settings: None, nominal: None,
+            play_s: 0.0, play_source: String::new(), skip_s: None, fps: None, ms: None, board: None,
+        };
+        let runs = |times: &[i64]| times.iter().enumerate().map(|(i, &t)| run(&format!("r{i}"), Some(t))).collect::<Vec<_>>();
+        let why = |times: &[i64], differ: bool| undecidable(&runs(times), differ, 3, "test").join("; ");
+        assert_eq!(why(&[1, 2, 3, 4, 5, 6], true), "");
+        assert_eq!(why(&[2, 1, 4, 3, 6, 5], true), "", "B A B A ...");
+        assert!(why(&[1, 4, 2, 5, 3, 6], true).contains("not interleaved"), "A A A B B B");
+        assert!(why(&[2, 1, 3, 4, 6, 5], true).contains("not interleaved"), "B A A B ...");
+        assert!(why(&[1, 2, 1, 2, 1, 2], true).contains("the same run is given more than once (r0 = r2 = r4, r1 = r3 = r5)"));
+        assert!(why(&[1, 1, 3, 4, 5, 6], true).contains("more than once (r0 = r1)"), "one run on both sides");
+        assert!(why(&[1, 2, 3, 4, 5, 6], false).contains("A/A"));
+        assert!(why(&[1, 2, 3, 4], true).contains("n too small (2 pairs; at least 3 + 3"));
+        assert!(undecidable(&runs(&[1, 2, 3, 4, 5, 6]), true, 6, "--min-pairs").join("").contains("n too small (3 pairs; at least 6 + 6"));
+        let mut unknown = runs(&[1, 2, 3, 4, 5, 6]);
+        unknown[3].identity = None;
+        assert!(undecidable(&unknown, true, 3, "test").join("").contains("r3: which run it is"));
     }
 
     #[test]
@@ -1180,17 +1319,20 @@ mod tests {
             put(j, &["board", "eligibility", "segments"], segments)
         };
         let pair = |b: Json| named(vec![summary("x", "1", 25.0, 330.0), b]);
-        for a in [0, -2] {
+        let out = compare(&pair(first(summary("y", "1", 25.0, 330.0), 0)), &Options::default()).unwrap();
+        assert!(!out.refused, "{}", out.text);
+        // No tolerance before the marker, even with no problem recorded.
+        for a in [-1, -2, -3] {
             let out = compare(&pair(first(summary("y", "1", 25.0, 330.0), a)), &Options::default()).unwrap();
-            assert!(!out.refused, "{a}: {}", out.text);
+            assert!(out.refused && out.text.contains("interval evidence failed"), "{a}: {}", out.text);
         }
-        // Even with no problem recorded (a summary from before the rule).
-        let out = compare(&pair(first(summary("y", "1", 25.0, 330.0), -3)), &Options::default()).unwrap();
-        assert!(out.refused && out.text.contains("interval evidence failed"), "{}", out.text);
-        // A record from before the Present results were looked for.
-        let old = put(summary("y", "1", 25.0, 330.0), &["board", "eligibility", "present_results"], Json::Null);
-        let out = compare(&pair(old), &Options::default()).unwrap();
-        assert!(out.refused && out.text.contains("legacy interval evidence (regenerate from complete logs)"), "{}", out.text);
+        // A record from before the Present results were looked for in a
+        // complete log, or with the earlier rule's value.
+        for value in [Json::Null, Json::from("checked in the log")] {
+            let old = put(summary("y", "1", 25.0, 330.0), &["board", "eligibility", "present_results"], value);
+            let out = compare(&pair(old), &Options::default()).unwrap();
+            assert!(out.refused && out.text.contains("legacy interval evidence (regenerate from complete logs)"), "{}", out.text);
+        }
     }
 
     #[test]

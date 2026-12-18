@@ -269,27 +269,36 @@ pub struct Summary {
     /// When it was not followed by a frame line: the title stalled to the
     /// end of the log (or to the gate's stall stop).
     pub stalled: Option<(f64, String)>,
-    /// When the engine said a swap chain Present did not plainly succeed
-    /// ([`PRESENT_NOT_OK`]). It says so once for each result, so a later
-    /// Present with the same result is not in the log.
-    pub present_not_ok: Vec<f64>,
+    /// The lines that say a swap chain Present did not plainly succeed
+    /// ([`PRESENT_NOT_OK`]), with a time or not, the engine's or quoted.
+    pub present_not_ok: usize,
+    /// When the engine said which host device it made (`host device:
+    /// selected`, vicity-gpu host.rs): no Present comes before it.
+    pub device_at: Option<f64>,
+    /// Lines with bytes that are no UTF-8 (read as U+FFFD) that could be a
+    /// [`PRESENT_NOT_OK`] line ([`MAYBE_PRESENT`]): what they said is lost.
+    pub unreadable: usize,
 }
 
 /// vicity-gpu host.rs `presented()`: a Present whose result was not S_OK. The
 /// performance log's meter still counts that call as a frame, and the line
-/// comes once per result code, so it proves only the first of each.
+/// comes once per result code, so it proves only the first of each. Its time
+/// bounds that Present only from above (the line follows the call), and the
+/// CSV's rows carry no such count, so no time in the log proves that Present
+/// outside the scored rows: any such line in the log refuses the run.
 pub const PRESENT_NOT_OK: &str = "Present did not plainly succeed";
 
-/// How far a scored row may begin before its segment's start marker: the
-/// millisecond of uncertainty of each of the two clocks (the same slack as
-/// the presents' sum against the row's span). More is time before the marker,
-/// scored as if it were inside.
-pub const BOUNDARY_SLACK_MS: i64 = 2;
+/// Words of a [`PRESENT_NOT_OK`] line (vicity-gpu host.rs: "swap chain: Present
+/// did not plainly succeed ..."): a line with an unreadable byte and any of
+/// them could be one. An unreadable byte elsewhere loses nothing judged here
+/// (tests/suite.rs `lossy_log_like_report`).
+const MAYBE_PRESENT: &[&str] = &["Present", "plainly", "swap chain"];
 
-/// The eligibility record's `present_results`: the log was searched for
-/// [`PRESENT_NOT_OK`] through the end of scored time. A record without it is
-/// from before that rule and proves nothing of the Presents' results.
-pub const PRESENT_RESULTS_CHECKED: &str = "checked in the log";
+/// The eligibility record's `present_results`: every line of a complete log
+/// (see [`Summary::eligibility_json`]) was searched for [`PRESENT_NOT_OK`]. A
+/// record without it, or with another value (an earlier rule's), proves
+/// nothing of the Presents' results.
+pub const PRESENT_RESULTS_CHECKED: &str = "every line of a complete log";
 
 /// What an exit code of `vicity-engine.exe` means.
 pub fn exit_meaning(code: u32) -> &'static str {
@@ -624,7 +633,9 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
         no_device: None,
         hang_last: None,
         stalled: None,
-        present_not_ok: Vec::new(),
+        present_not_ok: 0,
+        device_at: None,
+        unreadable: 0,
     };
     // The times the title's end began, by what began it.
     let mut ended_at: Option<f64> = None;
@@ -633,6 +644,13 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
         let line = from_old_names(&line);
         // (PowerShell may start what it appends with a byte-order mark.)
         let line = line.trim_start_matches('\u{feff}').trim_end();
+        // Before the time is read: a line without one counts too.
+        if line.contains(PRESENT_NOT_OK) {
+            s.present_not_ok += 1;
+        } else if line.contains('\u{fffd}') && any(line, MAYBE_PRESENT) {
+            // (main.rs reads the log with from_utf8_lossy.)
+            s.unreadable += 1;
+        }
         let Some(p) = split(line) else {
             // A line of a crash report, or of the title's own output.
             count_events(line, &mut s.events);
@@ -664,8 +682,8 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
             continue;
         }
         mentions(p.msg, &mut s.mentioned);
-        if p.msg.contains(PRESENT_NOT_OK) {
-            s.present_not_ok.push(p.t);
+        if p.target == "vicity_gpu::host" && p.msg.starts_with("host device: selected ") {
+            s.device_at.get_or_insert(p.t);
         }
         if let Some(i) = p.msg.find("no frame begun for ") {
             let what = &p.msg[i..];
@@ -1288,13 +1306,20 @@ impl Summary {
                             Json::from((ms(frame.t) - origin) as f64)])
         }).collect();
 
-        // Said once per result: one said before the end of the scored time
-        // can hide a repeat inside it, so that is refused too.
+        // Complete evidence: the whole log read, from the host device (no
+        // Present before it) to past the scored time and the driver's exit line.
         let scored_end = self.measured().0.iter().map(|&(_, b)| b).reduce(f64::max);
-        if let Some(end) = scored_end
-            && self.present_not_ok.iter().any(|&t| ms(t) <= ms(end))
-        {
-            problems.insert("Present did not plainly succeed by the end of scored time");
+        if self.unreadable > 0 {
+            problems.insert("incomplete log: unreadable bytes in a line that could say a Present did not succeed");
+        }
+        if self.device_at.zip(self.play_start).is_none_or(|(device, play)| device > play) {
+            problems.insert("incomplete log: no host device line before the play clock");
+        }
+        if self.exit_code.is_none() || scored_end.zip(self.end).is_none_or(|(scored, last)| last <= scored) {
+            problems.insert("incomplete log: no engine line after the scored time or no exit line");
+        }
+        if self.present_not_ok > 0 {
+            problems.insert("Present did not plainly succeed (said in the log)");
         }
         let mut segments = Vec::new();
         let mut stalls = Vec::new();
@@ -1303,6 +1328,8 @@ impl Summary {
         for (id, (start, end)) in self.measured().0.into_iter().enumerate() {
             let name = names.next().map_or("gameplay", |g| g.name.as_str());
             let (a, b) = (ms(start), ms(end));
+            // The marker to the microsecond, as the log has it.
+            let marker_us = (start * 1e6).round() as i64;
             if a < previous_end || a >= b || self.play_end.is_none_or(|t| b > ms(t)) {
                 problems.insert("invalid segment order or bounds");
             }
@@ -1317,8 +1344,10 @@ impl Summary {
                     problems.insert("gap or overlap");
                 }
                 // inside() takes a row by its end. One that began before the
-                // marker would score time before the segment as inside it.
-                if keep && from < a - BOUNDARY_SLACK_MS {
+                // marker, by any amount, would score time before the segment
+                // as inside it: no tolerance (#119 review). Its start is the
+                // previous row's unix_ms, a whole millisecond.
+                if keep && (((row.t - row.span) * 1e6).round() as i64) < marker_us {
                     problems.insert("scored row begins before its segment");
                 }
                 if row.dropped != Some(0.0) {

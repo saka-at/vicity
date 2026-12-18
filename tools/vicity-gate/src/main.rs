@@ -8,7 +8,7 @@
 //! vicity-gate perf <perf.csv> [--json <out>] [--mark <n>] [--min-draws <n>]
 //! vicity-gate compare <a1.json> <b1.json> [<a2.json> <b2.json> ...] [--json <out>]
 //!                        [--intended <build|NAME,...>] [--allow-fail] [--allow-other-adapters] [--force]
-//!                        [--other-pc] [--pass <standard|yours>]
+//!                        [--other-pc] [--pass <standard|yours>] [--min-pairs <n>]
 //! vicity-gate suite check <definition> <set> [--json <out>]
 //! vicity-gate suite compare <definition> <A> <B> [--json <out>]
 //! ```
@@ -27,8 +27,8 @@ vicity-gate report <log> [--json <out>] [--perf <perf.csv>] [--min-play-s <n>] [
                  [--min-draws <n>] [--allow-unrequested-exit] [--allow-memory-stop] [--allow-unconfirmed-world]
 vicity-gate perf <perf.csv> [--json <out>] [--mark <n>] [--min-draws <n>]
 vicity-gate compare <a1.json> <b1.json> [<a2.json> <b2.json> ...] [--json <out>] [--intended <build|NAME,...>]
-                 [--allow-fail] [--allow-other-adapters] [--force] [--other-pc] [--pass <standard|yours>]
-  (a file may be a launcher Benchmark report: the summary of its pass, standard unless --pass names another)
+                 [--allow-fail] [--allow-other-adapters] [--force] [--other-pc] [--pass <standard|yours>] [--min-pairs <n>]
+  (a winner needs at least 3 independent, interleaved pairs, or --min-pairs (more); a file may be a launcher Benchmark report: the summary of its pass, standard unless --pass names another)
 vicity-gate suite check <definition> <set> [--json <out>]
 vicity-gate suite compare <definition> <A> <B> [--json <out>]
 report: PASS 0, FAIL 2, ERROR 3. compare: 0, or 2 for refusal or --force. perf: 0, or 2 with no frames.
@@ -193,7 +193,7 @@ fn run_perf(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_compare(args: &[String]) -> Result<i32, String> {
-    let a = Args::read(args, &["allow-fail", "allow-other-adapters", "force", "other-pc"], &["json", "intended", "pass"])?;
+    let a = Args::read(args, &["allow-fail", "allow-other-adapters", "force", "other-pc"], &["json", "intended", "pass", "min-pairs"])?;
     let mut summaries = Vec::new();
     for f in &a.files {
         let text = std::fs::read_to_string(f).map_err(|e| format!("reading {}: {e}", f.display()))?;
@@ -209,6 +209,7 @@ fn run_compare(args: &[String]) -> Result<i32, String> {
         force: a.has("force"),
         allow_other_adapters: a.has("allow-other-adapters"),
         other_pc: a.has("other-pc"),
+        min_pairs: a.option("min-pairs").map(|n| n.parse::<usize>().map_err(|_| format!("--min-pairs: not a count: {n}"))).transpose()?,
     };
     let outcome = compare::compare(&summaries, &options)?;
     print!("{}", outcome.text);

@@ -6,18 +6,19 @@ whole gameplay after the skip (unscored: diagnostic only, never a winner):
   pair 3: median fps 50.0 -> 60.0 (+10.00), median frame ms 20.0 -> 16.7 (-3.30)
   median fps: B - A = +10.00 ± 0.00 (standard error, 3 pairs); 95% interval +10.00 to +10.00
   median frame ms: B - A = -3.30 ± 0.00 (standard error, 3 pairs); 95% interval -3.30 to -3.30
-segments' per-second medians (unscored: diagnostic only, never a winner):
+segments' frame-line medians (unscored: diagnostic only, never a winner):
   segment spin: median fps A 50.0, B - A = +10.00 ± 0.00; 95% interval +10.00 to +10.00
 scored leaderboard figures (per frame):
-  average fps: A 49.14, B - A = +48.27 ± 0.00; 95% interval +48.27 to +48.27: B is better
-  median fps (of the frames): A 50.00, B - A = +50.00 ± 0.00; 95% interval +50.00 to +50.00: B is better
-  1% low fps: A 25.00, B - A = +75.00 ± 0.00; 95% interval +75.00 to +75.00: B is better
-  0.1% low fps: A 25.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no winner
-  p95 frame ms: A 20.00, B - A = -10.00 ± 0.00; 95% interval -10.00 to -10.00: B is better
-  p99 frame ms: A 40.00, B - A = -30.00 ± 0.00; 95% interval -30.00 to -30.00: B is better
-  longest frame ms: A 40.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no winner
-  frames within 16.667 ms (%): A 0.00, B - A = +99.12 ± 0.00; 95% interval +99.12 to +99.12: B is better
-  frames over 50 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no winner
-  frames over 100 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no winner
-  ms a frame per 1,000 draws: A 6.78, B - A = -3.36 ± 0.00; 95% interval -3.36 to -3.36: B is better
-verdict (scored board: average fps and p99 frame ms): B is better
+  average fps: A 49.14, B - A = +48.27 ± 0.00; 95% interval +48.27 to +48.27: no verdict
+  median fps (of the frames): A 50.00, B - A = +50.00 ± 0.00; 95% interval +50.00 to +50.00: no verdict
+  1% low fps: A 25.00, B - A = +75.00 ± 0.00; 95% interval +75.00 to +75.00: no verdict
+  0.1% low fps: A 25.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
+  p95 frame ms: A 20.00, B - A = -10.00 ± 0.00; 95% interval -10.00 to -10.00: no verdict
+  p99 frame ms: A 40.00, B - A = -30.00 ± 0.00; 95% interval -30.00 to -30.00: no verdict
+  longest frame ms: A 40.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
+  frames within 16.667 ms (%): A 0.00, B - A = +99.12 ± 0.00; 95% interval +99.12 to +99.12: no verdict
+  frames over 50 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
+  frames over 100 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
+  ms a frame per 1,000 draws: A 6.78, B - A = -3.36 ± 0.00; 95% interval -3.36 to -3.36: no verdict
+decision rule: at least 3 + 3 independent runs (the default 3 (the summaries carry no suite or scenario minimum; a route that needs more, the phone 6 + 6, is given with --min-pairs)), interleaved, B differing from A; per figure d = B - A of each pair, SE = sd(d) / sqrt(n), a side only when sd(d) > 0 and |mean(d)| > t95(n - 1) * SE; the verdict when average fps and p99 frame ms name the same side
+verdict (scored board: average fps and p99 frame ms): no verdict: the same run is given more than once (a = b = a = b = a = b): each run counts once, runs must be independent
