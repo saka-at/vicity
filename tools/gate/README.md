@@ -110,6 +110,122 @@ There are two parts:
 The engine is not changed: the driver reads the layer's log as it grows and plays the pad through
 `VICITY_INPUT_LIVE`, so a build of upstream's can be measured the same way.
 
+## Seven single-scene diagnostics for issue 93
+
+**Diagnostic only / validated=false / tested 0 of N.** This is the RX 9070 XT
+lab workflow. No scoring, proof generation or route approval. The shipped
+drafts deliberately fail Plan. Use a private staged copy, one designated
+operator, the initialized independent progress-70 bench, and only the held
+batch runner after the lab's normal preflight, ownership smoke and STOP checks.
+Keep the gate folder beside its matching prebuilt vicity-gate.exe. Use unique
+job and row names with simple absolute paths without spaces. Keep every failure.
+
+### First launch and discovery
+
+The following example assumes the lab supplies the reference executable and
+disposable seeded cache at the named paths. Substitute the actual approved
+paths. In a fresh local job directory create probe.scenario from
+scenarios\suite-v1\sunset.scenario, changing only `name` to `s93-scout-probe`,
+`segment` to `probe 30` and `time` to `12 0`. Use this single held batch row.
+
+```text
+s93-probe01|D:\lab\A\vicity-engine.exe|native1440|off|VICITY_RENDER_AUDIT=1||D:\lab\probe.scenario|D:\lab\seeded|shot
+```
+
+Pass the following to held\batch21.ps1 for this and all subsequent jobs.
+
+```powershell
+-RunnerArgs "-Gate D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints\gate\gate.ps1 -Reporter D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints\vicity-gate.exe"
+```
+
+The local probe requests the coast at noon, then the indoor metro negative at
+23:00 RAIN with a 90 degree turn. Look in the run's s93.log and s93-source.log.
+Check raw types, candidate units and handle equality on the staged VISE build.
+An unoccupied actor cannot probe the driver getter safely. Repeat in an
+occupied discovery session. Use `s93-scout-<local-id>` with a single 30 s
+ground segment for manual discovery without the automatic metro move.
+Scout and picture jobs deliberately receive a measurement rejection even when
+successful (expected gate FAIL, exit 2). Investigate every other error. A
+failed getter, missing view or unusable control sequence needs investigation,
+never a substituted request value.
+
+### Freeze the data
+
+Use the same files for Smoke3 (house, city, streaming) and Full7 (those
+three followed by sunset, wet-night, low-flyover, water). Keep the common header
+and one 30 s world segment. Replace every angle-bracket line with scouted
+coordinates or ordinary timed pad lines. Remove unused trial lines. Verify even
+the sunset seed. Feet stay still. Teleport the occupied cars to the road,
+and only the pedestrian to the dock. Start each drive and boat with nonzero
+right trigger at zero. Use exactly two flight points, at least 38 seconds
+apart at the chosen speed, with room for observed motion, a 3 s guard, the
+segment and release. No lap. Keep pictures separate with Plan -Shot.
+
+Edit `scenarios\suite-v1\routes.json` locally. Keep version, order, kind,
+guard_ms=3000 and validated=false. Set boot_presses to the scouted maximum
+(1..40 A presses at 3 s intervals, stopping at play detection). Set
+getters_confirmed=true only after verifying the by-value co-op candidates in
+VISE, including position, speed, radians, clock, model and driver as applicable.
+This enables timed observation. It never certifies a route.
+
+* `pins` is four numerical [x,y,z] arrays for the observed actor at the marker,
+  10 s, 20 s and end. Use actual vehicle centres for car and boat. Tighten
+  `radius_m` as needed. Moving pins must all be more than two radii apart.
+* `heading_deg` is the measured initial actor yaw in degrees, 0 to 360.
+  `camera` is a scouting note in the form `mode yaw pitch fov`, a single word
+  and three numbers in degrees. Inspect the shot separately. The note supplies
+  no camera evidence.
+* `setup` is an ordered array of strings `seconds pad-step` relative to settled
+  door/dock or pedestrian placement, e.g. `"0 press Y 150"` only if confirmed.
+  Finish alignment and release setup inputs before timing. Use [] if unneeded
+  on foot. Both drives need `door` = [x,y,z,yaw_degrees]. Drives and boat
+  need a recorded boarding sequence, `seat` = -1 and `model` as the exact
+  decimal hash string from the trace. Leave irrelevant fields null.
+* `scenario_sha256` is SHA-256 over UTF-8 normalized scenario lines joined by
+  LF without final LF. From the staged gate directory, obtain it after edits
+  with `. .\suite.ps1` then `(Read-Scenario "$PWD\scenarios\suite-v1\city.scenario").Sha`
+  for each ID. Preserve the frozen directory through collection.
+
+### Plan and Collect
+
+Run these offline in Windows PowerShell 5.1. Supply actual SHA-256 strings
+for the staged save tree (gate build save), declared seed and reporter
+(stage.txt). Plan records the seed declaration only. The operator owns
+cache preparation and provenance. A cold label alone proves nothing.
+
+```powershell
+$gate = 'D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints\gate'
+$job = 'D:\lab\full01'
+& "$gate\suite.ps1" Plan -Job $job -Size Full7 -Lane warm -Pairs 1 `
+  -A D:\lab\A\vicity-engine.exe -B D:\lab\B\vicity-engine.exe -Cache D:\lab\seeded `
+  -SeedSha $seedSha -SaveSha $saveSha -ReporterSha $reporterSha
+# Only the designated lab thread runs held\batch21.ps1 with the printed
+# -JobFile and -RunnerArgs. Wait for shutdown and restoration.
+& "$gate\suite.ps1" Collect -Job $job
+```
+
+Use -Repeat with identical hashes for A/A. Plan writes plan.json and
+full01.txt in the new job directory. Each row is a fresh first visit.
+Use independent job directories for different lanes. Collect expects one
+completed held batch per plan, default lab logs and gate output root. Pass
+-Lab and -GateRoot for offline copies with matching runner paths. It preserves
+run files and held logs under `<job>\<lane>\first\<pair>\<side>\<id>` and
+ordinary compare text/JSON beside the side directories. Keep originals.
+Collect once to a fresh archive. Results in results.jsonl give each pair's
+A, B and B-A in average FPS, p99 ms, >50/min, >100/min, max ms order.
+Empty arrays mean unavailable. Exit 2 means incomplete, 1 invalid plan or
+tool failure. No winner or cross-scene score.
+
+`gate_admitted` requires the ordinary comparison and clean terminal and
+provenance checks. `route_observed` covers the available actor trace,
+checkpoints, timing, input writes and activity screen. Log timestamps are
+receipt times. `view_ready` acknowledges preparation only. Camera rendering,
+weather, interior, actual control, input consumption, complete stream coverage
+and continuous quality remain unknown. The stream estimate sums only logged
+events inside kept intervals. Review pictures, traffic, speed, streaming,
+environment, camera, boat wake and setup manually before using diagnostics.
+A clean row cannot approve a route or support a performance merge decision.
+
 ## What a run needs
 
 - An install whose `vicity.ps1` is this tree's `release\vicity.ps1` (it has the hook gate runs use,

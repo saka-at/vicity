@@ -1,0 +1,141 @@
+{
+  "version": "s93-v1",
+  "validated": false,
+  "guard_ms": 3000,
+  "boot_presses": "<count>",
+  "getters_confirmed": false,
+  "scenes": [
+    {
+      "id": "house",
+      "kind": "on-foot",
+      "scenario_sha256": "<hash>",
+      "setup": [],
+      "door": null,
+      "model": null,
+      "seat": null,
+      "heading_deg": "<initial actor yaw>",
+      "camera": "<view yaw pitch fov>",
+      "radius_m": 1,
+      "pins": [
+        "<start xyz>",
+        "<10s xyz>",
+        "<20s xyz>",
+        "<end xyz>"
+      ]
+    },
+    {
+      "id": "city",
+      "kind": "drive",
+      "scenario_sha256": "<hash>",
+      "setup": [
+        "<seconds pad-step>"
+      ],
+      "door": "<x y z yaw>",
+      "model": "<hash>",
+      "seat": -1,
+      "heading_deg": "<initial actor yaw>",
+      "camera": "<view yaw pitch fov>",
+      "radius_m": 8,
+      "pins": [
+        "<start xyz>",
+        "<10s xyz>",
+        "<20s xyz>",
+        "<end xyz>"
+      ]
+    },
+    {
+      "id": "streaming",
+      "kind": "drive",
+      "scenario_sha256": "<hash>",
+      "setup": [
+        "<seconds pad-step>"
+      ],
+      "door": "<x y z yaw>",
+      "model": "<hash>",
+      "seat": -1,
+      "heading_deg": "<initial actor yaw>",
+      "camera": "<view yaw pitch fov>",
+      "radius_m": 15,
+      "pins": [
+        "<start xyz>",
+        "<10s xyz>",
+        "<20s xyz>",
+        "<end xyz>"
+      ]
+    },
+    {
+      "id": "sunset",
+      "kind": "on-foot",
+      "scenario_sha256": "<hash>",
+      "setup": [],
+      "door": null,
+      "model": null,
+      "seat": null,
+      "heading_deg": "<initial actor yaw>",
+      "camera": "<view yaw pitch fov>",
+      "radius_m": 1,
+      "pins": [
+        "<start xyz>",
+        "<10s xyz>",
+        "<20s xyz>",
+        "<end xyz>"
+      ]
+    },
+    {
+      "id": "wet-night",
+      "kind": "on-foot",
+      "scenario_sha256": "<hash>",
+      "setup": [],
+      "door": null,
+      "model": null,
+      "seat": null,
+      "heading_deg": "<initial actor yaw>",
+      "camera": "<view yaw pitch fov>",
+      "radius_m": 1,
+      "pins": [
+        "<start xyz>",
+        "<10s xyz>",
+        "<20s xyz>",
+        "<end xyz>"
+      ]
+    },
+    {
+      "id": "low-flyover",
+      "kind": "flyover",
+      "scenario_sha256": "<hash>",
+      "setup": [],
+      "door": null,
+      "model": null,
+      "seat": null,
+      "heading_deg": "<initial actor yaw>",
+      "camera": "<view yaw pitch fov>",
+      "radius_m": 5,
+      "pins": [
+        "<start xyz>",
+        "<10s xyz>",
+        "<20s xyz>",
+        "<end xyz>"
+      ]
+    },
+    {
+      "id": "water",
+      "kind": "boat",
+      "scenario_sha256": "<hash>",
+      "setup": [
+        "<seconds pad-step>"
+      ],
+      "door": null,
+      "model": "<hash>",
+      "seat": -1,
+      "heading_deg": "<initial actor yaw>",
+      "camera": "<view yaw pitch fov>",
+      "radius_m": 8,
+      "pins": [
+        "<start xyz>",
+        "<10s xyz>",
+        "<20s xyz>",
+        "<end xyz>"
+      ]
+    }
+  ]
+}

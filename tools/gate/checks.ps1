@@ -6,6 +6,12 @@ function Test-GateRender([string]$Mode, [string[]]$Settings, [string[]]$Audit) {
         'game.frame_generation' = 'off'
     }
     switch ($Mode) {
+        'Native1440' {
+            $sizes = @('2560x1440')
+            $display = '2560x1440'
+            $expected['VICITY_UPSCALER'] = 'off'
+            $expected['game.scaling_mode'] = '1/1'
+        }
         'Native1080' {
             $sizes = @('1920x1080')
             $display = '1920x1080'
@@ -28,7 +34,7 @@ function Test-GateRender([string]$Mode, [string[]]$Settings, [string[]]$Audit) {
         default { throw "Unknown render check $Mode" }
     }
     $expected['VICITY_RESOLUTION'] = $display
-    $up = if ($Mode -eq 'Native1080') { 'false' } else { 'true' }
+    $up = if ($Mode -in 'Native1080','Native1440') { 'false' } else { 'true' }
     $actual = @{}
     foreach ($line in $Settings) {
         if ($line -match '^(VICITY_\w+)=(.*)$') { $actual[$Matches[1]] = $Matches[2].Trim() }

@@ -34,6 +34,16 @@ Assert-GateTest ([bool](Test-GateRender Fsr1440 $fsr @($b, $b.Replace('1088','10
 Assert-GateTest ([bool](Test-GateRender Fsr1440 ($fsr + 'VICITY_UPSCALER=dlss') $b).Error) 'wrong upscaler'
 Assert-GateTest ([bool](Test-GateRender Fsr1440 ($fsr + 'VICITY_UPSCALER_SCALE=0.5') $b).Error) 'wrong scale'
 
+$qhd = $native -replace '1920x1080','2560x1440'
+$q = $a.Replace('1920x1080','2560x1440')
+Assert-GateTest ((Test-GateRender Native1440 $qhd $q).Scene -eq '2560x1440 to 2560x1440') 'native 1440'
+Assert-GateTest ([bool](Test-GateRender Native1440 $qhd @()).Error) 'missing native'
+Assert-GateTest ([bool](Test-GateRender Native1440 $qhd @($q,$a)).Error) 'mixed native'
+Assert-GateTest ([bool](Test-GateRender Native1440 $fsr $q).Error) 'FSR'
+Assert-GateTest ([bool](Test-GateRender Native1440 $qhd ($q.Replace('false','true'))).Error) 'host scaler'
+Assert-GateTest ([bool](Test-GateRender Native1440 ($qhd + 'game: frame_generation = on') $q).Error) 'FG'
+Assert-GateTest ([bool](Test-GateRender Native1440 ($qhd + 'game: scaling_mode = 1/2') $q).Error) 'scale'
+
 $before = @(400, 800, 200, 300)
 Assert-GateTest ((Measure-GateOutsideCpu $before @(440, 860, 240, 350)) -eq 10) 'CPU outside game'
 Assert-GateTest ((Measure-GateOutsideCpu $before @(440, 860, 240, 361)) -eq 0) 'counter skew'

@@ -1,0 +1,87 @@
+//! Diagnostic drafts. Resolve only the explicitly scouted holes, in memory.
+use std::fmt::Write;
+use vicity_gate::{compare, perf, report, scenario};
+
+#[test]
+fn drafts_share_header_and_gate_canonical_text() {
+    let ids = ["house", "city", "streaming", "sunset", "wet-night", "low-flyover", "water"];
+    let mut prefix = None;
+    for id in ids {
+        let path = format!("{}/../gate/scenarios/suite-v1/{id}.scenario", env!("CARGO_MANIFEST_DIR"));
+        let raw = std::fs::read_to_string(path).unwrap();
+        assert!(!raw.contains([':', '\\', '/']));
+        let mut lines = Vec::new();
+        for line in raw.lines() {
+            lines.push(match line {
+                "teleport <porch-X Y Z yaw>" | "teleport <flat-road-X Y Z yaw>"
+                | "teleport <straight-X Y Z yaw>" | "teleport <uncovered-street-X Y Z yaw>"
+                | "teleport <dry-dock-X Y Z yaw>" => "teleport 0 0 0 0",
+                "point <lead-in-X Y Z>" => "point 0 0 0",
+                "point <beyond-end-X Y Z>" => "point 0 1200 0",
+                "<recorded steering, throttle and braking>" | "<recorded steering and speed control>"
+                | "<recorded hull steering and speed control>" => "10 stick l 0 0",
+                _ => line,
+            });
+        }
+        let canonical = lines.join("\n");
+        assert!(!canonical.contains(['<', '>']));
+        let text = format!("# ignored\r\n  {}  # note\r\n", lines.join("  \r\n\t"));
+        let sc = scenario::parse(id, &text).unwrap();
+        assert_eq!(sc.hashed_text(), canonical);
+        assert_eq!(sc.name, format!("s93-v1-{id}"));
+        assert_eq!(sc.save.as_deref(), Some("progress-70"));
+        assert_eq!(prefix.get_or_insert(sc.set.clone()), &sc.set);
+        assert_eq!(sc.warmup, 10.);
+        let [seg] = &sc.segments[..] else { panic!("{id}") };
+        assert_eq!(seg.name, id);
+        assert!(seg.world && seg.seconds == 30.);
+        assert_eq!(canonical.contains("\nroute "), id == "low-flyover");
+        assert_eq!(canonical.matches("\npoint ").count(), if id == "low-flyover" { 2 } else { 0 });
+        if matches!(id, "city" | "streaming" | "water") {
+            assert!(seg.steps.iter().any(|s| s.t == 0. && s.text.starts_with("trigger r ")));
+        } else {
+            assert!(seg.steps.is_empty());
+        }
+    }
+}
+
+fn arm(build: &str, save: &str) -> (String, compare::Selection) {
+    let base = 1_900_000_000 + if build == "a" { 0 } else { 500 };
+    let mut log = String::new();
+    let mut line = |t, target: &str, msg: &str| {
+        let stamp = report::format_time((base + t) as f64);
+        writeln!(log, "{stamp}  INFO {target}: {msg}").unwrap();
+    };
+    for t in (2..150).step_by(5) {
+        line(t, "vicity_gpu::host", "50.0 fps, 20.0 ms/frame (1.3 ms preparing: copies 0.0 ms 0.3 MB; 9.5 ms on the GPU; 0.0 ms copying back 0.0 MB), 3000 draws/frame; dropped per frame: 0 without a host pipeline (7 being made), 0 indirect executions");
+    }
+    let mut gate = |t, msg: &str| line(t, "gate.ps1", msg);
+    gate(0, "run label=synthetic seconds=30 scenario=s93-v1-city");
+    gate(0, &format!("build vicity_sha256={}", build.repeat(64)));
+    gate(0, &format!("build save={save}"));
+    gate(0, "build input=scenario:same");
+    gate(0, "setting VICITY_UPSCALER=off");
+    gate(60, "play clock starts at 60 s");
+    gate(95, "world step confirmed: city time 12:00");
+    gate(97, "route ready: city run=test");
+    gate(100, "segment city starts");
+    gate(130, "segment city ends");
+    gate(150, "stop requested (the window's close) at 150 s");
+    gate(152, "vicity-engine.exe exited with 0x00000000 (ended normally)");
+    let mut s = report::summarise(build, &log, &report::Thresholds { min_play_s: 28., ..Default::default() });
+    let mut csv = "unix_ms,seconds,fps,present_p50_ms,present_p99_ms,present_max_ms,draws,dropped,presents_us\n".to_owned();
+    for t in 98..=132 {
+        writeln!(csv, "{}000,{t},50,20,20,20,3000,0,{}", base + t, ["20000"; 50].join(" ")).unwrap();
+    }
+    s.perf = perf::parse(&csv).unwrap();
+    (build.into(), compare::summary_of(build, s.to_json(), None).unwrap())
+}
+
+#[test]
+fn ordinary_comparison_still_controls_admission() {
+    let options = compare::Options { intended: Some("build".into()), ..Default::default() };
+    let pair = |save| compare::compare(&[arm("a", "same"), arm("b", save)], &options).unwrap();
+    let ok = pair("same");
+    assert!(!ok.refused, "{}", ok.text);
+    assert!(pair("other").refused);
+}

@@ -54,7 +54,7 @@ param(
     [switch]$ActivityCheck,
     [switch]$DryRun,
     # Verify measured scene dimensions and the launcher's uncapped, frame-generation-off settings.
-    [ValidateSet('Native1080', 'Fsr1440', 'Fsr4K')]
+    [ValidateSet('Native1080', 'Native1440', 'Fsr1440', 'Fsr4K')]
     [string]$VerifyRender,
     # A/B guard. 0 disables it. A positive value also refuses active compilers before launch.
     [ValidateRange(0, 100)]
@@ -513,6 +513,233 @@ function Get-WorldLua([string]$id, $g, [string]$mode = 'step', [bool]$afterRoute
 # The heading (degrees; 0 north, counter-clockwise, as the game's) from one point to another.
 function Get-Heading($a, $b) { [Math]::Atan2(-($b[0] - $a[0]), $b[1] - $a[1]) * 180 / [Math]::PI }
 
+# Suite-only helpers. Plan imports the parser and these functions without running the gate.
+function Get-SuiteManifest($root) {
+    $m = Get-Content -Raw -LiteralPath "$root\routes.json" | ConvertFrom-Json
+    if ($m.version -cne 's93-v1' -or $m.validated -isnot [bool] -or $m.validated -or $m.guard_ms -ne 3000 -or
+        ($m.scenes.id -join ',') -cne 'house,city,streaming,sunset,wet-night,low-flyover,water' -or
+        ($m.scenes.kind -join ',') -cne 'on-foot,drive,drive,on-foot,on-foot,flyover,boat') { throw 'invalid diagnostic manifest' }
+    $m
+}
+function Get-SuiteDistance($a,$b) {
+    [Math]::Sqrt([Math]::Pow($a[0]-$b[0],2)+[Math]::Pow($a[1]-$b[1],2)+[Math]::Pow($a[2]-$b[2],2))
+}
+function Get-SuiteRoute($m,$root,$path,$scenario) {
+    $g = $scenario.Segments[0]
+    $id = $g.Name
+    $probe = $scenario.Name -ceq 's93-scout-probe'
+    $scout = $scenario.Name -cmatch '^s93-scout-[a-z0-9-]+$'
+    $fixed = @{Intro='Skip';Controls='Controller only';Profile='Ultra';DetailPreset='Ultra';Console='Series X'
+        RayTracing='Profile';Resolution='1440p';Upscaler='Off';UpscaleQuality='Native';FrameRate='Uncapped'
+        FrameGen='Off';Compile='Complete';Overlay='Off';Mods='Off';Multiplayer='Off';FirstPerson='Off'
+        DepthOfField='On';Vignette='On';Extra=''}
+    foreach ($k in $fixed.Keys) {
+        if ($scenario.Set[$k] -cne $fixed[$k]) { throw "suite requires $k=$($fixed[$k])" }
+    }
+    if ($scenario.Set.Count -ne $fixed.Count -or $scenario.Env.Count -or $scenario.Save -cne 'progress-70' -or
+        $scenario.Segments.Count -ne 1 -or $scenario.MenuButton -ne 'A' -or $scenario.MenuPeriod -ne 3 -or
+        $scenario.Warmup -ne 10 -or !$g.Teleport -or !$g.Time -or !$g.Weather) { throw 'suite header or world' }
+    $r = @{Probe=$probe;Scout=$scout;Boot=40;Setup=@();Kind='on-foot';Nonce=[guid]::NewGuid().ToString('N')
+        Seq=0;Tick=0;Stage=0;Pad=@();Pending=@{};Buffer='';Offset=0L;Trace=New-Object Collections.Generic.List[string]}
+    if ($scout) {
+        if ($g.Route -or $g.Seconds -ne 30) { throw 'use a 30 s ground scout' }
+        if ($probe -and ($g.Time[0] -ne 12 -or $g.Time[1] -ne 0 -or $g.Weather -ne 'CLEAR')) { throw 'probe requires CLEAR noon' }
+        return $r
+    }
+    $entry = $m.scenes | Where-Object id -CEQ $id
+    if (!$entry -or $scenario.Name -cne "s93-v1-$id" -or [IO.Path]::GetFullPath($path) -ne "$root\$id.scenario" -or
+        $entry.scenario_sha256 -ne $scenario.Sha -or $g.Seconds -ne 30 -or $g.Settle -lt 10 -or
+        $m.getters_confirmed -isnot [bool] -or !$m.getters_confirmed -or "$($m.boot_presses)" -notmatch '^([1-9]|[1-3]\d|40)$' -or
+        ($entry | ConvertTo-Json -Depth 8) -match '[<>]' -or !$entry.camera -or $entry.setup -isnot [array] -or
+        $entry.camera -notmatch '^[\w-]+ -?\d+(\.\d+)? -?\d+(\.\d+)? \d+(\.\d+)?$' -or
+        $entry.pins.Count -ne 4 -or $entry.radius_m -is [string] -or $entry.radius_m -le 0 -or
+        $entry.radius_m -gt @{house=1;city=8;streaming=15;sunset=1;'wet-night'=1;'low-flyover'=5;water=8}[$id]) { throw "unresolved or invalid route $id (expected $($entry.scenario_sha256), read $($scenario.Sha), $($entry.pins.Count) pins, confirmed=$($m.getters_confirmed))" }
+    [void](ConvertTo-Number $entry.heading_deg 0 360 'heading')
+    $r.Boot=[int]$m.boot_presses; $r.Kind=$entry.kind; $r.Entry=$entry
+    $minute=$g.Time[0]*60+$g.Time[1]
+    if ($id -eq 'wet-night') {
+        if ($minute -ne 1380 -or $g.Weather -ne 'RAIN' -or $g.Settle -lt 20) { throw 'wet-night conditions' }
+    } elseif ($g.Weather -ne 'CLEAR' -or ($id -ne 'sunset' -and $minute -ne 720)) { throw "$id conditions" }
+    foreach ($pin in $entry.pins) {
+        if ($pin -isnot [array] -or $pin.Count -ne 3) { throw 'need four xyz pins' }
+        foreach ($v in $pin) { [void](ConvertTo-Number $v -100000 100000 'pin') }
+    }
+    for ($i=0;$i -lt 4;$i++) {
+        for ($j=0;$j -lt $i;$j++) {
+            $gap=Get-SuiteDistance $entry.pins[$i] $entry.pins[$j]
+            if ($r.Kind -eq 'on-foot') {
+                if ($gap -gt 2 -or $entry.radius_m -gt 1) { throw 'stationary drift' }
+            } elseif ($gap -le 2*$entry.radius_m) { throw 'zero or overlapping route' }
+        }
+    }
+    if ($r.Kind -eq 'drive') {
+        if ($entry.door.Count -ne 4) { throw 'missing driver door' }
+        foreach ($v in $entry.door) { [void](ConvertTo-Number $v -100000 100000 'door') }
+    }
+    foreach ($step in $g.Steps) {
+        if ($step.T -ge $g.Seconds) { throw 'pad step at or after end' }
+    }
+    foreach ($s in $entry.setup) {
+        $w=$s -split ' '
+        $at=ConvertTo-Number $w[0] 0 30 'setup'
+        Test-PadStep $w[1..($w.Count-1)]
+        if ($r.Setup.Count -and $at -lt $r.Setup[-1].T) { throw 'setup order' }
+        $r.Setup += [pscustomobject]@{T=$at;Text=($s -split ' ',2)[1]}
+    }
+    if ($r.Kind -in 'drive','boat') {
+        if (!$r.Setup.Count -or "$($entry.seat)" -ne '-1' -or "$($entry.model)" -notmatch '^[1-9]\d{0,19}$' -or
+            !@($g.Steps | Where-Object { $_.T -eq 0 -and $_.Text -cmatch '^trigger r (.+)$' -and [double]$Matches[1] -gt 0 }).Count) { throw 'driver setup or throttle' }
+    } elseif ($g.Steps.Count) { throw 'no timed pad motion here' }
+    if ([bool]$g.Route -ne ($r.Kind -eq 'flyover')) { throw 'wrong flight slot' }
+    if ($g.Route -and ($g.Route.Points.Count -ne 2 -or (Get-SuiteDistance $g.Route.Points[0] $g.Route.Points[1]) -lt 38*$g.Route.Speed)) { throw 'need straight corridor through release' }
+    $r
+}
+function Assert-SuiteOptions {
+    if (!$Reporter -or !$Exe -or !$Foreground -or $MaxBackgroundCpuPercent -ne 12 -or $AllowUnconfirmedWorld -or
+        $NoStallStop -or $SkipSeconds -or $ActivityCheck -or $PlayLines -ne 2 -or $PlayDraws -ne 1000 -or
+        ($VerifyRender -and $VerifyRender -ne 'Native1440') -or $Install.TrimEnd('\') -ne 'D:\GTA6\builds\jaxe-14\bench' -or
+        $savePreset -notin "$Install\saves\presets\progress-70","$Install\saves\presets\progress-70.zip") { throw 'suite requires held bench and preset' }
+    foreach ($k in $Set.Keys) {
+        if ($k -eq 'CacheDir' -and $Set[$k] -match '^[a-z]:\\[\w.\\-]+$') { continue }
+        if (!$sc.Set.Contains($k) -or $Set[$k] -cne $sc.Set[$k]) { throw "suite setting conflict $k" }
+    }
+    # Detail entries in the ini override DetailPreset. Resolve them to Profile
+    # only in this launcher's per-run overrides, leaving the bench ini alone.
+    foreach ($k in $iniSet.Keys) {
+        if ($k -like 'D_*') { $over[$k]='Profile' }
+    }
+    $allowed=@{VICITY_RENDER_AUDIT='1';VICITY_SUBRENDER_WORKERS='5';VICITY_ANISOTROPY='16';VICITY_THEME_ACCENT='#FF802B'
+        VICITY_THEME_BG='#101013';VICITY_SHADER_REPLACE='D:\GTA6\vicity-run\bin\shader-replace'}
+    if (!$Set.CacheDir -or $More.Count -ne $allowed.Count) { throw 'suite requires fixed held switches' }
+    foreach ($k in $allowed.Keys) { if ($More[$k] -ne $allowed[$k]) { throw "suite switch conflict $k" } }
+}
+function Get-SuiteLua($r,$g) {
+    $WorldLua=[IO.File]::ReadAllText("$Here\suite-world.luau")
+    $door='nil'
+    if ($r.Kind -eq 'drive') {
+        $p=@($r.Entry.door); $p[3]=[double]$p[3]*[Math]::PI/180
+        $door='{'+(($p | ForEach-Object { ([double]$_).ToString($Inv) }) -join ',')+'}'
+    }
+    $startYaw=([double]$r.Entry.heading_deg*[Math]::PI/180).ToString($Inv)
+    $WorldLua=$WorldLua.Replace('@START_YAW@',$startYaw)
+    $setup=if ($r.Setup.Count) { $r.Setup[-1].T.ToString($Inv) } else { '0' }
+    $WorldLua=$WorldLua.Replace('@SCOUT@',$r.Scout.ToString().ToLowerInvariant())
+    $WorldLua=$WorldLua.Replace('@DOOR@',$door).Replace('@MODEL@',[string]$r.Entry.model).Replace('@SETTLE@',$g.Settle.ToString($Inv)).Replace('@SETUP@',$setup).Replace('@PROBE@',$r.Probe.ToString().ToLowerInvariant())
+    Get-WorldLua $r.Nonce $g $r.Kind
+}
+function Send-SuitePad($r,$text) {
+    $id=$r.Pad.Count+1
+    $line="$text`n"
+    $expected=($r.Pad -join "`n")
+    if ($expected) { $expected+="`n" }
+    Add-Line "pad request $id $text"
+    [IO.File]::AppendAllText($liveFile,$line,[Text.Encoding]::ASCII)
+    if ([IO.File]::ReadAllText($liveFile) -cne ($expected+$line)) { throw "partial pad write $id" }
+    $r.Pad+=$text
+    if ($text -match '^(down|press) (\w+)') { $r.Pending[$Matches[2]]=$true }
+    if ($text -match '^up (\w+)') { $r.Pending.Remove($Matches[1]) }
+    Add-Line "pad written $id $text"
+}
+function Reset-SuitePad($r) {
+    foreach ($b in @($r.Pending.Keys | Sort-Object)) { Send-SuitePad $r "up $b" }
+    foreach ($s in 'stick l 0 0','stick r 0 0','trigger l 0','trigger r 0') { Send-SuitePad $r $s }
+}
+function Assert-SuitePad($r,$lines) {
+    $actual=@(foreach ($l in $lines) {
+        if ($l -match 'input live: (?!lines added)(.+)$') { $Matches[1].Trim() }
+    })
+    if ($actual.Count -ne $r.Pad.Count) { throw 'missing or extra parsed pad step' }
+    for ($i=0;$i -lt $actual.Count;$i++) {
+        $want=$r.Pad[$i]
+        if ($want -match '^press (\w+)(?: (\d+))?$') {
+            $ms=if ($Matches[2]) { [int]$Matches[2] } else { 150 }
+            $want="press $($Matches[1]) $ms ms"
+        }
+        $a=$actual[$i].Split(' '); $b=$want.Split(' ')
+        if ($a.Count -ne $b.Count) { throw "skipped pad $i" }
+        for ($j=0;$j -lt $a.Count;$j++) {
+            if ($a[$j] -ne $b[$j] -and ($j -lt 2 -or [single]$a[$j] -ne [single]$b[$j])) { throw "pad mismatch $i" }
+        }
+    }
+}
+function Receive-SuiteEvent($r,$line,$now) {
+    if ($line -notmatch "S93 run=$($r.Nonce) seq=(\d+) tick_ms=(\d+) event=(\w+)(.*)$") { return }
+    $n=[int]$Matches[1]; $tick=[long]$Matches[2]; $event=$Matches[3]; $detail=$Matches[4]
+    $r.Trace.Add("$(Get-Stamp) $($Matches[0])")
+    if ($n -ne $r.Seq+1 -or $tick -lt $r.Tick) { throw 'trace loss or duplicate' }
+    $r.Seq=$n; $r.Tick=$tick
+    if ($event -eq 'sample') { $r.Last=$now; return }
+    if ($event -eq 'probe' -and $r.Scout) { return }
+    if ($event -ne @('setup','world_done','view_ready','motion_ready','release')[$r.Stage] -or $detail -match 'fallback') { throw "route $event $detail" }
+    $r.Stage++
+    switch ($event) {
+        setup { $r.SetupAt=$now; $r.Index=0 }
+        world_done {
+            if ($r.Index -ne $r.Setup.Count) { throw 'incomplete setup' }
+            Add-Line "world step confirmed: $($seg.Name) $(Get-WorldText $seg)"
+        }
+        view_ready { if ($r.Kind -eq 'flyover' -and $detail -notmatch 'created_cam=-?[1-9]\d* ') { throw 'camera fallback' } }
+        motion_ready {
+            $r.Ready=$now
+            Add-Line "route ready: $($seg.Name) run=$($r.Nonce) receipt_s=$now tick_ms=$tick camera=unknown"
+        }
+        release { if (!$r.Ended) { throw 'early release' } }
+    }
+}
+function Get-SuitePhase($r,$phase,$now,$deadline) {
+    if ($phase -eq 'prepare' -and $now -ge $deadline) { throw 'suite readiness timeout' }
+    if ($r.Stage -lt 4) { return 'prepare' }
+    if (!$r.Last -or $now-$r.Last -gt 0.6) { throw 'stale trace' }
+    if ($phase -eq 'segment') { return $phase }
+    if ($now -lt $r.Ready+3) { return 'guard' }
+    if ($now -ge $r.Ready+3.5) { throw 'late start' }
+    'settle'
+}
+function Assert-SuiteQuality($values) {
+    # release/vicity.ps1 UltraGame. Detail entries can take precedence over a preset.
+    $want=@{texture_detail='full';lod_scale='1.5';grass_lod='1.5';small_cull_threshold='0';rt_dynamic_shadows='on'
+        texture_streaming_quality='ultra';directional_shadow_quality='ultra';reflection_quality='ultra'
+        volumetrics_quality='ultra';particle_quality='ultra';hair_gpu_memory_budget='ultra';rt_directional_shadows='ultra'
+        global_illumination_quality='high'}
+    foreach ($k in $want.Keys) {
+        if ("game: $k = $($want[$k])" -notin $values) { throw "missing Ultra setting $k" }
+    }
+    if ('VICITY_RENDER_AUDIT=1' -notin $values -or 'VICITY_MNK=0' -notin $values -or
+        $values -match '^VICITY_RT=off|^VICITY_(XESS_FG|FRAME_GENERATION)=[234]') { throw 'suite controller, render or generation settings' }
+}
+function Get-SuiteCursor($path,$offset) {
+    @{Log=$path;Offset=$offset;Buffer='';Created=[IO.File]::GetCreationTimeUtc($path)}
+}
+function Read-SuiteTrace($r) {
+    # Before the first answer only, follow the growing ends of bin\*.log.
+    # After that pin the answering file, even if another log appears.
+    if (!$r.Source) {
+        foreach ($f in (Get-ChildItem -LiteralPath $Bin -Filter '*.log' -File)) {
+            if (!$r.Cursors.ContainsKey($f.FullName)) { $r.Cursors[$f.FullName]=Get-SuiteCursor $f.FullName 0 }
+        }
+        $sources=$r.Cursors.Values
+    } else { $sources=@($r.Source) }
+    foreach ($cursor in $sources) {
+        $fs=[IO.File]::Open($cursor.Log,'Open','Read','ReadWrite, Delete')
+        try {
+            if ($fs.Length -lt $cursor.Offset -or [IO.File]::GetCreationTimeUtc($cursor.Log) -ne $cursor.Created) { throw 'VISE log rotated' }
+            if ($fs.Length -eq $cursor.Offset) { continue }
+            $fs.Position=$cursor.Offset
+            $text=$cursor.Buffer+(New-Object IO.StreamReader($fs)).ReadToEnd()
+            $cursor.Offset=$fs.Position
+        } finally { $fs.Dispose() }
+        $parts=$text -split '\r?\n'
+        $cursor.Buffer=$parts[-1]
+        for ($i=0;$i -lt $parts.Count-1;$i++) {
+            if ($parts[$i].Contains("S93 run=$($r.Nonce) ")) {
+                $r.Source=$cursor
+                Receive-SuiteEvent $r $parts[$i] $clock.Elapsed.TotalSeconds
+            }
+        }
+        if ($r.Source) { break }
+    }
+}
+
 # ---- before the run --------------------------------------------------------------------------------------------
 
 function Stop-NotStarted([string]$why, $runDir) {
@@ -568,6 +795,13 @@ if ($Scenario) {
 if (-not $sc.Segments.Count) {
     $sc.Segments = @([pscustomobject]@{ Name = 'play'; Seconds = [double]$Seconds; Settle = 0.0; Teleport = $null; Time = $null; Weather = ''; Route = $null; Steps = @() })
 }
+$suite=$null
+if ($sc.Name -match '^s93-(v1|scout)-') {
+    try {
+        $root93="$Here\scenarios\suite-v1"
+        $suite=Get-SuiteRoute (Get-SuiteManifest $root93) $root93 (Resolve-Path -LiteralPath $file).Path $sc
+    } catch { Stop-NotStarted "$_" $null }
+}
 $nominal = [double](($sc.Segments | Measure-Object Seconds -Sum).Sum)
 $anyWorld = [bool]@($sc.Segments | Where-Object { Test-World $_ }).Count
 
@@ -616,6 +850,10 @@ foreach ($kv in ([string]$(if ($over.Contains('Extra')) { $over['Extra'] } else 
 }
 foreach ($k in $sc.Env.Keys) { $extra[$k] = [string]$sc.Env[$k] }
 foreach ($k in $More.Keys) { if ([string]$k -notmatch '^VICITY_\w+$' -or [string]$More[$k] -match ';') { Stop-NotStarted "-More $k=$($More[$k]): a VICITY_ name and a value without ;" $null }; $extra[[string]$k] = [string]$More[$k] }
+if ($suite) {
+    try { Assert-SuiteOptions } catch { Stop-NotStarted "$_" $null }
+    $VerifyRender='Native1440'
+}
 # A script of an earlier run's (the launcher's Tune) would press beside the gate's.
 $extra.Remove('VICITY_INPUT_SCRIPT')
 $extra['VICITY_INPUT_LIVE'] = $liveFile
@@ -652,6 +890,7 @@ if (-not $NoPictures) { $extra['VICITY_CAPTURE'] = $frames }
 $over['Extra'] = (@($extra.Keys | ForEach-Object { "$_=$($extra[$_])" }) -join ';')
 $unknown = @($over.Keys | Where-Object { -not $iniSet.Contains($_) })
 
+if ($suite -and $unknown.Count) { Stop-NotStarted "unknown suite settings $unknown" $null }
 Write-Host "gate: install $Install (title $TitleId), scenario $($sc.Name), $($sc.Segments.Count) segment(s), $nominal s measured; the run goes to $runDir"
 if ($DryRun) {
     Write-Host "  build      $(if ($Exe) { $Exe } else { "$GameExe (the install's)" })"
@@ -1495,6 +1734,11 @@ try {
         Add-Line "setting gate.max_background_cpu_percent=$MaxBackgroundCpuPercent"
         $cpuSamples = New-Object Collections.Generic.List[object]
     }
+    if ($suite) {
+        Add-Line "diagnostic only / validated=false / control=unknown consumption=unknown"
+        Add-Line "suite hashes gate=$(Get-Sha256 "$Here\gate.ps1") script=$(Get-Sha256 "$Here\suite-world.luau") routes=$(Get-Sha256 "$root93\routes.json") reporter=$(Get-Sha256 $Reporter)"
+        if ($suite.Scout -or !$NoPictures) { $rejections.Add('scout or visual job only') }
+    }
     Install-GateFiles
     Add-Line "build vicity_sha256=$(Get-Sha256 $GameExe)"
     Add-Line "build title_sha256=$(Get-Sha256 (Join-Path $gameDir $titleExe))"
@@ -1590,7 +1834,12 @@ try {
             } elseif ($now - $bootFrom -ge $BootTimeout) {
                 $why = "boot timeout: no world $BootTimeout s after the game's start"; break
             } elseif ($firstFrame -and $now -ge $nextPress) {
-                Send-Pad "press $($sc.MenuButton)"; $nextPress = $now + $sc.MenuPeriod
+                if ($suite) {
+                    if ($suite.Pad.Count -lt $suite.Boot) {
+                        try { Send-SuitePad $suite 'press A' } catch { $why="$_"; $rejections.Add($why); break }
+                    }
+                } else { Send-Pad "press $($sc.MenuButton)" }
+                $nextPress = $now + $sc.MenuPeriod
             }
             continue
         }
@@ -1599,7 +1848,19 @@ try {
             $segIndex++
             if ($segIndex -ge $sc.Segments.Count) { $why = 'the scenario is done'; break }
             $seg = $sc.Segments[$segIndex]; $stepIndex = 0
-            if (Test-World $seg) {
+            if ($suite) {
+                try {
+                    if (!(Test-Path -LiteralPath "$Bin\vise_core.dll")) { throw 'missing VISE' }
+                    $suite.Cursors=@{}
+                    foreach ($f in (Get-ChildItem -LiteralPath $Bin -Filter '*.log' -File)) {
+                        $suite.Cursors[$f.FullName]=Get-SuiteCursor $f.FullName $f.Length
+                    }
+                    $lua=Get-SuiteLua $suite $seg
+                    [IO.File]::WriteAllText("$runDir\suite.luau",$lua)
+                    [IO.File]::WriteAllText($worldScript,$lua)
+                    $phase='prepare'; $phaseEnd=$now+2*$WorldTimeout+$seg.Settle
+                } catch { $why="$_"; $rejections.Add($why); break }
+            } elseif (Test-World $seg) {
                 if (Test-Path -LiteralPath (Join-Path $Bin 'vise_core.dll')) {
                     $worldId = "$Label-$segIndex-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
                     [IO.File]::WriteAllText($worldScript, (Get-WorldLua $worldId $seg 'step' $routeRan))
@@ -1609,6 +1870,27 @@ try {
                     $phase = 'settle'; $phaseEnd = $now + $seg.Settle; if (-not $NoPictures) { $pictureAt = [Math]::Max($now, $phaseEnd - 1.5) }
                 }
             } else { $phase = 'settle'; $phaseEnd = $now + $seg.Settle; if (-not $NoPictures) { $pictureAt = [Math]::Max($now, $phaseEnd - 1.5) } }
+        }
+        if ($suite -and $phase -in 'prepare','guard','segment','drain') {
+            try {
+                Read-SuiteTrace $suite
+                $now=$clock.Elapsed.TotalSeconds
+                if ($phase -eq 'drain') {
+                    if ($now -gt $phaseEnd) { throw 'release timeout' }
+                    if ($suite.Stage -eq 5 -and $now -ge $suite.Ended+0.5) { $why='the scenario is done'; break }
+                    continue
+                }
+                if ($phase -eq 'prepare') {
+                    while ($suite.Stage -eq 1 -and $suite.Index -lt $suite.Setup.Count -and $now-$suite.SetupAt -ge $suite.Setup[$suite.Index].T) {
+                        Send-SuitePad $suite $suite.Setup[$suite.Index].Text
+                        $suite.Index++
+                    }
+                    if ($suite.Stage -eq 4 -and !$NoPictures) { $pictureAt=$now }
+                }
+                $phase=Get-SuitePhase $suite $phase $now $phaseEnd
+                if ($phase -in 'prepare','guard') { continue }
+                if ($phase -eq 'settle') { $phaseEnd=$suite.Ready+3 }
+            } catch { $why="$_"; $rejections.Add($why); break }
         }
         if ($phase -eq 'world' -and $now -ge $nextWorldLook) {
             $nextWorldLook = $now + 0.5
@@ -1625,6 +1907,7 @@ try {
             }
         }
         if ($phase -eq 'settle' -and $now -ge $phaseEnd) {
+            if ($suite) { $now=$clock.Elapsed.TotalSeconds; $suite.Start=$now }
             Add-Line "segment $($seg.Name) starts"
             $phase = 'segment'; $segStart = $now
             if ($MaxBackgroundCpuPercent) {
@@ -1633,7 +1916,7 @@ try {
             }
             # A route is flown from the segment's start, by a script of its own: on the script's clock, from when
             # the mod menu has loaded it (a moment after this).
-            if ($seg.Route -and (Test-Path -LiteralPath (Join-Path $Bin 'vise_core.dll'))) {
+            if (!$suite -and $seg.Route -and (Test-Path -LiteralPath (Join-Path $Bin 'vise_core.dll'))) {
                 $routeId = "$Label-$segIndex-route-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
                 [IO.File]::WriteAllText($worldScript, (Get-WorldLua $routeId $seg 'fly' $true))
                 $routeRan = $true; $routeUntil = $now + $WorldTimeout; $nextRouteLook = $now + 0.5
@@ -1668,11 +1951,16 @@ try {
                 }
             }
             while ($stepIndex -lt $seg.Steps.Count -and $now - $segStart -ge $seg.Steps[$stepIndex].T) {
-                $text = $seg.Steps[$stepIndex].Text; $stepIndex++
-                Send-Pad $text
+                if ($suite -and $now-$segStart -ge $seg.Seconds) { $rejections.Add('missed timed pad step'); break }
+                $text = $seg.Steps[$stepIndex].Text
+                if ($suite) {
+                    try { Send-SuitePad $suite $text } catch { $why="$_"; $rejections.Add($why); break }
+                } else { Send-Pad $text }
+                $stepIndex++
                 $w = @($text -split ' ')
                 if ($w[0] -eq 'down') { $held[$w[1].ToUpper()] = $true } elseif ($w[0] -eq 'up') { $held.Remove($w[1].ToUpper()) }
             }
+            if ($why) { break }
             if ($now - $segStart -ge $seg.Seconds) {
                 Add-Line "segment $($seg.Name) ends"
                 # The view back to the game's camera (the next segment's world step does it too, in case this
@@ -1683,6 +1971,13 @@ try {
                     [IO.File]::WriteAllText($worldScript, (Get-WorldLua "$Label-$segIndex-release-$([Guid]::NewGuid().ToString('N').Substring(0, 8))" $seg 'release' $true))
                 }
                 $ran.Add([pscustomobject]@{ Name = $seg.Name; From = $segStart; To = $now; Seconds = $seg.Seconds })
+                if ($suite) {
+                    $suite.Ended=$now
+                    Add-Line "suite stopwatch start=$segStart end=$now"
+                    $phase='drain'; $phaseEnd=$now+10
+                    try { Reset-SuitePad $suite } catch { $why="$_"; $rejections.Add($why); break }
+                    continue
+                }
                 # The pad back at rest: what a segment holds does not reach into the next.
                 foreach ($b in @($held.Keys)) { Send-Pad "up $b" }; $held = @{}
                 foreach ($rest in 'stick l 0 0', 'stick r 0 0', 'trigger l 0', 'trigger r 0') { Send-Pad $rest }
@@ -1699,6 +1994,16 @@ try {
     Close-GateGame $proc $ended $quick $why
     if ($null -ne $memLow) { Add-Line "commit left lowest $memLow MB at $([Math]::Round($memLowAt, 1)) s into the run (the system's, sampled every 0.5 s)" }
 
+    if ($suite) {
+        [IO.File]::WriteAllLines("$runDir\s93.log",$suite.Trace.ToArray())
+        if ($suite.Source) { Copy-Item -LiteralPath $suite.Source.Log -Destination "$runDir\s93-source.log" }
+        if ($why -ne 'the scenario is done' -or $suite.Stage -ne 5) { $rejections.Add("suite incomplete $why") }
+        try {
+            $parsed=@(Select-String -LiteralPath $errLog -SimpleMatch 'input live:' | ForEach-Object { $_.Line -replace "$([char]27)\[[0-9;]*[A-Za-z]", '' })
+            Assert-SuitePad $suite $parsed
+            Add-Line "pad parsed=$($suite.Pad.Count) consumption=unknown"
+        } catch { $rejections.Add("$_") }
+    }
     # What the run was given: every setting the launcher wrote for it.
     $settings = @(Get-ChildItem -LiteralPath (Join-Path $Install 'logs') -Filter 'settings-*.txt' | Where-Object { $_.LastWriteTime -ge $t0.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
     if ($settings) {
@@ -1712,6 +2017,9 @@ try {
     if ($VerifyRender) {
         $values = if ($settings) { [IO.File]::ReadAllLines($settings) }
         $audit = @(Select-String -LiteralPath $errLog -SimpleMatch 'scene audit:' | ForEach-Object { $_.Line })
+        if ($suite) {
+            try { Assert-SuiteQuality $values } catch { $rejections.Add("$_") }
+        }
         $check = Test-GateRender $VerifyRender $values $audit
         if ($check.Error) { $rejections.Add($check.Error) }
         else { Add-Line "setting gate.audited_scene=$($check.Scene)" }

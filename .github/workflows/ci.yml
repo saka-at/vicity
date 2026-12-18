@@ -177,6 +177,11 @@ jobs:
       - name: Gate process ownership and recovery (cleanup.test.ps1)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\gate\cleanup.test.ps1
+      - name: Gate scene diagnostics (offline)
+        shell: powershell
+        run: |
+          .\tools\gate\checks.test.ps1
+          .\tools\gate\suite.test.ps1
       # The classic launcher's take-over of the names from before the rename to ViCity, in the cases the engine's
       # own rule is tested with (crates/vicity-core/src/renamed.rs).
       - name: Classic launcher migration (renamed.ps1)
