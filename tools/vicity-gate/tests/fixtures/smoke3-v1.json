@@ -5,7 +5,8 @@
   "title_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "save": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
   "settings_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-  "render": "2560x1440", "fg": false, "rt": true, "preset": "Ultra",
+  "render_policy": "native", "render": "2560x1440", "output": "2560x1440",
+  "fg": false, "rt": true, "preset": "Ultra",
   "scenes": [
     {
       "id": "house", "kind": "on-foot", "camera": "third-person",

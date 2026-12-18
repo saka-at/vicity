@@ -183,6 +183,14 @@ impl Scene {
             {
                 return Err(format!("invalid checkpoint {name}"));
             }
+            // compare::windows admits a first start <= 1000 and a final
+            // end > duration - STALL_MS. Rows are half-open, windows inclusive.
+            let latest = duration - perf::STALL_MS as u64;
+            if from < 1000 || to > latest {
+                return Err(format!(
+                    "checkpoint {name} window must be within 1000..={latest} ms to avoid partial CSV rows"
+                ));
+            }
             previous_end = Some(to);
             let point = position(cp, "position")?;
             points.push(point);
@@ -250,12 +258,21 @@ impl Suite {
             return Err("invalid RT state (Full7 requires RT)".into());
         }
         string(&spec, "preset")?;
-        let valid_size = |s: &str| s.parse::<u32>().is_ok_and(|v| v > 0);
-        if !string(&spec, "render")?
-            .split_once('x')
-            .is_some_and(|(x, y)| valid_size(x) && valid_size(y))
-        {
-            return Err("expected render widthxheight".into());
+        let valid_size = |s: &str| !s.starts_with(['+', '0']) && s.parse::<u32>().is_ok();
+        for key in ["render", "output"] {
+            if !string(&spec, key)?
+                .split_once('x')
+                .is_some_and(|(x, y)| valid_size(x) && valid_size(y))
+            {
+                return Err(format!("expected {key} widthxheight"));
+            }
+        }
+        match string(&spec, "render_policy")? {
+            "native" if spec.get("render") != spec.get("output") => {
+                return Err("native requires identical render and output".into());
+            }
+            "native" | "upscaled" => {}
+            _ => return Err("expected native or upscaled render_policy".into()),
         }
         let entries = array(&spec, "scenes")?;
         if entries.len() != n {
@@ -341,12 +358,10 @@ impl Scene {
 
     fn evidence(&self, suite: &Json, summary: &Json, proof: &Json) -> Result<()> {
         expect(proof, "schema", "vicity-scene-proof/1")?;
-        for key in ["suite", "lane", "traversal", "render", "fg", "rt", "preset"] {
+        // The audit's configured output cannot replace a Present observation.
+        for key in ["suite", "lane", "traversal", "render", "output", "fg", "rt", "preset"] {
             expect(proof, key, field(suite, key)?.clone())?;
         }
-        // The six-target audit reports the configured display mode. Require a
-        // separate observation of the Present back buffer for a native run.
-        expect(proof, "output", string(suite, "render")?)?;
         for key in ["id", "kind", "weather", "minute_of_day", "indoors", "camera"] {
             expect(proof, key, field(&self.spec, key)?.clone())?;
         }
@@ -430,13 +445,18 @@ impl Scene {
         string(field(summary, "adapter")?, "name")?;
         let settings = field(summary, "settings")?;
         expect(settings, "game.frame_generation", "off")?;
-        let size = string(suite, "render")?;
-        if string(settings, "gate.audited_scene")? != format!("{size} to {size}") {
+        let render = string(suite, "render")?;
+        let output = string(suite, "output")?;
+        if string(settings, "gate.audited_scene")? != format!("{render} to {output}") {
             return Err("conflicting audited render dimensions".into());
         }
-        expect(settings, "VICITY_RESOLUTION", size)?;
-        expect(settings, "VICITY_UPSCALER", "off")?;
-        expect(settings, "game.scaling_mode", "1/1")?;
+        expect(settings, "VICITY_RESOLUTION", output)?;
+        if string(suite, "render_policy")? == "native" {
+            expect(settings, "VICITY_UPSCALER", "off")?;
+            expect(settings, "game.scaling_mode", "1/1")?;
+        } else if !matches!(string(settings, "VICITY_UPSCALER")?, "fsr" | "dlss" | "xess") {
+            return Err("wrong VICITY_UPSCALER".into());
+        }
         if summary.get("person_input") != Some(&Json::Null) {
             return Err("manual input or missing person_input".into());
         }
@@ -722,6 +742,12 @@ impl Suite {
         for key in ["suite", "lane", "traversal"] {
             let value = self.spec.get(key).and_then(Json::str).unwrap();
             let _ = write!(text, "{value} ");
+            json = json.with(key, value);
+        }
+        // Equal sizes can still mean FSR. Always report the checked policy.
+        for key in ["render_policy", "render", "output"] {
+            let value = self.spec.get(key).and_then(Json::str).unwrap();
+            let _ = write!(text, "{key}={value} ");
             json = json.with(key, value);
         }
         let _ = writeln!(text, "{status} {tested}/{required}");
