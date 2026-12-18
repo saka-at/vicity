@@ -134,6 +134,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: pnpm build
         run: pnpm build
+      - name: Launcher front-end tests
+        run: node --test tools/
       - name: cargo fmt --check
         working-directory: launcher/src-tauri
         run: cargo fmt --check

@@ -67,6 +67,8 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    #[cfg(test)]
+    dedicated_requests: usize,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -78,7 +80,19 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging {
+            arenas: Vec::new(),
+            current: None,
+            name,
+            made,
+            #[cfg(test)]
+            dedicated_requests: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (u32, usize) {
+        (self.arenas.iter().map(|a| a.waiting).sum(), self.dedicated_requests)
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -89,6 +103,10 @@ impl Staging {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
         if len > ARENA_PIECE_MOST {
+            #[cfg(test)]
+            {
+                self.dedicated_requests += 1;
+            }
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);

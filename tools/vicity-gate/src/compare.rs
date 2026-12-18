@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::json::Json;
-use crate::report::{FRAME_CAP_SETTING, PER_RUN_SETTINGS, SCHEMA};
+use crate::report::{FRAME_CAP_SETTING, FRAME_EVIDENCE_GAP_MS, PER_RUN_SETTINGS, SCHEMA};
 
 /// How far a run's time in gameplay may be from the median of all the runs
 /// compared (a run that played half as long measured something else).
@@ -20,7 +20,7 @@ pub struct Options {
     pub intended: Option<String>,
     /// Compare FAIL runs too (an ERROR run never is).
     pub allow_fail: bool,
-    /// Compare even what is refused (the reasons become warnings).
+    /// Display diagnostic numbers only, without declaring a winner.
     pub force: bool,
     /// Compare runs that rendered on different adapters.
     pub allow_other_adapters: bool,
@@ -34,24 +34,187 @@ pub struct Options {
 /// of its run.
 pub const BENCH_SCHEMA: &str = "vicity-benchmark/1";
 
-/// A file's summary: the file itself, or of a Benchmark report the summary of its pass `pass` (`standard` when
-/// none is named).
-pub fn summary_of(file: &str, j: Json, pass: Option<&str>) -> Result<Json, String> {
-    if j.get("schema").and_then(Json::str) != Some(BENCH_SCHEMA) {
-        return Ok(j);
+/// Keep provenance outside the summary. No key in the input can impersonate it.
+#[derive(Debug)]
+pub struct Selection {
+    summary: Json,
+    benchmark: Option<Benchmark>,
+}
+
+impl std::ops::Deref for Selection {
+    type Target = Json;
+    fn deref(&self) -> &Json {
+        &self.summary
     }
+}
+
+#[derive(Debug)]
+struct Benchmark {
+    pass: String,
+    comparable: Option<bool>,
+    issues: Option<Vec<String>>,
+    stopped: Option<bool>,
+    restore_problems: Option<u64>,
+}
+
+impl Selection {
+    fn check(&self, file: &str, refusals: &mut Vec<String>) {
+        let Some(b) = &self.benchmark else {
+            // bench.rs hashes the preset archive. gate.ps1 hashes the save tree or writes "none".
+            if self.at(&["identity", "build", "save"]).and_then(Json::str).is_some_and(|s| s.starts_with("preset:")) {
+                refusals.push(format!("{file}: launcher summary without its Benchmark report"));
+            }
+            return;
+        };
+        let pass = &b.pass;
+        if b.comparable != Some(true) || b.issues.as_ref().is_none_or(|v| !v.is_empty()) {
+            let codes = b.issues.as_ref().map_or_else(|| "issues missing".into(), |v| v.join(", "));
+            refusals.push(format!("{file}: Benchmark pass {pass} rejected or unverified ({codes})"));
+        }
+        if b.stopped != Some(false) {
+            refusals.push(format!("{file}: Benchmark stopped or completion unverified"));
+        }
+        if b.restore_problems != Some(0) {
+            refusals.push(format!("{file}: Benchmark restore_problems nonzero or missing"));
+        }
+    }
+}
+
+// Json preserves duplicate keys and get() reads the first. Check before any selection.
+fn unique_keys(j: &Json, names: &[&str]) -> Result<(), String> {
+    let Json::Obj(fields) = j else { return Ok(()) };
+    let mut keys = BTreeSet::new();
+    for (key, _) in fields {
+        if names.iter().any(|name| key.eq_ignore_ascii_case(name)) && !keys.insert(key.to_ascii_lowercase()) {
+            return Err(format!("duplicate or ambiguous key {key}"));
+        }
+    }
+    Ok(())
+}
+
+// Settings are iterated by their original names. Only the cap is looked up directly.
+fn summary_keys(j: &Json) -> Result<(), String> {
+    unique_keys(j, &["schema", "verdict", "identity", "adapter", "settings", "segments", "gameplay",
+        "thresholds", "fps", "frame_ms", "board"])?;
+    let check = |path: &[&str], names: &[&str]| match j.at(path) {
+        Some(obj) => unique_keys(obj, names),
+        None => Ok(()),
+    };
+    check(&["identity"], &["nominal_seconds", "build"])?;
+    check(&["identity", "build"], &["vicity_sha256", "jaxe_sha256", "title_sha256", "launcher_sha256", "input", "save"])?;
+    check(&["adapter"], &["name"])?;
+    check(&["settings"], &[FRAME_CAP_SETTING])?;
+    if let Some(Json::Obj(fields)) = j.get("settings") {
+        // Run::read collects these by exact name. An exact duplicate
+        // would silently replace the first value in the map.
+        let mut settings = BTreeSet::new();
+        for (key, _) in fields {
+            if !PER_RUN_SETTINGS.contains(&key.as_str()) && !settings.insert(key) {
+                return Err(format!("duplicate setting {key}"));
+            }
+        }
+    }
+    check(&["gameplay"], &["seconds", "source", "start", "end", "windows"])?;
+    check(&["thresholds"], &["skip_s", "min_draws"])?;
+    check(&["fps"], &["median"])?;
+    check(&["frame_ms"], &["median"])?;
+    if let Some(Json::Arr(segments)) = j.get("segments") {
+        for seg in segments {
+            unique_keys(seg, &["name", "fps", "start", "end"])?;
+            if let Some(fps) = seg.get("fps") {
+                unique_keys(fps, &["median"])?;
+            }
+        }
+    }
+    check(&["board"], &["measured", "min_draws", "figures", "segments", "eligibility"])?;
+    check(&["board", "figures"], &["frame_times", "frames", "seconds", "rows", "rows_left_out"])?;
+    check(&["board", "eligibility"], &["schema", "clock", "source", "confidence", "problems", "stalls", "frame_windows_ms", "segments"])?;
+    if let Some(board) = j.get("board") {
+        for seg in list(board, "segments").unwrap_or_default() {
+            unique_keys(seg, &["name", "frame_times", "seconds", "rows", "rows_left_out"])?;
+        }
+        if let Some(proof) = board.get("eligibility") {
+            for seg in list(proof, "segments").unwrap_or_default() {
+                unique_keys(seg, &["id", "name", "origin_ms", "duration_ms", "scored_us", "intervals", "crossings"])?;
+            }
+        }
+    }
+    for (path, _, _) in BOARD {
+        check(&["board", "figures"], &[path[0]])?;
+        if path.len() == 2 {
+            check(&["board", "figures", path[0]], &[path[1]])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn summary_of(file: &str, j: Json, pass: Option<&str>) -> Result<Selection, String> {
+    let context = |e| format!("{file}: {e}");
+    unique_keys(&j, &["schema"]).map_err(context)?;
+    if j.get("schema").and_then(Json::str) != Some(BENCH_SCHEMA) {
+        if ["passes", "stopped", "restore_problems", "comparable", "issues", "summary", "pass"].iter().any(|k| j.get(k).is_some()) {
+            return Err(format!("{file}: misplaced Benchmark fields"));
+        }
+        summary_keys(&j).map_err(context)?;
+        return Ok(Selection { summary: j, benchmark: None });
+    }
+    unique_keys(&j, &["passes", "stopped", "restore_problems"]).map_err(context)?;
+    let flag = |obj: &Json, key: &str| match obj.get(key) {
+        Some(Json::Bool(v)) => Ok(Some(*v)),
+        None => Ok(None),
+        _ => Err(format!("{file}: expected boolean {key}")),
+    };
+    if ["pass", "summary", "issues", "comparable", "benchmark_rejection"].iter().any(|k| j.get(k).is_some()) {
+        return Err(format!("{file}: misplaced Benchmark pass fields"));
+    }
+    let stopped = flag(&j, "stopped")?;
+    let restore_problems = match j.get("restore_problems") {
+        Some(Json::Num(n)) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+        None => None,
+        _ => return Err(format!("{file}: invalid restore_problems count")),
+    };
     let want = pass.unwrap_or("standard");
     let Some(Json::Arr(passes)) = j.get("passes") else {
         return Err(format!("{file}: a Benchmark report without passes"));
     };
-    let found = passes.iter().find(|p| p.get("pass").and_then(Json::str) == Some(want));
-    match found.and_then(|p| p.get("summary")) {
-        Some(sm) if !matches!(sm, Json::Null) => Ok(sm.clone()),
-        _ => {
-            let have: Vec<&str> = passes.iter().filter_map(|p| p.get("pass").and_then(Json::str)).collect();
-            Err(format!("{file}: no pass {want} with a summary in this Benchmark report (it has: {}; --pass names one)", have.join(", ")))
+    let mut have = Vec::new();
+    let mut selected = None;
+    for p in passes {
+        unique_keys(p, &["pass", "summary", "issues", "comparable"]).map_err(context)?;
+        let name = p.get("pass").and_then(Json::str).filter(|s| !s.is_empty() && s.trim() == *s)
+            .ok_or_else(|| format!("{file}: invalid Benchmark pass name"))?;
+        if have.iter().any(|other: &&str| name.eq_ignore_ascii_case(other)) {
+            return Err(format!("{file}: ambiguous Benchmark pass {name}"));
+        }
+        have.push(name);
+        if ["stopped", "restore_problems", "passes", "benchmark_rejection"].iter().any(|k| p.get(k).is_some()) {
+            return Err(format!("{file}: ambiguous Benchmark pass fields"));
+        }
+        let comparable = flag(p, "comparable")?;
+        let issues = match p.get("issues") {
+            Some(Json::Arr(items)) => {
+                let mut codes = Vec::new();
+                for issue in items {
+                    unique_keys(issue, &["code"]).map_err(context)?;
+                    let code = issue.get("code").and_then(Json::str)
+                        .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                        .ok_or_else(|| format!("{file}: invalid Benchmark issue code"))?;
+                    codes.push(code.to_owned());
+                }
+                Some(codes)
+            }
+            None => None,
+            _ => return Err(format!("{file}: invalid Benchmark issues")),
+        };
+        if name == want && let Some(summary @ Json::Obj(_)) = p.get("summary") {
+            summary_keys(summary).map_err(context)?;
+            selected = Some(Selection {
+                summary: summary.clone(),
+                benchmark: Some(Benchmark { pass: name.into(), comparable, issues, stopped, restore_problems }),
+            });
         }
     }
+    selected.ok_or_else(|| format!("{file}: no pass {want} with a summary in this Benchmark report (it has: {}; --pass names one)", have.join(", ")))
 }
 
 /// A setting's value that names a place on the PC: a drive's path, a share's, or a place the Benchmark's report
@@ -86,6 +249,242 @@ const BOARD: &[(&[&str], &str, bool)] = &[
     (&["ms_per_1000_draws"], "ms a frame per 1,000 draws", false),
 ];
 
+/// Compare by segment-local ordinal. Phase can change the number of complete
+/// rows by one, but must never shift an exclusion or hide a missing row.
+struct Stretch {
+    name: String,
+    duration: i64,
+    scored_us: i64,
+    rounding_us: u64,
+    intervals: Vec<(i64, i64, bool)>,
+}
+
+// Two independent edges used to allow at most 999 ms each. Bound the
+// actual kept time too, even with multiple exclusions and present slack.
+const MAX_SCORED_DIFF_US: u64 = 2 * 999_000;
+
+fn aligned(left: &[Stretch], right: &[Stretch]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| {
+        let (x, y) = (&a.intervals, &b.intervals);
+        let trailing = |s: &Stretch| s.duration - s.intervals.last().unwrap().1;
+        a.name == b.name && a.duration.abs_diff(b.duration) < 500
+            && x.len().abs_diff(y.len()) <= 1
+            // Measure phase from the respective marker. A slightly later
+            // end can fit one more full row at the very same start phase.
+            && x[0].0.abs_diff(y[0].0) < 1000
+            && trailing(a).abs_diff(trailing(b)) < 1000
+            && a.scored_us.abs_diff(b.scored_us) + a.rounding_us + b.rounding_us <= MAX_SCORED_DIFF_US
+            && x.iter().zip(y).all(|(&(start, end, keep), &(s, e, k))| {
+                keep == k && (keep || (start.abs_diff(s) < 1000 && end.abs_diff(e) < 1000))
+            })
+            && x.iter().skip(y.len()).chain(y.iter().skip(x.len())).all(|row| row.2)
+    })
+}
+
+fn integer(value: &Json) -> Option<i64> {
+    let n = value.num()?;
+    (n.fract() == 0.0 && n.abs() < (1u64 << 53) as f64).then_some(n as i64)
+}
+
+fn list<'a>(obj: &'a Json, key: &str) -> Option<&'a [Json]> {
+    match obj.get(key)? {
+        Json::Arr(items) => Some(items),
+        _ => None,
+    }
+}
+
+fn interval_failure(summary: &Json) -> String {
+    let Some(board @ Json::Obj(_)) = summary.get("board") else {
+        return "missing interval evidence (no board)".into();
+    };
+    let Some(proof) = board.get("eligibility") else {
+        return "legacy summary without interval evidence (regenerate from complete logs)".into();
+    };
+    if let Some(problems) = list(proof, "problems") && !problems.is_empty() {
+        let details = problems.iter().filter_map(Json::str).collect::<Vec<_>>().join(", ");
+        return format!("interval evidence failed ({details})");
+    }
+    // Older /2 summaries can use rounded board seconds only for short rows.
+    let legacy_long_row = |seg: &Json| {
+        seg.get("scored_us").is_none() && list(seg, "intervals").is_some_and(|rows| rows.iter().any(|row| {
+            let Json::Arr(parts) = row else { return false };
+            let [a, b, Json::Bool(_)] = parts.as_slice() else { return false };
+            integer(a).zip(integer(b)).is_some_and(|(a, b)| b - a > crate::perf::STALL_MS)
+        }))
+    };
+    if proof.get("schema").and_then(Json::str).is_some_and(|s| s != "vicity-eligibility/2")
+        || list(proof, "segments").is_some_and(|segments| segments.iter().any(legacy_long_row))
+    {
+        return "legacy interval evidence (regenerate from complete logs)".into();
+    }
+    if list(proof, "segments").is_none_or(<[_]>::is_empty)
+        || list(proof, "frame_windows_ms").is_none_or(<[_]>::is_empty)
+    {
+        return "missing interval evidence (need segment rows and frame windows)".into();
+    }
+    "interval evidence failed (inconsistent board, clock or row map)".into()
+}
+
+/// Validate each record independently before comparing it. Two equally
+/// incomplete or estimated maps are no proof of equal observations.
+fn windows(j: &Json) -> Option<Vec<Stretch>> {
+    let board = j.get("board")?;
+    let figures = board.get("figures")?;
+    let proof = board.get("eligibility")?;
+    let gameplay = j.get("gameplay")?;
+    let draws = board.get("min_draws")?.num()?;
+    if proof.get("schema")?.str()? != "vicity-eligibility/2"
+        || proof.get("clock")?.str()? != "gate play clock"
+        || gameplay.get("source")?.str()? != "gate play clock"
+        || proof.get("source")?.str()? != "unix_ms+presents_us"
+        || proof.get("confidence")?.str()? != "row"
+        || !list(proof, "problems")?.is_empty()
+        || figures.get("frame_times")?.str()? != "per frame"
+        || integer(figures.get("frames")?)? <= 0
+        || figures.get("seconds")?.num()? <= 0.0
+        || figures.at(&["fps", "average"])?.num()? <= 0.0
+        || figures.at(&["frame_ms", "p99"])?.num()? < 0.0
+        || !draws.is_finite() || draws < 0.0 || draws != j.at(&["thresholds", "min_draws"])?.num()?
+        || board.get("measured")?.str()?.is_empty()
+    {
+        return None;
+    }
+    let timestamp = |obj: &Json, key: &str| {
+        let t = crate::report::parse_time(obj.get(key)?.str()?)?;
+        Some((t * 1000.0).round() as i64)
+    };
+    let start = timestamp(gameplay, "start")?;
+    let duration = timestamp(gameplay, "end")? - start;
+    let skip = (j.at(&["thresholds", "skip_s"])?.num()? * 1000.0).round() as i64;
+    let route = j.at(&["identity", "build", "input"])?.str()?;
+    if route.trim().is_empty() || route == "none" || duration <= 0
+        || ((gameplay.get("seconds")?.num()? * 1000.0).round() - duration as f64).abs() > 1.0
+    {
+        return None;
+    }
+    let mut frames = Vec::new();
+    for span in list(proof, "frame_windows_ms")? {
+        let Json::Arr(edges) = span else { return None };
+        let [a, b] = edges.as_slice() else { return None };
+        let (a, b) = (integer(a)?, integer(b)?);
+        if a < skip.saturating_sub(501) || a >= b || b - a > FRAME_EVIDENCE_GAP_MS
+            || b > duration || frames.last().is_some_and(|&(_, end)| end != a) {
+            return None;
+        }
+        frames.push((a, b));
+    }
+    if frames.is_empty() || integer(gameplay.get("windows")?)? != frames.len() as i64
+        || frames[0].0 > skip.saturating_add(FRAME_EVIDENCE_GAP_MS)
+        || duration - frames.last()?.1 > FRAME_EVIDENCE_GAP_MS
+    {
+        return None;
+    }
+    let recorded = list(j, "segments")?;
+    let boards = list(board, "segments")?;
+    let stretches = list(proof, "segments")?;
+    if recorded.len() != boards.len() || recorded.len().max(1) != stretches.len() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let (mut measured, mut excluded, mut previous_end) = (0, 0, 0);
+    for (id, seg) in stretches.iter().enumerate() {
+        let origin = integer(seg.get("origin_ms")?)?;
+        let name = seg.get("name")?.str()?;
+        let length = integer(seg.get("duration_ms")?)?;
+        if integer(seg.get("id")?)? != segments.len() as i64 || name.is_empty()
+            || origin < previous_end || length <= 0
+        {
+            return None;
+        }
+        let mut intervals = Vec::new();
+        let mut cursor = 0;
+        let (before, left_out) = (measured, excluded);
+        for span in list(seg, "intervals")? {
+            let Json::Arr(parts) = span else { return None };
+            let [a, b, Json::Bool(keep)] = parts.as_slice() else { return None };
+            let (a, b) = (integer(a)?, integer(b)?);
+            // inside() includes ends from start + 1 s. The previous row
+            // ends before that cut, even if this row straddles the marker.
+            if b - a < crate::perf::MIN_ROW_MS || b > length
+                || if intervals.is_empty() { a > 1000 || b < 1000 } else { a != cursor }
+            {
+                return None;
+            }
+            if *keep { measured += 1 } else { excluded += 1 }
+            intervals.push((a, b, *keep));
+            cursor = b;
+        }
+        if measured == before || length - cursor >= crate::perf::STALL_MS {
+            return None;
+        }
+        let first = intervals[0];
+        let mut start_crossing = false;
+        let mut end_crossing = false;
+        for crossing in list(seg, "crossings")? {
+            let Json::Arr(edges) = crossing else { return None };
+            let [a, b] = edges.as_slice() else { return None };
+            let (a, b) = (integer(a)?, integer(b)?);
+            if !(crate::perf::MIN_ROW_MS..=crate::perf::STALL_MS).contains(&(b - a)) {
+                return None;
+            }
+            if a <= 0 && b >= 0 && !start_crossing && (b == first.0 || (a, b) == (first.0, first.1)) {
+                start_crossing = true;
+            } else if a == cursor && a <= length && b >= length && !end_crossing {
+                end_crossing = true;
+            } else {
+                return None;
+            }
+        }
+        if (first.0 != 0 && !start_crossing) || (length - cursor >= 1000 && !end_crossing) {
+            return None;
+        }
+        previous_end = origin + length;
+        if previous_end > duration {
+            return None;
+        }
+        if recorded.is_empty() {
+            if name != "gameplay" || origin.abs_diff(skip) > 1 || previous_end != duration {
+                return None;
+            }
+        } else {
+            let actual = &recorded[id];
+            let stats = &boards[id];
+            if actual.get("name")?.str()? != name || stats.get("name")?.str()? != name
+                || timestamp(actual, "start")? - start != origin
+                || timestamp(actual, "end")? - start != previous_end
+                || stats.get("frame_times")?.str()? != "per frame"
+                || integer(stats.get("rows")?)? != measured - before
+                || integer(stats.get("rows_left_out")?)? != excluded - left_out
+            {
+                return None;
+            }
+        }
+        let stats = if recorded.is_empty() { figures } else { &boards[id] };
+        let rounded_us = (stats.get("seconds")?.num()? * 1e6).round() as i64;
+        let (scored_us, rounding_us) = match seg.get("scored_us") {
+            Some(value) => (integer(value)?, 0),
+            // Earlier /2 reporters certified short rows only. Board
+            // seconds are rounded to the nearest hundredth.
+            None if intervals.iter().all(|&(a, b, _)| b - a <= crate::perf::STALL_MS) => (rounded_us, 5000),
+            None => return None,
+        };
+        let kept_ms: i64 = intervals.iter().filter(|row| row.2).map(|row| row.1 - row.0).sum();
+        let slack_us = (measured - before) as u64 * 2000;
+        if scored_us <= 0 || scored_us.abs_diff(rounded_us) > 5000
+            || scored_us.abs_diff(kept_ms.checked_mul(1000)?) > slack_us + rounding_us
+        {
+            return None;
+        }
+        segments.push(Stretch { name: name.into(), duration: length, scored_us, rounding_us, intervals });
+    }
+    if segments.is_empty() || measured != integer(figures.get("rows")?)?
+        || excluded != integer(figures.get("rows_left_out")?)?
+    {
+        return None;
+    }
+    Some(segments)
+}
+
 /// What of a summary the comparison needs.
 struct Run {
     file: String,
@@ -102,8 +501,8 @@ struct Run {
     save: Option<String>,
     /// The adapter the run rendered on (the runtime's line).
     adapter: Option<String>,
-    /// Median fps of each segment that has statistics, by name.
-    segments: BTreeMap<String, f64>,
+    /// An ordinal distinguishes repeated segment names.
+    segments: BTreeMap<(usize, String), f64>,
     settings: Option<BTreeMap<String, String>>,
     nominal: Option<f64>,
     play_s: f64,
@@ -147,7 +546,8 @@ impl Run {
             segments: match j.get("segments") {
                 Some(Json::Arr(list)) => list
                     .iter()
-                    .filter_map(|seg| Some((seg.get("name")?.str()?.to_owned(), seg.at(&["fps", "median"])?.num()?)))
+                    .enumerate()
+                    .filter_map(|(id, seg)| Some(((id, seg.get("name")?.str()?.to_owned()), seg.at(&["fps", "median"])?.num()?)))
                     .collect(),
                 _ => BTreeMap::new(),
             },
@@ -173,10 +573,15 @@ impl Run {
 
 /// What two configurations differ in: `build`, then setting names.
 fn differences(a: &Run, b: &Run, other_pc: bool) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+    let mut out = setting_differences(a, b, other_pc);
     if a.build != b.build {
         out.insert("build".to_owned());
     }
+    out
+}
+
+fn setting_differences(a: &Run, b: &Run, other_pc: bool) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
     if let (Some(x), Some(y)) = (&a.settings, &b.settings) {
         for k in x.keys().chain(y.keys()) {
             let place = |v: Option<&String>| v.is_some_and(|v| names_a_place(v));
@@ -250,14 +655,46 @@ fn mean_se(d: &[f64]) -> (f64, f64, f64, f64) {
     (mean, se, mean - half, mean + half)
 }
 
-pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, String> {
-    if summaries.len() < 2 || !summaries.len().is_multiple_of(2) {
-        return Err(format!("give A/B pairs: a1 b1 [a2 b2 ...] ({} files given)", summaries.len()));
-    }
-    let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
-    let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = (runs.iter().step_by(2).collect(), runs.iter().skip(1).step_by(2).collect());
+struct Admission {
+    refusals: Vec<String>,
+    notes: Vec<String>,
+    stalls: Vec<String>,
+}
+
+// The same checks apply to one standalone scene and to every paired comparison.
+fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, suite: bool) -> Admission {
     let mut refusals = Vec::new();
-    for r in &runs {
+    let mut stalls = Vec::new();
+    let mut verified: Vec<Vec<Stretch>> = Vec::new();
+    for (i, (file, selected)) in summaries.iter().enumerate() {
+        selected.check(file, &mut refusals);
+        // Only interval_failure diagnoses a boundary stall. A long row by
+        // itself says neither that comparison failed nor that the row was kept.
+        if let Some(rows) = selected.at(&["board", "eligibility"]).and_then(|p| list(p, "stalls")) {
+            let label = if suite {
+                format!("run {file}")
+            } else {
+                let side = if i % 2 == 0 { "A" } else { "B" };
+                format!("run {side} ({file}), pair {}", i / 2 + 1)
+            };
+            for stall in rows.iter().filter_map(Json::str) {
+                stalls.push(format!("{label}: {stall}"));
+            }
+        }
+        match windows(selected) {
+            None => refusals.push(format!("{file}: {}", interval_failure(selected))),
+            Some(w) if verified.iter().any(|other| !aligned(other, &w)) => {
+                refusals.push(format!("{file}: different scored intervals by segment row"));
+            }
+            Some(w) => verified.push(w),
+        }
+    }
+    let sources: BTreeSet<&str> = runs.iter().map(|r| r.board.as_ref().map_or("none", |b| b.1.as_str())).collect();
+    if sources.len() > 1 || sources.contains("none") {
+        refusals.push(format!("leaderboard figures: not compared (the runs' frame times: {})",
+            sources.into_iter().collect::<Vec<_>>().join(" / ")));
+    }
+    for r in runs {
         match r.verdict.as_str() {
             "PASS" => {}
             "FAIL" if o.allow_fail => {}
@@ -317,7 +754,7 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
     let mut plays: Vec<f64> = runs.iter().map(|r| r.play_s).collect();
     plays.sort_by(f64::total_cmp);
     let median_play = plays[plays.len() / 2];
-    for r in &runs {
+    for r in runs {
         if median_play > 0.0 && ((r.play_s - median_play) / median_play).abs() > MAX_PLAY_SPREAD {
             refusals.push(format!(
                 "{}: {:.0} s in gameplay against a median of {:.0} s (more than {:.0}% off)",
@@ -328,6 +765,32 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
             ));
         }
     }
+    Admission { refusals, notes, stalls }
+}
+
+/// Suite pairs may differ only in the engine build.
+pub(crate) fn admit_scene(summaries: &[(String, Selection)]) -> Result<(Vec<String>, Vec<String>), String> {
+    if summaries.is_empty() {
+        return Err("no readable scene summaries".into());
+    }
+    let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
+    let Admission { mut refusals, stalls, .. } = admission(summaries, &runs, &Options::default(), true);
+    if let [a, b] = runs.as_slice() {
+        let diff = setting_differences(a, b, false);
+        if !diff.is_empty() {
+            refusals.push(format!("different settings: {}", diff.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+    }
+    Ok((refusals, stalls))
+}
+
+pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome, String> {
+    if summaries.len() < 2 || !summaries.len().is_multiple_of(2) {
+        return Err(format!("give A/B pairs: a1 b1 [a2 b2 ...] ({} files given)", summaries.len()));
+    }
+    let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
+    let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = (runs.iter().step_by(2).collect(), runs.iter().skip(1).step_by(2).collect());
+    let Admission { mut refusals, mut notes, stalls } = admission(summaries, &runs, o, false);
     // Every A alike, every B alike.
     for (side, group) in [("A", &a_runs), ("B", &b_runs)] {
         for r in group.iter().skip(1) {
@@ -360,20 +823,41 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
     }
 
     let mut text = String::new();
-    let refused = !refusals.is_empty() && !o.force;
+    let comparable = refusals.is_empty();
+    let refused = !comparable || o.force;
+    if o.force {
+        notes.push("warning (--force): diagnostic only, no winner".into());
+    }
     if refused {
-        let _ = writeln!(text, "REFUSED: these runs are not comparable");
-        for r in &refusals {
+        if !comparable {
+            let _ = writeln!(text, "REFUSED: these runs are not comparable");
+        }
+        for r in refusals.iter().chain(&notes) {
             let _ = writeln!(text, "  {r}");
         }
-        let json = Json::obj()
-            .with("schema", "vicity-gate-compare/1")
-            .with("refused", true)
-            .with("reasons", refusals.iter().map(|r| Json::from(r.as_str())).collect::<Vec<_>>());
-        return Ok(Outcome { refused, text, json });
     }
-    for r in &refusals {
-        let _ = writeln!(text, "warning (--force): {r}");
+    for stall in &stalls {
+        let _ = writeln!(text, "note: {stall}");
+    }
+    let base = Json::obj()
+        .with("schema", "vicity-gate-compare/1")
+        .with("refused", refused)
+        .with("comparable", comparable)
+        .with("warnings", notes.iter().map(|n| Json::from(n.as_str())).collect::<Vec<_>>())
+        .with("notes", stalls.into_iter().map(Json::from).collect::<Vec<_>>());
+    if refused {
+        let mut json = base.with("reasons", refusals.iter().map(|r| Json::from(r.as_str())).collect::<Vec<_>>());
+        if o.force {
+            let mut diagnostics = Vec::new();
+            for r in &runs {
+                if let (Some(fps), Some(ms)) = (r.fps, r.ms) {
+                    let _ = writeln!(text, "diagnostic {}: median fps {fps:.1}, median frame ms {ms:.1}", r.file);
+                    diagnostics.push(Json::obj().with("file", r.file.as_str()).with("median_fps", fps).with("median_frame_ms", ms));
+                }
+            }
+            json = json.with("diagnostics", diagnostics);
+        }
+        return Ok(Outcome { refused, text, json });
     }
     for n in &notes {
         let _ = writeln!(text, "note: {n}");
@@ -396,10 +880,7 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
             dms[i]
         );
     }
-    let mut json = Json::obj()
-        .with("schema", "vicity-gate-compare/1")
-        .with("refused", false)
-        .with("warnings", refusals.iter().map(|r| Json::from(r.as_str())).collect::<Vec<_>>())
+    let mut json = base
         .with("difference", diff_text.as_str())
         .with("pairs", pairs);
     let mut winners = Vec::new();
@@ -430,12 +911,12 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
         );
     }
     // Each segment every run has statistics for, the same way (median fps).
-    let common: Vec<&String> = runs[0].segments.keys().filter(|name| runs.iter().all(|r| r.segments.contains_key(*name))).collect();
+    let common: Vec<_> = runs[0].segments.keys().filter(|name| runs.iter().all(|r| r.segments.contains_key(*name))).collect();
     let mut segments = Vec::new();
-    for name in common {
-        let d: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| b.segments[name] - a.segments[name]).collect();
+    for key @ (id, name) in common {
+        let d: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| b.segments[key] - a.segments[key]).collect();
         let (mean, se, lo, hi) = mean_se(&d);
-        let a_mean = a_runs.iter().map(|r| r.segments[name]).sum::<f64>() / pairs as f64;
+        let a_mean = a_runs.iter().map(|r| r.segments[key]).sum::<f64>() / pairs as f64;
         if pairs >= 2 {
             let _ = writeln!(text, "segment {name}: median fps A {a_mean:.1}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}");
         } else {
@@ -443,6 +924,7 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
         }
         segments.push(
             Json::obj()
+                .with("id", *id)
                 .with("name", name.as_str())
                 .with("a_mean_fps", a_mean)
                 .with("mean_difference", mean)
@@ -452,49 +934,36 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
         );
     }
     json = json.with("segments", segments);
-    // The leaderboard figures of what was measured, each the same way: only
-    // when every run has them, had the same way (frame times of every frame
-    // and frame times made up from the seconds' percentiles differ by more
-    // than most changes).
-    let sources: BTreeSet<&str> = runs.iter().map(|r| r.board.as_ref().map_or("none", |b| b.1.as_str())).collect();
     let mut board = Vec::new();
-    if sources.len() > 1 || sources.contains("none") {
-        let _ = writeln!(
-            text,
-            "leaderboard figures: not compared (the runs' frame times: {}; vicity-gate report --perf gives them)",
-            sources.into_iter().collect::<Vec<_>>().join(" / ")
-        );
-    } else {
-        let source = runs.first().and_then(|r| r.board.as_ref()).map_or("?", |b| b.0.as_str());
-        let _ = writeln!(text, "leaderboard figures ({source}):");
-        for (i, &(_, name, higher_better)) in BOARD.iter().enumerate() {
-            let value = |r: &Run| r.board.as_ref().and_then(|b| b.2[i]);
-            if !runs.iter().all(|r| value(r).is_some()) {
-                continue;
-            }
-            let d: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| value(b).unwrap_or(f64::NAN) - value(a).unwrap_or(f64::NAN)).collect();
-            let a_mean = a_runs.iter().filter_map(|r| value(r)).sum::<f64>() / pairs as f64;
-            let (mean, se, lo, hi, winner) = winner(&d, higher_better);
-            if pairs >= 2 {
-                let _ = writeln!(
-                    text,
-                    "  {name}: A {a_mean:.2}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}: {}",
-                    winner.map_or("no winner".to_owned(), |w| format!("{w} is better"))
-                );
-            } else {
-                let _ = writeln!(text, "  {name}: A {a_mean:.2}, B - A = {mean:+.2}");
-            }
-            board.push(
-                Json::obj()
-                    .with("name", name)
-                    .with("a_mean", a_mean)
-                    .with("mean_difference", mean)
-                    .with("standard_error", se)
-                    .with("ci95_low", lo)
-                    .with("ci95_high", hi)
-                    .with("winner", winner),
-            );
+    let source = runs.first().and_then(|r| r.board.as_ref()).map_or("?", |b| b.0.as_str());
+    let _ = writeln!(text, "leaderboard figures ({source}):");
+    for (i, &(_, name, higher_better)) in BOARD.iter().enumerate() {
+        let value = |r: &Run| r.board.as_ref().and_then(|b| b.2[i]);
+        if !runs.iter().all(|r| value(r).is_some()) {
+            continue;
         }
+        let d: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| value(b).unwrap_or(f64::NAN) - value(a).unwrap_or(f64::NAN)).collect();
+        let a_mean = a_runs.iter().filter_map(|r| value(r)).sum::<f64>() / pairs as f64;
+        let (mean, se, lo, hi, winner) = winner(&d, higher_better);
+        if pairs >= 2 {
+            let _ = writeln!(
+                text,
+                "  {name}: A {a_mean:.2}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}: {}",
+                winner.map_or("no winner".to_owned(), |w| format!("{w} is better"))
+            );
+        } else {
+            let _ = writeln!(text, "  {name}: A {a_mean:.2}, B - A = {mean:+.2}");
+        }
+        board.push(
+            Json::obj()
+                .with("name", name)
+                .with("a_mean", a_mean)
+                .with("mean_difference", mean)
+                .with("standard_error", se)
+                .with("ci95_low", lo)
+                .with("ci95_high", hi)
+                .with("winner", winner),
+        );
     }
     json = json.with("board", board);
     if pairs < 2 {
@@ -509,19 +978,48 @@ pub fn compare(summaries: &[(String, Json)], o: &Options) -> Result<Outcome, Str
 mod tests {
     use super::*;
 
+    fn with_board(mut j: Json, figures: Json) -> Json {
+        let play = j.at(&["gameplay", "seconds"]).unwrap().num().unwrap() as usize;
+        let frames: Vec<_> = (30..play).step_by(5)
+            .map(|s| Json::from(vec![Json::from(s * 1000), Json::from((s + 5).min(play) * 1000)]))
+            .collect();
+        let map = Json::parse(r#"{
+            "schema":"vicity-eligibility/2","clock":"gate play clock",
+            "source":"unix_ms+presents_us","confidence":"row","problems":[],
+            "segments":[{"id":0,"name":"spin","origin_ms":40000,"duration_ms":1000,
+                         "intervals":[[0,1000,true]],"crossings":[]}]
+        }"#).unwrap().with("frame_windows_ms", frames);
+        let Json::Obj(fields) = &mut j else { unreachable!() };
+        fields.retain(|(k, _)| k != "board");
+        j.with("board", Json::obj().with("measured", "segments spin").with("min_draws", 1000.0)
+            .with("segments", vec![Json::obj().with("name", "spin").with("frame_times", "per frame")
+                .with("rows", 1usize).with("rows_left_out", 0usize).with("seconds", 1.0)])
+            .with("eligibility", map).with("figures", figures.with("rows", 1usize)
+            .with("rows_left_out", 0usize).with("frames", 50usize).with("seconds", 1.0)))
+    }
+
     fn summary(build: &str, rt: &str, fps: f64, play: f64) -> Json {
+        let figures = Json::parse(r#"{"frame_times":"per frame","fps":{"average":50},"frame_ms":{"p99":20}}"#).unwrap();
+        with_board(raw(build, rt, fps, play), figures)
+    }
+
+    fn raw(build: &str, rt: &str, fps: f64, play: f64) -> Json {
         Json::obj()
             .with("schema", SCHEMA)
             .with("verdict", "PASS")
-            .with("thresholds", Json::obj().with("skip_s", 30.0))
-            .with("gameplay", Json::obj().with("seconds", play).with("source", "gate play clock"))
+            .with("thresholds", Json::obj().with("skip_s", 30.0).with("min_draws", 1000.0))
+            .with("gameplay", Json::obj().with("seconds", play).with("windows", (play as usize).saturating_sub(30).div_ceil(5)).with("source", "gate play clock")
+                .with("start", crate::report::format_time(0.0)).with("end", crate::report::format_time(play)))
+            .with("segments", vec![Json::obj().with("name", "spin")
+                .with("start", crate::report::format_time(40.0)).with("end", crate::report::format_time(41.0))
+                .with("fps", Json::obj().with("median", fps))])
             .with("fps", Json::obj().with("median", fps))
             .with("frame_ms", Json::obj().with("median", 1000.0 / fps))
             .with(
                 "identity",
                 Json::obj()
                     .with("nominal_seconds", 420.0)
-                    .with("build", Json::obj().with("vicity_sha256", build).with("title_sha256", "t1")),
+                    .with("build", Json::obj().with("vicity_sha256", build).with("title_sha256", "t1").with("input", "scenario:spin")),
             )
             .with(
                 "settings",
@@ -532,8 +1030,18 @@ mod tests {
             )
     }
 
-    fn named(v: Vec<Json>) -> Vec<(String, Json)> {
-        v.into_iter().enumerate().map(|(i, j)| (format!("{}{}.json", if i % 2 == 0 { "a" } else { "b" }, i / 2 + 1), j)).collect()
+    fn admitted(summary: Json) -> Selection {
+        Selection {
+            summary,
+            benchmark: Some(Benchmark {
+                pass: "standard".into(), comparable: Some(true), issues: Some(vec![]),
+                stopped: Some(false), restore_problems: Some(0),
+            }),
+        }
+    }
+
+    fn named(v: Vec<Json>) -> Vec<(String, Selection)> {
+        v.into_iter().enumerate().map(|(i, j)| (format!("{}{}.json", if i % 2 == 0 { "a" } else { "b" }, i / 2 + 1), admitted(j))).collect()
     }
 
     #[test]
@@ -580,7 +1088,7 @@ mod tests {
         let out = compare(&runs, &Options::default()).unwrap();
         assert!(out.refused && out.text.contains("in gameplay"), "{}", out.text);
         let out = compare(&runs, &Options { force: true, ..Options::default() }).unwrap();
-        assert!(!out.refused && out.text.contains("warning (--force)"));
+        assert!(out.refused && out.text.contains("warning (--force)"));
         // Not a gate run; an ERROR run; a FAIL run.
         let mut bare = summary("x", "1", 25.0, 330.0);
         if let Json::Obj(f) = &mut bare {
@@ -653,25 +1161,15 @@ mod tests {
 
     #[test]
     fn segments_every_run_has_are_compared() {
-        let seg = |j: Json, fps: &[(&str, f64)]| {
-            let Json::Obj(mut f) = j else { unreachable!() };
-            let list: Vec<Json> =
-                fps.iter().map(|(name, v)| Json::obj().with("name", *name).with("fps", Json::obj().with("median", *v))).collect();
-            f.push(("segments".into(), Json::from(list)));
-            Json::Obj(f)
-        };
         let runs = named(vec![
-            seg(summary("x", "1", 25.0, 330.0), &[("city", 30.0), ("coast", 50.0)]),
-            seg(summary("y", "1", 26.0, 330.0), &[("city", 33.0), ("coast", 50.5), ("extra", 9.0)]),
-            seg(summary("x", "1", 25.2, 330.0), &[("city", 31.0), ("coast", 49.0)]),
-            seg(summary("y", "1", 26.1, 330.0), &[("city", 33.0), ("coast", 50.5), ("extra", 9.0)]),
+            summary("x", "1", 30.0, 330.0), summary("y", "1", 33.0, 330.0),
+            summary("x", "1", 31.0, 330.0), summary("y", "1", 33.0, 330.0),
         ]);
         let out = compare(&runs, &Options::default()).unwrap();
         assert!(!out.refused, "{}", out.text);
-        assert!(out.text.contains("segment city: median fps A 30.5, B - A = +2.50"), "{}", out.text);
-        assert!(!out.text.contains("segment extra"), "{}", out.text);
+        assert!(out.text.contains("segment spin: median fps A 30.5, B - A = +2.50"), "{}", out.text);
         let Some(Json::Arr(list)) = out.json.get("segments") else { panic!("no segments") };
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 1);
     }
 
     #[test]
@@ -717,17 +1215,17 @@ mod tests {
             "<game>\\x.exe --res 1080",
         );
         let ours = set(set(ours, &["settings", "VICITY_GAME_DIR"], "E:\\Games\\Title"), &["settings", "command"], "E:\\Games\\x.exe --res 1080");
-        let report = Json::obj().with("schema", BENCH_SCHEMA).with(
+        let report = Json::obj().with("schema", BENCH_SCHEMA).with("stopped", false).with("restore_problems", 0.0).with(
             "passes",
             Json::Arr(vec![
                 Json::obj().with("pass", "yours").with("summary", summary("x", "0", 30.0, 330.0)),
-                Json::obj().with("pass", "standard").with("summary", theirs),
+                Json::obj().with("pass", "standard").with("comparable", true).with("issues", vec![]).with("summary", theirs),
             ]),
         );
         let standard = summary_of("r.json", report.clone(), None).unwrap();
         assert!(summary_of("r.json", report.clone(), Some("none")).unwrap_err().contains("yours, standard"));
         assert_eq!(summary_of("r.json", report, Some("yours")).unwrap().at(&["fps", "median"]).and_then(Json::num), Some(30.0));
-        let runs = named(vec![ours, standard]);
+        let runs = vec![("ours".into(), admitted(ours)), ("theirs".into(), standard)];
         let out = compare(&runs, &Options::default()).unwrap();
         assert!(out.refused, "{}", out.text);
         let out = compare(&runs, &Options { other_pc: true, ..Options::default() }).unwrap();
@@ -751,7 +1249,6 @@ mod tests {
     #[test]
     fn the_leaderboard_figures_are_compared_had_the_same_way() {
         let with = |j: Json, source: &str, avg: f64, low: f64, growth: Option<f64>| {
-            let Json::Obj(mut f) = j else { unreachable!() };
             let figures = Json::obj()
                 .with("frame_times", source)
                 .with("fps", Json::obj().with("average", avg).with("median", avg).with("low_1pct", low).with("low_0_1pct", low / 2.0))
@@ -761,8 +1258,7 @@ mod tests {
                 .with("vram_growth_mb", growth)
                 .with("ram_growth_mb", 10.0)
                 .with("ms_per_1000_draws", 3.0);
-            f.push(("board".into(), Json::obj().with("figures", figures)));
-            Json::Obj(f)
+            with_board(j, figures)
         };
         let pairs = [(40.0, 30.0, 42.0, 33.0), (40.5, 29.5, 42.4, 33.5), (39.8, 30.2, 41.9, 32.6)];
         let runs: Vec<Json> = pairs
@@ -786,21 +1282,110 @@ mod tests {
         // Made up from the seconds on one side, every frame on the other: not compared.
         let mixed = named(vec![with(summary("x", "1", 25.0, 330.0), "per frame", 40.0, 30.0, None), with(summary("y", "1", 25.5, 330.0), "estimated from the seconds' percentiles", 42.0, 33.0, None)]);
         let out = compare(&mixed, &Options::default()).unwrap();
-        assert!(!out.refused && out.text.contains("leaderboard figures: not compared"), "{}", out.text);
-        assert_eq!(out.json.get("board"), Some(&Json::Arr(Vec::new())));
+        assert!(out.refused && out.text.contains("leaderboard figures: not compared"), "{}", out.text);
+        assert!(out.json.get("board").is_none());
         // Other stretches measured: not compared.
         let mut other = with(summary("y", "1", 25.5, 330.0), "per frame", 42.0, 33.0, None);
         if let Json::Obj(f) = &mut other
             && let Some((_, Json::Obj(b))) = f.iter_mut().find(|(k, _)| k == "board")
         {
+            b.retain(|(k, _)| k != "measured");
             b.push(("measured".into(), Json::from("segments coast")));
         }
         let out = compare(&named(vec![with(summary("x", "1", 25.0, 330.0), "per frame", 40.0, 30.0, None), other]), &Options::default()).unwrap();
-        assert!(!out.refused && out.text.contains("leaderboard figures: not compared") && out.text.contains("segments coast"), "{}", out.text);
-        // Summaries from before the figures: not compared, and nothing refused.
-        let old = named(vec![summary("x", "1", 25.0, 330.0), summary("y", "1", 26.0, 330.0)]);
+        assert!(out.refused && out.text.contains("leaderboard figures: not compared") && out.text.contains("segments coast"), "{}", out.text);
+        // Summaries from before the figures are unverified.
+        let old = named(vec![raw("x", "1", 25.0, 330.0), raw("y", "1", 26.0, 330.0)]);
         let out = compare(&old, &Options::default()).unwrap();
-        assert!(!out.refused && out.text.contains("not compared (the runs' frame times: none"), "{}", out.text);
+        assert!(out.refused && out.text.contains("not compared (the runs' frame times: none"), "{}", out.text);
+    }
+
+    #[test]
+    fn benchmark_admission_cannot_be_shadowed_or_forced() {
+        let inner = summary("y", "1", 60.0, 330.0).with("benchmark_rejection", Json::Null);
+        let pass = |ok, codes: Vec<Json>| Json::obj().with("pass", "standard").with("summary", inner.clone())
+            .with("comparable", ok).with("issues", codes);
+        let report = |p: Json, stopped: bool, problems: usize| Json::obj().with("schema", BENCH_SCHEMA)
+            .with("passes", vec![p]).with("stopped", stopped).with("restore_problems", problems);
+        let clean = pass(true, vec![]);
+        for (input, reason) in [
+            (report(pass(false, vec![Json::obj().with("code", "short")]), false, 0), "short"),
+            (report(pass(true, vec![Json::obj().with("code", "touched")]), false, 0), "touched"),
+            (report(clean.clone(), true, 0), "stopped"),
+            (report(clean.clone(), false, 1), "restore_problems"),
+
+        ] {
+            for force in [true, false] {
+                let options = Options { force, other_pc: true, allow_fail: true, ..Options::default() };
+                let mut runs = Vec::new();
+                for _ in 0..3 {
+                    runs.push(("a".into(), admitted(summary("x", "1", 40.0, 330.0))));
+                    let b = summary_of("b", input.clone(), None).unwrap();
+                    assert_eq!(*b, inner);
+                    runs.push(("b".into(), b));
+                }
+                let out = compare(&runs, &options).unwrap();
+                assert!(out.refused && out.text.contains(reason) && !out.text.contains("is better"));
+                assert_eq!(out.json.get("refused"), Some(&Json::Bool(true)));
+                assert!(out.json.get("fps").is_none());
+            }
+        }
+        for bad in [clean.clone().with("comparable", false), clean.with("Pass", "yours")] {
+            assert!(summary_of("bad", report(bad, false, 0), None).is_err());
+        }
+    }
+
+    #[test]
+    fn standalone_and_forced_diagnostics() {
+        let s = summary("x", "1", 40.0, 330.0);
+        let gate = set(set(s.clone(), &["settings", "foo"], "a"), &["settings", "FOO"], "b");
+        let pair = |j| vec![("a".into(), summary_of("a", j, None).unwrap()), ("b".into(), admitted(gate.clone()))];
+        assert!(!compare(&pair(gate.clone()), &Options::default()).unwrap().refused);
+        let force = Options { force: true, ..Options::default() };
+        let out = compare(&pair(gate.clone()), &force).unwrap();
+        assert!(out.refused && !out.text.contains("not comparable"));
+        assert_eq!(out.json.get("comparable"), Some(&Json::Bool(true)));
+        assert!(matches!(out.json.get("warnings"), Some(Json::Arr(v)) if !v.is_empty()));
+        assert!(matches!(out.json.get("diagnostics"), Some(Json::Arr(v)) if v.len() == 2));
+        let inner = set(gate.clone(), &["identity", "build", "save"], "preset:abc");
+        let out = compare(&pair(inner), &Options { other_pc: true, ..Options::default() }).unwrap();
+        assert!(out.refused && out.text.contains("without its Benchmark report"));
+        let mut duplicate = gate.clone();
+        let Json::Obj(fields) = &mut duplicate else { unreachable!() };
+        let Some((_, Json::Obj(settings))) = fields.iter_mut().find(|(k, _)| k == "settings") else { unreachable!() };
+        settings.push(("foo".into(), Json::from("shadow")));
+        assert!(summary_of("bad", duplicate, None).is_err());
+        let bad = set(s, &["fps", "MEDIAN"], "shadow");
+        assert!(summary_of("bad", bad, None).is_err());
+    }
+
+    #[test]
+    fn phase_and_duration_allowances_do_not_stack() {
+        let run = |phase: i64, duration: i64| [Stretch {
+            name: "spin".into(), duration,
+            scored_us: (duration - phase) / 1000 * 1_000_000, rounding_us: 0,
+            intervals: (phase..duration).step_by(1000)
+                .take_while(|start| start + 1000 <= duration)
+                .map(|start| (start, start + 1000, true)).collect(),
+        }];
+        let a = run(999, 60999);
+        assert!(aligned(&a, &run(502, 60800)));
+        assert!(!aligned(&a, &run(2, 60001)));
+        assert!(aligned(&run(0, 60000), &run(500, 60000)));
+        assert!(aligned(&run(0, 60000), &run(0, 60499)));
+        assert!(!aligned(&run(0, 60000), &run(0, 60500)));
+
+        // Opposite phases can spend both 999 ms allowances. Even a
+        // microsecond of present slack cannot increase that bound.
+        let short = run(999, 5998);
+        let mut long = [Stretch {
+            name: "spin".into(), duration: 5998, scored_us: 5_998_000, rounding_us: 0,
+            intervals: vec![(0, 1200, true), (1200, 2400, true), (2400, 3600, true),
+                            (3600, 4800, true), (4800, 5998, true)],
+        }];
+        assert!(aligned(&short, &long));
+        long[0].scored_us += 1;
+        assert!(!aligned(&short, &long));
     }
 
     #[test]
@@ -813,4 +1398,9 @@ mod tests {
         assert!((se - (1.0f64 / 3.0).sqrt()).abs() < 1e-12);
         assert!(lo < 0.0 && hi > 4.0);
     }
+}
+
+#[test]
+fn empty_scene_is_refused() {
+    assert_eq!(admit_scene(&[]).unwrap_err(), "no readable scene summaries");
 }

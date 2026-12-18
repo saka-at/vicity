@@ -17,10 +17,14 @@ struct Guest(*mut [u8]);
 
 impl Guest {
     fn new() -> Self {
-        let guest = Self(Box::into_raw(vec![0; SIZE].into_boxed_slice()));
+        Self::with_len(SIZE)
+    }
+
+    fn with_len(len: usize) -> Self {
+        let guest = Self(Box::into_raw(vec![0; len].into_boxed_slice()));
         // Model the coherent heap's reservation without marking the simulated
         // heap as permanently committed memory in the process-wide copier.
-        regions::reserved(guest.address(), SIZE, 0x2000, 0x183, 0x22004, false);
+        regions::reserved(guest.address(), len, 0x2000, 0x183, 0x22004, false);
         guest
     }
 
@@ -33,8 +37,8 @@ impl Guest {
     }
 
     fn fill(&mut self, range: std::ops::Range<usize>, value: u8) {
-        assert!(range.start <= range.end && range.end <= SIZE);
-        // SAFETY: this fixture owns SIZE bytes and all guest access is
+        assert!(range.start <= range.end && range.end <= self.0.len());
+        // SAFETY: this fixture owns the slice and all guest access is
         // performed on this thread through the original pointer.
         unsafe {
             self.pointer()
@@ -45,11 +49,11 @@ impl Guest {
 
     fn create(&self) -> Arc<Shadow> {
         let address = self.address();
+        let len = self.0.len() as u64;
         wcheap::creating(0x80, 0x10, true, false);
-        shadow::register(1, address as u64, SIZE as u64);
+        shadow::register(1, address as u64, len);
         wcheap::create_ended(true);
-        let shadow =
-            shadow::find(address as u64, SIZE as u64).expect("GPU copy of the guest object");
+        let shadow = shadow::find(address as u64, len).expect("GPU copy of the guest object");
         assert!(
             shadow.readback().is_some(),
             "guest buffer must be a readback object"
@@ -383,4 +387,346 @@ fn readback_write_ranges_on_hardware() {
         &mut errors,
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+fn test_readback(buf: &[u8]) -> Arc<Readback> {
+    Arc::new(Readback {
+        start: buf.as_ptr() as usize,
+        len: buf.len(),
+        #[cfg(feature = "diagnostics")]
+        coherent: true,
+        alive: Mutex::new(true),
+        #[cfg(feature = "diagnostics")]
+        copy: Mutex::new(Weak::new()),
+        buffers: Mutex::default(),
+        in_air: Mutex::default(),
+        landed_sent: AtomicU64::new(0),
+        sent: AtomicU64::new(0),
+        seq: AtomicU64::new(0),
+        hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
+        resend: AtomicBool::new(false),
+        #[cfg(feature = "diagnostics")]
+        landings: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        reads: [const { AtomicU64::new(0) }; FOUND],
+        #[cfg(feature = "diagnostics")]
+        cpu_writes: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        verify: Mutex::new(None),
+        #[cfg(feature = "diagnostics")]
+        verified: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        checked: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        said: AtomicBool::new(false),
+    })
+}
+
+#[test]
+fn seqlock_detects_cpu_write_and_rejects_mid_check_landing() {
+    let mut buf = vec![0x11u8; 4096];
+    let rb = test_readback(&buf);
+
+    // Matching contents -> Equal.
+    let hash_initial = *blake3::hash(&buf).as_bytes();
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(*blake3::hash(&buf).as_bytes())),
+        Compared::Equal(hash_initial, 0)
+    );
+
+    // While a landing is in progress (odd seq) -> NotJudged.
+    rb.begin_land();
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(*blake3::hash(&buf).as_bytes())),
+        Compared::NotJudged
+    );
+    buf.fill(0x22);
+    let hash_22 = *blake3::hash(&buf).as_bytes();
+    rb.finish_land(Some(hash_22));
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(*blake3::hash(&buf).as_bytes())),
+        Compared::Equal(hash_22, 2)
+    );
+
+    // A concurrent landing completing between `sample()` and `rb.hash.lock()`
+    // must be reported as NotJudged rather than a false CPU write.
+    let mut next_buf = vec![0x33u8; 4096];
+    let hash_33 = *blake3::hash(&next_buf).as_bytes();
+    let res = rb.compare_seqlocked(|| {
+        let sampled = *blake3::hash(&buf).as_bytes();
+        rb.begin_land();
+        rb.finish_land(Some(hash_33));
+        Some(sampled)
+    });
+    assert_eq!(res, Compared::NotJudged);
+
+    // Genuine CPU write after landing -> Different.
+    next_buf[0] ^= 0xFF;
+    let hash_cpu = *blake3::hash(&next_buf).as_bytes();
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(hash_cpu)),
+        Compared::Different { now: hash_cpu, seq: 4, had_hash: true }
+    );
+}
+
+#[test]
+fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    const LEN: usize = 256;
+    let storage: Arc<Vec<std::sync::atomic::AtomicU8>> =
+        Arc::new((0..LEN).map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
+    let init = vec![0u8; LEN];
+    let rb = test_readback(&init);
+    let done = Arc::new(AtomicBool::new(false));
+    let equal_count = Arc::new(AtomicUsize::new(0));
+    let not_judged_count = Arc::new(AtomicUsize::new(0));
+    let false_diff_count = Arc::new(AtomicUsize::new(0));
+
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let storage = storage.clone();
+            let rb = rb.clone();
+            let done = done.clone();
+            let equal_count = equal_count.clone();
+            let not_judged_count = not_judged_count.clone();
+            let false_diff_count = false_diff_count.clone();
+            std::thread::spawn(move || {
+                let mut local = [0u8; LEN];
+                // The pass that starts after `done` runs against a writer at
+                // rest, so it must judge and find the bytes equal. Before it,
+                // `Equal` is only chance: one landing step leaves `seq` even
+                // for about as long as one compare takes, so a whole run can
+                // be judged zero times.
+                loop {
+                    let at_rest = done.load(Ordering::Acquire);
+                    let outcome = rb.compare_seqlocked(|| {
+                        for (dst, src) in local.iter_mut().zip(storage.iter()) {
+                            *dst = src.load(Relaxed);
+                        }
+                        Some(*blake3::hash(&local).as_bytes())
+                    });
+                    match outcome {
+                        Compared::Equal(_, _) => {
+                            equal_count.fetch_add(1, Relaxed);
+                        }
+                        Compared::NotJudged => {
+                            not_judged_count.fetch_add(1, Relaxed);
+                        }
+                        Compared::Different { .. } => {
+                            false_diff_count.fetch_add(1, Relaxed);
+                        }
+                    }
+                    if at_rest {
+                        assert!(matches!(outcome, Compared::Equal(..)), "at rest: {outcome:?}");
+                        break;
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let mut scratch = [0u8; LEN];
+    for step in 1u32..=20_000 {
+        let byte = (step & 0xFF) as u8;
+        scratch.fill(byte);
+        let hash = *blake3::hash(&scratch).as_bytes();
+        rb.begin_land();
+        for dst in storage.iter() {
+            dst.store(byte, Relaxed);
+        }
+        rb.finish_land(Some(hash));
+        if step % 16 == 0 {
+            rb.finish_upload(hash);
+        }
+    }
+
+    done.store(true, Ordering::Release);
+    for r in readers {
+        r.join().unwrap();
+    }
+
+    assert_eq!(
+        false_diff_count.load(Relaxed),
+        0,
+        "concurrent landings/uploads must never cause false CPU-write detections (equal={}, not_judged={})",
+        equal_count.load(Relaxed),
+        not_judged_count.load(Relaxed)
+    );
+    assert!(equal_count.load(Relaxed) >= 2);
+}
+
+/// A landing between an upload's read of title memory and the publishing of
+/// its hash: the card copy and the hash must both be the landed bytes, so
+/// the next close finds title memory as the layer left it (no CPU write).
+#[test]
+fn upload_snapshot_with_a_landing_between_read_and_publish() {
+    let title = std::cell::RefCell::new(vec![0x11u8; 4096]);
+    let rb = test_readback(&title.borrow());
+    let hash = |b: &[u8]| *blake3::hash(b).as_bytes();
+    let mut landed = false;
+    let mut card = vec![0u8; 4096];
+    let retried = EVER[UPLOAD_RETRIED].load(Relaxed);
+    rb.snapshot_upload(&mut card, |out| {
+        out.copy_from_slice(&title.borrow());
+        if !std::mem::replace(&mut landed, true) {
+            rb.begin_land();
+            title.borrow_mut().fill(0x22);
+            rb.finish_land(Some(hash(&title.borrow())));
+        }
+    });
+    assert!(landed);
+    assert!(card == *title.borrow(), "the card copy got the bytes from before the landing");
+    // What `closing` does.
+    let close = rb.compare_seqlocked(|| Some(hash(&title.borrow())));
+    assert!(matches!(close, Compared::Equal(..)), "a close after it: {close:?}");
+    // (Counts are the process's: other tests may add to them.)
+    assert!(EVER[UPLOAD_RETRIED].load(Relaxed) > retried);
+    assert!(!rb.resend.load(Relaxed));
+}
+
+/// A landing at each of the first tries and none after: the try made once
+/// they are spent settles, and nothing is left for the next close.
+#[test]
+fn upload_snapshot_settles_after_its_tries() {
+    let title = std::cell::RefCell::new(vec![0u8; 4096]);
+    let rb = test_readback(&title.borrow());
+    let hash = |b: &[u8]| *blake3::hash(b).as_bytes();
+    let exhausted = EVER[UPLOAD_EXHAUSTED].load(Relaxed);
+    let mut reads = 0;
+    let mut card = vec![0u8; 4096];
+    rb.snapshot_upload(&mut card, |out| {
+        out.copy_from_slice(&title.borrow());
+        reads += 1;
+        if reads <= Readback::TRIES {
+            rb.begin_land();
+            title.borrow_mut()[0] += 1;
+            rb.finish_land(Some(hash(&title.borrow())));
+        }
+    });
+    assert_eq!(reads, Readback::TRIES + 1);
+    assert!(EVER[UPLOAD_EXHAUSTED].load(Relaxed) > exhausted);
+    assert!(card == *title.borrow());
+    assert!(!rb.resend.load(Relaxed));
+    let close = rb.compare_seqlocked(|| Some(hash(&title.borrow())));
+    assert!(matches!(close, Compared::Equal(..)), "{close:?}");
+}
+
+/// A landing at every try, the one after them too: the last read goes up,
+/// hashed as sent, and the next close is to send the object again.
+#[test]
+fn upload_snapshot_unsettled_publishes_what_went_up() {
+    let title = std::cell::RefCell::new(vec![0u8; 4096]);
+    let rb = test_readback(&title.borrow());
+    let hash = |b: &[u8]| *blake3::hash(b).as_bytes();
+    let unsettled = EVER[UPLOAD_UNSETTLED].load(Relaxed);
+    let mut card = vec![0u8; 4096];
+    rb.snapshot_upload(&mut card, |out| {
+        out.copy_from_slice(&title.borrow());
+        rb.begin_land();
+        title.borrow_mut()[0] += 1;
+        rb.finish_land(Some(hash(&title.borrow())));
+    });
+    assert!(EVER[UPLOAD_UNSETTLED].load(Relaxed) > unsettled);
+    assert_eq!(*rb.hash.lock().unwrap(), Some(hash(&card)));
+    assert!(rb.seq.load(Relaxed).is_multiple_of(2));
+    assert!(rb.resend.load(Relaxed));
+}
+
+/// A landing that never ends while the upload waits: the upload goes up
+/// unsettled, and the next close sends again though title memory is as the
+/// landing left it; the close after that does not.
+#[test]
+fn upload_snapshot_under_a_landing_is_sent_again_at_the_next_close() {
+    let title = vec![0x11u8; 4096];
+    let rb = test_readback(&title);
+    let mut began = false;
+    let mut card = vec![0u8; 4096];
+    rb.snapshot_upload(&mut card, |out| {
+        out.copy_from_slice(&title);
+        if !std::mem::replace(&mut began, true) {
+            rb.begin_land();
+        }
+    });
+    assert!(rb.resend.load(Relaxed));
+    rb.finish_land(Some(*blake3::hash(&title).as_bytes()));
+    let resent = EVER[UPLOAD_RESENT].load(Relaxed);
+    closing(&rb);
+    assert!(!rb.resend.load(Relaxed));
+    assert!(EVER[UPLOAD_RESENT].load(Relaxed) > resent);
+    // (No card copy of it here: nothing goes up, the flag is what is judged.)
+    closing(&rb);
+    assert!(!rb.resend.load(Relaxed));
+}
+
+#[test]
+fn failed_resend_survives_a_matching_landing() {
+    let title = vec![0x33u8; 4096];
+    let rb = test_readback(&title);
+    rb.upload_failed();
+    closing(&rb);
+    assert!(!rb.resend.load(Relaxed));
+    // The attempted resend ran out of staging memory.
+    rb.upload_failed();
+    rb.begin_land();
+    rb.finish_land(Some(*blake3::hash(&title).as_bytes()));
+    let resent = EVER[UPLOAD_RESENT].load(Relaxed);
+    closing(&rb);
+    assert!(EVER[UPLOAD_RESENT].load(Relaxed) > resent);
+    assert!(!rb.resend.load(Relaxed));
+}
+
+#[test]
+#[ignore = "requires D3D12 and exclusive use of the upload queue"]
+fn aborted_frame_retries_leave_staging_reusable() {
+    for (len, own) in [(SIZE, false), (5 << 20, true)] {
+        let guest = Guest::with_len(len);
+        let copy = guest.create();
+        let rb = copy.readback().unwrap();
+        // Take the initial upload. No GPU work uses these pieces.
+        assert_eq!(shadow::owned_sends(0).len(), 1);
+        let (waiting, dedicated) = shadow::staging_counts();
+        assert_eq!(waiting, 0);
+        rb.request_resend();
+        rb.in_air.lock().unwrap().push_back(1);
+        for _ in 0..512 {
+            retry_at_frame_end();
+            assert_eq!(shadow::staging_counts(), (0, dedicated));
+        }
+        rb.in_air.lock().unwrap().pop_front();
+        {
+            let _busy = rb.lock_alive();
+            retry_at_frame_end();
+        }
+        assert!(rb.resend.load(Relaxed));
+        assert!(!shadow::owned_sends_waiting());
+        assert_eq!(shadow::staging_counts(), (0, dedicated));
+
+        retry_at_frame_end();
+        let sends = shadow::owned_sends(0);
+        assert_eq!(sends.len(), 1);
+        assert!(Arc::ptr_eq(&sends[0].copy, &copy));
+        assert_eq!(sends[0].len, len as u64);
+        assert_eq!(sends[0].own_buffer(), own);
+        assert_eq!(shadow::staging_counts(), (0, dedicated + usize::from(own)));
+        assert!(!rb.resend.load(Relaxed));
+    }
+}
+
+#[test]
+fn close_during_landing_leaves_one_frame_retry() {
+    let title = vec![0x44u8; 4096];
+    let rb = test_readback(&title);
+    rb.begin_land();
+    closing(&rb);
+    rb.finish_land(Some(*blake3::hash(&title).as_bytes()));
+    assert!(rb.resend.load(Relaxed));
+    rb.in_air.lock().unwrap().push_back(1);
+    assert!(rb.claim_frame_retry().is_none());
+    rb.in_air.lock().unwrap().pop_front();
+    assert!(rb.claim_frame_retry().is_some());
+    assert!(rb.claim_frame_retry().is_none());
+    rb.upload_failed();
+    *rb.lock_alive() = false;
+    assert!(rb.claim_frame_retry().is_none());
 }
