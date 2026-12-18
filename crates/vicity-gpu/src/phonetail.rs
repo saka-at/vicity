@@ -1702,6 +1702,46 @@ mod tests {
         assert_eq!(site_id("a"), 0xe40c_292c);
     }
 
+    // r4 review (reports/review-g23-phone-tail-r4.md) High 1: a 30 us DXGI
+    // Present must stay an exact row, never a SUM, or path identity
+    // depends on its duration.
+    #[test]
+    fn review5_repro_a_short_dxgi_present_is_an_exact_row() {
+        let ring = Ring::<8>::new();
+        let mut w = writer(50);
+        feed(&ring, &mut w, &[begin_at(3, Kind::DxgiPresent, 100), end_at(3, Kind::DxgiPresent, 100, 130)]);
+        w.end(&ring, 200, 190, true).unwrap();
+        let csv = csv(w);
+        let dxgi: Vec<_> = rows(&csv).into_iter().filter(|r| r[3] == "DxgiPresent").map(|r| (r[7].clone(), r[8].clone(), r[1].clone(), r[17].clone())).collect();
+        assert_eq!(dxgi, [("-1".to_owned(), "100".to_owned(), "130".to_owned(), "2".to_owned())]);
+    }
+
+    // High 2: End's own fields are inside the check value: the CRC over the
+    // whole file with End's CRC field written as 0.
+    #[test]
+    fn review5_repro_end_is_inside_the_checksum() {
+        let ring = Ring::<8>::new();
+        let mut w = writer(0);
+        feed(&ring, &mut w, &[sample(1)]);
+        w.end(&ring, 99, 90, true).unwrap();
+        let csv = csv(w);
+        let start = csv.trim_end_matches('\n').rfind('\n').unwrap() + 1;
+        let mut end: Vec<String> = csv[start..].trim_end().split(',').map(str::to_owned).collect();
+        let said: u32 = end[5].parse().unwrap();
+        end[5] = "0".into();
+        let zeroed = format!("{}{}\n", &csv[..start], end.join(","));
+        assert_eq!(said, crc32(zeroed.as_bytes()));
+    }
+
+    // Low: an exact two-event span is not folded.
+    #[test]
+    fn review5_repro_exact_pairs_are_not_counted_as_folded() {
+        let ring = Ring::<8>::new();
+        let mut w = writer(0);
+        feed(&ring, &mut w, &[begin_at(3, Kind::PsoMake, 100), end_at(3, Kind::PsoMake, 100, 900)]);
+        assert_eq!((w.folded_rows, w.folded_events), (0, 0));
+    }
+
     /// The writer-to-reader fixture: a synthetic capture written by this
     /// writer. With VICITY_PHONETAIL4_FIXTURE=<path> it is also saved there
     /// (tools/phonetail4-fixture.csv, read by tools/test_phonetail4.py).
