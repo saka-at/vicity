@@ -698,6 +698,7 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    pub(crate) exposure: Exposure,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -711,15 +712,86 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+#[derive(Default)]
+pub(crate) struct Exposure {
+    pub(crate) quad: Option<u8>,
+    pub(crate) names: Option<[&'static str; 2]>,
+}
+
+fn write_bits(d: &D3D12_DEPTH_STENCIL_DESC) -> u8 {
+    let changes = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+        [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp].into_iter().any(|op| op != D3D12_STENCIL_OP_KEEP)
+    };
+    let depth = d.DepthEnable.as_bool() && d.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+    let stencil = d.StencilEnable.as_bool() && d.StencilWriteMask != 0 && (changes(&d.FrontFace) || changes(&d.BackFace));
+    u8::from(depth) | u8::from(stencil) << 1
+}
+
+#[test]
+fn quad_write_classes_respect_masks_and_both_faces() {
+    let mut d = GraphicsState::default().depth;
+    d.StencilEnable = true.into();
+    assert_eq!(write_bits(&d), 1);
+    d.BackFace.StencilFailOp = D3D12_STENCIL_OP_REPLACE;
+    assert_eq!(write_bits(&d), 3);
+    d.DepthEnable = false.into();
+    assert_eq!(write_bits(&d), 2);
+    d.StencilWriteMask = 0;
+    assert_eq!(write_bits(&d), 0);
+}
+
+// Same export exclusions as the translator: OSG1 system values 65..69
+// map to depth, coverage, conservative depth and stencil reference.
+fn early(bytes: &[u8]) -> bool {
+    use vicity_shader::{Container, FourCC};
+    if !super::depth_first(bytes) { return false; }
+    let Ok(c) = Container::parse(bytes) else { return false };
+    let Some(sig) = c.part(FourCC::OSG1) else { return true };
+    let word = |at| sig.data.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let (Some(n), Some(base)) = (word(0), word(4)) else { return false };
+    (0..n as usize).all(|i| word(base as usize + 32*i + 12).is_some_and(|v| !(65..=69).contains(&v)))
+}
+
 impl HostPipeline {
+    // At PSO creation only. In particular do not translate a regular
+    // pixel program just to inspect its quad variant.
+    fn exposure(&self, g: &GraphicsState, quad: bool) -> Exposure {
+        let class = quad.then(|| {
+            let mut bits = write_bits(&g.depth);
+            if let Some(ps) = self.stages.iter().find(|s| s.quad) {
+                let t = ps.translated();
+                bits |= u8::from(t.stores || t.stores_images) << 2;
+                bits |= u8::from(early(&ps.shader.container)) << 3;
+            }
+            bits
+        });
+        let names = crate::cardzones::times().then(|| {
+            let base = crate::cardzones::pipeline(self);
+            let suffix = class.map_or_else(String::new, |bits| format!(" q{bits:x}"));
+            let equal = g.depth.DepthEnable.as_bool() && g.depth.DepthFunc == D3D12_COMPARISON_FUNC_EQUAL;
+            let name = |after: bool| -> &'static str {
+                let twin = if !after { "" } else if equal { " twin-eq" } else { " twin" };
+                if !after && suffix.is_empty() && let std::borrow::Cow::Borrowed(s) = &base {
+                    return *s;
+                }
+                Box::leak(format!("{base}{twin}{suffix}").into_boxed_str())
+            };
+            [name(false), name(true)]
+        });
+        Exposure { quad: class, names }
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let dynamic = g.is_some_and(|g| g.host_raster(true).1.is_some()) && host()?.dynamic_depth_bias;
-        let made = Self::build(shaders, g, quad, dynamic);
+        let mut made = Self::build(shaders, g, quad, dynamic);
         if dynamic && made.is_none() && !super::blobs::passed_over() {
-            return Self::build(shaders, g, quad, false);
+            made = Self::build(shaders, g, quad, false);
+        }
+        if crate::hidden_cost::lab().is_some() && let (Some(p), Some(g)) = (&mut made, g) && !p.compute {
+            p.exposure = p.exposure(g, quad);
         }
         made
     }
@@ -983,6 +1055,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                exposure: Exposure::default(),
             });
         }
         let Some(g) = g else {
@@ -1060,6 +1133,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                exposure: Exposure::default(),
             });
         }
 
@@ -1191,6 +1265,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            exposure: Exposure::default(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

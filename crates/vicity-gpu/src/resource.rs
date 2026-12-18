@@ -284,28 +284,13 @@ pub(crate) fn target_format(format: u32) -> u32 {
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
-    use windows::Win32::Graphics::Direct3D12::*;
     static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
     let refused = REFUSED.get_or_init(|| {
         STAND_INS.map(|(f, stand_in)| {
             let Some(host) = crate::host::host() else {
                 return false;
             };
-            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32),
-                ..Default::default()
-            };
-            // SAFETY: a plain query into our own structure.
-            let asked = unsafe {
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT,
-                    (&raw mut support).cast(),
-                    size_of_val(&support) as u32,
-                )
-            };
-            let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
-                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-            let refused = asked.is_err() || support.Support1.0 & both != both;
+            let refused = format_refused(&host.device, f);
             if refused {
                 tracing::debug!(
                     format = f,
@@ -320,6 +305,33 @@ pub(crate) fn target_format(format: u32) -> u32 {
         return STAND_INS[i].1;
     }
     format
+}
+
+fn format_refused(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, f: u32) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32),
+        ..Default::default()
+    };
+    // SAFETY: a plain query into our own structure.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
+        | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+    asked.is_err() || support.Support1.0 & both != both
+}
+
+// Independent startup snapshot: never populate the title path's lazy cache.
+pub(crate) fn report_formats(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    let names = [(86, "B5G5R5A1"), (115, "B4G4R4A4"), (67, "R9G9B9E5")];
+    let refused: Vec<_> = names.into_iter().filter(|&(f, _)| format_refused(device, f))
+        .map(|(_, name)| name).collect();
+    tracing::info!("HCF refused={}", if refused.is_empty() { "none".into() } else { refused.join(",") });
 }
 
 /// Whether the host copy of the title texture `this` is in a stand-in

@@ -189,6 +189,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
+    if let Some(lab) = crate::hidden_cost::lab() { lab.reads(crate::hidden_cost::Read::Alias, through.parts.len() as u64); }
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // The timing run's slowest programs: what this copy moves.

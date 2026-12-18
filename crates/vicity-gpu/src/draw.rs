@@ -3360,6 +3360,9 @@ impl State {
                 return;
             }
         }
+        if crate::hidden_cost::lab().is_some() && list.after_twin.load(Ordering::Relaxed) == 2 {
+            list.after_twin.store(0, Ordering::Relaxed);
+        }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -3754,6 +3757,16 @@ impl State {
             REC_PARTS[2].fetch_add(rec_tsc().wrapping_sub(ti), Ordering::Relaxed);
             return false;
         }
+        if let Some(lab) = crate::hidden_cost::lab() {
+            lab.draw(p.exposure.quad);
+            if let Some(stage) = p.stages.first() {
+                for &(index, ref shadow, address, size) in &self.input_copies {
+                    if !index || indexed {
+                        lab.root(&stage.shader, shadow.gpu(address), if index { 6 } else { 5 }, size);
+                    }
+                }
+            }
+        }
         self.targets_used(list);
         REC_PARTS[2].fetch_add(rec_tsc().wrapping_sub(ti), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -3981,7 +3994,17 @@ impl State {
         // zones' by targets unless the card's time is summed.
         crate::blackbox::bind(list, p);
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::zones_mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            let key = p.pso.as_raw() as u64;
+            if let Some(names) = p.exposure.names {
+                let after = list.after_twin.load(Ordering::Relaxed) != 0;
+                if after { list.after_twin.store(2, Ordering::Relaxed); }
+                // Split even if the driver shared the PSO across variants.
+                let class = p.exposure.quad.map_or(0, |q| u64::from(q) + 1);
+                let key = key ^ (class << 56) ^ (u64::from(after) << 63);
+                crate::cardzones::zones_mark(list, key, || names[usize::from(after)].into());
+            } else {
+                crate::cardzones::zones_mark(list, key, || crate::cardzones::pipeline(p));
+            }
         } else {
             crate::cardzones::zones_mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -4371,12 +4394,72 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            if let Some(lab) = crate::hidden_cost::lab() {
+                self.exposure(lab, stage, compute);
+            }
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
         true
+    }
+
+    // Inspect what survived resolution, including cached arguments and
+    // standing tables. Only the current stage's scratch lists are live.
+    fn exposure(&self, lab: &crate::hidden_cost::Lab, stage: &crate::pipeline::host::Stage, compute: bool) {
+        let roots = self.roots_ref(compute);
+        let sent = &self.sent.had[usize::from(compute)];
+        for (views, arg, kind) in [(&stage.root_cbvs, Arg::Cbv, 0), (&stage.root_srvs, Arg::Srv, 1)] {
+            for &(slot, param) in views {
+                if let Some(&Root::View(_, size)) = roots.get(slot as usize)
+                    && let Some(had) = sent.get(param as usize)
+                    && had.kind == arg as u8
+                {
+                    lab.root(&stage.shader, had.value, kind, size);
+                }
+            }
+        }
+        if !stage.plan.lists || self.scratch.made.is_empty() { return; }
+        // stage_lists has already obtained this heap.
+        let Some(host) = crate::descriptor::heap(self.heaps[0] as This).host() else { return };
+        for placed in &self.scratch.starts {
+            let Some(plan) = stage.plan.tables.iter().find(|p| p.slot == placed.slot) else { continue };
+            let words = match placed.source {
+                Source::Table(at) => &self.built_ref(compute, at).words[..],
+                Source::Own(start) => &self.scratch.words[start..start + placed.len],
+            };
+            let read = |k: usize, constant| {
+                if let Some(&word) = words.get(k) && word & vicity_shader::emit::BYTES_IN_HEAP == 0 {
+                    lab.table(&stage.shader, host.cpu(word).ptr, constant);
+                }
+            };
+            for (i, &bits) in plan.named_bits.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let k = 64 * i + bits.trailing_zeros() as usize;
+                    read(k, plan.named[k] == Some(ResourceType::Cbv));
+                    bits &= bits - 1;
+                }
+            }
+            let named = |k: u32| plan.named.get(k as usize).is_some_and(Option::is_some);
+            for &k in &plan.halves {
+                if !named(k) { read(k as usize, false); }
+            }
+            let pick = |index: &vicity_shader::resource::RootIndexedView| {
+                let constant = match roots.get(index.constant_slot as usize) {
+                    Some(Root::Constants(c)) => c.get(index.constant_dword as usize).copied().unwrap_or(0),
+                    _ => 0,
+                };
+                index.byte_offset.wrapping_add(constant << index.shift) / 32
+            };
+            for (i, index) in plan.indexed.iter().enumerate() {
+                let k = pick(index);
+                if !named(k) && !plan.halves.contains(&k) && !plan.indexed[..i].iter().any(|prev| pick(prev) == k) {
+                    read(k as usize, false);
+                }
+            }
+        }
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's

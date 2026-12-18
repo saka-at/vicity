@@ -1376,6 +1376,7 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        if let Some(lab) = crate::hidden_cost::lab() { lab.clear(self.cpu(index).ptr); }
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -1423,6 +1424,7 @@ impl HostHeap {
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
     /// kind `view` is.
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
+        if let Some(lab) = crate::hidden_cost::lab() { lab.clear(self.cpu(index).ptr); }
         null_for(view, self.cpu(index));
         self.set_shift(index, 0);
     }
@@ -1490,6 +1492,11 @@ impl HostHeap {
             },
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        if let Some(lab) = crate::hidden_cost::lab() {
+            use windows::core::Interface;
+            lab.clear(self.cpu(index).ptr);
+            lab.descriptor(self.cpu(index).ptr, buffer.as_raw() as usize, 3, len);
+        }
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
     }
@@ -1497,6 +1504,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
+        if let Some(lab) = crate::hidden_cost::lab() { lab.clear(self.cpu(index).ptr); }
         null_buffer_view(self.cpu(index));
         self.set_shift(index, 0);
         self.keep(index, None);
@@ -1507,6 +1515,7 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        if let Some(lab) = crate::hidden_cost::lab() { lab.clear(self.cpu(index).ptr); }
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -1539,6 +1548,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        if let Some(lab) = crate::hidden_cost::lab() { lab.clear(self.cpu(index).ptr); }
         self.keep(index, None);
         self.set_shift(index, 0);
         let Some(host) = host() else { return };
@@ -2927,6 +2937,11 @@ fn buffer_srv_on(
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
     crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if let Some(lab) = crate::hidden_cost::lab() && on_grid.is_none() && !typed {
+        use windows::core::Interface;
+        lab.descriptor(at.ptr, shadow.buffer.as_raw() as usize, if title_raw { 3 } else { 4 },
+            (u64::from(count) * bytes).saturating_sub(u64::from(shift)));
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3305,6 +3320,7 @@ fn constant_bytes(size: u32) -> u32 {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    if let Some(lab) = crate::hidden_cost::lab() { lab.clear(at.ptr); }
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3325,6 +3341,10 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
+            if let Some(lab) = crate::hidden_cost::lab() {
+                use windows::core::Interface;
+                lab.descriptor(at.ptr, shadow.buffer.as_raw() as usize, 2, u64::from(size));
+            }
             Some((Some(shadow.buffer.clone()), 0))
         }
         View::Shader(resource, desc) => {

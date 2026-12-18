@@ -941,6 +941,9 @@ fn texture(
     // Where the title's use that is recorded has it in a layout a copy
     // does not read, there and back around the copy.
     let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
+    if let Some(lab) = crate::hidden_cost::lab() && moved.is_none() {
+        lab.reads(crate::hidden_cost::Read::Recorder, 1);
+    }
     // SAFETY: an open list; live resources; the destination range is the
     // copy's own (`alloc`), the box inside the subresource.
     unsafe {

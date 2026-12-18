@@ -2668,6 +2668,10 @@ fn create() -> windows::core::Result<Host> {
         // The sizes of the heap pass's logs (`VICITY_VIEW_LOGS`), read and said here with no lock held: not first
         // at a change of host copies, which is told with the copies' table locked (`descriptor::stage::changed`).
         crate::descriptor::view_logs();
+        crate::hidden_cost::start();
+        if crate::hidden_cost::lab().is_some() {
+            crate::resource::report_formats(&device);
+        }
         Ok(Host {
             pipeline_roots: Default::default(),
             dynamic_depth_bias,
@@ -2901,6 +2905,8 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    // Card timing only: 1 awaits a draw, 2 follows that draw's targets.
+    pub(crate) after_twin: std::sync::atomic::AtomicU8,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -7595,6 +7601,7 @@ impl Host {
                 away: Mutex::default(),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                after_twin: std::sync::atomic::AtomicU8::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -11944,6 +11951,9 @@ impl HostList {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.pass_state.store(false, Ordering::Relaxed);
+        if crate::hidden_cost::lab().is_some() {
+            self.after_twin.store(0, Ordering::Relaxed);
+        }
         if dirty & (1 << 4) != 0 {
             self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -12269,6 +12279,7 @@ impl HostList {
         sub: [u32; 6],
     ) {
         if self.twin_copy(depth, twin, sub, true) {
+            if let Some(lab) = crate::hidden_cost::lab() { lab.twin(false); }
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
@@ -12296,7 +12307,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = &twin.plane else { return self.twin_finished() };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -12306,6 +12317,18 @@ impl HostList {
             crate::barriers::record_textures(&self.list, &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
+        self.twin_finished();
+    }
+
+    fn twin_finished(&self) {
+        if let Some(lab) = crate::hidden_cost::lab() {
+            lab.twin(true);
+            if crate::cardzones::times() {
+                const END: &str = "layer: after twin_out";
+                crate::cardzones::zones_mark(self, END.as_ptr() as u64, || END.into());
+                self.after_twin.store(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -14979,12 +15002,14 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame(interval);
         crate::cardzones::frame();
+        if let Some(lab) = crate::hidden_cost::lab() { lab.frame(); }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
+        if let Some(lab) = crate::hidden_cost::lab() { lab.second(self.frames); }
         let prof_elapsed_us = elapsed.as_micros() as u64;
         static PROF_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         static PROF_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -15444,6 +15469,7 @@ impl Meter {
                 );
             }
             crate::cardzones::report();
+            if let Some(lab) = crate::hidden_cost::lab() { lab.programs(); }
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

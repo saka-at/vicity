@@ -1044,6 +1044,11 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        if let Some(lab) = crate::hidden_cost::lab() {
+            let count = r.layout.into_iter().zip([before.0, after.0])
+                .filter(|&pair| pair == (LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ)).count();
+            if count != 0 { lab.widened(copy.flags(), count as u64); }
+        }
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
