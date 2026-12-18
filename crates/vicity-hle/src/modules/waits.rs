@@ -146,6 +146,7 @@ fn wait_ex_with_spin(
 
 /// Title `WaitForSingleObject` with opt-in spin polling before blocking.
 extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
+    let _phone = vicity_gpu::phone_wait(vicity_gpu::Site::WaitForSingleObject, handle as usize);
     wait_with_spin(timeout_ms, wait_spin_us(), |timeout| {
         // SAFETY: forwards the title's handle and timeout to the host API.
         unsafe { host_wait_for_single_object(handle, timeout) }
@@ -154,6 +155,7 @@ extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
 
 /// Title `WaitForSingleObjectEx`; alertable waits are never spin-polled.
 extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
+    let _phone = vicity_gpu::phone_wait(vicity_gpu::Site::WaitForSingleObjectEx, handle as usize);
     wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| {
         // SAFETY: forwards the title's handle, timeout, and alertable flag.
         unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) }

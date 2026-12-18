@@ -545,6 +545,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueCreate);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -582,6 +583,7 @@ pub(crate) extern "system" fn create_x(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueCreateX);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&x) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -597,6 +599,7 @@ pub(crate) extern "system" fn create_x(
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueQuery);
     object::answer(
         QUEUE,
         iid,
@@ -613,6 +616,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
 extern "system" fn release(this: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueRelease);
     object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
@@ -624,6 +628,7 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueExecute);
     if lists.is_null() {
         return;
     }
@@ -720,6 +725,7 @@ fn plane_colour_space(parameters: *const Plane, index: usize) -> u32 {
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueExecuteX);
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
@@ -731,11 +737,15 @@ extern "system" fn signal2_x(
     _bottom: *const u8,
     _top: *const u8,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueSignal2X);
     signal(this, fence, value)
 }
 /// Markers and events only matter to profilers.
-extern "system" fn marker(_: This) {}
+extern "system" fn marker(_: This) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueMarker);
+}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueSignal);
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -765,6 +775,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
 /// fence there.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueWait);
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -816,6 +827,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueTimestampFrequency);
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -965,6 +977,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueuePresent);
     vicity_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1101,6 +1114,7 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueueDesc);
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(queue(this).desc) };

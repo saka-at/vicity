@@ -99,6 +99,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::PipelineShaderHashed);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -447,6 +448,7 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`vicity_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::PipelineTranslate);
     use vicity_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -859,6 +861,7 @@ pub(crate) extern "system" fn create_graphics(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::PipelineCreateGraphics);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -875,6 +878,7 @@ pub(crate) extern "system" fn create_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::PipelineCreateCompute);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -900,6 +904,7 @@ pub(crate) extern "system" fn create_compute_x(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::PipelineCreateComputeX);
     create_compute(this, desc, iid, out)
 }
 
@@ -953,6 +958,7 @@ pub(crate) extern "system" fn create_stream(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::PipelineCreateStream);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1006,10 +1012,12 @@ pub(crate) extern "system" fn create_stream(
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::PipelineQuery);
     let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::PipelineRelease);
     object::release_boxed::<Pipeline>(this)
 }
 

@@ -115,6 +115,7 @@ impl At {
 /// +0x38 the GPU address or record. `init` (`rage_buffer_init_data`): +0 a
 /// source, +8 its bytes, +0x10 memory to make the buffer at.
 extern "system" fn create(buf: usize, init: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppPiecesCreate);
     let wcheap = WCHEAP_CREATES.load(Ordering::Relaxed);
     // SAFETY: the buffer the title passed, alive for this call, and its
     // initial data if not null.
@@ -248,6 +249,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
 /// context's transient page reference let go, then the address stored as
 /// given and its size (a dword), the view marked dirty.
 extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppPiecesGraphicsRootView);
     let a = at();
     let p = &a.p;
     // SAFETY: the title's recording context, alive for this call.
@@ -271,6 +273,7 @@ extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -
 
 /// In place of `cctx_set_root_srv(context, address, size) -> size`.
 extern "system" fn compute_root_view(context: usize, address: u64, size: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppPiecesComputeRootView);
     let p = &at().p;
     // SAFETY: the title's recording context, alive for this call.
     unsafe {
@@ -290,6 +293,7 @@ extern "system" fn compute_root_view(context: usize, address: u64, size: u64) ->
 /// buffer and +0xA its dword index count in the low 23 bits, in
 /// triangles).
 extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_format: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppPiecesBvhGeometry);
     if geometry_probe() {
         geometry_described();
     }
@@ -360,6 +364,7 @@ fn geometry_described() {
 /// piece's address, or over a copy of `source+0x18`; its two views in the
 /// slot (+0x18, +0x20), the slot keyed (+0) and counted (+8) on success.
 extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppPiecesUavAlias);
     let a = at();
     let c = &a.p.calls;
     // SAFETY: the title's slot and source, alive for this call; the
@@ -417,6 +422,7 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
 /// buffer with one), the third pointed at +0x18; a lock that succeeded is
 /// told to the write-combined heap.
 extern "system" fn lock(lock: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppPiecesLock);
     // SAFETY: the lock the title passed and its resource, alive for this
     // call.
     let ok = unsafe { lock_resource(lock) };

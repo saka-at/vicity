@@ -383,6 +383,7 @@ fn over_budget(triangles: u64) -> bool {
 /// capture instead. Called after the prior flights have finished.
 pub(crate) fn audit_present() {
     let triangles = STREAMED.swap(0, Ordering::Relaxed);
+    crate::phonetail::audit(crate::queue::presented, triangles);
     // The streamed structures' probe and repeat rehydrates left standing ([`stream`]), each
     // behind its own switch: their lines of this interval, before the audit's.
     stream::present(triangles);
@@ -681,6 +682,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtBuffer);
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
@@ -1308,6 +1310,7 @@ fn ended(at: u64, gone: Option<Structure>) {
 /// [`SLABS`] and the positions' pool as the structures drop), and no lock of this module is held
 /// where the pager's are taken.
 pub(crate) fn released(at: usize, len: usize) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtReleased);
     if made().is_none() || len == 0 {
         return;
     }
@@ -1595,6 +1598,7 @@ const ASIDE_MOST: usize = 16;
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
 /// met the range.
 fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtStructureBuffer);
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
@@ -1764,6 +1768,7 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
 fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtPlaced);
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -2294,6 +2299,7 @@ fn large_rt_batches_keep_the_tail_and_reject_invalid_extents() {
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtBuilt);
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let Some(count) = description_count(descs as u64, count, 80) else {
@@ -2420,6 +2426,7 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtRehydrated);
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
@@ -2474,6 +2481,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// copy is a clone, counted by why. The copy is made at its destination, in its block, when
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtCopied);
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2562,11 +2570,20 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        let _copy = crate::phonetail::structure(|| {
+            use crate::phonetail::{Count, Site};
+            if compact.is_some() {
+                (Site::RtCompact, Count::Compact, size, 0)
+            } else {
+                (Site::RtClone, Count::Clone, size, 0)
+            }
+        });
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier()]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
+        drop(_copy);
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
@@ -2711,6 +2728,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtSizeJob);
     // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
     let stand_in = unsafe { ready.empty.GetGPUVirtualAddress() };
     thread_local! {
@@ -3424,6 +3442,7 @@ mod indexed_table_tests {
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtRecordJobs);
     let _zone = vicity_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -3510,6 +3529,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             job.array = instance_array(job);
         }
         let Some((source, bias)) = job.instances else { continue };
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::RtInstances);
         let Some(array) = job.array.clone() else {
             // No room for its instance array: the top level gets no host structure.
             continue;
@@ -3960,6 +3980,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            let _build = crate::phonetail::structure(|| {
+                use crate::phonetail::{Count, Site};
+                let (site, kind) = if rehydrate {
+                    (Site::RtRehydrate, Count::Rehydrate)
+                } else if desc.SourceAccelerationStructureData != 0 {
+                    (Site::RtRefit, Count::Refit)
+                } else {
+                    (Site::RtBuild, Count::Build)
+                };
+                let instances = if shapes[i].top { u64::from(desc.Inputs.NumDescs) } else { 0 };
+                (site, kind, shapes[i].dest.1, instances)
+            });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         l4.ResourceBarrier(&[uav_barrier()]);
@@ -4288,6 +4320,7 @@ fn arrays_end(at: u64, len: u64) {
 /// which is short of the new structure's instances). `None` when the pool has no room
 /// (counted): the top level gets no host structure.
 fn instance_array(job: &Job) -> Option<Arc<Range>> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtInstanceArray);
     let len = u64::from(job.count) * 4;
     if let Some(r) = arrays().get(&job.dest).filter(|r| r.len >= len) {
         return Some(r.clone());

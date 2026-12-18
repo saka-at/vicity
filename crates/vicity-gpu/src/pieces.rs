@@ -805,6 +805,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::PieceWait);
     let mut g = state();
     let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
     if busy(&g) {

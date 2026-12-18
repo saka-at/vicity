@@ -9439,6 +9439,7 @@ impl Host {
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
     ) -> Option<Vec<u8>> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostReadNow);
         struct Own {
             list: Prelude,
             fence: ID3D12Fence,
@@ -9488,6 +9489,7 @@ impl Host {
                 execute(graphics, queue_type(crate::queues::GRAPHICS), &[Some(list.cast::<ID3D12CommandList>()?)], "a level read back");
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
+                let _phone = crate::phonetail::hook(crate::phonetail::Site::HostFenceWait);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = vicity_tracy::zone!("wait: the card (a level read back)");
                 WaitForSingleObject(event, INFINITE);
@@ -9644,6 +9646,7 @@ impl Host {
                 let after = *order;
                 drop(order);
                 self.card_sent(crate::queues::GRAPHICS);
+                let _phone = crate::phonetail::hook(crate::phonetail::Site::HostFenceWait);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = vicity_tracy::zone!("wait: the card (card copies fetched)");
                 WaitForSingleObject(event, INFINITE);
@@ -11367,6 +11370,8 @@ impl Host {
                         // before: a title that waits on it gives up
                         // (the title's watchdog after about 30 s)
                         // and nothing said which lists were on the card.
+                        #[cfg(feature = "diagnostics")]
+                        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostFenceWait);
                         #[cfg(feature = "diagnostics")]
                         if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
                             let held = if timing() { &runs[i..=i] } else { &runs[..] };
@@ -14418,6 +14423,7 @@ fn say_long_wait(host: &Host, what: &str) {
 // (Diagnostics builds end the wait inside the first 10 s report.)
 #[cfg_attr(feature = "diagnostics", allow(unused_assignments))]
 fn wait_card(event: HANDLE, what: &'static str, held: &[&HostList]) -> bool {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::HostWaitCard);
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
     let mut slices = 0u32;
@@ -14609,6 +14615,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn read_back_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostReadBackBuffer);
         // A piece of a heap of ours (`crate::heaps`): a copy fills what is
         // read from it.
         if let Some(buffer) = crate::heaps::buffer(
@@ -14669,6 +14676,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostUploadBuffer);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
@@ -16608,6 +16616,7 @@ impl Host {
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostSharedBuffer);
         crate::made::at("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -16670,6 +16679,7 @@ impl Host {
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
     /// Starts in the common state. Counted in `pool` (`crate::hostmem`).
     pub(crate) fn card_mapped_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostCardMappedBuffer);
         self.card_mapped_buffer_as(pool, size, false)
     }
 
@@ -16746,6 +16756,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostUavBuffer);
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -16832,6 +16843,7 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostOwnedTitleBuffer);
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -16901,6 +16913,7 @@ impl Host {
         size: u64,
         heap_type: D3D12_HEAP_TYPE,
     ) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostUavBufferInHeapOf);
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -16935,6 +16948,7 @@ impl Host {
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
     /// shows the heap's bytes from `from` on.
     pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostUavBufferFrom);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),

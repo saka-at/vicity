@@ -854,7 +854,9 @@ fn read_late(late: &Late, by_drain: bool) {
     {
         let mut state = late.state();
         while by_drain && matches!(*state, Bytes::Reading) {
+            let _wait = crate::phonetail::hook(crate::phonetail::Site::TextureReadWait);
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+            drop(_wait);
         }
         if !matches!(*state, Bytes::Waiting) {
             return;
@@ -1426,7 +1428,9 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                     }
                     Short::Wait => {
                         let began = std::time::Instant::now();
+                        let _wait = crate::phonetail::hook(crate::phonetail::Site::TextureArenaWait);
                         g = ARENA_MADE.wait_timeout(g, ARENA_WAIT_STEP).unwrap_or_else(|e| e.into_inner()).0;
+                        drop(_wait);
                         *wait.get_or_insert(std::time::Duration::ZERO) += began.elapsed();
                     }
                     Short::Make => {

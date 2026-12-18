@@ -1323,6 +1323,7 @@ extern "system" fn stop_callback(this: This, token: u64) {
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::GameinputUnregisterCallback);
     forget(this, token);
     let hub = hub(this);
     let me = std::thread::current().id();

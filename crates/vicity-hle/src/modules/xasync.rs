@@ -566,7 +566,10 @@ pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> b
     if port.mode != Mode::Manual {
         return false;
     }
-    match port.take(timeout_ms, || queue.owner.terminated()) {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::XTaskQueueDispatchWait);
+    let next = port.take(timeout_ms, || queue.owner.terminated());
+    drop(_phone);
+    match next {
         Some(queued) => {
             queued.run(false);
             true
@@ -639,6 +642,7 @@ pub fn XTaskQueueTerminate(
     // (A thread counts in `running_due` only once `outstanding` is 0: no
     // ticket is given after the terminate.)
     let mine = RUNNING.with_borrow(|r| r.iter().filter(|&&o| o == me).count());
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::XTaskQueueTerminateWait);
     drop(
         owner
             .changed
@@ -904,6 +908,7 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
         return E_INVALIDARG;
     }
     if wait && let Some(call) = call(block) {
+        let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::XAsyncGetStatusWait);
         let done = lock(&call.done);
         drop(call.finished.wait_while(done, |d| !*d));
     }

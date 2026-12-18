@@ -114,6 +114,7 @@ impl Drop for Turn {
 }
 
 fn wait_before(n: u64) {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::XgamesaveWaitBefore);
     let mut t = turns();
     while t.waiting.first().is_some_and(|&first| first < n) {
         t = TURN_ENDED.wait(t).unwrap_or_else(|e| e.into_inner());
@@ -864,6 +865,7 @@ extern "system" fn read_blobs(
     size: usize,
     out: *mut u8,
 ) -> HRESULT {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::XgamesaveReadBlobs);
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
@@ -891,6 +893,7 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::XgamesaveReadAsync);
     let result = match get(container) {
         Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),

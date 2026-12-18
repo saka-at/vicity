@@ -17,6 +17,7 @@ extern "system" fn create_device(
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::D3d12xCreateDevice);
     vicity_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     vicity_gpu::on_failure(host_gpu_failed);
     vicity_gpu::on_hang(host_gpu_hung);

@@ -893,6 +893,7 @@ fn levels_of(r: &Record) -> u32 {
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsHandOut);
     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
     let key = crate::resource::placed_desc_key(&range.desc);
     if range.content.is_none() && !range.cpu_read {
@@ -967,6 +968,7 @@ fn free(m: &mut Mips, handle: u64) {
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsSetLevels);
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
@@ -983,6 +985,7 @@ pub fn set_levels(handle: u64, first: u32) {
 /// [`kept_check`], which reads it to compare). A handle not known reads, as
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsWantsReads);
     with_mips(|m| match mip_record(m, handle) {
         Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
         Err(_) => true,
@@ -1003,6 +1006,7 @@ pub fn not_read(len: u64) {
 /// handle not known, or with no open change, the bytes are dropped when they
 /// have landed (counted, said once).
 pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsReadInto);
     read_into_as(handle, offset, len, buffers_old())
 }
 
@@ -1089,6 +1093,7 @@ fn read_into_as(handle: u64, offset: u64, len: u64, old: bool) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsIssued);
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -1106,6 +1111,7 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsReadsPending);
     with_mips(|m| match mip_record(m, handle) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
@@ -1118,6 +1124,7 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsRelease);
     with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
@@ -1158,6 +1165,7 @@ fn let_go(store: &mut Store, r: &Record) {
 /// `resource` and `desc` are readable for the call; `slot` is a descriptor
 /// slot the title owns, or 0.
 pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsView);
     if resource.is_null() || desc.is_null() {
         premise(UNKNOWN, || "a view of a handle with no description".into());
         return;
@@ -1222,6 +1230,7 @@ pub enum Destination {
 /// `enqueue_request`, `into_destination`, [`landed`]): from then on the
 /// request names the memory, so a buffer's memory is held from then on.
 pub fn destination(at: usize, len: usize) -> Destination {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsDestination);
     if is_handle(at as u64) {
         premise(OUTSIDE, || format!("a read names {at:#x}+{len:#x}: a handle, as its destination"));
         return Destination::Refused;
@@ -1272,6 +1281,7 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
 /// queued, and the changes this completes are completed here. The request's
 /// hold on the buffer's memory goes at the end.
 pub fn landed(into: Destination, ok: bool) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsLanded);
     let Destination::Buffer(hold) = into else { return };
     if hold.len == 0 {
         return;
@@ -1860,6 +1870,7 @@ pub struct CpuImage {
 /// The plain image of level 0 kept for a handle handed out with
 /// [`Range::cpu_read`]; none while level 0 has not been detiled for it.
 pub fn cpu_image(handle: u64) -> Option<CpuImage> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsCpuImage);
     with_mips(|m| match mip_record(m, handle) {
         Ok(r) => r.cpu_image.clone(),
         Err(kind) => {
@@ -2223,6 +2234,7 @@ thread_local! {
 /// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
 /// thread's place ([`placed_pages`]). Never 0.
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsHandOutLoaded);
     let _zone = vicity_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
@@ -2327,6 +2339,7 @@ pub fn is_loaded(handle: u64) -> bool {
 /// when the front end first says is counted. Idempotent; a handle of the
 /// other kind, or one not known, is left alone.
 pub fn field_names(handle: u64, names: bool) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsFieldNames);
     with_mips(|m| {
         let Ok(r) = record(m, handle) else { return };
         let Some(l) = r.loaded.as_mut() else { return };
@@ -2556,6 +2569,7 @@ pub(crate) fn sent(handle: u64) {
 /// None, with the premise said: not a live loaded handle, a texture with a
 /// resource object (its state is the title's lists'), a level not held.
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsLevelImage);
     let _zone = vicity_tracy::zone!("mips: a loaded level's image");
     enum Got {
         Image(CpuImage),
@@ -2643,6 +2657,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 /// handle, a level's image not to be had, a layout with no address for an
 /// element.
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MipsMemoryStart);
     let _zone = vicity_tracy::zone!("mips: a loaded texture's memory rebuilt");
     let layout = with_mips(|m| match record(m, handle) {
         Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),

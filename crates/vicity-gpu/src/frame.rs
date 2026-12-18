@@ -139,6 +139,7 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FrameSetInterval);
     let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
@@ -322,6 +323,7 @@ pub(crate) extern "system" fn schedule(
     _list: *const u8,
     _flags: u32,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FrameSchedule);
     S_OK
 }
 
@@ -373,6 +375,7 @@ pub(crate) extern "system" fn wait(
     flags: u32,
     token: *mut u64,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FrameWait);
     vicity_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
@@ -469,6 +472,7 @@ pub(crate) extern "system" fn statistics(
     count: *mut u32,
     _out: *mut u8,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FrameStatistics);
     if !count.is_null() {
         // SAFETY: checked non-null.
         unsafe { count.write(0) };

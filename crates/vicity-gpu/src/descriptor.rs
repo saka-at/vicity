@@ -222,6 +222,7 @@ pub(crate) fn mirror_now(handle: u64) {
 /// `slot_freed`), told before the free because the pool gives the slot to
 /// the next view made on any thread.
 pub fn view_slot_freeing(handle: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorViewSlotFreeing);
     crate::texevents::slot_freed(handle);
 }
 
@@ -235,6 +236,7 @@ pub fn view_slot_freeing(handle: u64) {
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
 /// shaders pick by index) is told the slot changed.
 pub fn view_slot_freed(handle: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorViewSlotFreed);
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
@@ -384,6 +386,7 @@ fn increment(kind: u32) -> Option<u32> {
 
 /// Device method.
 pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorIncrementSize);
     increment(kind).unwrap_or(0)
 }
 
@@ -452,6 +455,7 @@ pub(crate) extern "system" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreateRtv);
     if handle == 0 {
         return;
     }
@@ -474,6 +478,7 @@ pub(crate) extern "system" fn create_dsv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreateDsv);
     create_rtv(this, resource, desc, handle);
     if handle != 0 {
         // SAFETY: just written by `create_rtv`.
@@ -1355,7 +1360,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             std::hint::spin_loop();
         } else {
             let start = crate::cardzones::times().then(std::time::Instant::now);
+            let _wait = crate::phonetail::hook(crate::phonetail::Site::DescriptorRetrySleep);
             std::thread::sleep(std::time::Duration::from_millis(1));
+            drop(_wait);
             if let Some(start) = start {
                 READ_SLEEPS.fetch_add(1, Ordering::Relaxed);
                 READ_SLEEP_US.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1749,6 +1756,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreateCbv);
     let _zone = vicity_tracy::zone_fine!("views: the title creates a view");
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
@@ -1763,6 +1771,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreateSrv);
     let _zone = vicity_tracy::zone_fine!("views: the title creates a view");
     record(handle, View::Shader(resource as usize, words(desc)));
 }
@@ -1775,6 +1784,7 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreateUav);
     let _zone = vicity_tracy::zone_fine!("views: the title creates a view");
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
@@ -1789,6 +1799,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreatePlacedSrv);
     let _zone = vicity_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
@@ -1879,6 +1890,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreatePlacedUav);
     let _zone = vicity_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
@@ -1947,6 +1959,7 @@ fn ring_of(view: &View) -> Option<u64> {
 
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreateSampler);
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
@@ -1954,6 +1967,7 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreateSamplerX);
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }
@@ -1961,6 +1975,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCopySimple);
     let _zone = vicity_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
@@ -1998,6 +2013,7 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCopy);
     let _zone = vicity_tracy::zone_fine!("views: the title copies views");
     let Some(step) = increment(kind) else {
         return;
@@ -2067,6 +2083,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreateHeap);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
@@ -2105,17 +2122,27 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
     }
-    object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
+    let made = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
+    if made == 0 {
+        crate::phonetail::counts(|| [
+            (crate::phonetail::Count::DescriptorHeaps, 1),
+            (crate::phonetail::Count::DescriptorHeapBytes, size),
+        ]);
+    }
+    made
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorQuery);
     let found = object::is(iid, &HEAP_IIDS).then_some(this);
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorRelease);
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorDesc);
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(heap(this).desc) };
@@ -2123,6 +2150,7 @@ extern "system" fn desc(this: This, out: *mut HeapDesc) {
 }
 /// The same address for the CPU and the GPU start.
 extern "system" fn start(this: This) -> u64 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorStart);
     heap(this).start
 }
 

@@ -212,6 +212,7 @@ static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
 /// function as it was, then the pages of what it handed out are committed
 /// if the allocator is the write-combined heap's (`vicity_gpu::wcdemand`).
 extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksWcHeapAlloc);
     // SAFETY: the function as it was, with its arguments.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_ALLOC.load(Ordering::Acquire)) };
@@ -223,6 +224,7 @@ extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
 /// In place of `xmem_extheap_free_vfn(allocator, address)`: the pages only
 /// this allocation holds are given back, then the function as it was.
 extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksWcHeapFree);
     vicity_hle::wcdemand::freeing(allocator as usize, at as usize);
     // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
     let original: extern "system" fn(u64, u64) -> u64 =
@@ -240,6 +242,7 @@ static RANGE_LOCK: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// two workers cannot both allocate a slot's live node. The lock is the title's
 /// own recursive one: the frees and allocations inside take it again as they did.
 extern "system" fn slot_ensuring(owner: u64, size: u64, slot: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksSlotEnsuring);
     let [lock_fn, unlock_fn, lock] = [0, 1, 2].map(|i| RANGE_LOCK[i].load(Ordering::Acquire));
     // SAFETY: the title's function as it was, and its lock functions, whose
     // addresses are stored before the detour is placed; the registers reach the
@@ -609,6 +612,7 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// host's. It has no result (what it leaves in the register is the window's
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksChunksPlaced);
     // SAFETY: the map the title passed, alive for this call.
     let chunks = unsafe { physical_chunks(map) };
     vicity_hle::streamed::placed(pager_windows(), &chunks);
@@ -618,6 +622,7 @@ extern "system" fn chunks_placed(map: *const u8) {
 /// is_physical)`: a physical chunk stops being final, then the function
 /// gives it back (from then on it can be handed out again).
 extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksChunkReleased);
     // SAFETY: as above, three arguments.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(RELEASE.load(Ordering::Acquire)) };
@@ -639,6 +644,7 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
 /// all of a map with a page count at +2) stop being final, then the
 /// function releases the map.
 extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksMapReleased);
     // SAFETY: as above, two arguments.
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
@@ -683,14 +689,17 @@ fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64
 }
 
 extern "system" fn vertex_copy_filled_0(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksVertexCopyFilled0);
     vertex_copy_filled::<0>(owner, b, c, d)
 }
 
 extern "system" fn vertex_copy_filled_1(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksVertexCopyFilled1);
     vertex_copy_filled::<1>(owner, b, c, d)
 }
 
 extern "system" fn vertex_copy_filled_2(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksVertexCopyFilled2);
     vertex_copy_filled::<2>(owner, b, c, d)
 }
 
@@ -794,6 +803,7 @@ fn pager_globals() -> &'static PagerGlobals {
 /// same size: reserved, never backed. 0 if the windows are set already, or
 /// the arena cannot be reserved (said).
 extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksPagerInit);
     let g = pager_globals();
     // SAFETY: the title's globals, eight bytes each, in its mapped image.
     let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
@@ -830,12 +840,14 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`.
 extern "system" fn pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksPagerAllocMap);
     // SAFETY: the title's resource map, alive for the call.
     u64::from(unsafe { vicity_hle::pager::alloc_map(map) })
 }
 
 /// In place of `xmem_pager_free_resource_map(cmds, map)`.
 extern "system" fn pager_free_map(_cmds: usize, map: *mut u8) {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksPagerFreeMap);
     // SAFETY: as above.
     unsafe { vicity_hle::pager::free_map(map) }
 }
@@ -843,6 +855,7 @@ extern "system" fn pager_free_map(_cmds: usize, map: *mut u8) {
 /// In place of `xmem_pager_span_encode(address, size)`: no span of pool
 /// pages, so every read names its destination by address.
 extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksPagerSpanEncode);
     0
 }
 
@@ -865,6 +878,7 @@ extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
 /// flags, +0x18 the memory, +0x20 the resource, +0x30 the attribute list,
 /// +0x38 its descriptor, whose byte +0xC (+0x44) holds the flags.
 extern "system" fn readback_dest(item: *mut u8) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksReadbackDest);
     let g = pager_globals();
     let calls = &g.readback;
     let at = |rva: usize| g.base + rva;
@@ -1045,6 +1059,7 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 /// phase named to the layer for as long as it records
 /// (`vicity_hle::cardzones::title_records`), and a zone on this thread.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksPhaseInvoke);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
@@ -1100,6 +1115,7 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 /// wait for the host pipelines of what it created
 /// (`vicity_gpu::pipeline`, `make::wait_until_all_made`).
 extern "system" fn phases_created() -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksPhasesCreated);
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
@@ -1157,6 +1173,7 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// between the driver's sleep with the start of a frame's simulation and
 /// that simulation's end (`vicity_gpu::reflex`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksIngameTicking);
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     vicity_hle::reflex::tick_begin();
@@ -1176,6 +1193,7 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// title's frame reset (`vicity_gpu::dlss` `render_frame_begins`), then
 /// the function, which posts the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksFrameTokenPosting);
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     vicity_hle::reflex::frame_posted(token);
@@ -1283,10 +1301,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksGlobalTableBoundGfx);
     global_table_bound::<0>(context, block)
 }
 
 extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksGlobalTableBoundCompute);
     global_table_bound::<1>(context, block)
 }
 
@@ -1334,10 +1354,12 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
 }
 
 extern "system" fn table_filled_gfx(block: u64, layout: u64, table: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksTableFilledGfx);
     table_filled::<0>(block, layout, table)
 }
 
 extern "system" fn table_filled_compute(block: u64, layout: u64, table: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksTableFilledCompute);
     table_filled::<1>(block, layout, table)
 }
 
@@ -1436,6 +1458,7 @@ pub(crate) unsafe fn lock_at(lock: *const u8) -> vicity_hle::wcheap::Lock {
 /// lock of a watched ring is told to the open-lock diagnostic.
 #[cfg(feature = "diagnostics")]
 extern "system" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksRingLocked);
     // SAFETY: as above, two arguments.
     let original: extern "system" fn(usize, *mut u8) -> u64 =
         unsafe { std::mem::transmute(RING_LOCK.load(Ordering::Acquire)) };
@@ -1487,6 +1510,7 @@ fn watched_ring_locked(ring: usize, lock: *const u8) {
 /// (the texture events take it there: `tex_lock` never passes the mode to
 /// the API), and the mode is taken back after it.
 extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksTexUnlocking);
     // SAFETY: as above, one argument; `rax` is passed back as it comes.
     let original: extern "system" fn(*mut u8) -> u64 =
         unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
@@ -1506,6 +1530,7 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
 /// object's resource, from every class's destructor and for an object it
 /// makes again); then the function runs.
 extern "system" fn buffer_released(buffer: *const u8) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksBufferReleased);
     // SAFETY: as above, one argument; `rax` passed back.
     let original: extern "system" fn(*const u8) -> u64 =
         unsafe { std::mem::transmute(BUFFER_RELEASE.load(Ordering::Acquire)) };
@@ -1519,6 +1544,7 @@ extern "system" fn buffer_released(buffer: *const u8) -> u64 {
 /// In place of `gbuf_ring_fill(ring, flags, factory) -> bool`: the buffers
 /// created while it runs on this thread are ring members.
 extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksRingFilled);
     // SAFETY: as above, three arguments; `rax` passed back.
     let original: extern "system" fn(*mut u8, u32, *const u8) -> u64 =
         unsafe { std::mem::transmute(RING_FILL.load(Ordering::Acquire)) };
@@ -1533,6 +1559,7 @@ extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) ->
 /// as found): the ring members made while it runs on this thread are the
 /// GPU's.
 extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksTakenRingsMade);
     // SAFETY: the function as it was; `rax` passed back.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TAKEN_RINGS[N].load(Ordering::Acquire)) };
@@ -1547,6 +1574,7 @@ extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u
 /// argument registers are passed as found): the ring members made while it
 /// runs on this thread are in the CPU-written class.
 extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksObjectRingsMade);
     // SAFETY: the function as it was; `rax` passed back.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(OBJECT_RINGS[N].load(Ordering::Acquire)) };
@@ -1559,6 +1587,7 @@ extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: 
 /// In place of `gbuf_release_parts(parts)`: the buffer's memory is told
 /// released, then the function gives it back.
 extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksBufferPartsReleased);
     // SAFETY: as above, one argument; `rax` passed back.
     let original: extern "system" fn(*const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_PARTS.load(Ordering::Acquire)) };
@@ -1704,6 +1733,7 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`vicity_gpu::dlss` `answers`). FidelityFX is then answered by that.
 extern "system" fn upscaler_mode_picked() -> u32 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksUpscalerModePicked);
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
     let original: extern "system" fn() -> u32 = unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
@@ -1794,6 +1824,7 @@ static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 /// itself, which asks the upscaler's pick and render size, as does every
 /// callback of the reset after it.
 extern "system" fn reset_sizes() {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksResetSizes);
     vicity_hle::dlss::resetting();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
@@ -1811,6 +1842,7 @@ extern "system" fn reset_sizes() {
 /// the settings ask for, on the title's grid (`vicity_gpu::dlss`
 /// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksFsrRenderSize);
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
@@ -1895,6 +1927,7 @@ static BVH_FREE: AtomicUsize = AtomicUsize::new(0);
 /// (`vicity_gpu::bvh::structure_block`), or what the function as it was makes, a block of the
 /// write-combined heap.
 extern "system" fn bvh_alloc(size: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksBvhAlloc);
     vicity_hle::bvh::structure_block(size, |size| {
         // SAFETY: the function as it was, which takes the size and returns the address.
         let original: extern "system" fn(u64) -> u64 =
@@ -1909,6 +1942,7 @@ extern "system" fn bvh_alloc(size: u64) -> u64 {
 /// the two frees, or returns what a test left in `rax`; the callers read in the database call
 /// it for nothing back), so 0 stands for it when it does not run.
 extern "system" fn bvh_freed(memory: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksBvhFreed);
     if !vicity_hle::bvh::structure_freed(memory) {
         return 0;
     }
@@ -1973,6 +2007,7 @@ static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
 /// `desc_view_free_slot_nocheck` leaves `rax` as it came when the view has
 /// no slot.
 extern "system" fn view_pool_freed(slot: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksViewPoolFreed);
     vicity_hle::view_slot_freeing(slot);
     vicity_hle::slotfree::defer(slot);
     vicity_hle::view_slot_freed(slot);
@@ -2016,6 +2051,7 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksStreamBand);
     let x = d2 * scale;
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
@@ -2062,6 +2098,7 @@ static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 /// function applies it. Every reader of the settings reads them from the
 /// block this makes current.
 extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksSettingsApplied);
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
     unsafe { vicity_hle::settings::applying(settings as *mut u8) };
@@ -2076,6 +2113,7 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
 /// argument in rcx and returns in al.
 #[cfg(feature = "diagnostics")]
 extern "system" fn settings_updated(manager: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksSettingsUpdated);
     // SAFETY: the title's settings manager.
     unsafe { vicity_hle::settings::updating(manager) };
     // SAFETY: the function as it was, with its argument.
@@ -2089,6 +2127,7 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 /// (`vicity_hle::settings::asking`), then the condition answers with what
 /// the set left pending. One argument in rcx; `al` returned.
 extern "system" fn settings_asked(manager: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksSettingsAsked);
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
     unsafe { vicity_hle::settings::asking(manager) };
@@ -2104,6 +2143,7 @@ static RAIN_PREPARE: AtomicUsize = AtomicUsize::new(0);
 /// copies the phase's view for its depth draws, then the layer copies the
 /// height range that goes with that view (`vicity_hle::rainrange`).
 extern "system" fn rain_collision_prepared(phase: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksRainCollisionPrepared);
     // SAFETY: the function as it was, with its own argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(RAIN_PREPARE.load(Ordering::Acquire)) };
     let result = original(phase);
@@ -2115,6 +2155,7 @@ extern "system" fn rain_collision_prepared(phase: usize) -> u64 {
 /// In place of `pass_rain_collision_phase_get()` at the height map build's
 /// two calls: the load after each reads the copy's top or bottom.
 extern "system" fn rain_height_range_read() -> usize {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksRainHeightRangeRead);
     vicity_hle::rainrange::read()
 }
 
@@ -2437,6 +2478,7 @@ fn fence_reached(seen: u64, expected: u64) -> bool {
 }
 
 extern "system" fn title_fence_wait(fence: *const std::ffi::c_void, expected: u64, desc: *const FenceWaitDesc, mode: u8) {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksTitleFenceWait);
     let original = || {
         type Wait = extern "system" fn(*const std::ffi::c_void, u64, *const FenceWaitDesc, u8);
         // SAFETY: the detour kept the original, of this signature.
@@ -2504,6 +2546,7 @@ unsafe fn mip_original<F: Copy>(i: usize) -> F {
 /// (0 added, 1 the job's pages, 2 its ring) passed back.
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksMipAddEntry);
     use vicity_hle::texevents::mips;
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
@@ -2518,6 +2561,7 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
 /// the result is al.
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksMipEligible);
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
     let result = original(class, slot, job, target, force);
@@ -2535,6 +2579,7 @@ extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, fo
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksMipLowerCaps);
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(2) };
     let read = || {
@@ -2554,6 +2599,7 @@ extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) 
 /// it runs.
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_expire(map: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksMipExpire);
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(3) };
     vicity_hle::texevents::mips::expiring(true);
@@ -2566,6 +2612,7 @@ extern "system" fn mip_expire(map: u64) -> u64 {
 /// before the call (which clears it).
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_release(handle: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksMipRelease);
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(4) };
     // SAFETY: the title's handle dword, alive through its own call.
@@ -2579,6 +2626,7 @@ extern "system" fn mip_release(handle: u64) -> u64 {
 /// on the stack (the sixth a float, passed on by its bits).
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksMipRecordInit);
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(5) };
     vicity_hle::texevents::mips::record_made();
@@ -2589,6 +2637,7 @@ extern "system" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u6
 /// (+13 bits 4-6) read before the call.
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksMipSetBand);
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64, u64) -> u64 = unsafe { mip_original(6) };
     // SAFETY: the title's owner, alive through its own call.
@@ -2654,6 +2703,7 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// its return address; the other argument registers are passed on as they
 /// come and `rax` is passed back.
 extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppHooksPlanesWrittenBack);
     use vicity_hle::texevents::VideoSkip;
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =

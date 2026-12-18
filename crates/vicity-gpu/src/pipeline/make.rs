@@ -879,6 +879,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MakeWaitFor);
     let _zone = vicity_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -909,7 +910,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
+            let _wait = crate::phonetail::hook(crate::phonetail::Site::PipelineReadyWait);
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            drop(_wait);
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -1150,6 +1153,7 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// pipeline is waited for, not made here: one can take a driver many
 /// seconds, and a wait can end.
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MakeWaitLasting);
     let _zone = vicity_tracy::zone!("pipeline: wait past the frame's budget");
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
@@ -1228,7 +1232,9 @@ fn until_made(p: &Pending, left: Duration) {
         if rest.is_zero() {
             break;
         }
+        let _wait = crate::phonetail::hook(crate::phonetail::Site::PipelineReadyWait);
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        drop(_wait);
     }
 }
 
@@ -1710,6 +1716,7 @@ pub(crate) fn load_hold_edges() -> u64 {
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MakeWaitUntilAllMade);
     if !preload() {
         return;
     }
@@ -2247,6 +2254,7 @@ fn run_with_frame_budget(
 }
 
 fn wait(p: &Arc<Pending>, frame: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MakeWait);
     let _zone = vicity_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -2265,6 +2273,7 @@ fn wait(p: &Arc<Pending>, frame: u64) {
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::MakeWaitBudgeted);
     let _zone = vicity_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {

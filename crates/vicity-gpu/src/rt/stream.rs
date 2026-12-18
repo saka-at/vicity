@@ -448,6 +448,7 @@ impl Call {
 /// are let go, as nothing reads them. Otherwise they go back for the call's list, and the job
 /// keeps its print for the structure it makes.
 pub(super) fn kept(job: &mut Job, mark: usize, call: &mut Call) -> bool {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::StreamKept);
     let own = COPIES.with(|c| {
         let mut c = c.borrow_mut();
         let at = mark.min(c.len());
@@ -605,6 +606,7 @@ fn under_only_by_the_skip(submitted: u64, skipped: u64) -> bool {
 /// list's submission, and where every job was left standing the barrier the call's builds
 /// would have had; then the probe's counts.
 pub(super) fn rehydrate_call(list: usize, call: Call, none_built: bool) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::StreamRehydrateCall);
     if call.skipped > 0 {
         let (structures, triangles) = (call.skipped, call.skipped_triangles);
         crate::list::with_recording(list as crate::object::This, |l, _| {
@@ -873,6 +875,7 @@ fn probe_call(list: usize, call: Call) {
 /// structures are followed, each top level's instance descriptions, as the title wrote them,
 /// against them ([`scan`]).
 pub(super) fn build_call(list: usize, jobs: &[Job]) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::StreamBuildCall);
     if !jobs.iter().any(|j| j.top) {
         return;
     }
@@ -928,6 +931,7 @@ pub(super) fn build_call(list: usize, jobs: &[Job]) {
 /// Streamed memory `[from, to)` is taken back (`super::released`): the structures followed
 /// there stop being followed, counted.
 pub(super) fn released(from: u64, to: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::StreamReleased);
     if PENDING.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -944,6 +948,7 @@ pub(super) fn released(from: u64, to: u64) {
 /// At the title's Present (`super::audit_present`, `submitted` the streamed triangles the audit
 /// counted in the interval): the skip's counts and lines, the probe's line.
 pub(super) fn present(submitted: u64) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::StreamPresent);
     let s = switches();
     if s == 0 {
         return;

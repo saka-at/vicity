@@ -288,6 +288,7 @@ impl Sparse {
     /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::SparseNew);
         let host = crate::host::host()?;
         if !reserved_at(class, tier(&host.device), rt_whole()) || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
@@ -342,6 +343,7 @@ impl Sparse {
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::SparseSpan);
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
         let mut r = registry();
@@ -430,6 +432,7 @@ impl Drop for Span {
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
 /// stands idle from now.
 fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::SparseRelease);
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
@@ -465,6 +468,7 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::SparseSend);
     if !PENDING.load(Ordering::Acquire) {
         return;
     }

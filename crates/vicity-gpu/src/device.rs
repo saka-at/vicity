@@ -131,6 +131,7 @@ pub extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DeviceCreate);
     if parameters.is_null() || iid.is_null() {
         return E_INVALIDARG;
     }
@@ -170,6 +171,7 @@ pub(crate) fn newer() -> bool {
 
 /// The device, or its DXGI side.
 extern "system" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DeviceQueryInterface);
     let found = if is_device(iid) {
         Some(this)
     } else if object::is(iid, &dxgi::DEVICE_IIDS) {
@@ -198,6 +200,7 @@ const _: () = assert!(size_of::<VirtualMemory>() == 0x20);
 /// allocation. The inputs size console structures we do not have; the
 /// range out is all of user space, since GPU addresses are CPU addresses.
 pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DeviceConfigureVirtualMemory);
     // SAFETY: the title passes its configuration (null is tolerated).
     let Some(config) = (unsafe { config.as_mut() }) else {
         return E_INVALIDARG;
@@ -225,6 +228,7 @@ fn user_space() -> (u64, u64) {
 }
 
 extern "system" fn node_count(_: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DeviceNodeCount);
     1
 }
 
@@ -263,6 +267,7 @@ extern "system" fn check_feature_support(
     data: *mut c_void,
     size: u32,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DeviceCheckFeatureSupport);
     const OPTIONS_QUERY: u32 = 0;
     const ARCHITECTURE: u32 = 1;
     const FEATURE_LEVELS: u32 = 2;
@@ -351,6 +356,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::DeviceUnknownPipeline);
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };

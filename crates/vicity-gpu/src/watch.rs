@@ -1278,6 +1278,7 @@ fn spans_wait(
     what: crate::stall::Doing,
     at: usize,
 ) -> std::sync::MutexGuard<'static, Spans> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::WatchSpansWait);
     let _noted = crate::stall::doing(what, at as u64);
     s.waiting += 1;
     let mut s = SPANS_LEFT.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -1475,6 +1476,7 @@ impl Drop for Remapping {
 /// reads in place" in the mapping line of the frame report. The comment at
 /// the call has the steps that lift it.
 pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::WatchTitleMemoryRemapping);
     use std::sync::atomic::Ordering::Relaxed;
     install_gap();
     CHANGED[0].fetch_min(at, Relaxed);
@@ -1513,6 +1515,7 @@ pub struct Reading(#[allow(dead_code)] Span);
 /// memory found mapped stays mapped. Not to be taken twice by one thread,
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::WatchTitleMemoryReading);
     let end = at.saturating_add(len);
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
@@ -1537,6 +1540,7 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::WatchTitleMemoryRemapped);
     crate::finals::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     let _counted = crate::vmcalls::remapped(len);

@@ -18,6 +18,8 @@ tools/phonetail6.py text eol=lf
 tools/test_phonetail6.py text eol=lf
 tools/phonetail7.py text eol=lf
 tools/test_phonetail7.py text eol=lf
+tools/phonetail8.py text eol=lf
+tools/test_phonetail8.py text eol=lf
 # Written by the engine writer test with a CRC-32 of its bytes: keep them exact.
 tools/phonetail4-fixture.csv -text
 tools/phonetail5-fixture.csv -text

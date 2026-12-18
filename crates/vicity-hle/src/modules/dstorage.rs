@@ -1142,6 +1142,7 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::StorageWait);
         lanes = scheduler
             .finished
             .wait(lanes)
@@ -1288,6 +1289,7 @@ impl Status {
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::DstorageEnqueueRequest);
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
@@ -1299,6 +1301,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::DstorageEnqueueStatus);
     // SAFETY: the title passes an array we created (null tolerated).
     let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
         return;
@@ -1365,6 +1368,7 @@ fn queue(this: QueueRef, command: Command) {
             wake(scheduler, &lanes, added);
             continue;
         }
+        let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::StorageWait);
         lanes = scheduler
             .finished
             .wait(lanes)
@@ -1379,6 +1383,7 @@ fn queue(this: QueueRef, command: Command) {
 }
 
 extern "system" fn submit(this: QueueRef) {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::DstorageSubmit);
     let _zone = vicity_tracy::zone!("dstorage: the title submits");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
@@ -1778,6 +1783,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::DstorageReadFrom);
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });

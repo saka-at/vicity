@@ -91,7 +91,7 @@ mod finals;
 pub mod cardzones;
 mod blackbox;
 mod phonetail;
-pub use phonetail::finish_phone_tail;
+pub use phonetail::{finish_phone_tail, hook as phone_hook, phone_wait, Site};
 mod fillclose;
 mod formatviews;
 mod halves;

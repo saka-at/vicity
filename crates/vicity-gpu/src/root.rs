@@ -93,6 +93,7 @@ pub extern "system" fn serialize(
     blob: *mut *mut c_void,
     error: *mut *mut c_void,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RootSerialize);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -119,6 +120,7 @@ pub extern "system" fn serialize_versioned(
     blob: *mut *mut c_void,
     error: *mut *mut c_void,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RootSerializeVersioned);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -149,6 +151,7 @@ pub extern "system" fn create_deserializer(
     iid: *const Iid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RootCreateDeserializer);
     if blob.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -177,6 +180,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RootCreate);
     if blob.is_null() || size == 0 {
         return E_INVALIDARG;
     }
@@ -191,10 +195,12 @@ pub(crate) extern "system" fn create(
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RootQuery);
     let found = object::is(iid, &ROOT_SIGNATURE_IIDS).then_some(this);
     object::answer(ROOT_SIGNATURE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::RootRelease);
     object::release_boxed::<RootSignature>(this)
 }
 

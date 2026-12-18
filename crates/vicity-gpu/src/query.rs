@@ -103,6 +103,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueryCreate);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -118,6 +119,7 @@ pub(crate) extern "system" fn create(
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueryQuery);
     object::answer(
         QUERY_HEAP,
         iid,
@@ -126,6 +128,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::QueryRelease);
     object::release_boxed::<Heap>(this)
 }
 

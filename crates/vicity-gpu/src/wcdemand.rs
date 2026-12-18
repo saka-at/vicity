@@ -92,6 +92,7 @@ fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
 /// are committed before the caller has the address.
 pub fn allocated(allocator: usize, at: usize, len: usize) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::WcdemandAllocated);
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
@@ -118,6 +119,7 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
 /// The allocator object `allocator` is about to free the allocation at
 /// `at`: the pages no live neighbour shares are given back.
 pub fn freeing(allocator: usize, at: usize) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::WcdemandFreeing);
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }

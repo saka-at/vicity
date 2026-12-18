@@ -188,6 +188,10 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
+    crate::phonetail::counts(|| [
+        (crate::phonetail::Count::HostCommitted, 1),
+        (crate::phonetail::Count::HostCommittedBytes, bytes),
+    ]);
     tag(resource, pool, place_of(heap), bytes);
 }
 
@@ -196,12 +200,20 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
+    crate::phonetail::counts(|| [
+        (crate::phonetail::Count::HostHeaps, 1),
+        (crate::phonetail::Count::HostHeapBytes, desc.SizeInBytes),
+    ]);
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
+    crate::phonetail::counts(|| [
+        (crate::phonetail::Count::HostHeaps, 1),
+        (crate::phonetail::Count::HostHeapBytes, bytes),
+    ]);
     HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 

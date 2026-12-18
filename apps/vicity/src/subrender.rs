@@ -469,6 +469,7 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 /// has had for its own yet), their wait semaphores are made, and the
 /// setters start to run for them too.
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppSubrenderRunPhases);
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
         let Some(live) = LIVE.get() else { return };
@@ -505,6 +506,7 @@ static RESET: AtomicUsize = AtomicUsize::new(0);
 /// In place of the function that sets every element of an array to -1: the
 /// function, then the same for the added threads' elements.
 extern "system" fn reset(a: usize, b: usize, c: usize, d: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppSubrenderReset);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RESET.load(Ordering::Acquire)) };
     let result = original(a, b, c, d);
@@ -586,6 +588,7 @@ fn slot_viewports() {
 }
 
 extern "system" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppSubrenderViewportsCreate);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(VIEWPORTS_CREATE.load(Ordering::Acquire)) };
     let result = original(a, b, c, d);
@@ -594,6 +597,7 @@ extern "system" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u
 }
 
 extern "system" fn viewports_refresh(a: usize, b: usize, c: usize, d: usize) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppSubrenderViewportsRefresh);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(VIEWPORTS_REFRESH.load(Ordering::Acquire)) };
     let result = original(a, b, c, d);
@@ -619,6 +623,7 @@ static PARTICLES: AtomicUsize = AtomicUsize::new(0);
 /// In place of the particle manager's constructor: the constructor, then
 /// the arrays at the object's end filled as it fills the build's.
 extern "system" fn particles(this: usize, b: usize, c: usize, d: usize) -> usize {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppSubrenderParticles);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> usize = unsafe { std::mem::transmute(PARTICLES.load(Ordering::Acquire)) };
     let result = original(this, b, c, d);
@@ -639,6 +644,7 @@ fn async_queue_size(s: &Subrender) -> usize {
 /// In place of the call of the async queue's constructor: the call, then
 /// an event for every slot behind the build's six.
 extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usize {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppSubrenderAsyncQueue);
     let Some(live) = LIVE.get() else { return 0 };
     let q = &live.table.async_queue;
     let rel = i32::from_le_bytes([q.construct.bytes[1], q.construct.bytes[2], q.construct.bytes[3], q.construct.bytes[4]]);

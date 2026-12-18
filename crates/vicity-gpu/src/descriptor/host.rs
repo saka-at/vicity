@@ -307,6 +307,7 @@ const SAMPLERS: u32 = 2048;
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostNew);
         let host = host()?;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER

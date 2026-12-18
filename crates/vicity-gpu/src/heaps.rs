@@ -149,6 +149,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::HeapsTake);
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -198,7 +199,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::HostCreateHeap);
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    drop(_phone);
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -310,6 +313,7 @@ pub(crate) fn trim_empty() -> (usize, u64) {
 }
 
 fn release(kind: usize, heap: Heap) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::HeapsRelease);
     let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
     crate::hostmem::heap_of_pieces_gone(place, HEAP);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
@@ -448,6 +452,7 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::HeapsBuffer);
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
         return None;
@@ -552,6 +557,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::HeapsTiles);
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }

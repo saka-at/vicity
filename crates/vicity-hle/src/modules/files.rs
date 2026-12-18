@@ -531,6 +531,7 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::ReadFile);
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
@@ -565,6 +566,7 @@ pub extern "system" fn ReadFile(
         }
     }
     vicity_gpu::kernel_wrote(buffer as usize, len as usize);
+    drop(_phone);
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
@@ -579,6 +581,7 @@ pub extern "system" fn ReadFile(
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::Fread);
     let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
     let total = size.saturating_mul(count);
     if buffer.is_null() || total == 0 {

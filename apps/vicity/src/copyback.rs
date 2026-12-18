@@ -139,6 +139,7 @@ fn buffer_of(resource: usize, case: Case) -> u64 {
 /// +0x14 and +0x18 the level's width and height. Only caller
 /// `tex_water_region_map_create_q`.
 extern "system" fn view_init(view: u64, rtgt: u64, _c: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackViewInit);
     let t = at();
     let (view, rtgt) = (view as usize, rtgt as usize);
     let id = t.thread_id();
@@ -167,6 +168,7 @@ extern "system" fn view_init(view: u64, rtgt: u64, _c: u64) -> u64 {
 /// where the title took the texture's memory. Its one caller
 /// (`tex_water_query_cpu_views_pick_slots`) drops the result.
 extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackViewsSetup);
     let t = at();
     let (calls, g) = (&t.c.calls, &t.c.globals);
     let (query, slots) = (query as usize, slots as usize);
@@ -238,6 +240,7 @@ extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -
 /// readback buffer. Callers `tex_water_targets_a_create_q` (set A) and
 /// `tex_water_targets_b_create_q` (set B); the result is dropped.
 extern "system" fn target_create(object: u64, format: u64, width: u64, height: u64, cpu: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackTargetCreate);
     let t = at();
     // SAFETY: the title's function of seven arguments, the arguments as the
     // title passes them on (the fifth a qword 0, the sixth the byte, the
@@ -267,6 +270,7 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
 /// when it has made them; those pointers are readback buffers, zeros
 /// until their first copy. Its one caller tail-jumps to it.
 extern "system" fn targets_a_clear() -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackTargetsAClear);
     0
 }
 
@@ -279,6 +283,7 @@ extern "system" fn targets_a_clear() -> u64 {
 /// buffer would hold zeros for that read, the dispatch it reads sent before
 /// the ask. Only caller `tex_water_query_items_init_q` (32 items).
 extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackQueryItemCreate);
     let t = at();
     let at = item as usize;
     // SAFETY: the title's item in its making; its functions of two and of
@@ -303,6 +308,7 @@ extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
 /// 0x141491356 in `tex_water_query_readback_step_q` (state 3): the query
 /// target's readback buffer, which the step reads right after.
 extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackQueryTarget);
     let address = buffer_of(resource as usize, Case::QueryTarget);
     #[cfg(feature = "diagnostics")]
     vicity_hle::copyback::check::read_buffer(address as usize);
@@ -318,6 +324,7 @@ extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
 /// the texture's memory (`CopyMemoryToMemoryX`, list vt+0x1F0, of the
 /// texture's GPU address, item+0x24 bytes).
 extern "system" fn copy_from_texture(context: u64, item: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackCopyFromTexture);
     let t = at();
     let g = &t.c.globals;
     let (context, item) = (context as usize, item as usize);
@@ -351,6 +358,7 @@ extern "system" fn copy_from_texture(context: u64, item: u64) -> u64 {
 /// the layer's goes back to it (`buffers::item_free`), any other to the
 /// title's allocator (`j_j_xmem_free_any_allocator_0`).
 extern "system" fn free_copy_dest(item: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackFreeCopyDest);
     let t = at();
     let item = item as usize;
     // SAFETY: the title's item; the title's function of one argument.
@@ -448,6 +456,7 @@ static SET_A_SAMPLE: AtomicUsize = AtomicUsize::new(0);
 /// judges the read of the views' buffers.
 #[cfg(feature = "diagnostics")]
 extern "system" fn region_sampled(query: u64, out: u64, xy: u64, d: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackRegionSampled);
     vicity_hle::copyback::check::read_views(query as usize);
     // SAFETY: the function as it was; the fourth register is passed as found.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
@@ -460,6 +469,7 @@ extern "system" fn region_sampled(query: u64, out: u64, xy: u64, d: u64) -> u64 
 /// picks it (kind 1, both records of the slot; a kind past 1 reads as 2).
 #[cfg(feature = "diagnostics")]
 extern "system" fn set_b_sampled(kind: u64, cells: u64, count: u64, out: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackSetBSampled);
     let t = at();
     let b = &t.c.set_b;
     // SAFETY: the title's globals in its mapped image; the records'
@@ -487,6 +497,7 @@ extern "system" fn set_b_sampled(kind: u64, cells: u64, count: u64, out: u64) ->
 /// check judges the set A targets whose CPU pointers the entry holds.
 #[cfg(feature = "diagnostics")]
 extern "system" fn set_a_sampled(entry: u64, xy: u64, a: u64, b: u64) -> u64 {
+    let _phone = vicity_gpu::phone_hook(vicity_gpu::Site::AppCopybackSetASampled);
     let pointers = at().c.set_a_pointers;
     if entry != 0 {
         let mut cpus = [0usize; 8];

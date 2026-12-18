@@ -47,6 +47,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FenceCreate);
     tracing::debug!(initial, flags, "fence: made");
     // Read now, so that a wait at the process's end needs no lock for it.
     wait_end_on();
@@ -66,6 +67,7 @@ fn set_event(event: usize) {
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FenceQuery);
     object::answer(
         FENCE,
         iid,
@@ -74,6 +76,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 pub(crate) extern "system" fn release(this: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FenceRelease);
     object::release_boxed::<Fence>(this)
 }
 
@@ -109,6 +112,7 @@ impl Drop for FenceRef {
 }
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FenceCompleted);
     let _zone = vicity_tracy::zone_fine!("fence: completed value");
     // Once the run's blocking waits have ended: `UINT64_MAX`, as D3D12 has
     // it for a removed device.
@@ -302,6 +306,7 @@ impl Fence {
 }
 
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FenceSetEventOnCompletion);
     let _zone = vicity_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     if event.is_null() {
@@ -358,6 +363,7 @@ pub(crate) fn set(this: This, value: u64) {
     }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FenceSignal);
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(crate::queue::Releaser::Fence);
@@ -382,6 +388,7 @@ pub fn wake_title_waits() {
 ///
 /// `at` is a live, aligned 64-bit value for the length of the call.
 pub unsafe fn wait_on_value(at: *const AtomicU64, seen: u64, ms: u32) -> bool {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FenceWaitOnValue);
     crate::phonetail::value_wait(at as usize, seen, ms);
     // SAFETY: by contract; `seen` is ours.
     let woke = unsafe {
@@ -392,10 +399,12 @@ pub unsafe fn wait_on_value(at: *const AtomicU64, seen: u64, ms: u32) -> bool {
 }
 
 extern "system" fn creation_flags(this: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FenceCreationFlags);
     fence(this).flags
 }
 /// Where the value lives (GPU addresses are CPU addresses).
 extern "system" fn gpu_address(this: This) -> u64 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::FenceGpuAddress);
     (&raw const fence(this).value) as u64
 }
 

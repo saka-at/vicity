@@ -457,6 +457,7 @@ fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) -> Option<std::sync::Arc<Twin>> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceTwinTexture);
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
     const DEPTH_AND_UNORDERED: u32 = 6;
@@ -775,6 +776,7 @@ pub(crate) extern "system" fn copyable_footprints(
     row_sizes: *mut u64,
     total: *mut u64,
 ) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceCopyableFootprints);
     const PLACEMENT: u64 = 512;
     // SAFETY: the title passes a description (null is tolerated).
     let desc = unsafe { desc.as_ref() };
@@ -828,6 +830,7 @@ pub(crate) extern "system" fn allocation_info(
     count: u32,
     descs: *const ResourceDesc,
 ) -> *mut AllocationInfo {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceAllocationInfo);
     let descs = if descs.is_null() {
         &[][..]
     } else {
@@ -866,6 +869,7 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceAllocationInfo2);
     let descs = if descs.is_null() {
         &[][..]
     } else {
@@ -1038,6 +1042,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceCreateHeap);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1064,16 +1069,26 @@ pub(crate) extern "system" fn create_heap(
         desc,
         memory,
     });
-    object::hand_out(HEAP, heap, iid, &HEAP_IIDS, out)
+    let made = object::hand_out(HEAP, heap, iid, &HEAP_IIDS, out);
+    if made == S_OK {
+        crate::phonetail::counts(|| [
+            (crate::phonetail::Count::Heaps, 1),
+            (crate::phonetail::Count::HeapBytes, info.size),
+        ]);
+    }
+    made
 }
 
 extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceHeapQuery);
     object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
 extern "system" fn heap_release(this: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceHeapRelease);
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceHeapDesc);
     if !out.is_null() {
         // SAFETY: `this` is a heap; the title passes room for a description.
         unsafe { out.write((*this.cast::<Heap>()).desc) };
@@ -2216,6 +2231,7 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceHostTexture);
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2594,6 +2610,7 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceCreateCommitted);
     committed(heap, heap_flags, desc, crate::barriers::state_layout(state), clear, &[], iid, out)
 }
 
@@ -2640,6 +2657,10 @@ fn committed(
         out,
     );
     if made == S_OK {
+        crate::phonetail::counts(|| [
+            (crate::phonetail::Count::Resources, 1),
+            (crate::phonetail::Count::ResourceBytes, info.size),
+        ]);
         // SAFETY: on success the title's out pointer holds the resource.
         evented_from_creation(unsafe { out.read() }, Creation::Committed);
     }
@@ -2668,6 +2689,7 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceCreateCommitted3);
     let casts: &[u32] = if castable_count == 0 || castable.is_null() {
         &[]
     } else {
@@ -2702,6 +2724,7 @@ pub(crate) extern "system" fn create_at_address(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceCreateAtAddress);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -2749,9 +2772,11 @@ pub(crate) extern "system" fn create_at_address(
     // with its host copy's description, a buffer's as
     // `crate::shadow` makes the copy of memory the GPU owns.
     if made == S_OK && !this.is_null() && !out.is_null() {
+        crate::phonetail::count(crate::phonetail::Count::Resources, 1);
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
         if desc.dimension == BUFFER {
+            crate::phonetail::count(crate::phonetail::Count::ResourceBytes, desc.width);
             let size = desc.width.next_multiple_of(1 << 16);
             crate::poolheap::member(
                 object,
@@ -2761,6 +2786,7 @@ pub(crate) extern "system" fn create_at_address(
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
+            crate::phonetail::count(crate::phonetail::Count::ResourceBytes, title.size);
             let d = host_desc(&desc);
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
@@ -2805,6 +2831,7 @@ pub(crate) extern "system" fn create_at_address(
 /// it runs (its upload's drain goes ahead of every list of the submission
 /// that first could; `crate::mips` counts a layout that writes).
 fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceAtHandle);
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
     let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
@@ -2831,7 +2858,11 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
     *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    let made = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    if made == S_OK {
+        crate::phonetail::count(crate::phonetail::Count::Resources, 1);
+    }
+    made
 }
 
 /// Texture objects the title created at an address of its own
@@ -3032,6 +3063,7 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 /// A host texture for a texture the title placed in memory, with the
 /// resource description `desc` (words), made in the copy destination state.
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourcePlacedHostTexture);
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3212,6 +3244,7 @@ pub(crate) extern "system" fn create_placed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceCreatePlaced);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -3221,7 +3254,8 @@ pub(crate) extern "system" fn create_placed(
     }
     // SAFETY: the title passes one of our heaps.
     let h = unsafe { &*heap.cast::<Heap>() };
-    let fits = footprint(&desc).is_some_and(|info| {
+    let allocation = footprint(&desc);
+    let fits = allocation.as_ref().is_some_and(|info| {
         offset.is_multiple_of(info.alignment)
             && offset
                 .checked_add(info.size)
@@ -3250,6 +3284,10 @@ pub(crate) extern "system" fn create_placed(
         out,
     );
     if made == S_OK {
+        crate::phonetail::counts(|| [
+            (crate::phonetail::Count::Resources, 1),
+            (crate::phonetail::Count::ResourceBytes, allocation.map_or(0, |info| info.size)),
+        ]);
         // SAFETY: on success the title's out pointer holds the resource.
         evented_from_creation(unsafe { out.read() }, Creation::Heap);
     }
@@ -3257,6 +3295,7 @@ pub(crate) extern "system" fn create_placed(
 }
 
 extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceResourceQuery);
     object::answer(
         RESOURCE,
         iid,
@@ -3265,11 +3304,13 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceResourceRelease);
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceMap);
     // An object at a loaded handle has no memory: the title's use of the
     // pointer faults at the instruction that names the reader (said here
     // first, counted).
@@ -3310,11 +3351,13 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
 /// statement that its memory holds new contents (`crate::texevents`); the
 /// written range is not used (the title passes none for textures).
 extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceUnmap);
     if resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
         crate::texevents::object_unmapped(this);
     }
 }
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceResourceDesc);
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(resource(this).desc) };
@@ -3331,6 +3374,7 @@ pub(crate) extern "system" fn custom_heap_properties(
     nodes: u32,
     kind: u32,
 ) -> *mut HeapProperties {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceCustomHeapProperties);
     const CUSTOM: u32 = 4;
     const NOT_AVAILABLE: u32 = 1;
     const WRITE_BACK: u32 = 3;
@@ -3356,6 +3400,7 @@ pub(crate) extern "system" fn custom_heap_properties(
 }
 
 extern "system" fn gpu_address(this: This) -> u64 {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceGpuAddress);
     let r = resource(this);
     // (An object at a loaded handle answers with the handle: no title code
     // left standing asks a loaded texture's object for it, and one not found
@@ -3383,6 +3428,7 @@ extern "system" fn heap_properties(
     properties: *mut HeapProperties,
     flags: *mut u32,
 ) -> HRESULT {
+    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceHeapProperties);
     let r = resource(this);
     // SAFETY: either pointer may be null; otherwise the title passes room.
     unsafe {
