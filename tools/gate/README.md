@@ -124,6 +124,8 @@ job and row names with simple absolute paths without spaces. Keep every failure.
 
 Copy `suite-lane.example.json` to `suite-lane.local.json` beside the staged
 `gate.ps1`. Edit this private UTF-8 JSON file before any scout or Plan.
+Windows PowerShell 5.1 `Out-File` defaults to UTF-16, which the gate refuses.
+Use `Set-Content -Encoding ascii` for ASCII-only paths or save as UTF-8.
 The gate, Plan and Collect all read that file automatically. Keep it and
 both builds unchanged until collection. No runner or shell changes are needed.
 `-Lane` still labels the warm or cold cache.
@@ -142,16 +144,23 @@ both builds unchanged until collection. No runner or shell changes are needed.
   order using `/` separators. For each, concatenate the path, `|` and
   lowercase hex SHA-256 of the file bytes. Join with LF, no trailing LF.
   Hash the UTF-8 bytes without BOM using SHA-256. The example digest covers
-  `Z` containing ASCII `abc` and empty `vignette/a`. Compute the real digest
-  offline from the staged gate directory with `. .\suite.ps1` followed by
-  `Get-SuiteReplacementHash "$buildFolder\shader-replace"` for each build.
+  `Z` containing ASCII `abc` and empty `vignette/a`.
+
+Compute the digest offline for each build using absolute paths. If Plan
+refuses a digest mismatch, its message includes `got <digest>`.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command ". '<STAGE>\gate\suite.ps1'; Get-SuiteReplacementHash '<absolute build folder>\shader-replace'"
+```
 
 Plan checks both trees. The gate checks the current row's tree before
 launch. Plan records the SHA-256 of the exact lane file bytes (including
 any BOM) and the tree digest. Collect requires both in every run's build
 identity and checks the actual replacement path in `settings.txt` against the
 row. Suite summary settings use `gate.replacement_sha256` for comparison
-across distinct build folders.
+across distinct build folders. Keep both trees unchanged throughout the run.
+A temporary edit after the prelaunch check can escape detection if reverted
+before Collect.
 
 ### Timing and observation limits
 
@@ -200,7 +209,20 @@ Pass the following to held\batch21.ps1 for this and all subsequent jobs.
 
 The local probe requests the coast at noon, then the indoor metro negative at
 23:00 RAIN with a 90 degree turn. Look in the run's s93.log and s93-source.log.
-Check raw types, candidate units and handle equality on the staged VISE build.
+Check both `event=probe placed` lines. Each compares the first read at least
+one script second after the move with the requested scene point. Check
+`d` in metres against 1 m and the metro clock against `hour=23 minute=0`.
+RAIN is a request. Neither weather nor interior status is read back.
+Probe handles are lowercase byte hex. Samples carry actor type and driver
+status (0, 1 or unknown). XYZ and speed come from three numeric returns.
+Positions are metres, speed is reported in m/s pending a moving check, and
+yaw is converted from radians to degrees. Incomplete or non-printable
+samples fail with `truncated trace`. This example uses synthetic values.
+
+```text
+S93 run=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa seq=165 tick_ms=15089 event=sample x=-1102.213 y=789.837 z=5.900 yaw=0.00 speed=0.00 hour=12 minute=0 actor=ped driver=0 model=0x6B13B6B43F959856
+```
+
 Look for the raw LOAD_SCENE_START_SPHERE result in s93-source.log. Only
 a true start requires scene-loaded confirmation. Collision must be ready
 within 20 s at each placement. Slow collision at the far metro point can end
@@ -237,6 +259,7 @@ This enables timed observation. It never certifies a route.
   10 s, 20 s and end. Use actual vehicle centres for car and boat. Tighten
   `radius_m` as needed. Moving pins must all be more than two radii apart.
 * `heading_deg` is the measured initial actor yaw in degrees, 0 to 360.
+  The 5 degree comparison wraps at 360 before display rounding.
   `camera` is a scouting note in the form `mode yaw pitch fov`, a single word
   and three numbers in degrees. Inspect the shot separately. The note supplies
   no camera evidence.
@@ -245,9 +268,8 @@ This enables timed observation. It never certifies a route.
   Finish alignment and release setup inputs before timing. Use [] if unneeded
   on foot. Both drives need `door` = [x,y,z,yaw_degrees]. Drives and boat
   need a recorded boarding sequence, `seat` = -1 and `model` as the exact
-  decimal hash string from the trace. Numeric hashes use fixed decimal
-  (`%.0f`) without an exponent. A floating-point binding can lose low bits
-  above 2^53. Leave getters unconfirmed if exact identity is uncertain.
+  trace string (`0x` followed by 16 hex digits, preserving case, e.g.
+  `"0x6B13B6B43F959856"` is the observed pedestrian model).
   Leave irrelevant fields null.
 * `scenario_sha256` is SHA-256 over UTF-8 normalized scenario lines joined by
   LF without final LF. From the staged gate directory, obtain it after edits

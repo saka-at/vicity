@@ -6,12 +6,14 @@ local MODEL, SETTLE, SETUP = "@MODEL@", @SETTLE@, @SETUP@
 -- Script seconds between observer reads. Compare to receipt gaps before tuning.
 local SAMPLE_SECONDS = 0.1
 local t, seq, nextSample = 0, 0, 0
-local maxLoadMs, metroSince = 0, nil
+local maxLoadMs, metroSince, metroPlaced = 0, nil, nil
 local phase, since, stable = "init", 0, 0
 local ped, target, cam, dest, moving, boardAt
 local loading, held = false, false
 local U = "unknown"
 local function emit(event, data)
+    -- VISE passed 256 payload bytes. Budget nine digits for each counter.
+    assert(seq < 999999999 and t < 1000000, "trace counter overflow")
     seq += 1
     vise.log(string.format("S93 run=%s seq=%d tick_ms=%d event=%s %s", ID, seq, math.floor(t*1000), event, data or ""))
 end
@@ -21,26 +23,33 @@ end
 -- Scalar and by-value vector candidates from co-op. Enable timed use only
 -- after checking this VISE build. Never pass native output pointers.
 local seen = {}
--- Never use tostring's exponent form for numeric u64 values. Preserve
--- decimal strings verbatim if VISE supplies an exact representation.
 local function modelText(value)
-    if type(value) == "number" then return string.format("%.0f",value) end
-    return tostring(value)
+    if type(value) == "string" and #value == 18 and value:match("^0x%x+$") then return value end
+    return U
+end
+local function probeText(v, units)
+    if units == "handle" then
+        if type(v) ~= "string" or #v ~= 16 then return U end
+        local bytes = {}
+        for i = 1,16 do bytes[i] = string.format("%02x",string.byte(v,i)) end
+        return table.concat(bytes)
+    end
+    if units == "hash" then return modelText(v) end
+    if type(v) == "number" then return string.format("%.9g",v) end
+    if type(v) == "boolean" then return tostring(v) end
+    return U
 end
 local function read(name, sig, units, ...)
     local result = table.pack(pcall(call, name, sig, ...))
     if SCOUT and not seen[name] then
         local shape = {}
-        for i = 2, result.n do
-            local v = result[i]
-            table.insert(shape, typeof(v) .. ":" .. (if units == "hash" then modelText(v) else tostring(v)))
-            if type(v) == "table" then
-                for k, item in pairs(v) do
-                    table.insert(shape, tostring(k) .. "=" .. tostring(item))
-                end
+        local ok = result[1] and result[2] ~= nil
+        if ok then
+            for i = 2,math.min(result.n,if units == "m" or units == "m/s" then 4 else 2) do
+                local v = result[i]
+                table.insert(shape, type(v) .. ":" .. probeText(v,units))
             end
         end
-        local ok = result[1] and result[2] ~= nil
         emit("probe", (if ok then name else "unsupported:" .. name) .. " sig=" .. sig .. " candidate_units=" .. units .. " raw=" .. table.concat(shape, ","))
         seen[name] = true
     end
@@ -49,13 +58,28 @@ local function read(name, sig, units, ...)
 end
 local function vector(name, actor)
     local x,y,z = read(name, "h,b->v3", if name == "ENTITY::GET_ENTITY_COORDS" then "m" else "m/s", actor, false)
-    if type(x) == "table" then x,y,z = x.x or x[1],x.y or x[2],x.z or x[3]
-    elseif type(x) == "vector" then x,y,z = x.X,x.Y,x.Z end
     if type(x) == "number" and type(y) == "number" and type(z) == "number" then return x,y,z end
     return nil
 end
+local EMPTY_HANDLE = string.rep("\0",16)
 local function valid(h)
-    return h ~= nil and vise.native.handle_valid(h)
+    return h ~= nil and h ~= EMPTY_HANDLE and vise.native.handle_valid(h)
+end
+-- Never clamp a bad read to an apparently valid coordinate or speed.
+local function fixed(v, limit, format)
+    if type(v) == "number" and (format ~= "%d" or v >= 0) and math.abs(v) <= limit then return string.format(format,v) end
+    return "?"
+end
+local function coord(v)
+    return fixed(v,100000,"%.3f")
+end
+local function clockText(hour,minute)
+    return "hour="..fixed(hour,23,"%d").." minute="..fixed(minute,59,"%d")
+end
+local function placed(x,y,z,clock)
+    local d = if x then math.sqrt((x-dest[1])^2+(y-dest[2])^2+(z-dest[3])^2) else nil
+    emit("probe",string.format("placed x=%s y=%s z=%s req_x=%s req_y=%s req_z=%s d=%s %s",
+        coord(x),coord(y),coord(z),coord(dest[1]),coord(dest[2]),coord(dest[3]),fixed(d,999999,"%.3f"),clock))
 end
 local function state()
     local p = read("PLAYER::GET_PLAYER_PED","i32->h","handle",0)
@@ -67,23 +91,22 @@ local function state()
     if occupied then
         driver = read("VEHICLE::GET_PED_IN_VEHICLE_SEAT","h,i32->h","handle",vehicle,-1)
     end
-    local rawModel = read("ENTITY::GET_ENTITY_MODEL","h->u64","hash",actor)
-    local model = if rawModel then modelText(rawModel) else U
+    local model = modelText(read("ENTITY::GET_ENTITY_MODEL","h->u64","hash",actor))
     local x,y,z = vector("ENTITY::GET_ENTITY_COORDS",actor)
-    local yaw = read("ENTITY::GET_ENTITY_HEADING","h->f32","rad",actor)
+    local radians = read("ENTITY::GET_ENTITY_HEADING","h->f32","rad",actor)
+    local yaw = if type(radians) == "number" then math.deg(radians) % 360 else nil
     local a,b,c = vector("ENTITY::GET_ENTITY_SPEED_VECTOR",actor)
     local speed = if a then math.sqrt(a*a+b*b+c*c) else nil
     local hour = read("CLOCK::GET_CLOCK_HOURS","->i32","hour")
     local minute = read("CLOCK::GET_CLOCK_MINUTES","->i32","minute")
     local paused = read("CLOCK::_IS_CLOCK_PAUSED","->b","bool")
-    do
-        local fields = {actor=actor or U,x=x or U,y=y or U,z=z or U,yaw=yaw or U,speed=speed or U,
-            ped=ped,vehicle=vehicle or U,model=model or U,driver=driver or U,camera=U,created_cam=cam or U,
-            paused=if paused == nil then U else paused,hour=hour or U,minute=minute or U,weather=U,indoors=U}
-        local parts = {}
-        for k,v in pairs(fields) do table.insert(parts,k.."="..tostring(v)) end
-        emit("sample",table.concat(parts," "))
-    end
+    local clock = clockText(hour,minute)
+    local seat = if vehicle == nil or (occupied and driver == nil) then U elseif driver == ped then "1" else "0"
+    local degrees = fixed(yaw,360,"%.2f")
+    if degrees == "360.00" then degrees = "0.00" end
+    emit("sample",string.format("x=%s y=%s z=%s yaw=%s speed=%s %s actor=%s driver=%s model=%s",
+        coord(x),coord(y),coord(z),degrees,fixed(speed,1000,"%.2f"),clock,
+        if occupied then "vehicle" else "ped",seat,model))
     if not SCOUT then
         assert(p == ped and exists == true and vehicle ~= nil,"actor lost")
         assert(x and type(yaw) == "number" and speed,"missing geometry")
@@ -93,12 +116,12 @@ local function state()
             assert((x-TP[1])^2+(y-TP[2])^2+(z-TP[3])^2 < 16,"lost placement")
         end
         if phase == "settle" and t-since >= SETTLE then
-            local diff = yaw-START_YAW
-            assert(math.abs(math.atan2(math.sin(diff),math.cos(diff))) <= math.rad(5),"wrong heading")
+            local diff = (yaw-START_YAW+180) % 360 - 180
+            assert(math.abs(diff) <= 5,"wrong heading")
         end
         if target ~= ped then assert(driver == ped and model == MODEL,"seat/model lost") end
     end
-    return actor,driver,model,speed,x,y,z
+    return actor,driver,model,speed,x,y,z,clock
 end
 local function transition(nextPhase)
     phase,since,stable = nextPhase,t,0
@@ -173,10 +196,10 @@ local function tick()
     -- Keep flight motion and release on the tick clock. Only advance
     -- observation-dependent phases on fresh samples, never cached state.
     local sample = t >= nextSample
-    local actor,driver,model,speed,x,y,z
+    local actor,driver,model,speed,x,y,z,clock
     if sample then
         nextSample = math.max(nextSample+SAMPLE_SECONDS,t)
-        actor,driver,model,speed,x,y,z = state()
+        actor,driver,model,speed,x,y,z,clock = state()
     end
     if ROUTE then
         if phase == "settle" then pose(0)
@@ -212,7 +235,7 @@ local function tick()
         transition("placed")
     elseif phase == "placed" then
         if age < 1 then return end
-        if not SCOUT then
+        if SCOUT then placed(x,y,z,clock) else
             local distance = (x-dest[1])^2 + (y-dest[2])^2 + (z-dest[3])^2
             assert(distance < 16,"placement drift")
         end
@@ -237,7 +260,7 @@ local function tick()
         stable = if SCOUT or speed < 0.5 then stable+1 else 0
         if stable < 5 or age < SETTLE then return end
         emit("world_done","max_load_ms="..tostring(maxLoadMs))
-        emit("view_ready","created_cam="..tostring(cam or U).." camera=unknown")
+        emit("view_ready","created_cam="..(if cam then "1" else U).." camera=unknown")
         moving = t
         transition("lead")
     elseif phase == "lead" then
@@ -256,7 +279,11 @@ local function tick()
             call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET","h,v3,b,b,b,f32->",ped,dest[1],dest[2],dest[3]+0.4,false,false,false,0)
             call("ENTITY::SET_ENTITY_HEADING","h,f32->",ped,dest[4])
             clear()
-            metroSince = nil
+            metroSince,metroPlaced = nil,t
+        elseif metroPlaced and t-metroPlaced >= 1 then
+            -- Fresh sample after both the 23:00 RAIN request and the metro move.
+            placed(x,y,z,clock)
+            metroPlaced = nil
         end
     end
 end

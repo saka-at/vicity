@@ -644,7 +644,7 @@ function Get-SuiteRoute($m,$root,$path,$scenario,$policy) {
         $r.Setup += [pscustomobject]@{T=$at;Text=($s -split ' ',2)[1]}
     }
     if ($r.Kind -in 'drive','boat') {
-        if (!$r.Setup.Count -or "$($entry.seat)" -ne '-1' -or "$($entry.model)" -notmatch '^[1-9]\d{0,19}$' -or
+        if (!$r.Setup.Count -or "$($entry.seat)" -ne '-1' -or $entry.model -isnot [string] -or $entry.model -cnotmatch '^0x[0-9A-Fa-f]{16}\z' -or
             !@($g.Steps | Where-Object { $_.T -eq 0 -and $_.Text -cmatch '^trigger r (.+)$' -and [double]$Matches[1] -gt 0 }).Count) { throw 'driver setup or throttle' }
     } elseif ($g.Steps.Count) { throw 'no timed pad motion here' }
     if ([bool]$g.Route -ne ($r.Kind -eq 'flyover')) { throw 'wrong flight slot' }
@@ -685,7 +685,7 @@ function Get-SuiteLua($r,$g) {
         $p=@($r.Entry.door); $p[3]=[double]$p[3]*[Math]::PI/180
         $door='{'+(($p | ForEach-Object { ([double]$_).ToString($Inv) }) -join ',')+'}'
     }
-    $startYaw=([double]$r.Entry.heading_deg*[Math]::PI/180).ToString($Inv)
+    $startYaw=([double]$r.Entry.heading_deg).ToString($Inv)
     $WorldLua=$WorldLua.Replace('@START_YAW@',$startYaw)
     $setup=if ($r.Setup.Count) { $r.Setup[-1].T.ToString($Inv) } else { '0' }
     $WorldLua=$WorldLua.Replace('@SCOUT@',$r.Scout.ToString().ToLowerInvariant())
@@ -747,10 +747,22 @@ function Assert-SuiteLoad($detail) {
         throw 'collision/load timeout or missing load evidence'
     }
 }
+# Shared with Collect. Require the complete final field even when XYZ survived.
+function Read-SuiteSample($line,$detail) {
+    $xyz='-?[0-9]{1,6}\.[0-9]{3}'
+    $pattern="^ x=(?<x>$xyz) y=(?<y>$xyz) z=(?<z>$xyz)" +
+        ' yaw=(?<yaw>[0-9]{1,3}\.[0-9]{2}|\?) speed=(?<speed>[0-9]{1,4}\.[0-9]{2}|\?)' +
+        ' hour=(?:[0-9]{1,2}|\?) minute=(?:[0-9]{1,2}|\?) actor=(?<actor>ped|vehicle)' +
+        ' driver=(?<driver>0|1|unknown) model=(?<model>0x[0-9A-Fa-f]{16}|unknown)\z'
+    if ($line -cmatch '[^ -~]' -or $detail -cnotmatch $pattern) { throw 'truncated trace' }
+    $Matches
+}
 function Receive-SuiteEvent($r,$line,$now) {
-    if ($line -notmatch "S93 run=$($r.Nonce) seq=(\d+) tick_ms=(\d+) event=(\w+)(.*)$") { return }
+    if (!$line.Contains("S93 run=$($r.Nonce) ")) { return }
+    if ($line -cnotmatch "S93 run=$($r.Nonce) seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|probe|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
     $n=[int]$Matches[1]; $tick=[long]$Matches[2]; $event=$Matches[3]; $detail=$Matches[4]
     $r.Trace.Add("$(Get-Stamp) $($Matches[0])")
+    if ($event -eq 'sample') { [void](Read-SuiteSample $line $detail) }
     if ($n -ne $r.Seq+1 -or $tick -lt $r.Tick) { throw 'trace loss or duplicate' }
     $r.Seq=$n; $r.Tick=$tick
     if ($event -eq 'sample') { $r.Last=$now; return }
@@ -764,7 +776,7 @@ function Receive-SuiteEvent($r,$line,$now) {
             if ($r.Index -ne $r.Setup.Count) { throw 'incomplete setup' }
             Add-Line "world step confirmed: $($seg.Name) $(Get-WorldText $seg)"
         }
-        view_ready { if ($r.Kind -eq 'flyover' -and $detail -notmatch 'created_cam=-?[1-9]\d* ') { throw 'camera fallback' } }
+        view_ready { if ($r.Kind -eq 'flyover' -and $detail -notlike '* created_cam=1 *') { throw 'camera fallback' } }
         motion_ready {
             $r.Ready=$now
             Add-Line "route ready: $($seg.Name) run=$($r.Nonce) receipt_s=$now tick_ms=$tick camera=unknown"

@@ -31,7 +31,7 @@
         "<seconds pad-step>"
       ],
       "door": "<x y z yaw>",
-      "model": "<hash>",
+      "model": "<0x followed by 16 hex digits>",
       "seat": -1,
       "heading_deg": "<initial actor yaw>",
       "camera": "<view yaw pitch fov>",
@@ -51,7 +51,7 @@
         "<seconds pad-step>"
       ],
       "door": "<x y z yaw>",
-      "model": "<hash>",
+      "model": "<0x followed by 16 hex digits>",
       "seat": -1,
       "heading_deg": "<initial actor yaw>",
       "camera": "<view yaw pitch fov>",
@@ -125,7 +125,7 @@
         "<seconds pad-step>"
       ],
       "door": null,
-      "model": "<hash>",
+      "model": "<0x followed by 16 hex digits>",
       "seat": -1,
       "heading_deg": "<initial actor yaw>",
       "camera": "<view yaw pitch fov>",

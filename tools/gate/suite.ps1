@@ -88,29 +88,25 @@ function Assert-Checkpoint($entry,$index,$point,$speed) {
 function Assert-Trace($trace,$nonce,$entry,$start,$end) {
     $seq=0; $last=$null; $index=0; $events=@(); $actor=$null; $previous=-1
     foreach ($line in $trace) {
-        if ($line -notmatch "^(\S+Z) S93 run=$nonce seq=(\d+) tick_ms=(\d+) event=(\w+)(.*)$") { throw 'wrong trace' }
+        if ($line -cnotmatch "^(\S+Z) S93 run=$nonce seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|probe|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
+        if ($Matches[4] -eq 'sample') { $fields=Read-SuiteSample $line $Matches[5] }
         $seq++
         if ([int]$Matches[2] -ne $seq -or [long]$Matches[3] -lt $previous) { throw 'trace discontinuity' }
         $previous=[long]$Matches[3]
         if ($Matches[4] -eq 'world_done') { Assert-SuiteLoad $Matches[5] }
+        if ($Matches[4] -eq 'view_ready' -and $entry.kind -eq 'flyover' -and $Matches[5] -notlike '* created_cam=1 *') { throw 'missing camera handle' }
         if ($Matches[4] -ne 'sample') { $events+=$Matches[4]; continue }
         $at=[DateTimeOffset]::Parse($Matches[1],$Inv)
         if ($at -lt $start -or $index -eq 4) { continue }
-        $fields=@{}
-        foreach ($kv in $Matches[5].Trim().Split(' ')) {
-            $v=$kv.Split('='); $fields[$v[0]]=$v[1]
-        }
         if ($last -and ($at-$last).TotalMilliseconds -gt 500) { throw 'sample gap' }
         $last=$at
         if (!$fields.actor -or $fields.actor -eq 'unknown' -or ($actor -and $fields.actor -ne $actor)) { throw 'actor lost' }
         $actor=$fields.actor
-        if ($fields.indoors -eq 'true' -or $fields.camera -eq 'fallback') { throw 'indoor or camera fallback' }
-        if ($entry.kind -in 'boat','drive' -and (!$fields.ped -or $fields.driver -ne $fields.ped -or
-            $fields.model -ne $entry.model -or $fields.vehicle -ne $actor)) { throw 'seat/model lost' }
-        if ($entry.kind -in 'on-foot','flyover' -and $actor -ne $fields.ped) { throw 'unexpected vehicle' }
-        if ($entry.kind -eq 'flyover' -and $fields.created_cam -notmatch '^-?[1-9]\d*$') { throw 'missing camera handle' }
+        if ($entry.kind -in 'boat','drive' -and ($actor -ne 'vehicle' -or $fields.driver -ne '1' -or
+            $fields.model -cne $entry.model)) { throw 'seat/model lost' }
+        if ($entry.kind -in 'on-foot','flyover' -and $actor -ne 'ped') { throw 'unexpected vehicle' }
         $speed=ConvertTo-Number $fields.speed 0 1000 'speed'
-        [void](ConvertTo-Number $fields.yaw -1000 1000 'yaw')
+        [void](ConvertTo-Number $fields.yaw 0 360 'yaw')
         $xyz=@(foreach ($k in 'x','y','z') { ConvertTo-Number $fields[$k] -100000 100000 $k })
         if ($entry.kind -eq 'on-foot') { Assert-Checkpoint $entry 0 $xyz $speed }
         $target=if ($index -eq 3) { $end } else { $start.AddSeconds(10*$index) }
