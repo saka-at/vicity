@@ -124,7 +124,7 @@ trigger resets. A partial write or acknowledgement cannot claim that ID.
 | Workload | CSV `draws`, `dropped`, board exclusions and kept time. Optional activity check exports `rt-stream.csv` with frame, segment and triangle counts | Streamed triangles aligned to kept rows. The optional RT audit alone does not prove complete coverage. |
 | Replay and resets | Scenario requests, `pad step not written` failures in gate-lines, some input log lines (summary retains at most 16) | Complete ordered requested, written and consumed IDs including neutral reset acknowledgements. |
 | Interference | Pad changes in `input-recorded.txt`, reconstructed entry holds in `input-recorded-segments.txt`, `person_input` and report note when detected | Positive observation of no held/manual input across devices and no menu input after world control. Silence is insufficient. V1 conservatively rejects any recorded human pad use. |
-| Exact pacing | CSV `unix_ms`, `presents_us`, frame lines, summary `board.figures`, `board.eligibility` v2 including stalls and `scored_us` | Available with complete current logs. Legacy or estimated data cannot score. A log is complete when every byte reads as UTF-8, the engine's `host device: selected` line comes before the play clock (no Present precedes it), and an engine line after the end of scored time and the driver's `vicity-engine.exe exited with` line are present. No run scores whose log says `Present did not plainly succeed` anywhere, with a time or without (the engine says it once per result code and after the call, and the CSV rows carry no count, so no time proves the Present outside scored rows). No scored row may begin before its segment's start marker by any amount (row start to the CSV's millisecond, marker to the log's microsecond). Records without `board.eligibility.present_results` = `every line of a complete log` are legacy. |
+| Exact pacing | CSV `unix_ms`, `presents_us`, frame lines, `board.figures`, `board.interior` and `board.eligibility` v2 | Rebuild legacy summaries from complete logs. Require `present_results` equal to `strict log and interior rows`, `play_start` matching the gameplay clock and exact `scored_us` for every segment. See below. |
 | Completion | Reporter verdict, stop and exit lines, launcher rejection and restore fields when wrapped | `terminal_ok` after verified exit and restoration (#97). A reporter PASS can precede cleanup. This proposed field must come from the finalizer. |
 
 ## Results
@@ -153,17 +153,51 @@ ms is worse. For p99, `board.rs` sorts frame times from fastest to slowest
 and takes zero-based index `floor(n * 0.99)`, capped at the last index.
 With 100 frames this is the longest frame.
 
-Only the scored board can decide. The whole-gameplay medians and the
-segments' frame-line medians (one frame line every 5 s, not the CSV's
-seconds) include time outside the scored rows. Standalone `compare` prints
-them labelled unscored and never names a winner from them.
+### Log coverage and segment boundaries
 
-Standalone `compare` (A/B pairs of summaries, not `suite compare`) names a
-side only under this rule. The runs must be independent: each run (its
-play clock start) given once, never twice on one side or on both. B must
-differ from A (an A/A comparison measures the noise). There must be at least
-3 + 3 runs, or `--min-pairs <n>` more (never fewer; the phone route needs
-6 + 6); summaries carry no suite or scenario minimum.
+A complete log needs an INFO host device selection with adapter, vendor
+and VRAM strictly before play, a complete INFO host frame or recognized
+title ending strictly after the last measured stretch, and a gate INFO exit
+with eight hex digits at or after that engine evidence. An optional exit
+description must match the code. A diagnostic PASS alone does not qualify.
+
+Scan raw and colour-stripped lines for `Present did not plainly succeed`
+anywhere, even without a timestamp. The engine logs each code only once,
+after the call. A warning at any time disqualifies the run. Only numeric
+ANSI SGR colours are stripped. Require a valid UTC timestamp, level, target
+and message on nonempty lines. Malformed lines, suspect warning fragments,
+non-finite numbers and replacement characters invalidate coverage. The one
+exception after a verified exit is an isolated ASCII word of one to ten
+letters, one space and one replacement character. That line is too short
+to contain a marker or warning and never supplies evidence.
+
+For each segment (or gameplay after the skip), take rows ending from one
+second after the start through the end, inclusive. Reject a candidate
+starting before the exact start or extending past the end. Reject total
+present time over the segment duration. Require the existing continuity,
+draw, drop and stall checks even on the first and last candidates.
+`board.figures`, the interval map and `scored_us` preserve this full
+measurement and its usual draw exclusions for diagnostics and suite checks.
+
+Standalone `compare` uses only `board.interior` for its screen. The CSV
+clock is truncated to milliseconds after the presenting thread cuts a row.
+Discard the first and last candidate of **each** stretch in every run,
+before applying the draw filter. The first guard begins at a recorded
+stamp at or after the marker. Its cut follows that stamp, so the next
+row starts inside. The last guard puts the preceding cut at least one
+row before the end stamp. Require at least one kept interior row per
+stretch. A difference in candidate counts precludes a verdict even when
+the diagnostic phase allowance permits comparison. Neither guard's
+presents, whole-gameplay medians nor segment frame-line medians can vote.
+
+### Standalone comparison
+
+Require one valid 64-digit engine SHA-256 per run, compared without regard
+to hex case. Check every within-side pair and a consistent set of A/B
+differences even under `--other-pc`. A path cannot mask conflicting
+non-path values. A/A measures noise. Require unique, non-overlapping play
+clocks and 3 to 32 pairs. Use `--min-pairs` for a higher minimum, including
+6 for the phone route. The summaries carry no scenario minimum.
 
 Pairing. The files are given as `a1 b1 a2 b2 ...`: A is every file at an
 odd place, B every file at an even place. The runs, ordered by their play
@@ -177,23 +211,25 @@ lists the pairs as blocks (`pairs (blocks of two in play clock order): 1 a1
 b1, 2 b2 a2, ...`, each block's runs in play order). Runs that form no blocks
 are paired as given, for the numbers only.
 
-Days. Every run must start on one calendar day in local time (this PC's
-time zone, or `--utc-offset +HH:MM` / `-HH:MM`); the lab never pools runs of
-different days. `--allow-multi-day` lifts this. The output prints the day or
-days of the runs (`day of the runs (local time): 2026-12-18`), and runs of
-several days without the flag get `no verdict: the runs are from more than
-one day`.
+Read each play start at UTC microsecond precision, converted to this PC's
+local day or the specified `--utc-offset`. A run crossing midnight counts
+on its start day. Unknown local offsets prevent a verdict. Different
+start days require `--allow-multi-day`.
 
-Then, per board figure, with `d` the B - A difference of each pair and
-`SE = sd(d) / sqrt(n)` (`sd` with `n - 1`), a side is named only when
-`sd(d) > 0` and `|mean(d)| > t95(n - 1) * SE`. The verdict needs average
-fps and p99 frame ms to name the same side. Otherwise the numbers are
-printed with `no verdict: <reason>`, such as `n too small`. A refused or
-undecided comparison names no side for any figure; JSON `verdict.rule`
-records the pairing, the pairs' files, the days and their zone.
+For interior average FPS and p99 frame ms, quantise each input to
+hundredths before subtracting. Withhold a verdict outside the arithmetic
+range of ten million units per input. For each figure report paired
+`n`, mean difference, sample standard deviation (divisor `n - 1`),
+`SE = sd / sqrt(n)` and `t = mean / SE` when defined. A figure qualifies
+only if the sample deviation exceeds one hundredth and absolute t exceeds
+the two-sided 95% Student cutoff at `n - 1` degrees of freedom. Round the
+cutoff up to six decimal places and retain any stricter historical cutoff.
+The comparison uses squared integer sums, independently of display rounding.
 
-The verdict is a screening aid, not a merge decision: a merge decision still
-needs the lab's predeclared reading rule.
+Both figures must favor the same side (higher FPS, lower p99). Only the
+joint screen can name a side. Otherwise read `no verdict` and the reason.
+JSON `verdict.rule` records the files, pairing, days and zone. The lab
+applies its own predeclared rule for merge decisions.
 
 `suite compare` takes a single pair per scene: an observation. It names no
 winner and uses no significance threshold. Repeats are needed to

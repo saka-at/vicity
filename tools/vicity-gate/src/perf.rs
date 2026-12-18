@@ -104,6 +104,8 @@ pub fn parse(text: &str) -> Result<Log, String> {
     let mut last_clock: Option<f64> = None;
     for line in lines {
         let cells: Vec<&str> = line.split(',').collect();
+        // Optional columns otherwise silently turn overflow into missing data.
+        log.invalid_cells |= cells.iter().any(|cell| cell.trim().parse::<f64>().is_ok_and(|n| !n.is_finite()));
         let num = |i: usize| cells.get(i).and_then(|c| c.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
         let opt = |i: Option<usize>| i.and_then(num).unwrap_or(0.0);
         let (Some(t), Some(fps), Some(p50), Some(p99), Some(max)) = (num(t), num(fps), num(p50), num(p99), num(max)) else {

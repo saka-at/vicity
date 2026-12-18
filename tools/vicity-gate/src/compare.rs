@@ -49,7 +49,7 @@ pub enum Zone {
     /// A fixed offset from UTC, in seconds (`--utc-offset`).
     Fixed(i64),
     /// This PC's zone: the offset from UTC, in seconds, at a time given in
-    /// seconds since 1970 (None: unknown, then UTC).
+    /// seconds since 1970 (None: unknown, no screen).
     Local(fn(i64) -> Option<i64>),
 }
 
@@ -68,7 +68,10 @@ impl Zone {
         let offset = match self {
             Zone::Utc => 0,
             Zone::Fixed(o) => o,
-            Zone::Local(f) => f(s).unwrap_or(0),
+            Zone::Local(f) => match f(s) {
+                Some(offset) if (-50_400..=50_400).contains(&offset) => offset,
+                _ => return "unknown".into(),
+            },
         };
         let (y, m, d) = crate::report::civil_from_days((s + offset).div_euclid(86_400));
         format!("{y:04}-{m:02}-{d:02}")
@@ -177,9 +180,12 @@ fn summary_keys(j: &Json) -> Result<(), String> {
             }
         }
     }
-    check(&["board"], &["measured", "min_draws", "figures", "segments", "eligibility"])?;
+    check(&["board"], &["interior", "measured", "min_draws", "figures", "segments", "eligibility"])?;
     check(&["board", "figures"], &["frame_times", "frames", "seconds", "rows", "rows_left_out"])?;
-    check(&["board", "eligibility"], &["schema", "clock", "source", "confidence", "present_results", "problems", "stalls",
+    check(&["board", "interior"], &["fps", "frame_ms", "frame_times", "rows", "frames", "seconds", "rows_left_out"])?;
+    check(&["board", "interior", "fps"], &["average"])?;
+    check(&["board", "interior", "frame_ms"], &["p99"])?;
+    check(&["board", "eligibility"], &["play_start", "schema", "clock", "source", "confidence", "present_results", "problems", "stalls",
         "frame_windows_ms", "segments"])?;
     if let Some(board) = j.get("board") {
         for seg in list(board, "segments").unwrap_or_default() {
@@ -200,7 +206,20 @@ fn summary_keys(j: &Json) -> Result<(), String> {
     Ok(())
 }
 
+fn safe_numbers(j: &Json) -> bool {
+    match j {
+        // Even diagnostic sums and squares must stay representable.
+        Json::Num(n) => n.is_finite() && n.abs() <= 1e100,
+        Json::Arr(items) => items.iter().all(safe_numbers),
+        Json::Obj(fields) => fields.iter().all(|(_, v)| safe_numbers(v)),
+        _ => true,
+    }
+}
+
 pub fn summary_of(file: &str, j: Json, pass: Option<&str>) -> Result<Selection, String> {
+    if !safe_numbers(&j) {
+        return Err(format!("{file}: non-finite or out-of-range numeric input"));
+    }
     let context = |e| format!("{file}: {e}");
     unique_keys(&j, &["schema"]).map_err(context)?;
     if j.get("schema").and_then(Json::str) != Some(BENCH_SCHEMA) {
@@ -318,7 +337,6 @@ struct Stretch {
     name: String,
     duration: i64,
     scored_us: i64,
-    rounding_us: u64,
     intervals: Vec<(i64, i64, bool)>,
 }
 
@@ -336,7 +354,7 @@ fn aligned(left: &[Stretch], right: &[Stretch]) -> bool {
             // end can fit one more full row at the very same start phase.
             && x[0].0.abs_diff(y[0].0) < 1000
             && trailing(a).abs_diff(trailing(b)) < 1000
-            && a.scored_us.abs_diff(b.scored_us) + a.rounding_us + b.rounding_us <= MAX_SCORED_DIFF_US
+            && a.scored_us.abs_diff(b.scored_us) <= MAX_SCORED_DIFF_US
             && x.iter().zip(y).all(|(&(start, end, keep), &(s, e, k))| {
                 keep == k && (keep || (start.abs_diff(s) < 1000 && end.abs_diff(e) < 1000))
             })
@@ -367,16 +385,8 @@ fn interval_failure(summary: &Json) -> String {
         let details = problems.iter().filter_map(Json::str).collect::<Vec<_>>().join(", ");
         return format!("interval evidence failed ({details})");
     }
-    // Older /2 summaries can use rounded board seconds only for short rows.
-    let legacy_long_row = |seg: &Json| {
-        seg.get("scored_us").is_none() && list(seg, "intervals").is_some_and(|rows| rows.iter().any(|row| {
-            let Json::Arr(parts) = row else { return false };
-            let [a, b, Json::Bool(_)] = parts.as_slice() else { return false };
-            integer(a).zip(integer(b)).is_some_and(|(a, b)| b - a > crate::perf::STALL_MS)
-        }))
-    };
     if proof.get("schema").and_then(Json::str).is_some_and(|s| s != "vicity-eligibility/2")
-        || list(proof, "segments").is_some_and(|segments| segments.iter().any(legacy_long_row))
+        || list(proof, "segments").is_some_and(|segments| segments.iter().any(|seg| seg.get("scored_us").is_none()))
         // From before the Present results were looked for: no proof of them.
         || proof.get("present_results").and_then(Json::str) != Some(PRESENT_RESULTS_CHECKED)
     {
@@ -400,6 +410,7 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
     let draws = board.get("min_draws")?.num()?;
     if proof.get("schema")?.str()? != "vicity-eligibility/2"
         || proof.get("clock")?.str()? != "gate play clock"
+        || proof.get("play_start")?.str()? != gameplay.get("start")?.str()?
         || gameplay.get("source")?.str()? != "gate play clock"
         || proof.get("source")?.str()? != "unix_ms+presents_us"
         || proof.get("confidence")?.str()? != "row"
@@ -415,13 +426,18 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
     {
         return None;
     }
-    let timestamp = |obj: &Json, key: &str| {
+    let micros = |obj: &Json, key: &str| {
         let t = crate::report::parse_time(obj.get(key)?.str()?)?;
-        Some((t * 1000.0).round() as i64)
+        Some((t * 1e6).round() as i64)
     };
-    let start = timestamp(gameplay, "start")?;
-    let duration = timestamp(gameplay, "end")? - start;
-    let skip = (j.at(&["thresholds", "skip_s"])?.num()? * 1000.0).round() as i64;
+    let ms = |us: i64| (us as f64 / 1000.).round() as i64;
+    let start_us = micros(gameplay, "start")?;
+    let end_us = micros(gameplay, "end")?;
+    let start = ms(start_us);
+    let duration = ms(end_us) - start;
+    let skip_us = (j.at(&["thresholds", "skip_s"])?.num()? * 1e6).round() as i64;
+    if skip_us < 0 || skip_us >= end_us - start_us { return None; }
+    let skip = ms(skip_us);
     let route = j.at(&["identity", "build", "input"])?.str()?;
     if route.trim().is_empty() || route == "none" || duration <= 0
         || ((gameplay.get("seconds")?.num()? * 1000.0).round() - duration as f64).abs() > 1.0
@@ -452,13 +468,20 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
         return None;
     }
     let mut segments = Vec::new();
-    let (mut measured, mut excluded, mut previous_end) = (0, 0, 0);
+    let mut interior_rows = 0;
+    let mut interior_total = 0;
+    let (mut measured, mut excluded, mut previous_end) = (0, 0, start_us);
     for (id, seg) in stretches.iter().enumerate() {
         let origin = integer(seg.get("origin_ms")?)?;
         let name = seg.get("name")?.str()?;
         let length = integer(seg.get("duration_ms")?)?;
+        let (from_us, to_us) = match recorded.get(id) {
+            Some(actual) => (micros(actual, "start")?, micros(actual, "end")?),
+            None => (start_us + skip_us, end_us),
+        };
         if integer(seg.get("id")?)? != segments.len() as i64 || name.is_empty()
-            || origin < previous_end || length <= 0
+            || from_us < previous_end || to_us > end_us || length <= 0
+            || ms(from_us) - start != origin || ms(to_us) - ms(from_us) != length
         {
             return None;
         }
@@ -469,12 +492,10 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
             let Json::Arr(parts) = span else { return None };
             let [a, b, Json::Bool(keep)] = parts.as_slice() else { return None };
             let (a, b) = (integer(a)?, integer(b)?);
-            // inside() includes ends from start + 1 s. The previous row
-            // ends before that cut, even if this row straddles the marker.
-            // A kept row that began before the marker, by any amount, scores
-            // time before the segment (report.rs refuses it to the
-            // microsecond; this is for any record).
-            if b - a < crate::perf::MIN_ROW_MS || b > length || (*keep && a < 0)
+            // Restore absolute CSV stamps before checking the precise
+            // markers. A zero offset in the rounded map can still straddle.
+            if b - a < crate::perf::MIN_ROW_MS || b > length || a < 0
+                || (ms(from_us) + a) * 1000 < from_us || (ms(from_us) + b) * 1000 > to_us
                 || if intervals.is_empty() { a > 1000 || b < 1000 } else { a != cursor }
             {
                 return None;
@@ -486,6 +507,11 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
         if measured == before || length - cursor >= crate::perf::STALL_MS {
             return None;
         }
+        let middle = intervals.iter().skip(1).take(intervals.len().saturating_sub(2));
+        let kept = middle.clone().filter(|r| r.2).count();
+        if kept == 0 { return None; }
+        interior_rows += kept;
+        interior_total += middle.count();
         let first = intervals[0];
         let mut start_crossing = false;
         let mut end_crossing = false;
@@ -507,20 +533,13 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
         if (first.0 != 0 && !start_crossing) || (length - cursor >= 1000 && !end_crossing) {
             return None;
         }
-        previous_end = origin + length;
-        if previous_end > duration {
-            return None;
-        }
+        previous_end = to_us;
         if recorded.is_empty() {
-            if name != "gameplay" || origin.abs_diff(skip) > 1 || previous_end != duration {
-                return None;
-            }
+            if name != "gameplay" || origin.abs_diff(skip) > 1 { return None; }
         } else {
             let actual = &recorded[id];
             let stats = &boards[id];
             if actual.get("name")?.str()? != name || stats.get("name")?.str()? != name
-                || timestamp(actual, "start")? - start != origin
-                || timestamp(actual, "end")? - start != previous_end
                 || stats.get("frame_times")?.str()? != "per frame"
                 || integer(stats.get("rows")?)? != measured - before
                 || integer(stats.get("rows_left_out")?)? != excluded - left_out
@@ -530,21 +549,26 @@ fn windows(j: &Json) -> Option<Vec<Stretch>> {
         }
         let stats = if recorded.is_empty() { figures } else { &boards[id] };
         let rounded_us = (stats.get("seconds")?.num()? * 1e6).round() as i64;
-        let (scored_us, rounding_us) = match seg.get("scored_us") {
-            Some(value) => (integer(value)?, 0),
-            // Earlier /2 reporters certified short rows only. Board
-            // seconds are rounded to the nearest hundredth.
-            None if intervals.iter().all(|&(a, b, _)| b - a <= crate::perf::STALL_MS) => (rounded_us, 5000),
-            None => return None,
-        };
+        let scored_us = integer(seg.get("scored_us")?)?;
         let kept_ms: i64 = intervals.iter().filter(|row| row.2).map(|row| row.1 - row.0).sum();
         let slack_us = (measured - before) as u64 * 2000;
-        if scored_us <= 0 || scored_us.abs_diff(rounded_us) > 5000
-            || scored_us.abs_diff(kept_ms.checked_mul(1000)?) > slack_us + rounding_us
+        let span_us = to_us - from_us;
+        if scored_us > span_us || scored_us <= 0 || scored_us.abs_diff(rounded_us) > 5000
+            || scored_us.abs_diff(kept_ms.checked_mul(1000)?) > slack_us
         {
             return None;
         }
-        segments.push(Stretch { name: name.into(), duration: length, scored_us, rounding_us, intervals });
+        segments.push(Stretch { name: name.into(), duration: length, scored_us, intervals });
+    }
+    let interior = board.get("interior")?;
+    if interior.get("frame_times")?.str()? != "per frame"
+        || integer(interior.get("rows")?)? != interior_rows as i64
+        || integer(interior.get("rows_left_out")?)? != (interior_total - interior_rows) as i64
+        || integer(interior.get("frames")?)? <= 0 || interior.get("seconds")?.num()? <= 0.
+        || interior.at(&["fps", "average"])?.num()? <= 0.
+        || interior.at(&["frame_ms", "p99"])?.num()? < 0.
+    {
+        return None;
     }
     if segments.is_empty() || measured != integer(figures.get("rows")?)?
         || excluded != integer(figures.get("rows_left_out")?)?
@@ -560,6 +584,7 @@ struct Run {
     /// Which run it is: its play clock's start (gameplay.start), to the
     /// microsecond. Two files of one run have the same.
     identity: Option<i64>,
+    end: Option<i64>,
     verdict: String,
     build: Option<String>,
     title: Option<String>,
@@ -586,6 +611,7 @@ struct Run {
     /// performance log: how the frame times were had, and the figures.
     /// How the frames were had, that and what was measured, and the figures.
     board: Option<(String, String, Vec<Option<f64>>)>,
+    interior: [Option<f64>; 2],
 }
 
 impl Run {
@@ -608,9 +634,14 @@ impl Run {
         Ok(Run {
             file: file.to_owned(),
             identity: s(&["gameplay", "start"]).and_then(|t| crate::report::parse_time(&t)).map(|t| (t * 1e6).round() as i64),
+            end: s(&["gameplay", "end"]).and_then(|t| crate::report::parse_time(&t)).map(|t| (t * 1e6).round() as i64),
             verdict: s(&["verdict"]).unwrap_or_default(),
             // (`jaxe_sha256`: a run's from before the rename to ViCity.)
-            build: s(&["identity", "build", "vicity_sha256"]).or_else(|| s(&["identity", "build", "jaxe_sha256"])),
+            build: match (j.at(&["identity", "build", "vicity_sha256"]), j.at(&["identity", "build", "jaxe_sha256"])) {
+                (Some(Json::Str(h)), None) | (None, Some(Json::Str(h)))
+                    if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Some(h.to_ascii_lowercase()),
+                _ => None,
+            },
             title: s(&["identity", "build", "title_sha256"]),
             launcher: s(&["identity", "build", "launcher_sha256"]),
             input: s(&["identity", "build", "input"]),
@@ -631,6 +662,7 @@ impl Run {
             skip_s: n(&["thresholds", "skip_s"]),
             fps: n(&["fps", "median"]),
             ms: n(&["frame_ms", "median"]),
+            interior: [n(&["board", "interior", "fps", "average"]), n(&["board", "interior", "frame_ms", "p99"])],
             board: j.at(&["board", "figures"]).filter(|f| !matches!(f, Json::Null)).map(|f| {
                 let source = f.get("frame_times").and_then(Json::str).unwrap_or("?");
                 // What was measured goes with how: figures of other stretches, or with other seconds left out,
@@ -684,44 +716,68 @@ fn describe(a: &Run, b: &Run, keys: &BTreeSet<String>) -> String {
         .join(", ")
 }
 
-/// Two-sided 95 % critical value of Student's t with `df` degrees of freedom.
+// ceil(1e6 * t_{.975, df}), df 1..31. Compare refuses larger samples.
+// The tests independently integrate the Student density at every entry.
+const T95: [i128; 31] = [
+    12706205, 4302653, 3182447, 2776446, 2570582, 2446912, 2364625, 2306005,
+    2262158, 2228139, 2200986, 2178813, 2160369, 2144787, 2131450, 2119906,
+    2109816, 2100923, 2093025, 2085964, 2079614, 2073874, 2068658, 2063899,
+    2059539, 2055530, 2051831, 2048408, 2045230, 2042273, 2039514,
+];
+
 pub fn t95(df: usize) -> f64 {
-    const T: [f64; 30] = [
-        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120,
-        2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
-    ];
-    match df {
-        0 => f64::INFINITY,
-        1..=30 => T[df - 1],
-        31..=60 => 2.0,
-        61..=120 => 1.98,
-        _ => 1.96,
-    }
+    T95.get(df.wrapping_sub(1)).map_or(f64::INFINITY, |t| *t as f64 / 1e6)
 }
 
-/// Which side the pairs' differences `d` (B - A) favour, past the noise:
-/// none unless `decidable` (see [`undecidable`]), none with one pair, none
-/// without spread (the standard error is then unmeasured, not zero), and none
-/// when the 95 % interval `mean +- t95(n - 1) * SE` holds zero.
-fn winner(d: &[f64], higher_better: bool, decidable: bool) -> (f64, f64, f64, f64, Option<&'static str>) {
-    let (mean, se, lo, hi) = mean_se(d);
-    let w = if !decidable || d.len() < 2 || !lo.is_finite() || se.is_nan() || se <= 0.0 {
-        None
-    } else if lo > 0.0 {
-        Some(if higher_better { "B" } else { "A" })
-    } else if hi < 0.0 {
-        Some(if higher_better { "A" } else { "B" })
+// Board::json publishes both headline values in hundredths. Bound inputs
+// before conversion so every squared product below fits in i128.
+fn hundredths(x: f64) -> Option<i128> {
+    (x.abs() <= 10_000_000.).then(|| (x * 100.).round() as i128)
+}
+
+struct Paired {
+    mean: f64,
+    sd: f64,
+    se: f64,
+    t: Option<f64>,
+    side: Option<&'static str>,
+    reason: &'static str,
+}
+
+fn paired(d: &[i128], higher: bool) -> Paired {
+    let n = d.len() as i128;
+    let sum = d.iter().sum::<i128>();
+    // v = sum over i<j of (d_i - d_j)^2, exactly. Sample variance
+    // v/(n*(n-1)), t^2 = sum^2*(n-1)/v. No decision uses a float.
+    let v = n * d.iter().map(|x| x * x).sum::<i128>() - sum * sum;
+    let mean = sum as f64 / n as f64 / 100.;
+    let sd = if n > 1 { (v as f64 / (n * (n - 1)) as f64).sqrt() / 100. } else { f64::NAN };
+    let se = sd / (n as f64).sqrt();
+    let mut result = Paired { mean, sd, se, t: (se > 0.).then(|| mean / se), side: None, reason: "" };
+    if n < 2 {
+        result.reason = "one pair";
+    } else if v <= n * (n - 1) {
+        result.reason = "no spread above input resolution";
     } else {
-        None
-    };
-    (mean, se, lo, hi, w)
+        let critical = T95[d.len()-2];
+        // Retain a stricter historical cutoff where rounding to three
+        // places on main raised it. Main used 2.0 for df 31.
+        let old = if n == 32 { 2_000_000 } else { (critical + 500) / 1000 * 1000 };
+        let limit = critical.max(old);
+        if sum * sum * (n - 1) * 1_000_000_000_000 > v * limit * limit {
+            result.side = Some(if (sum > 0) == higher { "B" } else { "A" });
+        } else {
+            result.reason = "does not clear the two-sided 95% cutoff";
+        }
+    }
+    result
 }
 
 /// Mean, standard error `SE = sd(d) / sqrt(n)` (`sd` with `n - 1`) and the
 /// 95 % interval `mean +- t95(n - 1) * SE` of `d`.
 fn mean_se(d: &[f64]) -> (f64, f64, f64, f64) {
     let n = d.len() as f64;
-    let mean = d.iter().sum::<f64>() / n;
+    let mean = d[0] + d.iter().map(|x| x - d[0]).sum::<f64>() / n;
     if d.len() < 2 {
         return (mean, f64::NAN, f64::NAN, f64::NAN);
     }
@@ -735,6 +791,7 @@ struct Admission {
     refusals: Vec<String>,
     notes: Vec<String>,
     stalls: Vec<String>,
+    equal_counts: bool,
 }
 
 // The same checks apply to one standalone scene and to every paired comparison.
@@ -778,7 +835,7 @@ fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, suite
             v => refusals.push(format!("{} is {v}: it cannot be judged, so it cannot be compared", r.file)),
         }
         if r.build.is_none() {
-            refusals.push(format!("{}: the build is not recorded (not a gate.ps1 run)", r.file));
+            refusals.push(format!("{}: the build is not recorded or is not one valid SHA-256", r.file));
         }
         if r.settings.is_none() {
             refusals.push(format!("{}: the settings are not recorded (not a gate.ps1 run)", r.file));
@@ -841,7 +898,9 @@ fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, suite
             ));
         }
     }
-    Admission { refusals, notes, stalls }
+    let equal_counts = verified.windows(2).all(|pair| pair[0].iter().zip(&pair[1])
+        .all(|(a, b)| a.intervals.len() == b.intervals.len()));
+    Admission { refusals, notes, stalls, equal_counts }
 }
 
 /// Suite pairs may differ only in the engine build.
@@ -881,6 +940,13 @@ fn undecidable(runs: &[Run], a_b_differ: bool, min: usize, min_from: &str, zone:
     if !repeated.is_empty() {
         why.push(format!("the same run is given more than once ({}): each run counts once, runs must be independent", repeated.join(", ")));
     }
+    if repeated.is_empty() {
+        let mut clocks: Vec<_> = runs.iter().filter_map(|r| Some((r.identity?, r.end?))).collect();
+        clocks.sort_unstable();
+        if clocks.windows(2).any(|w| w[0].1 > w[1].0) {
+            why.push("overlapping play clocks cannot establish independent runs".into());
+        }
+    }
     if !a_b_differ {
         why.push("A/A: B differs from A in nothing (it measures the noise)".into());
     }
@@ -894,7 +960,9 @@ fn undecidable(runs: &[Run], a_b_differ: bool, min: usize, min_from: &str, zone:
             each one A and one B (A B A B, A B B A, B A A B ...; not A A B B)".into());
     }
     let days = days(runs, zone);
-    if days.len() > 1 && !multi_day {
+    if days.contains("unknown") {
+        why.push("unknown local date (use --utc-offset)".into());
+    } else if days.len() > 1 && !multi_day {
         why.push(format!("the runs are from more than one day ({}, {}): the lab never pools across days \
             (--allow-multi-day to compare them anyway)", days.into_iter().collect::<Vec<_>>().join(", "), zone.name()));
     }
@@ -928,8 +996,11 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     if summaries.len() < 2 || !summaries.len().is_multiple_of(2) {
         return Err(format!("give A/B pairs: a1 b1 [a2 b2 ...] ({} files given)", summaries.len()));
     }
-    if o.min_pairs.is_some_and(|n| n < MIN_PAIRS) {
-        return Err(format!("--min-pairs: at least {MIN_PAIRS} (the lab's rule: {MIN_PAIRS} + {MIN_PAIRS} runs)"));
+    if summaries.len() / 2 > T95.len() + 1 {
+        return Err("at most 32 pairs (95% Student t table)".into());
+    }
+    if o.min_pairs.is_some_and(|n| n < MIN_PAIRS || n > T95.len() + 1) {
+        return Err(format!("--min-pairs: at least {MIN_PAIRS}, at most 32 (the lab's rule: {MIN_PAIRS} + {MIN_PAIRS} runs)"));
     }
     let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
     // Pair k is the k-th block of two in play clock order (see blocks); when
@@ -938,17 +1009,24 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let by_time = blocks(&runs);
     let pairing: Vec<(usize, usize)> = by_time.clone().unwrap_or_else(|| (0..runs.len() / 2).map(|k| (2 * k, 2 * k + 1)).collect());
     let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = pairing.iter().map(|&(a, b)| (&runs[a], &runs[b])).unzip();
-    let Admission { mut refusals, mut notes, stalls } = admission(summaries, &runs, o, false);
+    let Admission { mut refusals, mut notes, stalls, equal_counts } = admission(summaries, &runs, o, false);
     // Every A alike, every B alike.
     for (side, group) in [("A", &a_runs), ("B", &b_runs)] {
-        for r in group.iter().skip(1) {
-            let d = differences(group[0], r, o.other_pc);
-            if !d.is_empty() {
-                refusals.push(format!("the {side} runs differ among themselves: {} against {}: {}", group[0].file, r.file, describe(group[0], r, &d)));
+        // An ignored path cannot serve as a common baseline for two
+        // different real settings. Compare every pair within a side.
+        for (i, first) in group.iter().enumerate() {
+            for r in &group[i+1..] {
+                let d = differences(first, r, o.other_pc);
+                if !d.is_empty() {
+                    refusals.push(format!("the {side} runs differ among themselves: {} against {}: {}", first.file, r.file, describe(first, r, &d)));
+                }
             }
         }
     }
     let diff = differences(a_runs[0], b_runs[0], o.other_pc);
+    if o.other_pc && a_runs.iter().any(|a| b_runs.iter().any(|b| differences(a, b, true) != diff)) {
+        refusals.push("inconsistent differences across PCs (path and non-path settings)".into());
+    }
     let diff_text = if diff.is_empty() { "nothing (an A/A comparison: it measures the noise)".to_owned() } else { describe(a_runs[0], b_runs[0], &diff) };
     match &o.intended {
         Some(intended) => {
@@ -1024,7 +1102,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let _ = writeln!(text, "day{} of the runs ({}): {}", if run_days.len() == 1 { "" } else { "s" }, o.zone.name(),
         if run_days.is_empty() { "unknown".to_owned() } else { run_days.join(", ") });
     let pairs = a_runs.len();
-    // Whole gameplay and the segments' per-second medians first, labelled:
+    // Whole gameplay and the segments' frame-line medians first, labelled:
     // they include time outside the scored rows and never decide (#119).
     let dfps: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| b.fps.unwrap_or(f64::NAN) - a.fps.unwrap_or(f64::NAN)).collect();
     let dms: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| b.ms.unwrap_or(f64::NAN) - a.ms.unwrap_or(f64::NAN)).collect();
@@ -1092,38 +1170,35 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         );
     }
     json = json.with("segments", segments);
-    // The scored board: the only figures that may name a side, and only
-    // under the decision rule.
+    // Retain full board diagnostics. Only the two interior metrics can
+    // contribute to the joint screen.
     let min = o.min_pairs.unwrap_or(MIN_PAIRS);
     let min_from = if o.min_pairs.is_some() {
         "--min-pairs".to_owned()
     } else {
         format!("the default {MIN_PAIRS} (the summaries carry no suite or scenario minimum; a route that needs more, the phone 6 + 6, is given with --min-pairs)")
     };
-    let block = undecidable(&runs, !diff.is_empty(), min, &min_from, o.zone, o.allow_multi_day);
+    let mut block = undecidable(&runs, !diff.is_empty(), min, &min_from, o.zone, o.allow_multi_day);
     let mut board = Vec::new();
-    let mut decided: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    let mut no_spread = false;
+    // A one-row phase difference is still printable, but could change
+    // which row sits next to a guard. Do not screen unequal row sets.
+    if !equal_counts {
+        block.push("different numbers of rows between segment guards".into());
+    }
     let source = runs.first().and_then(|r| r.board.as_ref()).map_or("?", |b| b.0.as_str());
-    let _ = writeln!(text, "scored leaderboard figures ({source}):");
-    for (i, &(_, name, higher_better)) in BOARD.iter().enumerate() {
+    let _ = writeln!(text, "diagnostic leaderboard figures ({source}):");
+    for (i, &(_, name, _)) in BOARD.iter().enumerate() {
         let value = |r: &Run| r.board.as_ref().and_then(|b| b.2[i]);
         if !runs.iter().all(|r| value(r).is_some()) {
             continue;
         }
-        let d: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| value(b).unwrap_or(f64::NAN) - value(a).unwrap_or(f64::NAN)).collect();
+        let scale = if name == "ms a frame per 1,000 draws" { 1000. } else { 100. };
+        let units = |r: &Run| (value(r).unwrap() * scale).round();
+        let d: Vec<f64> = a_runs.iter().zip(&b_runs).map(|(a, b)| (units(b) - units(a)) / scale).collect();
         let a_mean = a_runs.iter().filter_map(|r| value(r)).sum::<f64>() / pairs as f64;
-        let (mean, se, lo, hi, winner) = winner(&d, higher_better, block.is_empty());
-        decided.insert(name, winner);
-        let flat = se == 0.0;
-        no_spread |= flat && VERDICT.contains(&name);
+        let (mean, se, lo, hi) = mean_se(&d);
         if pairs >= 2 {
-            let status = match winner {
-                _ if !block.is_empty() => "no verdict".to_owned(),
-                Some(w) => format!("{w} is better"),
-                None if flat => "no winner (no spread in the paired differences)".to_owned(),
-                None => "no winner".to_owned(),
-            };
+            let status = "no verdict";
             let _ = writeln!(text, "  {name}: A {a_mean:.2}, B - A = {mean:+.2} ± {se:.2}; 95% interval {lo:+.2} to {hi:+.2}: {status}");
         } else {
             let _ = writeln!(text, "  {name}: A {a_mean:.2}, B - A = {mean:+.2}");
@@ -1136,34 +1211,62 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
                 .with("standard_error", se)
                 .with("ci95_low", lo)
                 .with("ci95_high", hi)
-                .with("winner", winner),
+                .with("winner", Json::Null),
         );
     }
     json = json.with("board", board);
-    let (verdict, why) = if block.is_empty() {
-        verdict(VERDICT.map(|name| decided.get(name).copied()), no_spread)
-    } else {
+    let mut stats = Vec::new();
+    let mut sides = Vec::new();
+    let mut failed = Vec::new();
+    for (i, name) in VERDICT.iter().enumerate() {
+        let units = |r: &Run| hundredths(r.interior[i]?);
+        let d: Option<Vec<_>> = a_runs.iter().zip(&b_runs).map(|(a, b)| Some(units(b)? - units(a)?)).collect();
+        let Some(d) = d else {
+            failed.push(format!("{name}: outside numeric range"));
+            continue;
+        };
+        let p = paired(&d, i == 0);
+        if let Some(side) = p.side {
+            sides.push(side);
+        } else {
+            failed.push(format!("{name}: {}", p.reason));
+        }
+        if by_time.is_some() && pairs >= 2 {
+            let t = p.t.map_or("undefined".into(), |v| format!("{v:+.6}"));
+            let _ = writeln!(text, "  interior {name}: n {pairs}, mean d {:+.6}, sd {:.6}, SE {:.6}, t {t}", p.mean, p.sd, p.se);
+        }
+        stats.push(Json::obj().with("name", *name).with("n", pairs).with("mean_difference", p.mean)
+            .with("sd", p.sd).with("standard_error", p.se).with("t", p.t));
+    }
+    json = json.with("interior", stats);
+    let (verdict, why) = if !block.is_empty() {
         (None, block.join("; "))
+    } else if !failed.is_empty() {
+        (None, failed.join("; "))
+    } else if let [a, b] = sides.as_slice() && a == b {
+        (Some(*a), String::new())
+    } else {
+        (None, "average fps and p99 frame ms disagree".into())
     };
     let _ = writeln!(
         text,
         "decision rule: at least {min} + {min} independent runs ({min_from}), B differing from A, \
          in play clock order consecutive blocks of two runs each holding one A and one B (pair k = block k), \
-         {}; per figure d = B - A of each pair, SE = sd(d) / sqrt(n), a side only when sd(d) > 0 and \
-         |mean(d)| > t95(n - 1) * SE; the verdict when {} and {} name the same side \
+         {}; interior d = B - A in hundredths, SE = sd(d) / sqrt(n), a side only when sd(d) exceeds one hundredth and \
+         |mean(d)| > max(t95(n - 1), historical cutoff) * SE; the verdict when {} and {} name the same side \
          (a screening aid: a merge decision still needs the lab's predeclared reading rule)",
         if o.allow_multi_day { "runs of more than one day allowed (--allow-multi-day)".to_owned() } else { format!("every run from one calendar day ({})", o.zone.name()) },
         VERDICT[0], VERDICT[1]
     );
-    let label = format!("verdict (scored board: {} and {})", VERDICT[0], VERDICT[1]);
+    let label = format!("verdict (interior board: {} and {})", VERDICT[0], VERDICT[1]);
     match verdict {
-        Some(w) => { let _ = writeln!(text, "{label}: {w} is better"); }
+        Some(w) => { let _ = writeln!(text, "{label}: screen favors {w}"); }
         None => { let _ = writeln!(text, "{label}: no verdict: {why}"); }
     }
     json = json.with(
         "verdict",
         Json::obj()
-            .with("source", "board")
+            .with("source", "board.interior")
             .with("metrics", VERDICT.iter().map(|m| Json::from(*m)).collect::<Vec<_>>())
             .with("winner", verdict)
             .with("reason", why)
@@ -1177,7 +1280,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
                 .with("day_zone", o.zone.name())
                 .with("allow_multi_day", o.allow_multi_day)
                 .with("standard_error", "sd(d) / sqrt(n), d = B - A of each pair, sd with n - 1")
-                .with("side", "sd(d) > 0 and |mean(d)| > t95(n - 1) * SE")),
+                .with("side", "interior only, sd(d) > 0.01 and |mean(d)| > max(t95(n - 1), historical cutoff) * SE")),
     );
     if pairs < 2 {
         let _ = writeln!(text, "One pair proves nothing: runs of the same build differ by more than most changes. Run at least 3 A/B pairs (A B A B or A B B A ...).");
@@ -1185,23 +1288,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     Ok(Outcome { refused, text, json })
 }
 
-/// The side the scored board names, once [`undecidable`] has nothing to say:
-/// both [`VERDICT`] figures (None: a run lacks it) must name it. Any other
-/// case is no verdict, with why (`no_spread`: a [`VERDICT`] figure's paired
-/// differences were all the same).
-fn verdict(metrics: [Option<Option<&'static str>>; 2], no_spread: bool) -> (Option<&'static str>, String) {
-    let why = match metrics {
-        [Some(Some(x)), Some(Some(y))] if x == y => return (Some(x), String::new()),
-        [Some(Some(_)), Some(Some(_))] => "average fps and p99 frame ms name different winners: look at the runs",
-        [Some(Some(_)), Some(None)] | [Some(None), Some(Some(_))] => "only one of average fps and p99 frame ms names a winner",
-        [Some(None), Some(None)] if no_spread => "no winner: no spread in the paired differences (the noise is not measured)",
-        [Some(None), Some(None)] => "no winner: the 95% intervals include zero",
-        _ => "no scored average fps or p99 frame ms for every run",
-    };
-    (None, why.to_owned())
-}
-
-#[cfg(test)]#[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1212,17 +1299,18 @@ mod tests {
             .collect();
         let map = Json::parse(r#"{
             "schema":"vicity-eligibility/2","clock":"gate play clock",
-            "source":"unix_ms+presents_us","confidence":"row","present_results":"every line of a complete log","problems":[],
-            "segments":[{"id":0,"name":"spin","origin_ms":40000,"duration_ms":1000,
-                         "intervals":[[0,1000,true]],"crossings":[]}]
+            "source":"unix_ms+presents_us","confidence":"row","present_results":"strict log and interior rows","play_start":"1970-01-01T00:00:00.000Z","problems":[],
+            "segments":[{"id":0,"name":"spin","origin_ms":40000,"duration_ms":3000,"scored_us":3000000,
+                         "intervals":[[0,1000,true],[1000,2000,true],[2000,3000,true]],"crossings":[]}]
         }"#).unwrap().with("frame_windows_ms", frames);
         let Json::Obj(fields) = &mut j else { unreachable!() };
         fields.retain(|(k, _)| k != "board");
         j.with("board", Json::obj().with("measured", "segments spin").with("min_draws", 1000.0)
             .with("segments", vec![Json::obj().with("name", "spin").with("frame_times", "per frame")
-                .with("rows", 1usize).with("rows_left_out", 0usize).with("seconds", 1.0)])
-            .with("eligibility", map).with("figures", figures.with("rows", 1usize)
-            .with("rows_left_out", 0usize).with("frames", 50usize).with("seconds", 1.0)))
+                .with("rows", 3usize).with("rows_left_out", 0usize).with("seconds", 3.0)])
+            .with("interior", figures.clone().with("rows", 1usize).with("rows_left_out", 0usize).with("frames", 50usize).with("seconds", 1.0))
+            .with("eligibility", map).with("figures", figures.with("rows", 3usize)
+            .with("rows_left_out", 0usize).with("frames", 150usize).with("seconds", 3.0)))
     }
 
     fn summary(build: &str, rt: &str, fps: f64, play: f64) -> Json {
@@ -1238,7 +1326,7 @@ mod tests {
             .with("gameplay", Json::obj().with("seconds", play).with("windows", (play as usize).saturating_sub(30).div_ceil(5)).with("source", "gate play clock")
                 .with("start", crate::report::format_time(0.0)).with("end", crate::report::format_time(play)))
             .with("segments", vec![Json::obj().with("name", "spin")
-                .with("start", crate::report::format_time(40.0)).with("end", crate::report::format_time(41.0))
+                .with("start", crate::report::format_time(40.0)).with("end", crate::report::format_time(43.0))
                 .with("fps", Json::obj().with("median", fps))])
             .with("fps", Json::obj().with("median", fps))
             .with("frame_ms", Json::obj().with("median", 1000.0 / fps))
@@ -1246,7 +1334,7 @@ mod tests {
                 "identity",
                 Json::obj()
                     .with("nominal_seconds", 420.0)
-                    .with("build", Json::obj().with("vicity_sha256", build).with("title_sha256", "t1").with("input", "scenario:spin")),
+                    .with("build", Json::obj().with("vicity_sha256", if build == "x" { "a" } else { "b" }.repeat(64)).with("title_sha256", "t1").with("input", "scenario:spin")),
             )
             .with(
                 "settings",
@@ -1281,7 +1369,7 @@ mod tests {
         let out = compare(&runs, &Options::default()).unwrap();
         assert!(!out.refused, "{}", out.text);
         assert!(out.text.contains("One pair proves nothing"), "{}", out.text);
-        assert!(out.text.contains("build x -> y"), "{}", out.text);
+        assert!(out.text.contains("build aaaaaaaaaaaa -> bbbbbbbbbbbb"), "{}", out.text);
         assert_eq!(out.json.at(&["fps", "winner"]), Some(&Json::Null));
         assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null));
         let reason = out.json.at(&["verdict", "reason"]).and_then(Json::str).unwrap();
@@ -1304,7 +1392,7 @@ mod tests {
             [(25.0, 27.0), (25.5, 27.2), (24.8, 26.9)].iter().flat_map(|&(a, b)| [summary("x", "1", a, 330.0), summary("x", "0", b, 330.0)]).collect();
         let out = compare(&named(clear), &Options::default()).unwrap();
         assert!(!out.refused, "{}", out.text);
-        assert!(!out.text.contains("is better"), "{}", out.text);
+        assert!(!out.text.contains("screen favors"), "{}", out.text);
         for key in ["fps", "frame_ms"] {
             assert_eq!(out.json.at(&[key, "winner"]), Some(&Json::Null), "{}", out.text);
             assert_eq!(out.json.at(&[key, "scope"]).and_then(Json::str), Some(UNSCORED));
@@ -1314,8 +1402,8 @@ mod tests {
         let Some(Json::Arr(segments)) = out.json.get("segments") else { panic!() };
         assert_eq!(segments[0].get("scope").and_then(Json::str), Some(UNSCORED_SEGMENTS));
         assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null));
-        assert_eq!(out.json.at(&["verdict", "source"]).and_then(Json::str), Some("board"));
-        assert!(out.text.contains("verdict (scored board: average fps and p99 frame ms): no verdict: no winner: no spread in the paired differences"), "{}", out.text);
+        assert_eq!(out.json.at(&["verdict", "source"]).and_then(Json::str), Some("board.interior"));
+        assert!(out.text.contains("verdict (interior board: average fps and p99 frame ms): no verdict: average fps: no spread"), "{}", out.text);
 
         // The scored board decides, whatever the medians say: here they favour A.
         let board = [(50.0, 20.0, 55.0, 18.0), (50.5, 20.2, 55.2, 18.1), (49.8, 19.9, 54.9, 17.9)];
@@ -1326,7 +1414,7 @@ mod tests {
         assert!(!out.refused, "{}", out.text);
         assert_eq!(out.json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{}", out.text);
         assert_eq!(out.json.at(&["fps", "winner"]), Some(&Json::Null));
-        assert!(out.text.contains("verdict (scored board: average fps and p99 frame ms): B is better"), "{}", out.text);
+        assert!(out.text.contains("verdict (interior board: average fps and p99 frame ms): screen favors B"), "{}", out.text);
 
         // The two scored figures disagree: no verdict.
         let runs: Vec<Json> = board.iter().zip([5.0, 5.2, 4.9]).flat_map(|(&(a, ap, b, _), worse)| {
@@ -1334,51 +1422,53 @@ mod tests {
         }).collect();
         let out = compare(&named(runs), &Options::default()).unwrap();
         assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null), "{}", out.text);
-        assert!(out.text.contains("no verdict: average fps and p99 frame ms name different winners"), "{}", out.text);
+        assert!(out.text.contains("no verdict: average fps and p99 frame ms disagree"), "{}", out.text);
 
-        assert!(!out.text.contains("is better"), "{}", out.text);
+        assert!(!out.text.contains("screen favors"), "{}", out.text);
         assert!(!out.json.pretty().contains("\"winner\": \""));
         // Noise on the board: no verdict.
         let noisy: Vec<Json> = [(50.0, 52.0), (52.0, 50.0), (51.0, 51.5)].iter()
             .flat_map(|&(a, b)| [scored(summary("x", "1", 25.0, 330.0), a, 20.0), scored(summary("x", "0", 27.0, 330.0), b, 20.0)]).collect();
         let out = compare(&named(noisy), &Options::default()).unwrap();
         assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null), "{}", out.text);
-        assert!(!out.text.contains("is better"), "{}", out.text);
+        assert!(!out.text.contains("screen favors"), "{}", out.text);
     }
 
     #[test]
-    fn the_verdict_needs_both_scored_figures() {
-        let (b, none) = (Some(Some("B")), Some(None));
-        assert_eq!(verdict([b, b], false).0, Some("B"));
-        assert_eq!(verdict([b, Some(Some("A"))], false).0, None);
-        assert_eq!(verdict([b, none], false).0, None);
-        assert_eq!(verdict([none, b], false).0, None);
-        assert_eq!(verdict([none, none], false), (None, "no winner: the 95% intervals include zero".into()));
-        assert!(verdict([none, none], true).1.contains("no spread"));
-        // A run without the scored figure: no fallback to anything else.
-        assert_eq!(verdict([None, b], false), (None, "no scored average fps or p99 frame ms for every run".into()));
-        assert_eq!(verdict([b, None], false).0, None);
+    fn one_figure_cannot_name_a_side() {
+        let runs = [4., 5., 6.].into_iter().flat_map(|d| [
+            scored(summary("x", "1", 25., 330.), 50., 20.),
+            scored(summary("y", "1", 25., 330.), 50. + d, 19.),
+        ]).collect();
+        let out = compare(&named(runs), &Options::default()).unwrap();
+        assert!(out.text.contains("no verdict: p99 frame ms: no spread"), "{}", out.text);
+        assert!(!out.text.contains("screen favors"));
+    }
+
+    fn winner(d: &[f64], higher: bool, enabled: bool) -> Option<&'static str> {
+        let units = d.iter().copied().map(hundredths).collect::<Option<Vec<_>>>()?;
+        paired(&units, higher).side.filter(|_| enabled)
     }
 
     #[test]
     fn a_side_needs_spread_past_the_standard_error() {
         // The same difference in every pair: no spread, the noise unmeasured.
-        assert_eq!(winner(&[0.02, 0.02, 0.02], true, true).4, None);
+        assert_eq!(winner(&[0.02, 0.02, 0.02], true, true), None);
         // Past t95(2) * SE: named; inside it: not.
-        assert_eq!(winner(&[0.9, 1.0, 1.1], true, true).4, Some("B"));
-        assert_eq!(winner(&[0.9, 1.0, 1.1], false, true).4, Some("A"));
-        assert_eq!(winner(&[-0.5, 1.0, 1.1], true, true).4, None);
+        assert_eq!(winner(&[0.9, 1.0, 1.1], true, true), Some("B"));
+        assert_eq!(winner(&[0.9, 1.0, 1.1], false, true), Some("A"));
+        assert_eq!(winner(&[-0.5, 1.0, 1.1], true, true), None);
         // Not decidable (see undecidable): never.
-        assert_eq!(winner(&[0.9, 1.0, 1.1], true, false).4, None);
-        assert_eq!(winner(&[1.0], true, true).4, None);
+        assert_eq!(winner(&[0.9, 1.0, 1.1], true, false), None);
+        assert_eq!(winner(&[1.0], true, true), None);
     }
 
     #[test]
     fn the_runs_must_be_independent_and_interleaved() {
         let run = |file: &str, t: Option<i64>| Run {
-            file: file.into(), identity: t, verdict: String::new(), build: None, title: None, launcher: None,
+            file: file.into(), identity: t, end: t, verdict: String::new(), build: None, title: None, launcher: None,
             input: None, save: None, adapter: None, segments: BTreeMap::new(), settings: None, nominal: None,
-            play_s: 0.0, play_source: String::new(), skip_s: None, fps: None, ms: None, board: None,
+            play_s: 0.0, play_source: String::new(), skip_s: None, fps: None, ms: None, board: None, interior: [None; 2],
         };
         let runs = |times: &[i64]| times.iter().enumerate().map(|(i, &t)| run(&format!("r{i}"), Some(t))).collect::<Vec<_>>();
         let why = |times: &[i64], differ: bool| undecidable(&runs(times), differ, 3, "test", Zone::Utc, false).join("; ");
@@ -1421,7 +1511,7 @@ mod tests {
     fn a_scored_row_before_the_marker_or_unchecked_presents_refuse() {
         let first = |j: Json, a: i64| {
             let segments = Json::parse(&format!(
-                r#"[{{"id":0,"name":"spin","origin_ms":40000,"duration_ms":1000,"intervals":[[{a},1000,true]],"crossings":[[{a},1000]]}}]"#
+                r#"[{{"id":0,"name":"spin","origin_ms":40000,"duration_ms":3000,"scored_us":3000000,"intervals":[[{a},1000,true],[1000,2000,true],[2000,3000,true]],"crossings":[[{a},1000]]}}]"#
             )).unwrap();
             put(j, &["board", "eligibility", "segments"], segments)
         };
@@ -1531,7 +1621,7 @@ mod tests {
         ]);
         let out = compare(&runs, &Options::default()).unwrap();
         assert!(!out.refused, "{}", out.text);
-        assert!(out.text.contains("B differs from A in: build x -> y\n"), "{}", out.text);
+        assert!(out.text.contains("B differs from A in: build aaaaaaaaaaaa -> bbbbbbbbbbbb\n"), "{}", out.text);
         // Another save loaded: refused.
         let save = |j: Json, hash: &str| set(j, &["identity", "build", "save"], hash);
         let runs = named(vec![save(summary("x", "1", 25.0, 330.0), "s1"), save(summary("y", "1", 26.0, 330.0), "s2")]);
@@ -1656,9 +1746,9 @@ mod tests {
         assert!(!out.text.contains("VRAM growth"), "{}", out.text);
         let Some(Json::Arr(list)) = out.json.get("board") else { panic!("no board") };
         let low = list.iter().find(|f| f.get("name").and_then(Json::str) == Some("1% low fps")).unwrap();
-        assert_eq!(low.get("winner").and_then(Json::str), Some("B"));
+        assert_eq!(low.get("winner"), Some(&Json::Null));
         let p99 = list.iter().find(|f| f.get("name").and_then(Json::str) == Some("p99 frame ms")).unwrap();
-        assert_eq!(p99.get("winner").and_then(Json::str), Some("B"), "fewer ms is better");
+        assert_eq!(p99.get("winner"), Some(&Json::Null));
         assert_eq!(out.json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{}", out.text);
         // Made up from the seconds on one side, every frame on the other: not compared.
         let mixed = named(vec![with(summary("x", "1", 25.0, 330.0), "per frame", 40.0, 30.0, None), with(summary("y", "1", 25.5, 330.0), "estimated from the seconds' percentiles", 42.0, 33.0, None)]);
@@ -1744,7 +1834,7 @@ mod tests {
     fn phase_and_duration_allowances_do_not_stack() {
         let run = |phase: i64, duration: i64| [Stretch {
             name: "spin".into(), duration,
-            scored_us: (duration - phase) / 1000 * 1_000_000, rounding_us: 0,
+            scored_us: (duration - phase) / 1000 * 1_000_000,
             intervals: (phase..duration).step_by(1000)
                 .take_while(|start| start + 1000 <= duration)
                 .map(|start| (start, start + 1000, true)).collect(),
@@ -1760,7 +1850,7 @@ mod tests {
         // microsecond of present slack cannot increase that bound.
         let short = run(999, 5998);
         let mut long = [Stretch {
-            name: "spin".into(), duration: 5998, scored_us: 5_998_000, rounding_us: 0,
+            name: "spin".into(), duration: 5998, scored_us: 5_998_000,
             intervals: vec![(0, 1200, true), (1200, 2400, true), (2400, 3600, true),
                             (3600, 4800, true), (4800, 5998, true)],
         }];
@@ -1771,23 +1861,47 @@ mod tests {
 
     #[test]
     fn last_bit_noise_never_decides() {
+        let d = [1_000_000_000, 999_999_999, 999_999_998];
+        assert_eq!(paired(&d, true).side, None);
+        assert_eq!(paired(&[1_000_000_000, 999_999_999, 999_999_997], true).side, Some("B"));
         for d in [0.02_f64, 1e-100, 1e100] {
-            assert_eq!(winner(&[d, d, d.next_up()], true, true).4, None);
+            assert_eq!(winner(&[d, d, d.next_up()], true, true), None);
         }
-        assert_eq!(winner(&[1., 1.01, 1.02], true, true).4, None);
+        assert_eq!(winner(&[1., 1.01, 1.02], true, true), None);
+    }
+
+    #[test]
+    fn exact_cutoff_is_strict() {
+        // With d = [m-k, m-k, m+2k], SE is k. For df=2 retain 4.303.
+        for (m, side) in [(4302, None), (4303, None), (4304, Some("B"))] {
+            assert_eq!(paired(&[m-1000, m-1000, m+2000], true).side, side);
+        }
     }
 
     #[test]
     fn large_sample_cutoff() {
         let d: Vec<_> = (0..32).map(|i| if i < 16 { -0.70 } else { 1.50 }).collect();
-        assert_eq!(winner(&d, true, true).4, None);
+        assert_eq!(winner(&d, true, true), None);
     }
 
     #[test]
     fn t_values() {
-        assert_eq!(t95(1), 12.706);
-        assert_eq!(t95(2), 4.303);
-        assert_eq!(t95(500), 1.96);
+        // With x=sqrt(df)*tan(theta), integrate cos(theta)^(df-1)
+        // by reduction to check both ends of each rounding cell.
+        for df in 1..=31 {
+            let area = |t: f64| {
+                let theta = (t / (df as f64).sqrt()).atan();
+                let (s, c) = theta.sin_cos();
+                let mut a = if df % 2 == 1 { theta } else { s };
+                for k in (2 + (df+1)%2..df).step_by(2) {
+                    a = (s * c.powi(k as i32 - 1) + (k-1) as f64 * a) / k as f64;
+                }
+                a
+            };
+            let target = 0.95 * area(f64::INFINITY);
+            assert!(area(t95(df)) >= target && area(t95(df)-1e-6) < target, "df {df}");
+        }
+        assert!(t95(32).is_infinite());
         let (mean, se, lo, hi) = mean_se(&[1.0, 2.0, 3.0]);
         assert_eq!(mean, 2.0);
         assert!((se - (1.0f64 / 3.0).sqrt()).abs() < 1e-12);

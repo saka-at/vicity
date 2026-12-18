@@ -30,7 +30,7 @@ vicity-gate perf <perf.csv> [--json <out>] [--mark <n>] [--min-draws <n>]
 vicity-gate compare <a1.json> <b1.json> [<a2.json> <b2.json> ...] [--json <out>] [--intended <build|NAME,...>]
                  [--allow-fail] [--allow-other-adapters] [--force] [--other-pc] [--pass <standard|yours>] [--min-pairs <n>]
                  [--allow-multi-day] [--utc-offset <+HH:MM|-HH:MM>]
-  (a winner needs at least 3 independent pairs, or --min-pairs (more), in play clock order blocks of two runs with one A
+  (an interior screen needs 3 to 32 independent pairs, or --min-pairs (more), in play clock order blocks of two runs with one A
   and one B each (A B A B, A B B A ...), all from one calendar day of this PC's time zone (or of --utc-offset) unless
   --allow-multi-day; a file may be a launcher Benchmark report: the summary of its pass, standard unless --pass names another)
 vicity-gate suite check <definition> <set> [--json <out>]
@@ -218,11 +218,7 @@ fn run_compare(args: &[String]) -> Result<i32, String> {
         allow_multi_day: a.has("allow-multi-day"),
         zone: match a.option("utc-offset") {
             Some(v) => compare::Zone::Fixed(utc_offset(v).ok_or_else(|| format!("--utc-offset: +HH:MM or -HH:MM, not {v}"))?),
-            None if local_offset(0).is_some() => compare::Zone::Local(local_offset),
-            None => {
-                eprintln!("vicity-gate: this PC's time zone could not be read; the runs' days are read in UTC");
-                compare::Zone::Utc
-            }
+            None => compare::Zone::Local(local_offset),
         },
     };
     let outcome = compare::compare(&summaries, &options)?;

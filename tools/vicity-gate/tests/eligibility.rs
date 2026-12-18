@@ -37,7 +37,7 @@ impl Lab {
     fn run(&self, build: &str, low: usize, variant: &str, k: usize, jitter: usize) -> Json {
         let fixture = variant.starts_with("fixture");
         let base = if fixture { 1_796_904_324 } else { 1_900_000_000 + k * 1000 };
-        let base = if variant == "midnight" { 1_900_022_340 } else { base };
+        let base = if variant == "midnight" || variant == "tomorrow" { 1_900_022_340 + k * 1000 } else { base };
         let mut log = String::new();
         let mut line = |t: f64, target: &str, msg: &str| {
             let time = format_time(base as f64 + t);
@@ -248,9 +248,15 @@ impl Lab {
                 .map(|l| format!("{l}\n")).collect();
             log.push_str(&format!("{}  INFO vicity_gpu::host: end\n", format_time(base as f64 + 160.)));
         }
+        if variant == "bad-play" { log = log.replace("play clock starts at 60 s", "play clock starts at 60 s garbage"); }
+        if variant == "bad-date" { log = log.replacen("2030-03-17", "2030-02-31", 1); }
+        if variant == "bad-level" { log = log.replacen("INFO gate.ps1: vicity-engine", "WARN gate.ps1: vicity-engine", 1); }
+        if variant == "bad-ansi" { log.push_str("\x1b[33xWARN vicity_gpu::host: swap chain: Present did not plainly succeed\n"); }
         if variant == "bad-exit" { log = log.replace("(ended normally)", "(ended normally)junk"); }
         if variant == "bad-device" { log = log.replace("vram_mb=123", "vram_mb=123junk"); }
-        if variant == "csv-inf" { csv = csv.replace("draws,", "unused,draws,").replace(",3000,0,", ",1e999,3000,0,"); }
+        if variant == "csv-inf" {
+            csv = csv.replace("draws,", "unused,draws,").replace(",3000,0,", ",1e999,3000,0,");
+        }
         let mut log = log.into_bytes();
         // A byte that is no UTF-8 in a line that could be the warning, or in another line.
         match variant {
@@ -267,7 +273,7 @@ impl Lab {
         fs::write(self.0.join("log"), log).unwrap();
         fs::write(self.0.join("perf.csv"), csv).unwrap();
         let out = Command::new(BIN).current_dir(&self.0)
-            .args(if variant == "bad-target" { vec!["report", "--min-play-s", "90"] } else { vec!["report"] })
+            .args(if variant == "bad-target" { &["report", "--min-play-s", "90"][..] } else { &["report"][..] })
             .args(["log", "--perf", "perf.csv", "--json", "summary.json"]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         Json::parse(&fs::read_to_string(self.0.join("summary.json")).unwrap()).unwrap()
@@ -288,7 +294,7 @@ impl Lab {
         let json = Json::parse(&fs::read_to_string(result).unwrap()).unwrap();
         assert_eq!(json.get("refused"), Some(&Json::Bool(refused)), "{text}");
         if refused {
-            assert!(!text.contains("is better"), "{text}");
+            assert!(!text.contains("screen favors") && !text.contains("is better"), "{text}");
             assert!(text.contains("REFUSED") || text.contains("warning (--force)"));
             assert!(!json.pretty().contains("\"winner\""));
             assert!(json.get("board").is_none() && json.get("fps").is_none());
@@ -508,14 +514,14 @@ fn excluded_stall_is_reported_but_unscored() {
 }
 
 #[test]
-fn old_summary_without_scored_us_requires_short_rows() {
+fn missing_exact_time_requires_regeneration() {
     let lab = Lab::new();
     let a = lab.report("a", 0, "");
     let old = |variant| {
         let b = lab.report("b", 0, variant).pretty();
         Json::parse(&b.lines().filter(|line| !line.contains("\"scored_us\"")).collect::<String>()).unwrap()
     };
-    lab.compare(&a, &old(""), &[], false);
+    lab.compare(&a, &old(""), &[], true);
     let (text, _) = lab.compare(&a, &old("stall"), &[], true);
     assert!(text.contains("legacy interval evidence (regenerate from complete logs)"), "{text}");
 }
@@ -574,12 +580,12 @@ fn legacy_and_malformed_evidence_cannot_win() {
     let left = clean(&a);
     // One pair given three times names no side; independent, interleaved runs do.
     let (text, json) = lab.compare(&left, &clean(&b), &[], false);
-    assert!(!text.contains("is better") && json.at(&["verdict", "winner"]) == Some(&Json::Null), "{text}");
+    assert!(!text.contains("screen favors") && !text.contains("is better") && json.at(&["verdict", "winner"]) == Some(&Json::Null), "{text}");
     let runs: Vec<Json> = [(0, 1), (1, 2), (2, 0)].iter().enumerate()
         .flat_map(|(i, &(ja, jb))| [clean(&lab.run("a", 110, "", 2 * i + 1, ja)), clean(&lab.run("b", 110, "pin", 2 * i + 2, jb))]).collect();
     let (code, text, win) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("B is better"), "{text}");
+    assert!(text.contains("screen favors B"), "{text}");
     assert_eq!(win.at(&["verdict", "winner"]).and_then(Json::str), Some("B"));
     assert_eq!(win.at(&["fps", "winner"]), Some(&Json::Null));
     let valid = pass("standard", &b, None);
@@ -714,7 +720,7 @@ fn matching_numbers_match_main() {
 }
 
 fn no_winner_anywhere(text: &str, json: &Json) {
-    assert!(!text.contains("is better"), "{text}");
+    assert!(!text.contains("screen favors") && !text.contains("is better"), "{text}");
     assert_eq!(json.at(&["verdict", "winner"]), Some(&Json::Null), "{text}");
     for key in ["fps", "frame_ms"] {
         assert_eq!(json.at(&[key, "winner"]), Some(&Json::Null), "{text}");
@@ -730,7 +736,7 @@ fn no_winner_anywhere(text: &str, json: &Json) {
 #[test]
 fn whole_gameplay_pacing_names_no_winner() {
     // #119: only the frame lines (whole gameplay, outside the scored rows)
-    // differ, 50 against 100 fps. Before, compare said "B is better" on
+    // differ, 50 against 100 fps. Before, compare said "screen favors B" on
     // the medians and set fps.winner to B.
     let lab = Lab::new();
     let a = lab.report("a", 0, "");
@@ -748,9 +754,9 @@ fn whole_gameplay_pacing_names_no_winner() {
         .flat_map(|(i, &(ja, jb))| [lab.run("a", 0, "", 2 * i + 1, ja), lab.run("b", 0, "outside", 2 * i + 2, jb)]).collect();
     let (code, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(!text.contains("is better"), "{text}");
+    assert!(!text.contains("screen favors") && !text.contains("is better"), "{text}");
     assert_eq!(json.at(&["verdict", "winner"]), Some(&Json::Null), "{text}");
-    assert!(text.contains("no verdict: no winner: the 95% intervals include zero"), "{text}");
+    assert!(text.contains("no verdict: average fps: does not clear"), "{text}");
     // Positive control: changed scored presents decide.
     let runs: Vec<Json> = jitter.iter().enumerate()
         .flat_map(|(i, &(ja, jb))| [lab.run("a", 0, "", 2 * i + 1, ja), lab.run("b", 0, "pin", 2 * i + 2, jb)]).collect();
@@ -762,7 +768,7 @@ fn whole_gameplay_pacing_names_no_winner() {
 fn any_present_not_ok_in_the_log_refuses() {
     let lab = Lab::new();
     let a = lab.report("a", 0, "");
-    assert_eq!(a.at(&["board", "eligibility", "present_results"]).and_then(Json::str), Some("every line of a complete log"));
+    assert_eq!(a.at(&["board", "eligibility", "present_results"]).and_then(Json::str), Some("strict log and interior rows"));
     // Inside the segment, before it (said once per result, it can hide a
     // repeat inside), at the end marker itself, 0.6 ms and 500 ms after it
     // (the line only bounds its Present from above, and the rows carry no
@@ -771,7 +777,8 @@ fn any_present_not_ok_in_the_log_refuses() {
         let b = lab.report("b", 0, &format!("present-{at}"));
         assert_eq!(b.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("unverified"), "{at}");
         let (text, _) = lab.compare(&a, &b, &[], true);
-        assert!(text.contains("interval evidence failed (Present did not plainly succeed (said in the log))"), "{at}: {text}");
+        assert!(text.contains("interval evidence failed (Present did not plainly succeed (said in the log)"), "{at}: {text}");
+        assert_eq!(text.contains("incomplete log"), at == "untimed", "{at}: {text}");
         // The numbers themselves are not changed, only refused.
         assert_eq!(a.at(&["board", "figures"]), b.at(&["board", "figures"]), "{at}");
     }
@@ -798,7 +805,7 @@ fn a_scored_row_across_the_start_marker_refuses() {
         let (text, _) = lab.compare(&unflagged, &unflagged, &[], true);
         assert!(text.contains("interval evidence failed (inconsistent board, clock or row map)"), "{variant}: {text}");
     }
-    // Positive control: a hitch right after a marker on a row's edge is scored
+    // A hitch on the guard remains in full board diagnostics
     // (one pair given three times: the numbers, no side named).
     let (text, json) = lab.compare(&lab.report("a", 0, ""), &lab.report("b", 0, "first-hitch"), &[], false);
     let Some(Json::Arr(board)) = json.get("board") else { panic!("{text}") };
@@ -878,7 +885,7 @@ fn an_untimed_present_warning_or_an_incomplete_log_refuses() {
 /// The comparison printed its numbers and named no side, for `why`.
 fn no_verdict(code: Option<i32>, text: &str, json: &Json, why: &str) {
     assert_eq!(code, Some(0), "{text}");
-    assert!(!text.contains("is better"), "{text}");
+    assert!(!text.contains("screen favors") && !text.contains("is better"), "{text}");
     assert_eq!(json.at(&["verdict", "winner"]), Some(&Json::Null), "{text}");
     let reason = json.at(&["verdict", "reason"]).and_then(Json::str).unwrap_or_default();
     assert!(reason.contains(why), "{why}: {reason}\n{text}");
@@ -894,7 +901,7 @@ fn no_verdict(code: Option<i32>, text: &str, json: &Json, why: &str) {
 #[test]
 fn duplicated_runs_name_no_winner() {
     // Finding 3: one pair given three times (Lab::compare: a b a b a b), and
-    // two files twice. Before, both said "B is better".
+    // two files twice. Before, both said "screen favors B".
     let lab = Lab::new();
     let a = lab.report("a", 110, "");
     let b = lab.report("b", 110, "pin");
@@ -911,7 +918,7 @@ fn duplicated_runs_name_no_winner() {
 #[test]
 fn an_a_a_comparison_names_no_winner() {
     // Finding 3: three independent, interleaved A/A pairs whose differences are
-    // all the same tiny amount (+fps, -0.02 ms p99). Before, "B is better".
+    // all the same tiny amount (+fps, -0.02 ms p99). Before, "screen favors B".
     let lab = Lab::new();
     let runs: Vec<Json> = (0..3).flat_map(|i| [lab.run("a", 110, "", 2 * i + 1, 0), lab.run("a", 110, "", 2 * i + 2, 1)]).collect();
     let p99 = |j: &Json| j.at(&["board", "figures", "frame_ms", "p99"]).and_then(Json::num).unwrap();
@@ -941,7 +948,7 @@ fn a_verdict_needs_three_independent_interleaved_pairs() {
     let (code, text, json) = lab.compare_runs(&refs, &[]);
     assert_eq!(code, Some(0), "{text}");
     assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{text}");
-    assert!(text.contains("verdict (scored board: average fps and p99 frame ms): B is better"), "{text}");
+    assert!(text.contains("verdict (interior board: average fps and p99 frame ms): screen favors B"), "{text}");
     assert_eq!(json.at(&["verdict", "rule", "min_pairs"]).and_then(Json::num), Some(3.), "{text}");
     // Fewer pairs: the numbers, and "no verdict: n too small".
     for n in [1, 2] {
@@ -949,6 +956,8 @@ fn a_verdict_needs_three_independent_interleaved_pairs() {
         no_verdict(code, &text, &json, "n too small");
         assert!(text.contains("average fps: A "), "{text}");
     }
+    let (code, text, json) = lab.compare_runs(&refs, &["--min-pairs", "7"]);
+    no_verdict(code, &text, &json, "n too small");
     // A route that needs more (phone: 6 + 6).
     let (code, text, json) = lab.compare_runs(&refs, &["--min-pairs", "6"]);
     no_verdict(code, &text, &json, "n too small");
@@ -1087,6 +1096,16 @@ fn changing_frames_at_either_edge_leaves_interior_identical() {
         assert_ne!(a.at(&["board", "figures"]), b.at(&["board", "figures"]));
         assert!(a.at(&["board", "interior"]).is_some());
         assert_eq!(a.at(&["board", "interior"]), b.at(&["board", "interior"]));
+        let controls = played(&lab, "ABABAB");
+        let mut shifted = controls.clone();
+        for i in [0, 2, 4] {
+            shifted[i] = lab.run("a", 110, variant, i + 1, i / 2);
+        }
+        let (_, _, before) = lab.compare_runs(&controls.iter().collect::<Vec<_>>(), &[]);
+        let (_, _, after) = lab.compare_runs(&shifted.iter().collect::<Vec<_>>(), &[]);
+        assert_eq!(before.at(&["verdict", "winner"]).and_then(Json::str), Some("B"));
+        assert_eq!(before.get("interior"), after.get("interior"));
+        assert_eq!(before.get("verdict"), after.get("verdict"));
     }
 }
 
@@ -1127,6 +1146,12 @@ fn before_midnight_is_not_tomorrow() {
     let lab = Lab::new();
     let a = lab.report("a", 0, "midnight");
     assert!(a.at(&["gameplay","start"]).unwrap().str().unwrap().ends_with("23:59:59.999600Z"));
+    let mut runs = vec![a];
+    for i in 1..6 {
+        runs.push(lab.run(if i % 2 == 0 { "a" } else { "b" }, 0, "tomorrow", i, i));
+    }
+    let (code, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    no_verdict(code, &text, &json, "more than one day (2030-03-17, 2030-03-18");
 }
 
 #[test]
@@ -1177,9 +1202,51 @@ fn numeric_overflow_anywhere_refuses_even_in_wrapper() {
 
 #[test]
 fn thirty_two_pairs_use_df_thirty_one() {
-    let differences: Vec<_> = (0..32).map(|i| if i < 16 { -0.70 } else { 1.50 }).collect();
     let t = 0.4 * 31_f64.sqrt() / 1.1;
-    assert_eq!(differences.len(), 32);
-    let cutoff = vicity_gate::compare::t95(differences.len() - 1);
+    let cutoff = vicity_gate::compare::t95(31);
     assert!(t < cutoff && (cutoff - 2.039513).abs() < 0.00001);
+}
+
+#[test]
+fn damaged_completeness_markers_and_truncated_warnings() {
+    for variant in ["bad-date", "bad-level", "bad-ansi", "bad-play"] {
+        rejects_damage(variant);
+    }
+}
+
+#[test]
+fn too_many_pairs_refuse_and_near_duplicate_clocks_do_not_decide() {
+    let lab = Lab::new();
+    let runs = played(&lab, "BAABAB");
+    let (code, text, _) = lab.compare_runs(&[&runs[0]; 66], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("at most 32 pairs"));
+    let mut copies = runs.clone();
+    let start = runs[0].at(&["gameplay", "start"]).unwrap().str().unwrap();
+    copies[2] = Json::parse(&runs[0].pretty().replace(start, &start.replace(".000Z", ".000001Z"))).unwrap();
+    let (code, text, json) = lab.compare_runs(&copies.iter().collect::<Vec<_>>(), &[]);
+    no_verdict(code, &text, &json, "overlapping play clocks");
+}
+
+#[test]
+fn missing_and_nonfinite_headlines_refuse() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let s = a.pretty();
+    fs::write(lab.0.join("a"), &s).unwrap();
+    for key in ["average", "p99"] {
+        for token in ["null", "\"\"", "NaN", "inf", "1e999", "-1e999"] {
+            let mut changed = 0;
+            let bad: String = s.lines().map(|line| {
+                if line.trim_start().starts_with(&format!("\"{key}\": ")) {
+                    changed += 1;
+                    format!("\"{key}\": {token}{}", if line.ends_with(',') { "," } else { "" })
+                } else { line.into() }
+            }).collect();
+            assert!(changed >= 2);
+            fs::write(lab.0.join("b"), bad).unwrap();
+            let out = Command::new(BIN).current_dir(&lab.0).args(["compare", "a", "b"]).output().unwrap();
+            assert!(!out.status.success(), "{key} {token}");
+        }
+    }
 }
