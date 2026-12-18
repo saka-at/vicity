@@ -1,5 +1,5 @@
 # Offline only. Load gate functions without evaluating its command line or launch path.
-param([string]$Action,[string]$Scene,[string]$Points,[string]$Job,[string]$A,[string]$B,[string]$Cache,
+param([string]$Action,[switch]$ProvenOnly,[string]$Scene,[string]$Points,[string]$Job,[string]$A,[string]$B,[string]$Cache,
     [string]$SeedSha,[string]$SaveSha,[string]$ReporterSha,[string]$Lane='warm',
     [string]$Size='Full7',[int]$Pairs=1,[switch]$Repeat,[switch]$Shot,
     [string]$Lab,[string]$GateRoot="$env:LOCALAPPDATA\vicity\vicity-gate")
@@ -108,7 +108,7 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
         if ($s.interior -ne '0' -or $s.loaded -ne '1' -or $s.water -ne '0' -or $s.oncar -ne '0' -or
             ($entry.kind -ne 'flyover' -and $s.snap -ne '1') -or ($entry.kind -eq 'drive' -and ($s.boat -ne '0' -or $s.car -ne '1')) -or
             ($entry.kind -eq 'boat' -and $s.boat -ne '1')) { throw 'interior, surface or load state' }
-        if ($v.prev -ne $v.want -or $v.next -ne $v.want -or $v.frozen -ne '1' -or $v.paused -ne '1' -or
+        if ($v.want -eq '?' -or $v.prev -ne $v.want -or $v.next -ne $v.want -or $v.frozen -ne '1' -or $v.paused -ne '1' -or
             '?' -in $fields.hour,$fields.minute -or ([int]$fields.hour*60+[int]$fields.minute) -ne $entry.minute_of_day -or ($entry.id -eq 'wet-night' -and ($v.rain -eq '?' -or [double]$v.rain -le 0))) { throw 'weather or clock' }
         if ($entry.kind -in 'boat','drive' -and ($actor -ne 'vehicle' -or $s.seat -ne '-1' -or $fields.driver -ne '1' -or
             $fields.model -cne $entry.model)) { throw 'seat/model lost' }
@@ -288,10 +288,33 @@ function Collect-Matrix($plan) {
     if ($usable -ne $rows.Count) { return 2 }
     return 0
 }
-function New-SuiteSurvey($points,$job) {
+# The caller selects an existing workspace. Check each component before
+# following it so a junction cannot redirect either the CSV or the output.
+function Assert-SurveyPath([string]$path,[string]$workspace,[switch]$New) {
+    foreach ($p in $workspace,$path) {
+        if ($p -cnotmatch '^[A-Za-z]:\\[A-Za-z0-9_~.-]+(?:\\[A-Za-z0-9_~.-]+)*\z' -or
+            $p -match '\.(\\|\z)|\\(con|prn|aux|nul|com\d|lpt\d)(\.|\\|\z)' -or
+            [IO.Path]::GetFullPath($p) -ne $p) { throw "absolute simple survey path required ($p)" }
+    }
+    if (!$path.StartsWith("$workspace\",[StringComparison]::OrdinalIgnoreCase)) { throw 'outside survey workspace' }
+    $current=$path.Substring(0,3)
+    foreach ($part in $path.Substring(3).Split('\')) {
+        $current=[IO.Path]::Combine($current,$part)
+        if ($current -eq $path -and $New) {
+            if (Test-Path -LiteralPath $current) { throw 'survey job already exists' }
+            return
+        }
+        $item=Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'survey link refused' }
+        if ($item.PSIsContainer -ne ($current -ne $path)) { throw 'invalid survey path type' }
+    }
+}
+function New-SuiteSurvey($points,$job,[string]$workspace=$PWD.Path,[switch]$ProvenOnly) {
+    Assert-SurveyPath $points $workspace
+    Assert-SurveyPath $job $workspace -New
     $rows=@(Import-Csv -LiteralPath $points)
     if (!$rows.Count -or $rows.Count -gt 20 -or ($rows[0].PSObject.Properties.Name -join ',') -cne 'x,y,z,heading,time,weather,label') { throw 'expected 1..20 points with x,y,z,heading,time,weather,label' }
-    $lines=@('name s93-scout-survey')
+    $lines=@(if ($ProvenOnly) { 'name s93-scout-proven-survey' } else { 'name s93-scout-survey' })
     foreach ($line in (Get-Content -LiteralPath "$root93\house.scenario")) {
         if ($line -like 'segment *') { break }
         if ($line -notlike 'name *') { $lines+=$line }
@@ -303,6 +326,7 @@ function New-SuiteSurvey($points,$job) {
         $hm=$r.time.Split(':')
         $seen[$r.label]=$true
         $coords=foreach ($key in 'x','y','z','heading') {
+            if ($key -eq 'z' -and !$ProvenOnly -and $r.z -in '','?') { '0'; continue }
             $bound=if ($key -eq 'heading') { 360 } else { 100000 }
             (ConvertTo-Number $r.$key (-$bound) $bound $key).ToString($Inv)
         }
@@ -315,6 +339,7 @@ function New-SuiteSurvey($points,$job) {
 }
 if ($MyInvocation.InvocationName -eq '.') { return }
 try {
+    if ($ProvenOnly -and $Action -ne 'Scout') { throw 'ProvenOnly requires Scout' }
     if ($Action -eq 'Check') {
         $manifest=Get-SuiteManifest $root93
         if ($Scene -cnotin $manifest.scenes.id) { throw 'supply -Scene with one of the seven IDs' }
@@ -324,7 +349,11 @@ try {
         exit 0
     }
     if (!$Job) { throw 'supply -Job absolute new directory' }
-    if ($Action -eq 'Scout') { New-SuiteSurvey $Points $Job; exit 0 }
+    if ($Action -eq 'Scout') {
+        if (!$Lab) { $Lab=$PWD.Path }
+        New-SuiteSurvey $Points $Job $Lab -ProvenOnly:$ProvenOnly
+        exit 0
+    }
     $name=Split-Path -Leaf $Job
     if ($Action -eq 'Plan') {
         $c=[ordered]@{name=$name;a=$A;b=$B;cache=$Cache;lane=$Lane;size=$Size;pairs=$Pairs;seed=$SeedSha;save=$SaveSha

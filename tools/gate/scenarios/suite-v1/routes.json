@@ -4,6 +4,11 @@
   "guard_ms": 3000,
   "boot_presses": 11,
   "getters_confirmed": false,
+  "getters-confirmed": {
+    "interior": { "negative": null, "positive": null },
+    "water": { "negative": null, "positive": null },
+    "oncar": { "negative": null, "positive": null }
+  },
   "scenes": [
     {
       "id": "house",
