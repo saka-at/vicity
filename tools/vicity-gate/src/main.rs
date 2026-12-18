@@ -1,4 +1,4 @@
-//! `vicity-gate`: a run's log judged (`report`) and runs compared (`compare`).
+//! `vicity-gate`: a run's log judged (`report`) and runs compared (`compare`), plus offline suites (`suite`).
 //! `tools/gate/gate.ps1` makes the runs; tools/gate/README.md.
 //!
 //! ```text
@@ -9,12 +9,14 @@
 //! vicity-gate compare <a1.json> <b1.json> [<a2.json> <b2.json> ...] [--json <out>]
 //!                        [--intended <build|NAME,...>] [--allow-fail] [--allow-other-adapters] [--force]
 //!                        [--other-pc] [--pass <standard|yours>]
+//! vicity-gate suite check <definition> <set> [--json <out>]
+//! vicity-gate suite compare <definition> <A> <B> [--json <out>]
 //! ```
 //!
 //! `report` ends with 0 for PASS, 2 for FAIL, 3 for ERROR; `compare` with 0,
 //! or 2 when it refuses; `perf` (the leaderboard figures of a performance
 //! log alone, a run by hand) with 0, or 2 when it has no frames to tell. 1: the command itself failed (a file that cannot be
-//! read, a bad argument).
+//! read, a bad argument). Suites return 0 for complete and 2 for incomplete.
 
 use vicity_gate::{board, compare, json, perf, report};
 
@@ -27,7 +29,10 @@ vicity-gate perf <perf.csv> [--json <out>] [--mark <n>] [--min-draws <n>]
 vicity-gate compare <a1.json> <b1.json> [<a2.json> <b2.json> ...] [--json <out>] [--intended <build|NAME,...>]
                  [--allow-fail] [--allow-other-adapters] [--force] [--other-pc] [--pass <standard|yours>]
   (a file may be a launcher Benchmark report: the summary of its pass, standard unless --pass names another)
+vicity-gate suite check <definition> <set> [--json <out>]
+vicity-gate suite compare <definition> <A> <B> [--json <out>]
 report: PASS 0, FAIL 2, ERROR 3. compare: 0, or 2 for refusal or --force. perf: 0, or 2 with no frames.
+suite: complete 0, incomplete 2. See tools/vicity-gate/SUITES.md.
 tools/gate/README.md";
 
 /// The source tree's marker (vicity-core policy.rs): nothing that holds game
@@ -213,9 +218,28 @@ fn run_compare(args: &[String]) -> Result<i32, String> {
     Ok(if outcome.refused { 2 } else { 0 })
 }
 
+fn run_suite(args: &[String]) -> Result<i32, String> {
+    let usage = "suite check <definition> <set> [--json <out>] or suite compare <definition> <A> <B> [--json <out>]";
+    let (mode, rest) = args.split_first().ok_or(usage)?;
+    let args = Args::read(rest, &[], &["json"])?;
+    let (file, a, b) = match (mode.as_str(), args.files.as_slice()) {
+        ("check", [file, a]) => (file, a, None),
+        ("compare", [file, a, b]) => (file, a, Some(b.as_path())),
+        _ => return Err(usage.into()),
+    };
+    let definition = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let outcome = vicity_gate::suite::Suite::parse(&definition)?.evaluate(a, b);
+    print!("{}", outcome.text);
+    if let Some(out) = args.option("json") {
+        write_json(Path::new(out), &outcome.json)?;
+    }
+    Ok(if outcome.refused { 2 } else { 0 })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
+        Some((cmd, rest)) if cmd == "suite" => run_suite(rest),
         Some((cmd, rest)) if cmd == "report" => run_report(rest),
         Some((cmd, rest)) if cmd == "compare" => run_compare(rest),
         Some((cmd, rest)) if cmd == "perf" => run_perf(rest),

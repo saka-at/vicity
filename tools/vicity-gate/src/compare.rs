@@ -573,10 +573,15 @@ impl Run {
 
 /// What two configurations differ in: `build`, then setting names.
 fn differences(a: &Run, b: &Run, other_pc: bool) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+    let mut out = setting_differences(a, b, other_pc);
     if a.build != b.build {
         out.insert("build".to_owned());
     }
+    out
+}
+
+fn setting_differences(a: &Run, b: &Run, other_pc: bool) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
     if let (Some(x), Some(y)) = (&a.settings, &b.settings) {
         for k in x.keys().chain(y.keys()) {
             let place = |v: Option<&String>| v.is_some_and(|v| names_a_place(v));
@@ -650,12 +655,14 @@ fn mean_se(d: &[f64]) -> (f64, f64, f64, f64) {
     (mean, se, mean - half, mean + half)
 }
 
-pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome, String> {
-    if summaries.len() < 2 || !summaries.len().is_multiple_of(2) {
-        return Err(format!("give A/B pairs: a1 b1 [a2 b2 ...] ({} files given)", summaries.len()));
-    }
-    let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
-    let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = (runs.iter().step_by(2).collect(), runs.iter().skip(1).step_by(2).collect());
+struct Admission {
+    refusals: Vec<String>,
+    notes: Vec<String>,
+    stalls: Vec<String>,
+}
+
+// The same checks apply to one standalone scene and to every paired comparison.
+fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, suite: bool) -> Admission {
     let mut refusals = Vec::new();
     let mut stalls = Vec::new();
     let mut verified: Vec<Vec<Stretch>> = Vec::new();
@@ -664,9 +671,14 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         // Only interval_failure diagnoses a boundary stall. A long row by
         // itself says neither that comparison failed nor that the row was kept.
         if let Some(rows) = selected.at(&["board", "eligibility"]).and_then(|p| list(p, "stalls")) {
-            let side = if i % 2 == 0 { "A" } else { "B" };
+            let label = if suite {
+                format!("run {file}")
+            } else {
+                let side = if i % 2 == 0 { "A" } else { "B" };
+                format!("run {side} ({file}), pair {}", i / 2 + 1)
+            };
             for stall in rows.iter().filter_map(Json::str) {
-                stalls.push(format!("run {side} ({file}), pair {}: {stall}", i / 2 + 1));
+                stalls.push(format!("{label}: {stall}"));
             }
         }
         match windows(selected) {
@@ -682,7 +694,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         refusals.push(format!("leaderboard figures: not compared (the runs' frame times: {})",
             sources.into_iter().collect::<Vec<_>>().join(" / ")));
     }
-    for r in &runs {
+    for r in runs {
         match r.verdict.as_str() {
             "PASS" => {}
             "FAIL" if o.allow_fail => {}
@@ -742,7 +754,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let mut plays: Vec<f64> = runs.iter().map(|r| r.play_s).collect();
     plays.sort_by(f64::total_cmp);
     let median_play = plays[plays.len() / 2];
-    for r in &runs {
+    for r in runs {
         if median_play > 0.0 && ((r.play_s - median_play) / median_play).abs() > MAX_PLAY_SPREAD {
             refusals.push(format!(
                 "{}: {:.0} s in gameplay against a median of {:.0} s (more than {:.0}% off)",
@@ -753,6 +765,32 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
             ));
         }
     }
+    Admission { refusals, notes, stalls }
+}
+
+/// Suite pairs may differ only in the engine build.
+pub(crate) fn admit_scene(summaries: &[(String, Selection)]) -> Result<(Vec<String>, Vec<String>), String> {
+    if summaries.is_empty() {
+        return Err("no readable scene summaries".into());
+    }
+    let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
+    let Admission { mut refusals, stalls, .. } = admission(summaries, &runs, &Options::default(), true);
+    if let [a, b] = runs.as_slice() {
+        let diff = setting_differences(a, b, false);
+        if !diff.is_empty() {
+            refusals.push(format!("different settings: {}", diff.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+    }
+    Ok((refusals, stalls))
+}
+
+pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome, String> {
+    if summaries.len() < 2 || !summaries.len().is_multiple_of(2) {
+        return Err(format!("give A/B pairs: a1 b1 [a2 b2 ...] ({} files given)", summaries.len()));
+    }
+    let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
+    let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = (runs.iter().step_by(2).collect(), runs.iter().skip(1).step_by(2).collect());
+    let Admission { mut refusals, mut notes, stalls } = admission(summaries, &runs, o, false);
     // Every A alike, every B alike.
     for (side, group) in [("A", &a_runs), ("B", &b_runs)] {
         for r in group.iter().skip(1) {
@@ -1360,4 +1398,9 @@ mod tests {
         assert!((se - (1.0f64 / 3.0).sqrt()).abs() < 1e-12);
         assert!(lo < 0.0 && hi > 4.0);
     }
+}
+
+#[test]
+fn empty_scene_is_refused() {
+    assert_eq!(admit_scene(&[]).unwrap_err(), "no readable scene summaries");
 }
