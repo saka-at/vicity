@@ -37,6 +37,7 @@ impl Lab {
     fn run(&self, build: &str, low: usize, variant: &str, k: usize, jitter: usize) -> Json {
         let fixture = variant.starts_with("fixture");
         let base = if fixture { 1_796_904_324 } else { 1_900_000_000 + k * 1000 };
+        let base = if variant == "midnight" { 1_900_022_340 } else { base };
         let mut log = String::new();
         let mut line = |t: f64, target: &str, msg: &str| {
             let time = format_time(base as f64 + t);
@@ -50,7 +51,7 @@ impl Lab {
         };
         // The adapter: every Present comes after it (the start of a complete log).
         if variant != "truncated" {
-            line(1., "vicity_gpu::host", "host device: selected adapter adapter=Synthetic vendor=0 vram_mb=123");
+            line(if variant == "equal-device" { 60. } else { 1. }, "vicity_gpu::host", "host device: selected adapter adapter=Synthetic vendor=0 vram_mb=123");
         }
         for t in (2..420).step_by(5) {
             if matches!(variant, "frame-hole" | "stall-frame-hole") && t == 122 { continue; }
@@ -102,6 +103,7 @@ impl Lab {
             };
             gate(start, "segment spin starts");
             let end = match variant {
+                "edge-start" | "edge-end" => 102.,
                 "longer-499" => 160.499,
                 "longer-500" => 160.500,
                 _ if marked => 160.48,
@@ -192,6 +194,10 @@ impl Lab {
                     // Before the marker: one 2 ms frame, or two 1 ms frames. The same frames after it.
                     ("pre2-one", 101) => format!("2000 {}", frames(50, 20000)),
                     ("pre2-two", 101) => format!("1000 1000 {}", frames(50, 20000)),
+                    ("edge-start", 101) | ("edge-end", 102) => {
+                        format!("{} {}", frames(49, 20000), 20000 + jitter)
+                    }
+                    ("guard-start", 101) | ("guard-end", 160) => format!("{} 510000", frames(49, 10000)),
                     (_, 140) if jitter > 0 => {
                         let n = n + jitter;
                         (0..n).map(|k| (1_000_000 / n + usize::from(k < 1_000_000 % n)).to_string()).collect::<Vec<_>>().join(" ")
@@ -233,9 +239,27 @@ impl Lab {
                 log = log.replace(&stamp, &stamp.replace("000Z", &format!("{fraction}Z")));
             }
         }
+        if variant == "midnight" {
+            let time = format_time(base as f64 + 60.);
+            log = log.replace(&time, &format_time(base as f64 + 59.999).replace("999Z", "999600Z"));
+        }
+        if variant == "bad-target" {
+            log = log.lines().filter(|l| l.contains("gate.ps1") || *l < format_time(base as f64 + 160.).as_str())
+                .map(|l| format!("{l}\n")).collect();
+            log.push_str(&format!("{}  INFO vicity_gpu::host: end\n", format_time(base as f64 + 160.)));
+        }
+        if variant == "bad-exit" { log = log.replace("(ended normally)", "(ended normally)junk"); }
+        if variant == "bad-device" { log = log.replace("vram_mb=123", "vram_mb=123junk"); }
+        if variant == "csv-inf" { csv = csv.replace("draws,", "unused,draws,").replace(",3000,0,", ",1e999,3000,0,"); }
         let mut log = log.into_bytes();
         // A byte that is no UTF-8 in a line that could be the warning, or in another line.
         match variant {
+            "ansi-warning" => log.extend_from_slice(b"WARN vicity_gpu::host: swap chain: \x1b[33\xffPresent did not plainly succeed\n"),
+            "bad-target" => {
+                log.extend_from_slice(format!("{}  INFO gate.ps", format_time(base as f64 + 161.)).as_bytes());
+                log.extend_from_slice(b"\xff: commit left lowest 3500 MB at 100.0 s into the run\n");
+            }
+            "broken-warning" => log.extend_from_slice(b"WARN vicity_gpu::host: swap chain: Prexent did not plainly succeed\n"),
             "garbled" => log.extend_from_slice(b"WARN vicity_gpu::host: swap chain: Present did not pl\xffainly succeed\n"),
             "unrelated-byte" => log.extend_from_slice(b"unrelated \xff\n"),
             _ => {}
@@ -243,7 +267,8 @@ impl Lab {
         fs::write(self.0.join("log"), log).unwrap();
         fs::write(self.0.join("perf.csv"), csv).unwrap();
         let out = Command::new(BIN).current_dir(&self.0)
-            .args(["report", "log", "--perf", "perf.csv", "--json", "summary.json"]).output().unwrap();
+            .args(if variant == "bad-target" { vec!["report", "--min-play-s", "90"] } else { vec!["report"] })
+            .args(["log", "--perf", "perf.csv", "--json", "summary.json"]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         Json::parse(&fs::read_to_string(self.0.join("summary.json")).unwrap()).unwrap()
     }
@@ -1023,4 +1048,138 @@ fn runs_of_more_than_one_day_are_not_pooled() {
         let (code, text, _) = lab.compare_runs(&refs, &["--utc-offset", bad]);
         assert_eq!(code, Some(1), "{bad}: {text}");
     }
+}
+
+#[test]
+fn identical_reported_deltas_at_different_baselines() {
+    let lab = Lab::new();
+    let runs: Vec<_> = [1, 2, 2, 3, 4, 5].into_iter().enumerate()
+        .map(|(i, j)| lab.run(if i % 2 == 0 { "a" } else { "b" }, 0, "", i, j)).collect();
+    let (code, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    no_verdict(code, &text, &json, "no spread");
+    let Some(Json::Arr(board)) = json.get("board") else { panic!() };
+    for m in board.iter().filter(|m| matches!(m.get("name").and_then(Json::str), Some("average fps" | "p99 frame ms"))) {
+        assert_eq!(m.get("standard_error").and_then(Json::num), Some(0.));
+    }
+}
+
+fn excess_at(edge: &str) {
+    let lab = Lab::new();
+    let runs: Vec<_> = [580, 700, 820].into_iter().enumerate().flat_map(|(i, extra)| [
+        lab.run("a", 0, edge, i * 2, extra), lab.run("b", 0, edge, i * 2 + 1, 0)
+    ]).collect();
+    let (code, text, _) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("exceeds segment"), "{text}");
+}
+
+#[test]
+fn excess_at_start() { excess_at("edge-start"); }
+#[test]
+fn excess_at_end() { excess_at("edge-end"); }
+
+#[test]
+fn changing_frames_at_either_edge_leaves_interior_identical() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    for variant in ["guard-start", "guard-end"] {
+        let b = lab.report("b", 0, variant);
+        assert_ne!(a.at(&["board", "figures"]), b.at(&["board", "figures"]));
+        assert!(a.at(&["board", "interior"]).is_some());
+        assert_eq!(a.at(&["board", "interior"]), b.at(&["board", "interior"]));
+    }
+}
+
+fn rejects_damage(variant: &str) {
+    let lab = Lab::new();
+    let b = lab.report("b", 0, variant);
+    assert_eq!(b.at(&["board", "eligibility", "confidence"]).and_then(Json::str), Some("unverified"), "{variant}");
+    lab.compare(&lab.report("a", 0, ""), &b, &[], true);
+}
+#[test]
+fn damaged_ansi_warning() { rejects_damage("ansi-warning"); }
+#[test]
+fn damaged_gate_is_not_engine() { rejects_damage("bad-target"); }
+#[test]
+fn strict_exit() { rejects_damage("bad-exit"); }
+#[test]
+fn strict_device() { rejects_damage("bad-device"); }
+#[test]
+fn device_must_precede_play() { rejects_damage("equal-device"); }
+#[test]
+fn malformed_warning() { rejects_damage("broken-warning"); }
+#[test]
+fn nonfinite_optional_csv() { rejects_damage("csv-inf"); }
+
+#[test]
+fn duplicate_cannot_move_a_microsecond() {
+    let lab = Lab::new();
+    let mut runs = played(&lab, "BAABAB");
+    let start = runs[0].at(&["gameplay", "start"]).unwrap().str().unwrap();
+    let copy = runs[0].pretty().replacen(start, &start.replace(".000Z", ".000001Z"), 1);
+    runs[2] = Json::parse(&copy).unwrap();
+    let (code, text, _) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    assert_eq!(code, Some(2), "{text}");
+}
+
+#[test]
+fn before_midnight_is_not_tomorrow() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "midnight");
+    assert!(a.at(&["gameplay","start"]).unwrap().str().unwrap().ends_with("23:59:59.999600Z"));
+}
+
+#[test]
+fn path_between_real_settings_cannot_hide_a_difference() {
+    let lab = Lab::new();
+    let mut runs = played(&lab, "ABABAB");
+    runs.swap(0, 2);
+    for (i, value) in [(2, "C:/tmp"), (4, "xess")] {
+        runs[i] = Json::parse(&runs[i].pretty().replace("fsr", value)).unwrap();
+    }
+    let (code, text, _) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &["--other-pc"]);
+    assert_eq!(code, Some(2), "{text}");
+}
+
+#[test]
+fn sha_case_is_not_a_change() {
+    let lab = Lab::new();
+    let mut runs = played(&lab, "ABABAB");
+    for b in runs.iter_mut().skip(1).step_by(2) {
+        *b = Json::parse(&b.pretty().replace(&"b".repeat(64), &"A".repeat(64))).unwrap();
+    }
+    let (code, text, json) = lab.compare_runs(&runs.iter().collect::<Vec<_>>(), &[]);
+    no_verdict(code, &text, &json, "A/A");
+}
+
+#[test]
+fn missing_or_malformed_build_cannot_win() {
+    let lab = Lab::new();
+    let b = lab.report("b", 0, "pin").pretty();
+    for bad in ["", "abc", &"g".repeat(64)] {
+        lab.compare(&lab.report("a", 0, ""), &Json::parse(&b.replace(&"b".repeat(64), bad)).unwrap(), &[], true);
+    }
+}
+
+#[test]
+fn numeric_overflow_anywhere_refuses_even_in_wrapper() {
+    let lab = Lab::new();
+    let a = lab.report("a", 0, "");
+    let s = a.pretty();
+    let score = a.at(&["board","figures","fps","average"]).unwrap().pretty();
+    fs::write(lab.0.join("a"), &s).unwrap();
+    for bad in [s.replace(score.trim(), "1e999"), clean(&a).pretty().replacen('{', "{\"unread\":[-1e999],", 1)] {
+        fs::write(lab.0.join("b"), bad).unwrap();
+        let out = Command::new(BIN).current_dir(&lab.0).args(["compare","a","b"]).output().unwrap();
+        assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+}
+
+#[test]
+fn thirty_two_pairs_use_df_thirty_one() {
+    let differences: Vec<_> = (0..32).map(|i| if i < 16 { -0.70 } else { 1.50 }).collect();
+    let t = 0.4 * 31_f64.sqrt() / 1.1;
+    assert_eq!(differences.len(), 32);
+    let cutoff = vicity_gate::compare::t95(differences.len() - 1);
+    assert!(t < cutoff && (cutoff - 2.039513).abs() < 0.00001);
 }

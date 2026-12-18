@@ -1336,6 +1336,8 @@ mod tests {
         assert_eq!(out.json.at(&["verdict", "winner"]), Some(&Json::Null), "{}", out.text);
         assert!(out.text.contains("no verdict: average fps and p99 frame ms name different winners"), "{}", out.text);
 
+        assert!(!out.text.contains("is better"), "{}", out.text);
+        assert!(!out.json.pretty().contains("\"winner\": \""));
         // Noise on the board: no verdict.
         let noisy: Vec<Json> = [(50.0, 52.0), (52.0, 50.0), (51.0, 51.5)].iter()
             .flat_map(|&(a, b)| [scored(summary("x", "1", 25.0, 330.0), a, 20.0), scored(summary("x", "0", 27.0, 330.0), b, 20.0)]).collect();
@@ -1412,7 +1414,7 @@ mod tests {
         assert_eq!(Zone::Fixed(5 * 3600 + 1800).day(0), "1970-01-01");
         assert_eq!(Zone::Fixed(-1).day(0), "1969-12-31");
         assert_eq!(Zone::Local(|_| Some(3600)).day(23 * H), "1970-01-02");
-        assert_eq!(Zone::Local(|_| None).day(23 * H), "1970-01-01");
+        assert!(undecidable(&late, true, 3, "test", Zone::Local(|_| None), false).join("").contains("unknown"));
     }
 
     #[test]
@@ -1765,6 +1767,20 @@ mod tests {
         assert!(aligned(&short, &long));
         long[0].scored_us += 1;
         assert!(!aligned(&short, &long));
+    }
+
+    #[test]
+    fn last_bit_noise_never_decides() {
+        for d in [0.02_f64, 1e-100, 1e100] {
+            assert_eq!(winner(&[d, d, d.next_up()], true, true).4, None);
+        }
+        assert_eq!(winner(&[1., 1.01, 1.02], true, true).4, None);
+    }
+
+    #[test]
+    fn large_sample_cutoff() {
+        let d: Vec<_> = (0..32).map(|i| if i < 16 { -0.70 } else { 1.50 }).collect();
+        assert_eq!(winner(&d, true, true).4, None);
     }
 
     #[test]
