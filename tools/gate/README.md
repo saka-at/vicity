@@ -110,7 +110,72 @@ There are two parts:
 The engine is not changed: the driver reads the layer's log as it grows and plays the pad through
 `VICITY_INPUT_LIVE`, so a build of upstream's can be measured the same way.
 
-## Seven single-scene diagnostics for issue 93
+## Full7 v2, issue 93 Step A, revision 10
+
+**AMD RX 9070 XT, diagnostic only, validated=false.** One process on the
+progress-70 bench. Six fixed cameras and one moving flight. The owner's
+two real drives and real boat remain outstanding for Step B. They need
+recorded input or verified vehicle tasks. No second straight, rainy path
+has been scouted end to end. No result here qualifies a merge.
+
+The local AMD report `g23-s93-r9-probe.md` records each seed (placed
+req_xyz), heading and camera (AIM, TRIAL, WINDOW, PINS), clock and weather
+(FLAGS, WORLD, A6), and pictures (A7). The flight endpoints and speed
+are the r9 launch 2 scenario in `g23-93-r9.md` (low-flyover at f29f9b6).
+All use CREATE_CAMERA_WITH_PARAMS, pitch -8, roll 0 and FOV 60 degrees.
+
+| Segment | r9 visit and teleport seed XYZ | Time, weather, settle | Rendered XYZ and yaw | Workload and r9 evidence |
+|---|---|---|---|---|
+| yard | yard / yard2, -1118 791 6 | 12:00 CLEAR 30 s | -1118 791 6.412, 90 | Exterior shadows and ground detail. A4/A5 repeated framing. |
+| wet-street | wet-short, -1108 820 6 | 23:00 RAIN 20 s | -1108 820 5.823, 180 | Wet pavement and lamps. B1 positive 0.451 to 0.608. |
+| metro | metro-negative, -488 1252 6.5 | 23:00 RAIN 30 s | -487.923 1251.923 6.358, 90 | Worksite geometry and night lighting. B2 exterior, loaded, 0.368 to 0.407 rain. |
+| mixer | mixer, -1102.213 789.837 5.5 | 12:00 CLEAR 10 s | -1102.213 789.837 8.824, 180 | Dense street and foreground truck. B4 on-vehicle throughout. |
+| underwater | water-surface, 0 790 7 | 12:00 CLEAR 10 s | 1.041 790 -1.841, 270 | Submerged view with fish. B4 in water, swimmer bobs independently. |
+| interior | interior-spawn, 2004.827 1593.852 25.718 | 12:00 CLEAR 10 s | 2004.827 1593.852 27.218, 25.49 | Room lighting, art and windows. B3 loaded interior 126465. |
+| low-flyover | flight, -1100 700 48 toward -1100 900 48 | 12:00 CLEAR 10 s | -1100 Y 49.5, 0 | Moving geometry and streaming. Flight PASS at 4 m/s, Y 713.859 / 753.555 / 793.550 / 834.290 at start / +10 / +20 / end. |
+
+Use the private lane described below with the staged reporter. Check
+`suite.ps1 Check -Scene full7`. Pass `scenarios/suite-v2/full7.scenario`
+directly through the held runner, native1440, generation off, **shot**
+(clean capture, overlay off). A copy with just the name changed to
+`s93-v2-full7-dry` is the unscored rehearsal, intentionally FAIL/2.
+Both use native 2560x1440 input and output, Ultra, RT on, uncapped,
+complete compilation and the same CPU, pad and render checks. Both
+include capture overhead. Use the same cache path and starting bytes.
+
+The guard follows motion readiness by 3 s. Each 30 s window retains
+the r9 observer at 10 Hz of script time. Four records per sample,
+up to eight lines per tick. The two unused gameplay angle/FOV calls
+are omitted (fields read ?). The normal ped path reads 27 natives
+per sample plus the three camera setters each tick and a position
+write each flight tick. Two PNG requests at +10/+20 are inside timing.
+Actual cost and script/UTC skew are unmeasured. Use like-for-like
+repeats only. No claims of continuous observation between samples.
+
+At every sampled instant require the declared camera at trace precision,
+enabled and rendering with the same handle, no idle or gameplay view,
+exact paused clock, frozen weather endpoints CLEAR 3476688673 or RAIN
+794157758, loaded ped, expected interior/water/on-vehicle flags (zero
+except as tabulated). Use the actual lens position even where the ped
+is above water. Track the flight within 5 m and 40 +/-2 m per 10 s.
+Require dry CLEAR and positive RAIN throughout the window. No forcing.
+Wet-short was the shortest passing r9 settle. Wet at 30 s lost rain
+near weather age 44.48 s for unknown reasons. Keep rainCut, weather
+age, wetness, placement and camera ticks and all samples for diagnosis.
+
+Require four timely sample pins, gaps and lateness at most 500 ms,
+and two distinct unambiguous nonblank pictures under the r9 rule below.
+The gate saves one hashed card per scene after shutdown. Scene issues
+stay local. Trace loss, failed teardown and other run-wide failures
+still stop admission. Check the held runner and restoration separately.
+The normal whole-run board includes **all** markers, even on a failed
+card. Use [suite check and suite compare](../vicity-gate/SUITES.md)
+for the eligible per-scene numbers. Run `full7.ps1 -Run <run> -Out <new-folder>`
+offline to export the +10 s contact sheet with FPS bars and scenes.csv.
+Captures have the performance overlay off. Game prompts can still appear,
+including the dive prompt in r9. The exporter keeps the entire frame.
+
+## Legacy v1 single-scene drafts and scouting for issue 93
 
 **Diagnostic only / validated=false / tested 0 of N.** This is the RX 9070 XT
 lab workflow. No scoring, proof generation or route approval. The shipped

@@ -53,6 +53,7 @@ fn arm(build: &str, save: &str) -> (String, compare::Selection) {
         let stamp = report::format_time((base + t) as f64);
         writeln!(log, "{stamp}  INFO {target}: {msg}").unwrap();
     };
+    line(1, "vicity_gpu::host", "host device: selected adapter adapter=Synthetic vendor=0 vram_mb=123");
     for t in (2..150).step_by(5) {
         line(t, "vicity_gpu::host", "50.0 fps, 20.0 ms/frame (1.3 ms preparing: copies 0.0 ms 0.3 MB; 9.5 ms on the GPU; 0.0 ms copying back 0.0 MB), 3000 draws/frame; dropped per frame: 0 without a host pipeline (7 being made), 0 indirect executions");
     }

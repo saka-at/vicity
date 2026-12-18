@@ -7,6 +7,7 @@ local MODEL, SETTLE, SETUP = "@MODEL@", @SETTLE@, @SETUP@
 local SURVEY, TASK, CONTROL = @SURVEY@, @TASK@, @CONTROL@
 local PROVEN, CONFIRMED = @PROVEN@, @CONFIRMED@
 local CAMERA_PROBE, CAMERA_DELAY = @CAMERA_PROBE@, @CAMERA_DELAY@
+local FULL7_CAMERA = @FULL7_CAMERA@ -- rendered r9 XYZ, independent of swimming or ground snap
 local VIEW = @VIEW@ -- absolute initial yaw, pitch, vertical field in degrees
 local SAMPLE_SECONDS = 0.1
 local t, seq, nextSample = 0, 0, 0
@@ -79,7 +80,7 @@ local function unavailable(name,reason)
         missing[key] = true
     end
 end
--- The 0.3.1 host returns a hex ID or nil. Resolution says nothing about
+-- VISE 0.8.0 returned hex IDs in r9. Resolution says nothing about
 -- argument layout or effect. Never dispatch an unresolved camera call.
 local resolved = {}
 local function resolves(name)
@@ -259,7 +260,9 @@ local baselineStep = 0
 local function prepareCamera(age,x,y,z)
     if not cameraStarted then
         cameraStarted = true
-        if x then anchor = {x,y,z} end
+        if FULL7_CAMERA then
+            anchor = {FULL7_CAMERA[1],FULL7_CAMERA[2],FULL7_CAMERA[3]-1.5}
+        elseif x then anchor = {x,y,z} end
     end
     if attempt == "params" then return true end
     if not CAMERA_PROBE then
@@ -303,8 +306,12 @@ local function observe(actor,model,x,y,z,yaw,paused)
     local enabled = cam and read("CAMERA::IS_CAM_ACTIVE","i32->b","bool",cam)
     local game = read("CAMERA::IS_GAMEPLAY_CAM_RENDERING","->b","bool")
     local idle = read("CAMERA::IS_CINEMATIC_IDLE_CAM_RENDERING","->b","bool")
-    local gp,_,gy = read("CAMERA::GET_GAMEPLAY_CAM_ROT","i32->v3","rad",2)
-    local gf = read("CAMERA::GET_GAMEPLAY_CAM_FOV","->f32","deg")
+    local gp,gy,gf
+    if not FULL7_CAMERA then
+        local ignored
+        gp,ignored,gy = read("CAMERA::GET_GAMEPLAY_CAM_ROT","i32->v3","rad",2)
+        gf = read("CAMERA::GET_GAMEPLAY_CAM_FOV","->f32","deg")
+    end
     emit("camera",string.format("attempt=%s x=%s y=%s z=%s roll=%s enabled=%s game=%s idle=%s gyaw=%s gpitch=%s gfov=%s",
         attempt,coord(cx),coord(cyPos),coord(cz),fixed(roll and math.deg(roll),180,"%.2f"),flag(enabled),flag(game),flag(idle),
         degrees(heading(gy)),fixed(gp and math.deg(gp),180,"%.2f"),fixed(gf,180,"%.2f")))

@@ -1,0 +1,75 @@
+# Revision 10. Survey seeds from g23-93-r9.md and g23-s93-r9-probe.md
+# (placed req_xyz, AIM, FLAGS). Flight as staged for the same probe.
+name s93-v2-full7
+save progress-70
+set Intro=Skip
+set Controls=Controller only
+set Profile=Ultra
+set DetailPreset=Ultra
+set Console=Series X
+set RayTracing=Profile
+set Resolution=1440p
+set Upscaler=Off
+set UpscaleQuality=Native
+set FrameRate=Uncapped
+set FrameGen=Off
+set Compile=Complete
+set Overlay=Off
+set Mods=Off
+set Multiplayer=Off
+set FirstPerson=Off
+set DepthOfField=On
+set Vignette=On
+set Extra=
+warmup 10
+
+# yard (no variant trials)
+segment yard 30
+teleport -1118 791 6 90
+time 12 0
+weather CLEAR
+settle 30
+
+# wet-short
+segment wet-street 30
+teleport -1108 820 6 180
+time 23 0
+weather RAIN
+settle 20
+
+# metro-negative
+segment metro 30
+teleport -488 1252 6.5 90
+time 23 0
+weather RAIN
+settle 30
+
+# mixer
+segment mixer 30
+teleport -1102.213 789.837 5.5 180
+time 12 0
+weather CLEAR
+settle 10
+
+# water-surface
+segment underwater 30
+teleport 0 790 7 270
+time 12 0
+weather CLEAR
+settle 10
+
+# interior-spawn
+segment interior 30
+teleport 2004.827 1593.852 25.718 25.49
+time 12 0
+weather CLEAR
+settle 10
+
+# g23-93-r9.md launch 2, suite-v1/low-flyover.scenario at f29f9b6
+segment low-flyover 30
+time 12 0
+weather CLEAR
+route 4
+point -1100 700 48
+point -1100 900 48
+settle 10

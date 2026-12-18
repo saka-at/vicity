@@ -1,5 +1,5 @@
 # Windows PowerShell 5.1. Synthetic files only, no launcher or executable.
-param([string]$Luau,[switch]$CompareR4,[switch]$CompareR7,[switch]$CompareR8)
+param([string]$Luau,[switch]$CompareR4,[switch]$CompareR7,[switch]$CompareR8,[switch]$CompareR9)
 . "$PSScriptRoot\suite.ps1"
 $passed=0
 function Check($ok,$what) {
@@ -49,13 +49,21 @@ function Invoke-TestLoop($case) {
     $id=if ($case -in 'append','retry','missed') { 'city' } else { 'low-flyover' }
     if ($case -in 'probe','survey') { $id=$case }
     $path="$tmp\$id.scenario"
+    if ($case -eq 'full7') {
+        $root="$Here\scenarios\suite-v2"
+        $path="$root\full7.scenario"
+        $manifest=Get-Content "$root\routes.json" -Raw | ConvertFrom-Json
+    } else {
+        $root=$tmp
+        $manifest=Get-SuiteManifest $tmp
+    }
     $sc=Read-Scenario $path
-    $suite=Get-SuiteRoute (Get-SuiteManifest $tmp) $tmp $path $sc $policy
+    $suite=Get-SuiteRoute $manifest $root $path $sc $policy
     if ($case -eq 'missed') { $sc.Segments[0].Steps[1].T=29.9 }
     $suite.Boot=if ($case -eq 'cap') { 2 } else { 4 }
     $clock=@{Elapsed=@{TotalSeconds=0.0}}
     $proc=@{HasExited=$false;Handle=$clock}
-    $frames=$Bin; $Foreground=$true; $NoPictures=$case -ne 'probe'; $MaxBackgroundCpuPercent=12
+    $frames=$Bin; $Foreground=$true; $NoPictures=$case -notin 'probe','full7'; $MaxBackgroundCpuPercent=12
     $PlayDraws=1000; $PlayLines=2; $WorldTimeout=45; $BootTimeout=600
     $phase='boot'; $why=''; $ended=$firstFrame=$false; $segIndex=-1
     $seg=$pictureAt=$stallAt=$null; $routeId=''; $routeRan=$false; $held=@{}
@@ -88,7 +96,7 @@ function Invoke-TestLoop($case) {
             if ($case -eq 'retry') { $fake.padLock.Dispose() }
             return
         }
-        if (++$fake.polls -gt 200) { throw "poll limit $case $phase" }
+        if (++$fake.polls -gt 200*$sc.Segments.Count) { throw "poll limit $case $phase" }
         $t=$clock.Elapsed.TotalSeconds
         $clock.Elapsed.TotalSeconds=switch ($phase) {
             boot { if (!$t) { 1 } else { $t+3 } }
@@ -102,7 +110,7 @@ function Invoke-TestLoop($case) {
         }
     }
     function Read-NewLines {
-        if ($case -eq 'probe' -and (Test-Path -LiteralPath "$frames\now")) {
+        if (!$NoPictures -and (Test-Path -LiteralPath "$frames\now")) {
             # File consumption is observed on the following half-second poll.
             $fake.pictureTimes+=@($now-$segStart)
             Remove-Item -LiteralPath "$frames\now"
@@ -167,6 +175,11 @@ function Invoke-TestLoop($case) {
             Write-Reply $sample
         } elseif ($phase -eq 'drain' -and $case -ne 'timeout') {
             Write-Reply 'release'
+            if ($case -eq 'full7') {
+                $fake.seq=0
+                $fake.scriptLock.Dispose()
+                $fake.scriptLock=$null
+            }
         }
     }
     try { . $poll } finally {
@@ -198,6 +211,13 @@ local cx,cy,cz,enabled,exists,paused,frozen = 0,0,0,false,false,false,false
 local stage = "game"
 local function invoke(name,sig,a,b,c,d,e,f,g,hf,i,j)
     local n=name:match("::(.+)")
+    if "@FULL7@"=="True" then
+        if n=="PLACE_ENTITY_ON_GROUND_PROPERLY" then x,y,z=@SNAP@ return true end
+        if n=="GET_PREV_WEATHER_TYPE_HASH_NAME" or n=="GET_NEXT_WEATHER_TYPE_HASH_NAME" then return if w==10 then 794157758 else 3476688673 end
+        if n=="GET_INTERIOR_FROM_ENTITY" then return @INTERIOR@ end
+        if n=="IS_ENTITY_IN_WATER" then return @WATER@==1 end
+        if n=="IS_PED_ON_VEHICLE" then return @ONCAR@==1 end
+    end
     if "@FAIL@"=="noGround" and (n=="PLACE_ENTITY_ON_GROUND_PROPERLY" or n=="GET_ENTITY_HEIGHT_ABOVE_GROUND") then return nil end
     if n=="IS_THIS_MODEL_A_BOAT" then return "@KIND@"=="boat" end
     if n=="IS_THIS_MODEL_A_CAR" then return "@KIND@"=="drive" end
@@ -283,12 +303,21 @@ local function invoke(name,sig,a,b,c,d,e,f,g,hf,i,j)
 end
 local function resolve(name)
     if "@FAIL@"=="unresolved" and name=="CAMERA::@FAULT@" then return nil end
-    return "0x0000000000001234"
+    return "0x000000000000AbCd"
 end
 local vise={native={call=invoke,resolve=resolve,handle_valid=function(a) return a ~= empty end},
     on_tick=function(fn) tickFn=fn end, log=hostLog, joaat=function(s) return if s=="RAIN" then 9 else 4000000000 end}
 '@
     $stub=$stub.Replace('@KIND@',$route.Kind).Replace('@FAULT@',$fault).Replace('@FAIL@',$mode).Replace('@VARIANT@',$variant)
+    $stub=$stub.Replace('@FULL7@',([bool]$route.Full7).ToString())
+    if ($route.Full7) {
+        $scene=$route.Full7.scenes | Where-Object id -CEQ $segment.Name
+        $p=$scene.camera
+        $snap=(@($p[0],$p[1],($p[2]-1.5)) | ForEach-Object { ([double]$_).ToString($Inv) }) -join ','
+        $stub=$stub.Replace('@SNAP@',$snap).Replace('@INTERIOR@',[string]$scene.interior).Replace('@WATER@',[string]$scene.water).Replace('@ONCAR@',[string]$scene.oncar)
+    } else {
+        $stub=$stub.Replace('@SNAP@','0,0,0').Replace('@INTERIOR@','0').Replace('@WATER@','0').Replace('@ONCAR@','0')
+    }
     $loop='for i=1,1200 do count=0 tickFn(0.1) end'
     $code=$stub+[Environment]::NewLine+(Get-SuiteLua $route $segment)+[Environment]::NewLine+$loop+
         ' print("budget",peak,dropped,aligns)'
@@ -344,6 +373,17 @@ local vise={native={call=invoke,resolve=resolve,handle_valid=function(a) return 
     }
     Check ($LASTEXITCODE -eq 0 -and $output[-1] -like '*event=release*' -and !($output -match 'event=failure')) "Luau execution $($output -match 'event=failure')"
     $route.Ended=100
+    if ($route.Full7) {
+        Check (@($output -match 'event=probe attempt=.* begin$').Count -eq 1 -and ($output -match 'attempt=params begin')) 'only params'
+        Check (!($output -match 'GET_GAMEPLAY_CAM_(ROT|FOV)')) 'drop gameplay angles during Full7'
+        $ready=[int](($output -match 'event=motion_ready')[0] -replace '^.*tick_ms=(\d+).*','$1')
+        function Get-Stamp {
+            $tick=[int]($line -replace '^.*tick_ms=(\d+).*','$1')
+            $stamp.AddMilliseconds($tick-$ready-3000).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ',$Inv)
+        }
+        foreach ($line in ($output -match '^S93 ')) { Receive-SuiteEvent $route $line 1 }
+        return
+    }
     foreach ($line in $output) { Receive-SuiteEvent $route $line 1 }
     $framesOut=@(Read-SuiteFrames $route.Trace $route.Nonce -Scout:([bool]$route.Scout) -ProvenOnly:([bool]$route.ProvenOnly))
     if ($route.ProvenOnly) {
@@ -351,6 +391,7 @@ local vise={native={call=invoke,resolve=resolve,handle_valid=function(a) return 
             if ($CompareR4) { '9bdd63c' }
             if ($CompareR7) { 'b10f6b8' }
             if ($CompareR8) { 'f01e2ba' }
+            if ($CompareR9) { 'f29f9b6' }
         )) {
             # Same synthetic host, nonce, arguments and clock. Compare the
             # native stream and log bytes separately. FIFO defers writes.
@@ -1210,6 +1251,73 @@ try {
     Check ((Get-SuitePicture $shotsDir $burst) -like 'review *') 'upper bound exclusive'
     $copy=$burst.Clone(); $copy.EndUtc=$start.AddSeconds(20.1).ToString('o')
     Check ((Get-SuitePicture $shotsDir $copy) -like 'missing*') 'no frame on end marker'
+    $v2="$Here\scenarios\suite-v2"
+    $def=Get-Content "$v2\routes.json" -Raw | ConvertFrom-Json
+    $path="$v2\full7.scenario"
+    $full=Read-Scenario $path
+    $fullRun=Get-SuiteRoute $def $v2 $path $full $policy
+    Check ($fullRun.Full7 -and $fullRun.Survey -and !$fullRun.Dry -and $fullRun.Points.Count -eq 7) 'one Full7 launch'
+    Check (($fullRun.Points.Settle -join ',') -ceq '30,20,30,10,10,10,10') 'r9 rain windows'
+    (Get-Content $path) -replace '^name .*','name s93-v2-full7-dry' | Set-Content "$tmp\dry.scenario" -Encoding ascii
+    Check (Get-SuiteRoute $def $v2 "$tmp\dry.scenario" (Read-Scenario "$tmp\dry.scenario") $policy).Dry 'unscored rehearsal'
+    Reject { Get-SuiteRoute $def $v2 $path $full $policy -ProvenOnly } 'ProvenOnly'
+    $full.Sha='changed'
+    Reject { Get-SuiteRoute $def $v2 $path $full $policy } 'digest'
+    $full.Sha=$def.scenario_sha256
+    $def.render_policy='upscaled'
+    Reject { Get-SuiteRoute $def $v2 $path $full $policy } 'definition'
+    $def.render_policy='native'
+    Check (!(Test-SuiteRain @{rain='1'} OTHER)) 'unproven weather'
+    Check ((Get-SuitePose @{camera=@{roll='-0.00'}}) -ceq (Get-SuitePose @{camera=@{roll='0.00'}})) 'signed zero roll'
+    # Exercise the actual polling loop separately from the Lua/card test.
+    # The mock writes receipts but no PNGs, so none may be scored.
+    $loop=Invoke-TestLoop full7
+    Check ($loop.why -eq 'the scenario is done' -and $loop.ran.Count -eq 7 -and
+        $loop.suite.Visits.Count -eq 6 -and !$loop.rejections.Count) "seven windows in one launch $($loop.why)"
+    Check ($loop.fake.pictureTimes.Count -eq 14 -and !@(0..13 | Where-Object {
+        [Math]::Abs($loop.fake.pictureTimes[$_]-(10.5+10*($_%2))) -gt 0.001
+    }).Count) "two captures per visit $($loop.fake.pictureTimes)"
+    Check ($loop.notes[-1] -eq "build full7_failed=$($def.scenes.id -join ',')") 'mock missing property evidence'
+    if ($Luau) {
+        for ($i=0;$i -lt 7;$i++) {
+            $stamp=$start.AddSeconds(100*($i+1))
+            $fullRun.StartUtc=$stamp.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ',$Inv)
+            $fullRun.EndUtc=$stamp.AddSeconds(30).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ',$Inv)
+            $fullRun.Pictures=@()
+            foreach ($target in 10,20) {
+                New-TestPicture (3001+100*$i+$target) (100*($i+1)+$target+0.1)
+                $fullRun.Pictures+=$stamp.AddSeconds($target).UtcDateTime.ToString('o')
+            }
+            $fullRun.PictureUtc=$fullRun.Pictures[0]
+            $seg=$fullRun.Points[$i]
+            $lua=Get-SuiteLua $fullRun $seg
+            Check ($lua.Contains('local CAMERA_PROBE, CAMERA_DELAY = false, 0') -and !$lua.Contains('@FULL7_CAMERA@')) 'fixed camera'
+            Test-LuauRoute $fullRun $seg
+            if ($i -lt 6) { Complete-SuitePoint $fullRun }
+        }
+        Save-SuiteCards $fullRun $shotsDir
+        $pins=@{suite_sha256=$fullRun.Definition}
+        foreach ($point in $fullRun.Points) {
+            $card=Get-Content "$shotsDir\s93-$($point.Name).json" -Raw | ConvertFrom-Json
+            Check (!$card.issues.Count -and $card.frames.Count -eq 2 -and $card.pins.Count -eq 4) "Full7 $($point.Name) $($card.issues)"
+            $pins["card_$($point.Name)"]=Get-Sha256 "$shotsDir\s93-$($point.Name).json"
+        }
+        @{identity=@{scenario='s93-v2-full7-dry';build=$pins}} | ConvertTo-Json -Depth 4 | Set-Content "$shotsDir\summary.json"
+        & "$Here\full7.ps1" -Run $shotsDir -Out "$tmp\sheet" | Out-Null
+        $rows=@(Import-Csv "$tmp\sheet\scenes.csv")
+        Check ($rows.Count -eq 7 -and !($rows.status -ne 'dry') -and (Get-Item "$tmp\sheet\full7.png").Length) 'dry sheet and unscored table'
+        $wet=$fullRun.Visits[1]
+        for ($i=0;$i -lt $fullRun.Trace.Count;$i++) {
+            if ($fullRun.Trace[$i] -like "*run=$($wet.Nonce) *event=view *rain=0.5 *" -and
+                [DateTimeOffset]::Parse($fullRun.Trace[$i].Split(' ')[0]) -gt $start.AddSeconds(215)) {
+                $fullRun.Trace[$i]=$fullRun.Trace[$i].Replace('rain=0.5 ','rain=0 ')
+                break
+            }
+        }
+        Save-SuiteCards $fullRun $shotsDir
+        $cut=Get-Content "$shotsDir\s93-wet-street.json" -Raw | ConvertFrom-Json
+        Check ($cut.rainCut -and $cut.status -eq 'failed' -and $notes[-1] -eq 'build full7_failed=wet-street') 'mid-window cut excludes only wet street'
+    }
     $probeLoop=Invoke-TestLoop probe
     Check ($probeLoop.suite.Stage -eq 5 -and $probeLoop.suite.Placed -eq 2 -and $probeLoop.suite.PictureUtc -and
         $probeLoop.fake.pictureTimes.Count -eq 4 -and !@(0..3 | Where-Object { $probeLoop.fake.pictureTimes[$_] -ne 5.5+5*$_ }).Count) "full scout with probes, placed and picture $($probeLoop.why) $($probeLoop.suite.Placed) $($probeLoop.fake.pictureTimes) $($probeLoop.rejections)"

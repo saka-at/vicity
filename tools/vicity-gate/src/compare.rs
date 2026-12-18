@@ -866,8 +866,15 @@ struct Admission {
     verified: Vec<Vec<Stretch>>,
 }
 
-// The same checks apply to one standalone scene and to every paired comparison.
-fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, suite: bool) -> Admission {
+enum Scope<'a> {
+    Standalone,
+    Scene,
+    // Both Full7 arms already have the same ordered markers. Apply the
+    // same alignment test to each pair of segments, excluding it by name.
+    Full7(&'a mut BTreeSet<String>),
+}
+
+fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, mut scope: Scope<'_>) -> Admission {
     let mut refusals = Vec::new();
     let mut stalls = Vec::new();
     let mut verified: Vec<Vec<Stretch>> = Vec::new();
@@ -876,7 +883,7 @@ fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, suite
         // Only interval_failure diagnoses a boundary stall. A long row by
         // itself says neither that comparison failed nor that the row was kept.
         if let Some(rows) = selected.at(&["board", "eligibility"]).and_then(|p| list(p, "stalls")) {
-            let label = if suite {
+            let label = if !matches!(scope, Scope::Standalone) {
                 format!("run {file}")
             } else {
                 let side = if i % 2 == 0 { "A" } else { "B" };
@@ -889,7 +896,18 @@ fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, suite
         match windows(selected) {
             None => refusals.push(format!("{file}: {}", interval_failure(selected))),
             Some(w) if verified.iter().any(|other| !aligned(other, &w)) => {
-                refusals.push(format!("{file}: different scored intervals by segment row"));
+                if let Scope::Full7(failed) = &mut scope
+                    && let [first] = verified.as_slice()
+                    && first.len() == w.len()
+                {
+                    for (a, b) in first.iter().zip(&w) {
+                        if !aligned(std::slice::from_ref(a), std::slice::from_ref(b)) {
+                            failed.insert(a.name.clone());
+                        }
+                    }
+                } else {
+                    refusals.push(format!("{file}: different scored intervals by segment row"));
+                }
             }
             Some(w) => verified.push(w),
         }
@@ -975,11 +993,19 @@ fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, suite
 
 /// Suite pairs may differ only in the engine build.
 pub(crate) fn admit_scene(summaries: &[(String, Selection)]) -> Result<(Vec<String>, Vec<String>), String> {
+    suite_admission(summaries, Scope::Scene)
+}
+
+pub(crate) fn admit_full7(summaries: &[(String, Selection)], failed: &mut BTreeSet<String>) -> Result<(Vec<String>, Vec<String>), String> {
+    suite_admission(summaries, Scope::Full7(failed))
+}
+
+fn suite_admission(summaries: &[(String, Selection)], scope: Scope<'_>) -> Result<(Vec<String>, Vec<String>), String> {
     if summaries.is_empty() {
         return Err("no readable scene summaries".into());
     }
     let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
-    let Admission { mut refusals, stalls, .. } = admission(summaries, &runs, &Options::default(), true);
+    let Admission { mut refusals, stalls, .. } = admission(summaries, &runs, &Options::default(), scope);
     if let [a, b] = runs.as_slice() {
         let diff = setting_differences(a, b, false);
         if !diff.is_empty() {
@@ -1079,7 +1105,14 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     let by_time = blocks(&runs);
     let pairing: Vec<(usize, usize)> = by_time.clone().unwrap_or_else(|| (0..runs.len() / 2).map(|k| (2 * k, 2 * k + 1)).collect());
     let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = pairing.iter().map(|&(a, b)| (&runs[a], &runs[b])).unzip();
-    let Admission { mut refusals, mut notes, stalls, verified } = admission(summaries, &runs, o, false);
+    let Admission { mut refusals, mut notes, stalls, verified } = admission(summaries, &runs, o, Scope::Standalone);
+    // A Full7 board includes every marker. Never pool a failed scene into
+    // a comparison. The suite reader isolates failures and verifies cards.
+    for (file, summary) in summaries {
+        if let Some(failed) = summary.at(&["identity", "build", "full7_failed"]).and_then(Json::str) {
+            refusals.push(format!("{file}: failed scenes {failed}, use suite compare"));
+        }
+    }
     // Every A alike, every B alike.
     for (side, group) in [("A", &a_runs), ("B", &b_runs)] {
         // An ignored path cannot serve as a common baseline for two
@@ -1249,6 +1282,9 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         format!("the default {MIN_PAIRS} (the summaries carry no suite or scenario minimum; a route that needs more, the phone 6 + 6, is given with --min-pairs)")
     };
     let mut block = undecidable(&runs, !diff.is_empty(), min, &min_from, o.zone, o.allow_multi_day);
+    if summaries.iter().any(|(_, s)| s.at(&["settings", "gate.full7"]).is_some()) {
+        block.push("unvalidated Full7 diagnostic, use suite compare for individual scenes".into());
+    }
     let mut board = Vec::new();
     let source = runs.first().and_then(|r| r.board.as_ref()).map_or("?", |b| b.0.as_str());
     let _ = writeln!(text, "diagnostic leaderboard figures ({source}):");

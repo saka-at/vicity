@@ -1,4 +1,45 @@
-# Offline benchmark suites (v1)
+# Offline benchmark suites
+
+## Diagnostic Full7 v2 (Step A)
+
+Use the [r10 definition](../gate/scenarios/suite-v2/routes.json) with
+the matching [gate scenario](../gate/scenarios/suite-v2/full7.scenario).
+Each argument is one intact seven-segment run directory. Keep the original
+summary, log, perf.csv, cards and frames. No split runs or synthetic proof.
+
+```text
+vicity-gate suite check routes.json RUN_A --json check.json
+vicity-gate suite compare routes.json RUN_A RUN_B --json pair.json
+vicity-gate compare RUN_A/summary.json RUN_B/summary.json --json pooled.json
+```
+
+The first two commands always exit 2 for this unvalidated schema.
+`vicity-diagnostic-result/2` reports tested 0, usable diagnostics out
+of seven, paired B minus A and individual reasons. No winner.
+Read the diagnostic table only after checking lab exit and restoration.
+The optional third command checks ordinary whole-run comparability and
+cannot name a winner for Full7. It refuses runs flagged with failed
+scenes. It cannot verify external images or the checkpoint cards.
+
+The diagnostic reader requires the exact definition digest, normalized
+scenario input, native 1440p audit, consistent lane, observer and builds,
+ordinary comparison admission and reconstruction from the log and CSV.
+It checks each gate-pinned card and both PNG digests. The gate checks
+the sampled properties and picture association. Checkpoint receipt times
+must land inside kept intervals with the same half-open boundary rule as
+v1. Each scene needs 30,000 to 30,499 ms, at least 27 s of exact presents
+and no excluded rows. Figures use those full segment presents, including
+capture costs. Pair alignment is checked by segment. A mismatched
+interval or a failed property withholds that scene on both sides.
+Run-wide eligibility failures still block every scene. See the
+[gate notes](../gate/README.md#full7-v2-issue-93-step-a-revision-10).
+
+This AMD-only diagnostic trusts the producer and has no independent
+clock correlation, input acknowledgements, mode-change coverage,
+triangle proof or vehicle routes. It cannot be promoted by flipping
+validated. The strict v1 contract below remains separate.
+
+## Strict v1
 
 No routes have been validated. [Smoke3](tests/fixtures/smoke3-v1.json) and
 [Full7](tests/fixtures/full7-v1.json) contain invented coordinates, hashes,

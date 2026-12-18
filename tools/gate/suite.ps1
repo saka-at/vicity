@@ -475,10 +475,21 @@ try {
     if ($ProvenOnly -and $Action -ne 'Scout') { throw 'ProvenOnly requires Scout' }
     if ($CameraProbe -and $Action -ne 'Scout') { throw 'CameraProbe requires Scout' }
     if ($Action -eq 'Getters') {
-        Get-SuiteGetters $FromTrace
+        $readings=@(Get-SuiteGetters $FromTrace)
+        $readings
+        if ($readings -match '^weather .* consistent=False$') { exit 2 }
         exit 0
     }
     if ($Action -eq 'Check') {
+        if ($Scene -ceq 'full7') {
+            $root="$Here\scenarios\suite-v2"
+            $manifest=Get-Content -LiteralPath "$root\routes.json" -Raw | ConvertFrom-Json
+            $path="$root\full7.scenario"
+            $r=Get-SuiteRoute $manifest $root $path (Read-Scenario $path) (Read-SuiteLane $LaneFile)
+            if (!$r.Full7 -or $r.Dry) { throw 'expected timed Full7' }
+            Write-Host "diagnostic only / validated=false / Full7 definition $($r.Definition)"
+            exit 0
+        }
         $manifest=Get-SuiteManifest $root93
         if ($Scene -cnotin $manifest.scenes.id) { throw 'supply -Scene with one of the seven IDs' }
         $path="$root93\$Scene.scenario"
