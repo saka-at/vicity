@@ -6547,8 +6547,11 @@ pub(crate) fn settle_now(why: usize) {
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     crate::phonetail::stage(why, crate::phonetail::Kind::SubmittedLock);
+    crate::phonetail::lock_taken(crate::phonetail::LOCK_SETTLE);
     drop(locking);
     host.settle(&mut submitted, why);
+    drop(submitted);
+    crate::phonetail::lock_free(crate::phonetail::LOCK_SETTLE);
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -7255,8 +7258,11 @@ unsafe fn execute(queue: &ID3D12CommandQueue, of: D3D12_COMMAND_LIST_TYPE, lists
             wrong_type(made, of, site);
         }
     }
+    // r3: the call itself, at every site (target = the site's text address).
+    let sent = crate::phonetail::begin(crate::phonetail::Kind::Ecl);
     // SAFETY: as the caller says.
     unsafe { queue.ExecuteCommandLists(lists) };
+    sent.end(site.as_ptr() as u64, of.0 as u64, lists.len() as u32);
 }
 
 /// [`execute`]'s refusal of a list of type `made` for a queue of type `of`.
@@ -10772,6 +10778,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
+        crate::phonetail::lock_free(crate::phonetail::LOCK_OWN);
         number
     }
 
@@ -10820,8 +10827,11 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         // (A call sent in groups hands it from one group to the next, [`sendprep`].)
-        let mut submitted =
-            sendprep::held(&self.submitted).unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut submitted = sendprep::held(&self.submitted).unwrap_or_else(|| {
+            let taken = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            crate::phonetail::lock_taken(crate::phonetail::LOCK_SUBMIT);
+            taken
+        });
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11507,6 +11517,7 @@ impl Host {
         // that the submission is done with no destruction waited for (none
         // counts on these objects being gone, as at the relay's landing).
         drop(submitted);
+        crate::phonetail::lock_free(crate::phonetail::LOCK_SUBMIT);
         bury(this_submission);
         working(was_working);
         None
@@ -11836,6 +11847,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        let _closing = crate::phonetail::begin(crate::phonetail::Kind::ListClose);
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -11925,6 +11937,7 @@ impl HostList {
     /// the side's last recording gives its allocator back first. Only once
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        let _opening = crate::phonetail::begin(crate::phonetail::Kind::ListOpen);
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
         let lease = crate::submitzones::host(|| crate::allocators::open(self.kind, list))?;
@@ -15716,7 +15729,9 @@ impl Host {
                 );
             }
         }
+        let locking = crate::phonetail::begin(crate::phonetail::Kind::PresenterLock);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        locking.end(0, 0, 0);
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -16084,7 +16099,9 @@ impl Host {
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
                 crate::replay::record::present(&back, D3D12_RESOURCE_STATE_PRESENT);
+                let dxgi = crate::phonetail::begin(crate::phonetail::Kind::DxgiPresent);
                 let result = p.swap_chain.Present(0, present_flags());
+                dxgi.end(result.0 as u32 as u64, 0, 0);
                 presented(result);
                 crate::xefg::after_present(result.0 == 0);
                 if flown != 0 {

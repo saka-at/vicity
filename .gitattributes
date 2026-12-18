@@ -10,3 +10,4 @@ crates/vicity-gpu/key-sources/** -text
 crates/vicity-formats/key-sources/** -text
 # Match the lab reader SHA-256 on Windows checkouts.
 tools/phonetail.py text eol=lf
+tools/phonetail3.py text eol=lf

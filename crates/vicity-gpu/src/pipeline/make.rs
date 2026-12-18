@@ -266,6 +266,7 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        let _making = crate::phonetail::begin(crate::phonetail::Kind::PsoMake);
         let clock = MakeClock::start();
         if let Some(why) = left_out(&self.shaders)
             .or_else(|| super::quarantine::skipped(&self.key).then_some(QUARANTINED))
@@ -589,7 +590,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let mut cause = resident::Miss::Unlisted;
     // Which wait it had, for the slow first-use line.
     let mut wait_kind = "";
+    // r3: the miss body (target = the wait taken, graphics = compute, lists = made in the end).
+    let mut missed = None;
     if p.made.get().is_none() {
+        missed = Some(crate::phonetail::begin(crate::phonetail::Kind::PsoMiss));
         if first {
             if p.warmed.load(Ordering::Relaxed) {
                 cause = resident::Miss::Warmed;
@@ -635,6 +639,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     let made = p.made.get();
+    if let Some(missed) = missed {
+        let kind = match wait_kind { "smooth_budget" => 1, "protected" => 2, "unbounded" => 3, "frame_budget" => 4, _ => 0 };
+        missed.end(kind, u64::from(p.computes()), u32::from(matches!(made, Some(Some(_)))));
+    }
     // Only now, with the outcome taken: the note cannot change which draws run.
     if waited_us.get() >= 1000 {
         crate::longframe::pipeline_wait(waited_us.get(), &p.key);

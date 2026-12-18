@@ -198,6 +198,7 @@ pub(crate) fn enter(place: Place) -> Opened {
     if let Some((outer_idx, outer_start)) = prof_outer {
         PLACE_US[outer_idx].fetch_add(now.saturating_duration_since(outer_start).as_micros() as u64, Ordering::Relaxed);
     }
+    crate::phonetail::zone(|| place_idx(place) as u8);
     if !vicity_tracy::ON {
         return Opened { zone: None, outer: None, prof_outer };
     }
@@ -213,6 +214,7 @@ pub(crate) fn submission() -> Opened {
     if let Some((outer_idx, outer_start)) = prof_outer {
         PLACE_US[outer_idx].fetch_add(now.saturating_duration_since(outer_start).as_micros() as u64, Ordering::Relaxed);
     }
+    crate::phonetail::zone(|| place_idx(Place::Lock) as u8);
     if !vicity_tracy::ON {
         return Opened { zone: None, outer: None, prof_outer };
     }
@@ -228,9 +230,11 @@ impl Drop for Opened {
         if let Some((idx, started)) = active {
             PLACE_US[idx].fetch_add(now.saturating_duration_since(started).as_micros() as u64, Ordering::Relaxed);
         }
-        if let Some((outer_idx, _)) = self.prof_outer.take() {
+        let outer = self.prof_outer.take();
+        if let Some((outer_idx, _)) = outer {
             PROF_ACTIVE.with(|p| p.set(Some((outer_idx, now))));
         }
+        crate::phonetail::zone(|| outer.map_or(crate::phonetail::OUTSIDE, |(i, _)| i as u8));
         if !vicity_tracy::ON {
             return;
         }
@@ -250,6 +254,7 @@ pub(crate) fn to(place: Place) {
     if let Some((idx, started)) = prev {
         PLACE_US[idx].fetch_add(now.saturating_duration_since(started).as_micros() as u64, Ordering::Relaxed);
     }
+    crate::phonetail::zone(|| place_idx(place) as u8);
     if !vicity_tracy::ON {
         return;
     }

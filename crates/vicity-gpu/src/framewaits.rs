@@ -248,6 +248,11 @@ thread_local! {
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+    let sleep = || {
+        let asleep = crate::phonetail::begin(crate::phonetail::Kind::TitleSleep);
+        sleep();
+        asleep.end(at as u64, u64::from(ms), 0);
+    };
     if !crate::cardzones::times() {
         return sleep();
     }

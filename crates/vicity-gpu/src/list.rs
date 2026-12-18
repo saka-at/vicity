@@ -1264,6 +1264,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     vicity_tracy::title_thread_name("title: records lists");
     let _zone = vicity_tracy::zone!("list: reset");
+    let _resetting = crate::phonetail::begin(crate::phonetail::Kind::TitleReset);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
