@@ -82,6 +82,30 @@ function Measure-GateOutsideCpu([long[]]$Before, [long[]]$After) {
     return [Math]::Max(0.0, 100.0 * $other / $all)
 }
 
+# Best-effort attribution only. Protect against PID reuse, inaccessible
+# processes and exits. No command lines, user names or executable paths.
+function Get-GateProcessCpu([int]$GameId) {
+    $snapshot=@{}
+    try { $processes=[Diagnostics.Process]::GetProcesses() } catch { return $snapshot }
+    foreach ($p in $processes) {
+        try {
+            if ($p.Id -eq 0 -or $p.Id -eq $GameId) { continue }
+            $snapshot[$p.Id]=@{Name=$p.ProcessName; Start=$p.StartTime.Ticks; Ticks=$p.TotalProcessorTime.Ticks}
+        } catch { } finally { $p.Dispose() }
+    }
+    $snapshot
+}
+
+function Get-GateTopCpu($Before,$After,[long]$Total) {
+    if (!$Before -or $Total -le 0) { return }
+    $rows=foreach ($id in $After.Keys) {
+        $p=$After[$id]; $old=$Before[$id]
+        if (!$old -or $old.Start -ne $p.Start -or $p.Ticks -le $old.Ticks) { continue }
+        [pscustomobject]@{Name=$p.Name; Id=$id; Percent=[math]::Round(100.0*($p.Ticks-$old.Ticks)/$Total,3)}
+    }
+    $rows | Sort-Object Percent -Descending | Select-Object -First 5
+}
+
 function Get-GateCpuProblem($Samples, [int]$Limit) {
     if (-not $Samples.Count) { return 'no background CPU samples in measured segments' }
     $busy = 0.0

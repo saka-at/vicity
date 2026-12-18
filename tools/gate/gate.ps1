@@ -216,7 +216,7 @@ function Test-World($g) { [bool]($g.Teleport -or $g.Time -or $g.Weather) }
 function Get-WorldText($g) {
     $p = @()
     if ($g.Teleport) { $p += "teleport $(($g.Teleport | ForEach-Object { $_.ToString('0.###', $Inv) }) -join ' ')" }
-    if ($g.Time) { $p += ('time {0}:{1:00}' -f $g.Time[0], $g.Time[1]) }
+    if ($g.Time) { $p += [string]::Format($Inv,'time {0}:{1:00}', $g.Time[0], $g.Time[1]) }
     if ($g.Weather) { $p += "weather $($g.Weather)" }
     if ($g.Route) { $p += "then a route of $(@($g.Route.Points).Count) points at $($g.Route.Speed.ToString('0.###', $Inv)) m/s, flown from the segment's start" }
     $p -join ', '
@@ -622,7 +622,8 @@ function Set-Full7Route($r,$m,$root,$path,$scenario) {
     $hash=if ($dry) { $m.dry_sha256 } else { $m.scenario_sha256 }
     if ($scenario.Name -cnotin 's93-v2-full7','s93-v2-full7-dry' -or
         (!$dry -and [IO.Path]::GetFullPath($path) -ne "$root\full7.scenario") -or $scenario.Sha -cne $hash -or
-        $m.schema -cne 'vicity-diagnostic/2' -or $m.suite -cne 'full7-v2' -or $m.revision -ne 10 -or
+        $m.schema -cne 'vicity-diagnostic/2' -or $m.suite -cne 'full7-v2' -or $m.revision -ne 11 -or
+        $m.unscored_before -cne 'wet-street' -or
         $m.validated -isnot [bool] -or $m.validated -or $m.guard_ms -ne 3000 -or $m.duration_ms -ne 30000 -or
         ($m.checkpoints_ms -join ',') -cne '10000,20000' -or $m.render_policy -cne 'native' -or
         $m.render -cne '2560x1440' -or $m.output -cne $m.render -or $m.preset -cne 'Ultra' -or
@@ -632,7 +633,8 @@ function Set-Full7Route($r,$m,$root,$path,$scenario) {
     for ($i=0;$i -lt 7;$i++) {
         $g=$scenario.Segments[$i]; $scene=$m.scenes[$i]
         if ($g.Steps.Count -or $g.Seconds -ne 30 -or !$g.Teleport -or !$g.Time -or
-            $g.Weather -cnotin 'RAIN','CLEAR' -or $g.Settle -ne @(30,20,30,10,10,10,10)[$i] -or
+            $g.Weather -cne @('CLEAR','RAIN','RAIN','CLEAR','CLEAR','CLEAR','CLEAR')[$i] -or
+            $g.Settle -ne @(30,20,30,10,10,10,10)[$i] -or
             [bool]$g.Route -ne ($i -eq 6) -or $scene.camera.Count -ne 6 -or
             $scene.camera[3] -ne $g.Teleport[3] -or $scene.camera[4] -ne -8 -or $scene.camera[5] -ne 60 -or
             $scene.interior -ne @(0,0,0,0,0,126465,0)[$i] -or $scene.water -ne [int]($i -eq 4) -or
@@ -1053,6 +1055,10 @@ function Receive-SuiteEvent($r,$line,$now) {
     switch ($event) {
         setup { $r.SetupAt=$now; $r.Index=0 }
         world_done {
+            if ($r.Priming) {
+                Assert-SuiteLoad $detail
+                break
+            }
             if ($r.Scout -and $r.Unstreamed -and $detail -match '^ max_load_ms=\d+\z') {
                 Add-Line "world step not confirmed: $($seg.Name): unstreamed"
                 break
@@ -1072,7 +1078,12 @@ function Receive-SuiteEvent($r,$line,$now) {
             Add-Line "route ready: $($seg.Name) run=$($r.Nonce) receipt_s=$now tick_ms=$tick"
         }
         release {
-            if (!$r.Ended -and !$r.Skip) { throw 'early release' }
+            if (!$r.Ended -and !$r.Skip) {
+                if (!$r.Full7 -or !$r.StartUtc) { throw 'early release' }
+                # Already released safely. Finish the marker pair and
+                # withhold this visit even if the remaining gap is tiny.
+                $r.EarlyRelease=$true
+            }
             if ($r.Probe -and $r.Placed -ne 2) { throw 'missing probe placement' }
         }
     }
@@ -1081,10 +1092,16 @@ function Get-SuitePhase($r,$phase,$now,$deadline) {
     $SuiteStaleSeconds=0.6 # Gate receipt time, pending evidence of VISE flush cadence.
     if ($phase -eq 'prepare' -and $now -ge $deadline) { throw 'suite readiness timeout' }
     if ($r.Stage -lt 4) { return 'prepare' }
-    if (!$r.Last -or $now-$r.Last -gt $SuiteStaleSeconds) { throw 'stale trace' }
+    if (!$r.Last -or $now-$r.Last -gt $SuiteStaleSeconds) {
+        if (!$r.Full7) { throw 'stale trace' }
+        $r.Stale=$true
+    }
     if ($phase -eq 'segment') { return $phase }
     if ($now -lt $r.Ready+3) { return 'guard' }
-    if ($now -ge $r.Ready+3.5) { throw 'late start' }
+    if ($now -ge $r.Ready+3.5) {
+        if (!$r.Full7) { throw 'late start' }
+        $r.LateStart=$true
+    }
     'settle'
 }
 function Assert-SuiteQuality($values,$replacement) {
@@ -1102,9 +1119,22 @@ function Assert-SuiteQuality($values,$replacement) {
         $values -match '^VICITY_RT=off|^VICITY_(XESS_FG|FRAME_GENERATION)=[234]') { throw 'suite controller, render or generation settings' }
 }
 function Complete-SuitePoint($r) {
-    $r.Visits+=@($r.Clone())
+    if ($r.Priming) {
+        if ($r.Skip -or !$r.Ready -or $r.Stage -ne 5) { throw 'incomplete rain warm-up' }
+        $trace=@($r.Trace -like "* S93 run=$($r.Nonce) *")
+        if (!($trace -like '*event=view * weather=RAIN *') -or
+            @($trace -match ' event=probe cleanup paused=0 frozen=0$').Count -ne 1 -or
+            @($trace -match ' event=probe restored game=1 idle=0 ').Count -ne 1 -or
+            @($trace -match ' event=probe attempt=params released=\d+ exists=0$').Count -ne 1) {
+            throw 'unconfirmed rain warm-up or cleanup'
+        }
+        Add-Line "unscored rain warm-up released run=$($r.Nonce)"
+        Add-Line 'build rain_warmup=wet-street'
+        $r.Primed=$true
+        $r.Priming=$false
+    } else { $r.Visits+=@($r.Clone()) }
     $r.Remove('PictureError')
-    foreach ($key in 'Start','Ended','StartUtc','EndUtc','PictureUtc','Pictures','Ready','Skip','Unstreamed','Source','Last') { $r.Remove($key) }
+    foreach ($key in 'Start','Ended','StartUtc','EndUtc','PictureUtc','Pictures','Ready','Skip','Unstreamed','Source','Last','Stale','LateStart','EarlyRelease') { $r.Remove($key) }
     $r.Nonce=[guid]::NewGuid().ToString('N')
     $r.Seq=$r.Tick=$r.Stage=$r.Placed=0
 }
@@ -1232,6 +1262,11 @@ function Test-Full7Sample($scene,$frame,$issues,$seconds) {
         if (!$scene.water -and (Get-SuiteDistance @([double]$f.x,[double]$f.y,([double]$f.z+1.5)) $p) -gt 1) { $issues.placement=1 }
     }
 }
+function Test-Full7Duration([double]$Milliseconds) {
+    # Two unix_ms edges at 1 ms each, much less than a 100 ms script
+    # sample. Retain the existing five-sample exclusive upper bound.
+    $Milliseconds -ge 29998 -and $Milliseconds -lt 30500
+}
 function Save-SuiteCards($suite,$dir) {
     $visits=@($suite.Visits)+@($suite)
     $weather=@{}
@@ -1267,7 +1302,10 @@ function Save-SuiteCards($suite,$dir) {
             $issues=@{}
             if ($suite.Full7) {
                 if ($visit.Unstreamed) { $issues.unstreamed=1 }
-                if (($end-$start).TotalMilliseconds -lt 30000 -or ($end-$start).TotalMilliseconds -ge 30500) { $issues.duration=1 }
+                if ($visit.EarlyRelease) { $issues['early release']=1 }
+                if ($visit.Stale) { $issues['stale trace']=1 }
+                if ($visit.LateStart) { $issues['late start']=1 }
+                if (!(Test-Full7Duration ($end-$start).TotalMilliseconds)) { $issues.duration=1 }
                 if (@($lines -match ' event=probe cleanup paused=0 frozen=0$').Count -ne 1 -or
                     @($lines -match ' event=probe restored game=1 idle=0 ').Count -ne 1) { $issues.restore=1 }
                 $identity=$lastY=$null
@@ -1551,7 +1589,7 @@ if ($Exe) {
 }
 
 $Label = ($Label -replace '[^\w.-]', '_')
-$runDir = Join-Path $Out ("{0}-{1}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Label)
+$runDir = Join-Path $Out ("{0}-{1}" -f ([DateTime]::Now.ToString('yyyyMMdd-HHmmss',$Inv)), $Label)
 $dataDir = Join-Path $Install "data\$TitleId"
 $saves = Join-Path $dataDir 'saves'
 $savesKeep = Join-Path $dataDir 'saves.gate-keep'
@@ -2614,8 +2652,15 @@ try {
                     foreach ($f in (Get-ChildItem -LiteralPath $Bin -Filter '*.log' -File)) {
                         $suite.Cursors[$f.FullName]=Get-SuiteCursor $f.FullName $f.Length
                     }
+                    # Duplicate the pinned visit with a fresh VM and nonce.
+                    # Let it release normally before starting the scored copy.
+                    if ($suite.Full7 -and !$suite.Primed -and $seg.Name -ceq $suite.Full7.unscored_before) {
+                        $suite.Priming=$true
+                        Add-Line "unscored rain warm-up starts run=$($suite.Nonce)"
+                    }
                     $lua=Get-SuiteLua $suite $seg
-                    if ($suite.Survey) { [IO.File]::WriteAllText("$runDir\suite-$segIndex.luau",$lua) }
+                    if ($suite.Priming) { [IO.File]::WriteAllText("$runDir\suite-rain-warmup.luau",$lua) }
+                    elseif ($suite.Survey) { [IO.File]::WriteAllText("$runDir\suite-$segIndex.luau",$lua) }
                     [IO.File]::WriteAllText("$runDir\suite.luau",$lua)
                     [IO.File]::WriteAllText($worldScript,$lua)
                     $phase='prepare'; $phaseEnd=$now+2*$WorldTimeout+$seg.Settle
@@ -2635,6 +2680,12 @@ try {
             try {
                 Read-SuiteTrace $suite
                 $now=$clock.Elapsed.TotalSeconds
+                if ($suite.Priming -and $phase -eq 'prepare' -and $suite.Stage -eq 4) {
+                    if ($suite.Skip) { throw 'skipped rain warm-up' }
+                    # No scored markers, CPU samples or picture requests.
+                    $suite.Ended=$now
+                    $phase='drain'; $phaseEnd=$now+36+10
+                }
                 if ($suite.Skip -and $phase -eq 'prepare') {
                     Add-Line "survey $($seg.Name) $($suite.Skip)"
                     $phase='drain'; $phaseEnd=$now+10
@@ -2643,6 +2694,7 @@ try {
                     if ($now -gt $phaseEnd) { throw 'release timeout' }
                     if ($suite.Stage -eq 5 -and $now -ge $suite.Ended+0.5) {
                         if ($suite.Survey -and $segIndex+1 -lt $sc.Segments.Count) {
+                            if ($suite.Priming) { $segIndex-- }
                             Complete-SuitePoint $suite
                             $phase='next'
                             continue
@@ -2689,6 +2741,7 @@ try {
             }
             $phase = 'segment'; $segStart = $now
             if ($MaxBackgroundCpuPercent) {
+                $cpuPrevious = $null
                 $cpuStart = $now
                 $cpuLast = [VicityGate.Mem]::Cpu($proc.Handle)
             }
@@ -2704,11 +2757,22 @@ try {
             # Sample only inside segments. Keep the samples in memory until shutdown.
             if ($MaxBackgroundCpuPercent -and ($now - $cpuStart -ge 1.0 -or $now - $segStart -ge $seg.Seconds)) {
                 $cpu = [VicityGate.Mem]::Cpu($proc.Handle)
+                $percent = Measure-GateOutsideCpu $cpuLast $cpu
+                $top = @()
+                # No process enumeration in a quiet window. The first hot
+                # sample sets the baseline for subsequent hot intervals.
+                if ($percent -gt $MaxBackgroundCpuPercent) {
+                    $snapshot = Get-GateProcessCpu $proc.Id
+                    $total = ($cpu[1]-$cpuLast[1])+($cpu[2]-$cpuLast[2])
+                    $top = @(Get-GateTopCpu $cpuPrevious $snapshot $total)
+                    $cpuPrevious = $snapshot
+                } else { $cpuPrevious = $null }
                 $cpuSamples.Add([pscustomobject]@{
                     Segment = $seg.Name
                     From = $cpuStart - $segStart
                     Seconds = $now - $cpuStart
-                    Percent = Measure-GateOutsideCpu $cpuLast $cpu
+                    Percent = $percent
+                    TopProcesses = $top
                 })
                 $cpuStart = $now
                 $cpuLast = $cpu
@@ -2807,9 +2871,17 @@ try {
         else { Add-Line "setting gate.audited_scene=$($check.Scene)" }
     }
     if ($MaxBackgroundCpuPercent) {
-        [IO.File]::WriteAllText((Join-Path $runDir 'background-cpu.json'), (ConvertTo-Json -InputObject $cpuSamples.ToArray() -Depth 3))
+        [IO.File]::WriteAllText((Join-Path $runDir 'background-cpu.json'), (ConvertTo-Json -InputObject $cpuSamples.ToArray() -Depth 5))
+        if ($suite.Full7) { Add-Line "build cpu_sha256=$(Get-Sha256 "$runDir\background-cpu.json")" }
         $problem = Get-GateCpuProblem $cpuSamples $MaxBackgroundCpuPercent
-        if ($problem) { $rejections.Add($problem) }
+        if ($problem) {
+            $rejections.Add($problem)
+            foreach ($sample in $cpuSamples) {
+                if ($sample.TopProcesses.Count) {
+                    Add-Line "outside CPU $($sample.Segment) from_s=$($sample.From) top=$(ConvertTo-Json -InputObject $sample.TopProcesses -Compress)"
+                }
+            }
+        }
         Add-Line "background CPU: $($cpuSamples.Count) samples in measured segments (background-cpu.json)"
     }
     if ($rejections.Count) { Add-Line "setting gate.measurement_error=$($rejections -join ' | ')" }

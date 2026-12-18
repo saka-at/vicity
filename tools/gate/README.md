@@ -110,13 +110,20 @@ There are two parts:
 The engine is not changed: the driver reads the layer's log as it grows and plays the pad through
 `VICITY_INPUT_LIVE`, so a build of upstream's can be measured the same way.
 
-## Full7 v2, issue 93 Step A, revision 10
+## Full7 v2, issue 93 Step A, revision 11
 
 **AMD RX 9070 XT, diagnostic only, validated=false.** One process on the
-progress-70 bench. Six fixed cameras and one moving flight. The owner's
-two real drives and real boat remain outstanding for Step B. They need
+progress-70 bench. Six fixed cameras and one camera flight. There are
+no real drives and no boat. Step B needs
 recorded input or verified vehicle tasks. No second straight, rainy path
 has been scouted end to end. No result here qualifies a merge.
+
+In the first r10 same-build series (one RX 9070 XT, one day, four usable
+launches), median FPS was 46.7 for metro, 35.8 for mixer, 47.2 underwater,
+45.6 indoors and 36.9 for low-flyover. Across these five scenes the FPS
+range was 0.3-1.9% of each median and p99 range was about 0.95-3.7%.
+No drift was observed. Wet-street failed weather and yard had a duration
+rejection. This example does not predict r11 or another PC.
 
 The local AMD report `g23-s93-r9-probe.md` records each seed (placed
 req_xyz), heading and camera (AIM, TRIAL, WINDOW, PINS), clock and weather
@@ -143,14 +150,28 @@ Both use native 2560x1440 input and output, Ultra, RT on, uncapped,
 complete compilation and the same CPU, pad and render checks. Both
 include capture overhead. Use the same cache path and starting bytes.
 
+After yard, visit wet-street once **unscored** through normal release.
+The gate then repeats it with a fresh nonce and scores the second visit.
+Expect eight releases, seven marker pairs and fourteen requested pictures.
+The first rain request cut out near weather age 44.6 s in r10, inside
+the roughly 26-56 s window. The cause is unknown. Inspect the warm-up
+in s93.log and both scored rain cards. Never force rain.
+
 The guard follows motion readiness by 3 s. Each 30 s window retains
 the r9 observer at 10 Hz of script time. Four records per sample,
 up to eight lines per tick. The two unused gameplay angle/FOV calls
 are omitted (fields read ?). The normal ped path reads 27 natives
 per sample plus the three camera setters each tick and a position
-write each flight tick. Two PNG requests at +10/+20 are inside timing.
-Actual cost and script/UTC skew are unmeasured. Use like-for-like
+write each flight tick. Total observer cost and script/UTC skew are
+unmeasured. Use like-for-like
 repeats only. No claims of continuous observation between samples.
+
+Keep both picture requests at +10 and +20 s. Their frames can add
+about 3-5 ms apiece and set a calm scene's `max_ms`. The companion
+`max_ms_excluding_picture_frames` omits exactly the two numbered PNG
+frames. Frame N maps to zero-based interval N-2 in the complete
+process-order presents_us stream (the first present starts the clock).
+All other figures include capture. Neither maximum establishes a winner.
 
 At every sampled instant require the declared camera at trace precision,
 enabled and rendering with the same handle, no idle or gameplay view,
@@ -172,6 +193,17 @@ The normal whole-run board includes **all** markers, even on a failed
 card. Use [suite check and suite compare](../vicity-gate/SUITES.md)
 for the eligible per-scene numbers. Run `full7.ps1 -Run <run> -Out <new-folder>`
 offline to export the +10 s contact sheet with FPS bars and scenes.csv.
+A FAILED row has blank figures. Read its reason and check.json before
+using the other scenes. Dry rows are always unscored. The 30 s marker
+window allows 2 ms shortfall (1 ms per perf edge) and less than 500 ms
+overrun. No early perf row is allowed. A stale receipt, late guard,
+scene stall, bad checkpoint or CPU burst excludes that scene in a
+complete run. A missing release or unsafe shared evidence stops the run.
+Outside CPU still means over 12% for three continuous seconds. During
+a burst the first hot sample starts process tracking. Subsequent hot
+samples include the top five accessible process deltas in background-cpu.json.
+The gate host counts as outside. The engine includes the in-process script.
+
 Captures have the performance overlay off. Game prompts can still appear,
 including the dive prompt in r9. The exporter keeps the entire frame.
 

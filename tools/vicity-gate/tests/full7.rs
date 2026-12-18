@@ -62,7 +62,11 @@ impl Pair {
         let dir = self.0.join(side);
         fs::create_dir_all(dir.join("frames")).unwrap();
         let epoch = if side == "A" { 1900000000 } else { 1900000500 };
-        let time = |s: usize| format_time((epoch + s) as f64);
+        let time = |s: usize| match (fault, s) {
+            ("edge", 50) => format_time((epoch + 49) as f64).replace(".000Z", ".999074Z"),
+            ("short", 50) => format_time((epoch + 49) as f64).replace(".000Z", ".900Z"),
+            _ => format_time((epoch + s) as f64),
+        };
         let definition = Json::parse(DEF).unwrap();
         let sha = sha256::digest(DEF.as_bytes());
         let hash = "a".repeat(64);
@@ -117,6 +121,9 @@ impl Pair {
             gate(0, &format!("setting {setting}"));
         }
         gate(10, "play clock starts at 10 s");
+        if fault != "no-warmup" {
+            gate(55, "build rain_warmup=wet-street");
+        }
         let Json::Arr(scenes) = definition.get("scenes").unwrap() else {
             panic!()
         };
@@ -128,7 +135,7 @@ impl Pair {
             gate(start + 30, &format!("segment {id} ends"));
             let pins = [0, 10, 20, 30].map(|s| Json::obj().with("utc", time(start + s)));
             let images = [0, 1].map(|n| {
-                let name = format!("frame-{}.png", 101 + i * 2 + n);
+                let name = format!("frame-{}.png", (start + 10 + n * 10) * 50 + 2);
                 fs::write(dir.join("frames").join(&name), b"stub").unwrap();
                 Json::obj()
                     .with("name", name)
@@ -163,6 +170,45 @@ impl Pair {
                 gate(306, "build full7_failed=wet-street");
             }
         }
+        if fault == "cpu" || fault == "mixed" {
+            let samples = scenes
+                .iter()
+                .flat_map(|scene| {
+                    let id = scene.get("id").unwrap().str().unwrap();
+                    (0..30).map(move |t| {
+                        Json::obj()
+                            .with("Segment", id)
+                            .with("Seconds", 1usize)
+                            .with("From", t as usize)
+                            .with(
+                                "Percent",
+                                if matches!(id, "yard" | "metro") && t < 3 {
+                                    13usize
+                                } else {
+                                    12usize
+                                },
+                            )
+                    })
+                })
+                .collect();
+            let text = Json::Arr(samples).pretty();
+            fs::write(dir.join("background-cpu.json"), &text).unwrap();
+            gate(
+                306,
+                &format!("build cpu_sha256={}", sha256::digest(text.as_bytes())),
+            );
+            let extra = if fault == "mixed" {
+                " | wrong quality"
+            } else {
+                ""
+            };
+            gate(
+                306,
+                &format!(
+                    "setting gate.measurement_error=CPU outside the game exceeded 12% for 3 s in yard{extra}"
+                ),
+            );
+        }
         gate(307, "stop requested (the window's close) at 307 s");
         gate(
             308,
@@ -178,10 +224,29 @@ impl Pair {
             } else {
                 3000
             };
-            csv.push_str(&format!(
-                "{}000,{t},50,20,20,20,{draws},0,{times}\n",
-                epoch + t
-            ));
+            if fault == "stall" && t == 50 {
+                continue;
+            }
+            let mut end = (epoch + t) * 1000;
+            let mut cells = times.clone();
+            match (fault, t) {
+                ("early", 20) => {
+                    end -= 9;
+                    cells = cells.replacen("20000", "11000", 1);
+                }
+                ("early", 21) => cells = cells.replacen("20000", "29000", 1),
+                ("stall", 51) => cells = format!("{times} {times}"),
+                ("pictures", 31) => {
+                    cells = cells.replacen("20000 20000 20000", "25000 21000 14000", 1)
+                }
+                ("pictures", 41) => cells = cells.replacen("20000 20000", "24000 16000", 1),
+                ("missing", 35) => cells = cells.replacen("20000", "15000", 1),
+                _ => {}
+            }
+            csv.push_str(&format!("{end},{t},50,20,20,20,{draws},0,{cells}\n"));
+        }
+        if fault == "corrupt" {
+            csv.push_str("bad row\n");
         }
         fs::write(dir.join("perf.csv"), &csv).unwrap();
         let mut run = report::summarise(
@@ -234,7 +299,7 @@ fn full7_aa_and_standalone_are_diagnostic_only() {
     assert_eq!(rows[6].at(&["delta", "p99_ms"]), Some(&Json::Num(0.)));
     let (text, _) = lab.cli(STANDALONE, 0);
     assert!(text.contains("unvalidated Full7"), "{text}");
-    fs::write(lab.0.join("B/frames/frame-101.png"), "changed").unwrap();
+    fs::write(lab.0.join("B/frames/frame-1502.png"), "changed").unwrap();
     let (text, j) = lab.cli(COMPARE, 2);
     assert_eq!(j.get("usable"), Some(&Json::Num(6.)), "{text}");
     assert!(text.contains("yard failed, excluded: B: wrong sha256"));
@@ -292,5 +357,78 @@ fn full7_misaligned_rows_exclude_the_affected_pair_only() {
         lab.cli(&["compare", "A/summary.json", "C/summary.json"], 2)
             .0
             .contains("different scored intervals")
+    );
+}
+
+#[test]
+fn missing_warmup_and_corrupt_csv_are_run_wide() {
+    for name in ["no-warmup", "corrupt"] {
+        let lab = Pair::new(name);
+        let (text, j) = lab.cli(COMPARE, 2);
+        assert_eq!(j.get("usable"), Some(&Json::Num(0.)), "{text}");
+    }
+}
+
+#[test]
+fn shortfall_is_bounded_by_two_millisecond_edges() {
+    for (name, expected) in [("edge", 7.), ("short", 6.)] {
+        let lab = Pair::new(name);
+        let (text, j) = lab.cli(COMPARE, 2);
+        assert_eq!(j.get("usable"), Some(&Json::Num(expected)), "{text}");
+    }
+}
+
+#[test]
+fn early_row_missing_presents_and_boundary_stall_are_local() {
+    for (name, reason) in [
+        ("early", "scored row begins before"),
+        ("stall", "2000 ms"),
+        ("missing", "incomplete present evidence"),
+    ] {
+        let lab = Pair::new(name);
+        let (text, j) = lab.cli(COMPARE, 2);
+        assert_eq!(j.get("usable"), Some(&Json::Num(6.)), "{text}");
+        assert!(
+            text.contains(reason) && text.contains("yard failed, excluded"),
+            "{text}"
+        );
+        lab.cli(STANDALONE, 2);
+    }
+}
+
+#[test]
+fn cpu_only_rechecks_all_scenes_and_rejects_mixed_or_changed_evidence() {
+    let lab = Pair::new("cpu");
+    let (text, j) = lab.cli(COMPARE, 2);
+    assert_eq!(j.get("usable"), Some(&Json::Num(5.)), "{text}");
+    assert!(text.contains("metro failed, excluded: B: CPU"), "{text}");
+    lab.cli(STANDALONE, 2);
+    fs::write(lab.0.join("B/background-cpu.json"), "[]").unwrap();
+    assert_eq!(lab.cli(COMPARE, 2).1.get("usable"), Some(&Json::Num(0.)));
+    assert_eq!(
+        Pair::new("mixed").cli(COMPARE, 2).1.get("usable"),
+        Some(&Json::Num(0.))
+    );
+}
+
+#[test]
+fn picture_max_removes_only_the_two_numbered_frames() {
+    let lab = Pair::new("pictures");
+    let (text, j) = lab.cli(COMPARE, 2);
+    let Json::Arr(rows) = j.get("scenes").unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        rows[0].at(&["B", "max_ms"]),
+        Some(&Json::Num(25.)),
+        "{text}"
+    );
+    assert_eq!(
+        rows[0].at(&["B", "max_ms_excluding_picture_frames"]),
+        Some(&Json::Num(21.))
+    );
+    assert_eq!(
+        rows[0].at(&["delta", "max_ms_excluding_picture_frames"]),
+        Some(&Json::Num(1.))
     );
 }

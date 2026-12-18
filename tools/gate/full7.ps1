@@ -1,6 +1,11 @@
 # Offline only. Keep the originals and the gate run directory read-only.
 param([Parameter(Mandatory)][string]$Run,[Parameter(Mandatory)][string]$Out,
-    [string]$Reporter="$PSScriptRoot\..\vicity-gate.exe")
+    [string]$Reporter)
+# Windows PowerShell may bind parameter defaults before PSScriptRoot.
+if (!$Reporter) { $Reporter=Join-Path (Split-Path -Parent $PSScriptRoot) 'vicity-gate.exe' }
+function Format-Full7Number($value) {
+    if ($null -ne $value) { ([double]$value).ToString('F3',[cultureinfo]::InvariantCulture) }
+}
 $ErrorActionPreference='Stop'
 $definition="$PSScriptRoot\scenarios\suite-v2\routes.json"
 $manifest=Get-Content -LiteralPath $definition -Raw | ConvertFrom-Json
@@ -36,8 +41,8 @@ try {
             if ((Get-FileHash -LiteralPath $path).Hash -ne $build."card_$id") { throw 'missing or changed card' }
             $card=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
             if ($card.label -cne $id) { throw 'wrong scene' }
-            $why=@($card.issues)
-            if (!$dry) {
+            if ($dry) { $why=@($card.issues) }
+            else {
                 $row=$result.scenes[$i]
                 if ($row.id -cne $id) { throw 'wrong scene order' }
                 if ($row.status -ne 'diagnostic only' -or !$row.A) { $why+=@($row.reasons); $why+='excluded' }
@@ -50,21 +55,26 @@ try {
             try { $graphics.DrawImage($image,[int]$x,[int]$y,800,450) } finally { $image.Dispose() }
         } catch { $why+="$_" }
         $status=if ($why.Count) { $metric=$null; 'FAILED' } elseif ($dry) { 'dry' } else { 'diagnostic' }
-        $rows+=[pscustomobject]@{scene=$id;status=$status;fps=$metric.average_fps;mean_ms=$metric.mean_ms
-            p99_ms=$metric.p99_ms;max_ms=$metric.max_ms;reason=($why -join ' | ')}
+        $rows+=[pscustomobject]@{scene=$id;status=$status;
+            fps=Format-Full7Number $metric.average_fps
+            mean_ms=Format-Full7Number $metric.mean_ms
+            p99_ms=Format-Full7Number $metric.p99_ms
+            max_ms=Format-Full7Number $metric.max_ms
+            max_ms_excluding_picture_frames=Format-Full7Number $metric.max_ms_excluding_picture_frames
+            reason=($why -join ' | ')}
         $graphics.DrawString("$id   +10 s   $status",$font,$brush,$x,($y+456))
     }
     $rows | Export-Csv -NoTypeInformation -Encoding UTF8 -LiteralPath "$Out\scenes.csv"
     $title=if ($dry) { 'Full7   /   unscored rehearsal' } else { 'Full7   /   mean FPS   /   diagnostic only' }
     $graphics.DrawString($title,$font,$brush,860,1560)
-    $peak=($rows | Measure-Object fps -Maximum).Maximum
+    $peak=($rows | ForEach-Object { [double]$_.fps } | Measure-Object -Maximum).Maximum
     for ($i=0;$i -lt 7;$i++) {
         $row=$rows[$i]; $y=1620+50*$i
         $graphics.DrawString($row.scene,$font,$brush,860,$y)
         $value=$row.status
         if ($row.fps) {
-            $graphics.FillRectangle([Drawing.Brushes]::Turquoise,1040,($y+4),[int](460*$row.fps/$peak),20)
-            $value='{0:F2}' -f $row.fps
+            $graphics.FillRectangle([Drawing.Brushes]::Turquoise,1040,($y+4),[int](460*[double]$row.fps/$peak),20)
+            $value=$row.fps
         }
         $graphics.DrawString($value,$font,$brush,1520,$y)
     }

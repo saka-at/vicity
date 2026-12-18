@@ -1004,8 +1004,19 @@ fn suite_admission(summaries: &[(String, Selection)], scope: Scope<'_>) -> Resul
     if summaries.is_empty() {
         return Err("no readable scene summaries".into());
     }
-    let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
-    let Admission { mut refusals, stalls, .. } = admission(summaries, &runs, &Options::default(), scope);
+    let mut runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
+    let mut options = Options::default();
+    if matches!(scope, Scope::Full7(_)) {
+        // Only rebuilt single-segment projections. diagnostic::load has
+        // verified any FAIL is solely CPU and attributed every busy segment.
+        for run in &mut runs {
+            if let Some(settings) = &mut run.settings {
+                settings.remove("gate.measurement_error");
+            }
+        }
+        options.allow_fail = true;
+    }
+    let Admission { mut refusals, stalls, .. } = admission(summaries, &runs, &options, scope);
     if let [a, b] = runs.as_slice() {
         let diff = setting_differences(a, b, false);
         if !diff.is_empty() {

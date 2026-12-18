@@ -61,4 +61,10 @@ Assert-GateTest ([bool](Get-GateCpuProblem ($high + (New-GateSample 2 11)) 10)) 
 Assert-GateTest ([bool](Get-GateCpuProblem @((New-GateSample 0 11 1.51), (New-GateSample 1.51 11 1.51)) 10)) 'actual elapsed time'
 Assert-GateTest ([bool](Get-GateCpuProblem @() 10)) 'no samples'
 Assert-GateTest ([bool](Get-GateCpuProblem @((New-GateSample 0 $null)) 10)) 'failed sample'
+$previous=@{1=@{Start=1;Ticks=15};2=@{Start=1;Ticks=20};3=@{Start=1;Ticks=10}}
+$current=@{1=@{Start=1;Ticks=25;Name='host'};2=@{Start=2;Ticks=100};3=@{Start=1;Ticks=30;Name='worker'}}
+$top=@(Get-GateTopCpu $previous $current 100)
+Assert-GateTest ($top.Count -eq 2 -and $top[0].Name -eq 'worker' -and $top[1].Percent -eq 10) 'CPU ranking and PID reuse'
+Assert-GateTest (!@(Get-GateTopCpu $null $current 100).Count) 'no invented baseline'
+Assert-GateTest (!(Get-GateProcessCpu $PID).ContainsKey($PID)) 'exclude game process'
 'Gate checks passed'

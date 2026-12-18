@@ -295,7 +295,7 @@ function Collect-Matrix($plan) {
         if ($x.Count -ne 5) { $why+='A missing or non-numeric figures' }
         if ($y.Count -ne 5) { $why+='B missing or non-numeric figures' }
         if ($observed -and $admitted -and $x.Count -eq 5 -and $y.Count -eq 5) {
-            $delta=@(0..4 | ForEach-Object { [math]::Round($y[$_]-$x[$_],2) })
+            $delta=@(0..4 | ForEach-Object { [math]::Round($y[$_]-$x[$_],3) })
             $usable++
         }
         $data=[ordered]@{scene=$id;lane=$c.lane;visit='first';pair=$p;A=$x;B=$y;'B-A'=$delta;gate_admitted=$admitted

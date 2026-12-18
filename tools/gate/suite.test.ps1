@@ -174,6 +174,12 @@ function Invoke-TestLoop($case) {
             }
             Write-Reply $sample
         } elseif ($phase -eq 'drain' -and $case -ne 'timeout') {
+            if ($suite.Priming) {
+                Write-Reply ($view.Replace('weather=CLEAR','weather=RAIN'))
+                Write-Reply 'probe attempt=params released=1 exists=0'
+                Write-Reply 'probe cleanup paused=0 frozen=0'
+                Write-Reply 'probe restored game=1 idle=0 yaw=0.00 pitch=0.00 fov=60.00'
+            }
             Write-Reply 'release'
             if ($case -eq 'full7') {
                 $fake.seq=0
@@ -1271,9 +1277,23 @@ try {
     Check ((Get-SuitePose @{camera=@{roll='-0.00'}}) -ceq (Get-SuitePose @{camera=@{roll='0.00'}})) 'signed zero roll'
     # Exercise the actual polling loop separately from the Lua/card test.
     # The mock writes receipts but no PNGs, so none may be scored.
+    Check ((Test-Full7Duration 29999.074) -and (Test-Full7Duration 29998)) 'millisecond edge tolerance'
+    Check (!(Test-Full7Duration 29997.999) -and !(Test-Full7Duration 29900) -and !(Test-Full7Duration 30500)) 'short or late window'
+    $delayed=@{Stage=4;Last=2;Ready=1;Full7=$def}
+    Check ((Get-SuitePhase $delayed guard 5 10) -eq 'settle' -and $delayed.Stale -and $delayed.LateStart) 'Full7 records guard faults locally'
+    Check ((Get-SuitePhase $delayed segment 6 10) -eq 'segment') 'continue to release on stale samples'
+    $delayed.Trace=New-Object Collections.Generic.List[string]
+    $delayed.StartUtc='started'; $delayed.Nonce='test'; $delayed.Seq=0
+    Receive-SuiteEvent $delayed 'S93 run=test seq=1 tick_ms=1 event=release' 7
+    Check ($delayed.EarlyRelease -and $delayed.Stage -eq 5) 'retain early release after a Full7 start'
     $loop=Invoke-TestLoop full7
     Check ($loop.why -eq 'the scenario is done' -and $loop.ran.Count -eq 7 -and
         $loop.suite.Visits.Count -eq 6 -and !$loop.rejections.Count) "seven windows in one launch $($loop.why)"
+    $warm=@($loop.notes -like 'unscored rain warm-up *')
+    Check ($loop.suite.Primed -and $warm.Count -eq 2 -and $warm[1] -like '* released *' -and
+        $loop.notes.IndexOf($warm[1]) -lt $loop.notes.IndexOf('segment wet-street starts') -and
+        $warm[1] -notlike "*$($loop.suite.Visits[1].Nonce)*" -and
+        (Test-Path "$tmp\full7\suite-rain-warmup.luau")) 'separate released rain visit before wet markers'
     Check ($loop.fake.pictureTimes.Count -eq 14 -and !@(0..13 | Where-Object {
         [Math]::Abs($loop.fake.pictureTimes[$_]-(10.5+10*($_%2))) -gt 0.001
     }).Count) "two captures per visit $($loop.fake.pictureTimes)"
@@ -1306,6 +1326,34 @@ try {
         & "$Here\full7.ps1" -Run $shotsDir -Out "$tmp\sheet" | Out-Null
         $rows=@(Import-Csv "$tmp\sheet\scenes.csv")
         Check ($rows.Count -eq 7 -and !($rows.status -ne 'dry') -and (Get-Item "$tmp\sheet\full7.png").Length) 'dry sheet and unscored table'
+        # Real PS 5.1 parameter binding, launched without -Reporter.
+        $stage="$tmp\export"
+        New-Item -ItemType Directory "$stage\gate\scenarios\suite-v2" | Out-Null
+        Copy-Item "$v2\routes.json" "$stage\gate\scenarios\suite-v2"
+        Copy-Item "$Here\full7.ps1" "$stage\gate"
+        Add-Type -OutputAssembly "$stage\vicity-gate.exe" -OutputType ConsoleApplication -TypeDefinition @"
+public class Full7Stub {
+    public static int Main(string[] args) {
+        System.IO.File.Copy(System.IO.Path.Combine(args[3],"stub.json"),args[5]);
+        return 2;
+    }
+}
+"@
+        $stubRows=foreach ($fixtureScene in $def.scenes) {
+            @{id=$fixtureScene.id;status='diagnostic only';A=@{average_fps=50.434001;mean_ms=19.8289;p99_ms=22.12;max_ms=25;max_ms_excluding_picture_frames=23.45}}
+        }
+        @{schema='vicity-diagnostic-result/2';validated=$false;definition_sha256=$pins.suite_sha256;scenes=$stubRows} |
+            ConvertTo-Json -Depth 6 | Set-Content "$shotsDir\stub.json"
+        @{identity=@{scenario='s93-v2-full7';build=$pins}} | ConvertTo-Json -Depth 4 | Set-Content "$shotsDir\summary.json"
+        $thread=[Threading.Thread]::CurrentThread
+        $oldCulture=$thread.CurrentCulture
+        try {
+            $thread.CurrentCulture=[cultureinfo]'de-DE'
+            & "$stage\gate\full7.ps1" -Run $shotsDir -Out "$tmp\timed" | Out-Null
+            $row=@(Import-Csv "$tmp\timed\scenes.csv")[0]
+            Check ($row.fps -ceq '50.434' -and $row.mean_ms -ceq '19.829' -and $row.p99_ms -ceq '22.120' -and
+                $row.max_ms -ceq '25.000' -and $row.max_ms_excluding_picture_frames -ceq '23.450') "default reporter and invariant CSV $($row | ConvertTo-Json -Compress)"
+        } finally { $thread.CurrentCulture=$oldCulture }
         $wet=$fullRun.Visits[1]
         for ($i=0;$i -lt $fullRun.Trace.Count;$i++) {
             if ($fullRun.Trace[$i] -like "*run=$($wet.Nonce) *event=view *rain=0.5 *" -and

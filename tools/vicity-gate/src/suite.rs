@@ -513,6 +513,9 @@ impl Scene {
             ..Default::default()
         };
         let run = rebuild(dir, summary, &log, &t)?;
+        if run.verdict != report::Verdict::Pass {
+            return Err("log does not confirm PASS".into());
+        }
         let b = run
             .board_measured()
             .filter(|b| b.per_frame)
@@ -546,9 +549,6 @@ fn rebuild(
     }
     if run.exit_code != Some(0) {
         return Err("log missing zero exit code".into());
-    }
-    if run.verdict != report::Verdict::Pass {
-        return Err("log does not confirm PASS".into());
     }
     run.perf = perf::parse(&read_lossy(dir, "perf.csv")?)?;
     let regenerated = run.to_json();
