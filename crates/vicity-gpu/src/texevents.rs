@@ -846,6 +846,26 @@ impl Late {
     }
 }
 
+// A worker unwinding while it owns a read must not strand the drain.
+// As in vodka-rdna #213, preserve cancellation and any completed upload.
+struct ReadGuard<'a> {
+    state: &'a Mutex<Bytes>,
+    settled: &'a std::sync::Condvar,
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, Bytes::Reading) {
+                *state = Bytes::Read(None, 0);
+            }
+            drop(state);
+            self.settled.notify_all();
+        }
+    }
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
@@ -861,6 +881,7 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         *state = Bytes::Reading;
     }
+    let _guard = ReadGuard { state: &late.state, settled: &late.settled };
     let _zone = vicity_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -5758,6 +5779,47 @@ pub mod mips {
 #[cfg(test)]
 mod tests {
     use super::{NEVER_READ, NONE_THERE, WATCH_MOST, next_lacking, shown_from_levels};
+    use super::{Bytes, ReadGuard};
+
+    #[test]
+    fn panicking_reader_wakes_the_drain_without_a_copy() {
+        let state = std::sync::Mutex::new(Bytes::Reading);
+        let settled = std::sync::Condvar::new();
+        std::thread::scope(|scope| {
+            // Hold the state until wait releases it, so the wake cannot arrive early.
+            let reading = state.lock().unwrap();
+            let worker = scope.spawn(|| {
+                let _guard = ReadGuard { state: &state, settled: &settled };
+                panic!("detile failed");
+            });
+            let (done, timeout) = settled.wait_timeout_while(
+                reading, std::time::Duration::from_secs(5), |s| matches!(s, Bytes::Reading),
+            ).unwrap();
+            assert!(!timeout.timed_out());
+            assert!(matches!(*done, Bytes::Read(None, 0)));
+            drop(done);
+            assert!(worker.join().is_err());
+        });
+    }
+
+    #[test]
+    fn panicking_reader_preserves_cancellation_and_completed_reads() {
+        for bytes in [Bytes::Dropped, Bytes::Read(None, 64)] {
+            let cancelled = matches!(bytes, Bytes::Dropped);
+            let state = std::sync::Mutex::new(bytes);
+            let settled = std::sync::Condvar::new();
+            assert!(std::panic::catch_unwind(|| {
+                let _guard = ReadGuard { state: &state, settled: &settled };
+                panic!("after settlement");
+            }).is_err());
+            let after = state.into_inner().unwrap();
+            if cancelled {
+                assert!(matches!(after, Bytes::Dropped));
+            } else {
+                assert!(matches!(after, Bytes::Read(None, 64)));
+            }
+        }
+    }
 
     #[test]
     fn the_watch_goes_round_the_lacking_textures() {
