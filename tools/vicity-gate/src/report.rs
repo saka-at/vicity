@@ -290,11 +290,19 @@ pub struct Summary {
 /// outside the scored rows: any such line in the log refuses the run.
 pub const PRESENT_NOT_OK: &str = "Present did not plainly succeed";
 
+// Only a prefix of the actual warning is suspect. The host also logs
+// ordinary swap-chain creation, presentation and resize messages.
+fn present_prefix(p: &Parts<'_>) -> bool {
+    if p.target != "vicity_gpu::host" || p.level != "WARN" { return false; }
+    const INTRO: &str = "swap chain: ";
+    INTRO.starts_with(p.msg) || PRESENT_NOT_OK.starts_with(p.msg.strip_prefix(INTRO).unwrap_or(p.msg))
+}
+
 /// The eligibility record's `present_results`: every line of a complete log
 /// (see [`Summary::eligibility_json`]) was searched for [`PRESENT_NOT_OK`]. A
 /// record without it, or with another value (an earlier rule's), proves
 /// nothing of the Presents' results.
-pub const PRESENT_RESULTS_CHECKED: &str = "strict log and interior rows";
+pub const PRESENT_RESULTS_CHECKED: &str = "strict log with Present prefixes and interior rows";
 
 /// What an exit code of `vicity-engine.exe` means.
 pub fn exit_meaning(code: u32) -> &'static str {
@@ -732,6 +740,7 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
             || parsed.as_ref().is_none_or(|p| p.msg.is_empty() || p.target.is_empty()
                 || !p.target.bytes().all(|c| c.is_ascii_alphanumeric() || b"_:.-".contains(&c)))
             || (!line.contains(PRESENT_NOT_OK) && (line.contains("swap chain:") && line.contains("succeed")
+                || parsed.as_ref().is_some_and(present_prefix)
                 || line.contains("did not plainly") || line.contains("plainly succeed")))
             || nonfinite_token(line))
         {
@@ -1452,6 +1461,7 @@ impl Summary {
             let rows = inside(&self.perf, &[(start, end)]);
             let count = rows.len();
             let mut has_interior = false;
+            let mut interior_us = Vec::new();
             for (i, (row, keep)) in eligibility(rows, self.thresholds.min_draws).enumerate() {
                 let (from, to) = (ms(row.t - row.span), ms(row.t));
                 if cursor.is_some_and(|last| from != last) || to - from < crate::perf::MIN_ROW_MS {
@@ -1485,6 +1495,12 @@ impl Summary {
                 if i > 0 && i + 1 < count {
                     interior.push(row);
                     has_interior |= keep;
+                    // Keep exact per-frame times compact, in candidate order.
+                    // Exclusions retain their positions. Neither guard is stored.
+                    interior_us.push(if keep {
+                        Json::from(row.presents.iter().map(|ms| ((ms * 1000.).round() as u32).to_string())
+                            .collect::<Vec<_>>().join(" "))
+                    } else { Json::Null });
                 }
                 any |= keep;
                 intervals.push(Json::from(vec![
@@ -1524,6 +1540,7 @@ impl Summary {
                 .with("id", id).with("name", name)
                 .with("origin_ms", (a - origin) as f64).with("duration_ms", (b - a) as f64)
                 .with("scored_us", scored_us as f64)
+                .with("interior_us", interior_us)
                 .with("intervals", intervals).with("crossings", crossings));
         }
         let score = if problems.is_empty() {
