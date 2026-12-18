@@ -14988,7 +14988,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND, frame: u64) {
+    fn frame(&mut self, hwnd: HWND, output: [u32; 2], frame: u64) {
         let now = std::time::Instant::now();
         crate::phonetail::present(frame);
         let interval = self.presented.replace(now)
@@ -15505,10 +15505,12 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
+        let (upscaler, resolution) = crate::caption::picture_now(output);
         let facts = crate::caption::Facts {
             console: crate::console::current(),
             rt: crate::rt::state(),
-            upscaler: crate::caption::upscaler_now(),
+            upscaler,
+            resolution,
             note: crate::caption::note_of_run().to_owned(),
             fps,
             ms,
@@ -15816,7 +15818,7 @@ impl Host {
             format,
             plain,
         ) {
-            p.meter.frame(p.hwnd, frame);
+            p.meter.frame(p.hwnd, [width, height], frame);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -16089,7 +16091,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd, frame);
+            p.meter.frame(p.hwnd, [width, height], frame);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]

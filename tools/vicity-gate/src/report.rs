@@ -448,6 +448,13 @@ fn split(line: &str) -> Option<Parts<'_>> {
     Some(Parts { t, level, target, msg })
 }
 
+/// Use the report parser to distinguish gate evidence from quoted engine output.
+pub(crate) fn gate_message(raw: &str) -> Option<String> {
+    let line = strip_ansi(raw);
+    let p = split(line.trim_start_matches('\u{feff}').trim_end())?;
+    (p.target == "gate.ps1").then(|| p.msg.to_owned())
+}
+
 fn is_number_char(c: char) -> bool {
     c.is_ascii_digit() || c == '.' || c == '-'
 }
