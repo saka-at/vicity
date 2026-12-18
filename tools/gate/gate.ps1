@@ -623,7 +623,8 @@ function Get-SuiteRoute($m,$root,$path,$scenario,$policy,[switch]$Single,[switch
     $id = $g.Name
     $probe = $scenario.Name -ceq 's93-scout-probe'
     $scout = $scenario.Name -cmatch '^s93-scout-[a-z0-9-]+$'
-    $survey = $scenario.Name -cin 's93-scout-survey','s93-scout-proven-survey'
+    $cameraProbe = $scenario.Name -ceq 's93-scout-camera-survey'
+    $survey = $cameraProbe -or $scenario.Name -cin 's93-scout-survey','s93-scout-proven-survey'
     $legacy = $ProvenOnly -or $scenario.Name -cin 's93-scout-proven','s93-scout-proven-survey','s93-scout-proven-probe'
     if ($scenario.Name -ceq 's93-scout-proven-probe') { $probe=$true }
     if ($legacy -and (!$scout -or $g.Route -or $scenario.Name.StartsWith('s93-scout-replay-'))) {
@@ -643,10 +644,15 @@ function Get-SuiteRoute($m,$root,$path,$scenario,$policy,[switch]$Single,[switch
         Seq=0;Tick=0;Stage=0;Pad=@();Pending=@{};Buffer='';Offset=0L;Trace=New-Object Collections.Generic.List[string]}
     $entry = $m.scenes | Where-Object id -CEQ $id
     if ($scout) {
+        if ($cameraProbe -and $legacy) { throw 'camera survey incompatible with ProvenOnly' }
+        $r.CameraProbe=$cameraProbe
         $r.Points=@($scenario.Segments)
         $r.Visits=@()
         if ($scenario.Segments.Count -gt 20) { throw 'at most 20 survey points' }
         foreach ($point in $scenario.Segments) {
+            if ($cameraProbe -and ($point.Teleport -join ',') -eq ($g.Teleport -join ',') -and $point.Settle -lt 30) {
+                throw 'camera trials require 30 s settle'
+            }
             if ($point.Seconds -ne 30 -or !$point.Teleport -or !$point.Time -or !$point.Weather -or $point.Settle -lt 10 -or
                 ($survey -and ($point.Name -cnotmatch '^[a-z0-9-]{1,32}$' -or $point.Route -or $point.Steps.Count))) { throw 'invalid 30 s scout point' }
         }
@@ -746,6 +752,12 @@ function Assert-SuiteOptions($policy) {
 }
 function Get-SuiteLua($r,$g) {
     $WorldLua=[IO.File]::ReadAllText("$Here\suite-world.luau")
+    $trials=$r.CameraProbe -and ($g.Teleport -join ',') -eq ($r.Points[0].Teleport -join ',')
+    $WorldLua=$WorldLua.Replace('@CAMERA_PROBE@',$trials.ToString().ToLowerInvariant())
+    # Keep the long rain lead at 30 s of camera time, shifting its start
+    # against weather age. The 20 and 30 s visits start it immediately.
+    $delay=if ($r.CameraProbe -and $g.Weather -eq 'RAIN' -and !$trials -and $g.Settle -gt 30) { $g.Settle-30 } else { 0 }
+    $WorldLua=$WorldLua.Replace('@CAMERA_DELAY@',$delay.ToString($Inv))
     $door='nil'
     if ($r.Kind -eq 'drive') {
         $p=@($r.Entry.door); $p[3]=[double]$p[3]*[Math]::PI/180
@@ -838,6 +850,11 @@ function Read-SuiteSample($detail,[switch]$Scout,[switch]$ProvenOnly) {
 }
 function Read-SuiteObservation($event,$detail,[switch]$ProvenOnly) {
     $pattern=switch ($event) {
+        camera {
+            ' attempt=(?<attempt>game|r8|activated|scripted|eased|params) x=(?<x>-?\d{1,6}\.\d{3}|\?) y=(?<y>-?\d{1,6}\.\d{3}|\?) z=(?<z>-?\d{1,6}\.\d{3}|\?)' +
+            ' roll=(?<roll>-?\d{1,3}\.\d\d|\?) enabled=(?<enabled>[01?]) game=(?<game>[01?]) idle=(?<idle>[01?])' +
+            ' gyaw=(?<gyaw>\d{1,3}\.\d\d|\?) gpitch=(?<gpitch>-?\d{1,3}\.\d\d|\?) gfov=(?<gfov>\d{1,3}\.\d\d|\?)'
+        }
         view {
             ' yaw=(?<yaw>\d{1,3}\.\d\d|\?) pitch=(?<pitch>-?\d{1,3}\.\d\d|\?) fov=(?<fov>-?\d{1,3}\.\d\d|\?) active=(?<active>[01?])' +
             ' prev=(?<prev>-?\d{1,10}|\?) next=(?<next>-?\d{1,10}|\?) (?:weather=(?<weather>[A-Z]{1,10})|want=(?<want>-?\d{1,10}|\?)) frozen=(?<frozen>[01?])' +
@@ -845,11 +862,21 @@ function Read-SuiteObservation($event,$detail,[switch]$ProvenOnly) {
         }
         surface {
             ' id=(?<id>[a-f0-9]{32}|unknown) interior=(?<interior>\d{1,10}|\?) water=(?<water>[01?]) oncar=(?<oncar>[01?]) boat=(?<boat>[01?]) car=(?<car>[01?]) seat=(?<seat>-?\d{1,2}|\?)' +
-            ' ground=(?<ground>-?\d{1,6}\.\d{3}|\?) snap=(?<snap>[01?]) loaded=(?<loaded>[01?]) rt=(?<rt>-?\d\.\d{3}|\?)(?: cam=(?<cam>\d{1,10}|\?) scene=(?<scene>[01?]))? done'
+            ' ground=(?<ground>-?\d{1,6}\.\d{3}|\?) snap=(?<snap>[01?]) loaded=(?<loaded>[01?]) rt=(?<rt>-?\d\.\d{3}|\?)(?: cam=(?<cam>\d{1,10}|\?)(?: scene=(?<scene>[01?]))?)? done'
         }
         probe {
             if ($detail -like '*=unavailable ok=*') {
-                ' (?<missing>[A-Za-z0-9_:]+)=unavailable ok=0(?: return=(?:nil|false|throw))?'
+                ' (?<missing>[A-Za-z0-9_:]+)=unavailable ok=0(?: return=(?:nil|false|throw|unresolved|void|number|string|true|table|userdata|function|thread|buffer|vector))?'
+            } elseif ($detail -like ' attempt=*') {
+                ' attempt=(?:r8|activated|scripted|eased|params) (?:begin|released=\d{1,10} exists=[01?])'
+            } elseif ($detail -like ' cleanup *') {
+                ' cleanup paused=[01?] frozen=[01?]'
+            } elseif ($detail -like ' restored *') {
+                ' restored game=[01?] idle=[01?] yaw=(?:\d{1,3}\.\d\d|\?) pitch=(?:-?\d{1,3}\.\d\d|\?) fov=(?:\d{1,3}\.\d\d|\?)'
+            } elseif ($detail -like '* resolve=*') {
+                ' [A-Z0-9_:]+ resolve=(?:0x[A-F0-9]{16}|[a-z]+)'
+            } elseif ($detail -like '* action=*') {
+                ' [A-Z0-9_:]+ attempt=(?:game|r8|activated|scripted|eased|params) action=(?:true|false|set) sig=[a-z0-9,]*-> return=[a-z]+'
             } elseif ($detail -eq ' release failed DESTROY_CAM done') {
                 ' release failed (?<missing>DESTROY_CAM) done'
             } elseif ($detail -like ' ground=*') {
@@ -876,7 +903,7 @@ function Read-SuiteObservation($event,$detail,[switch]$ProvenOnly) {
 function Test-SuiteRequiredProbe($name) {
     # Diagnostic-only readings are independent of timed camera and surface pins.
     $name -and $name -notin 'MISC::_GET_RAIN_PUDDLE_LEVEL','MISC::GET_RAIN_LEVEL','ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND',
-        'ENTITY::PLACE_ENTITY_ON_GROUND_PROPERLY','INTERIOR::IS_INTERIOR_SCENE','CAMERA::IS_CAM_RENDERING','CAMERA::DESTROY_CAM','DESTROY_CAM'
+        'ENTITY::PLACE_ENTITY_ON_GROUND_PROPERLY','INTERIOR::IS_INTERIOR_SCENE'
 }
 function Read-SuiteRequest($detail) {
     $pattern='^ created_cam=(?<scripted>[01]) verified=(?<verified>[01]) applied=(?<applied>[01])' +
@@ -896,6 +923,10 @@ function Test-SuiteCamera($v,$yaw,$pitch,$fov,$scripted) {
 function Add-SuiteWeather($table,$name,$v) {
     if (!$table[$name]) { $table[$name]=@{values=@{};invalid=$false} }
     $row=$table[$name]
+    # Observed endpoints on AMD in 20261218-142323-L20-s93r8b-survey.
+    # These are read-back IDs, not the JOAAT values used in the request.
+    $expected=@{CLEAR='3476688673';RAIN='794157758'}
+    if (!$expected.ContainsKey($name) -or $expected[$name] -cne $v.prev) { $row.invalid=$true }
     if ($v.weather -cne $name -or $v.tracking -ne '1' -or $v.frozen -ne '1' -or
         $v.prev -notmatch '^(0|[1-9]\d{0,9})$' -or [long]$v.prev -gt 4294967295 -or $v.next -cne $v.prev) {
         $row.invalid=$true
@@ -916,10 +947,33 @@ function Test-SuiteRain($v,$name) {
     if ($name -eq 'CLEAR') { return [double]$v.rain -eq 0 }
     [double]$v.rain -gt 0 -and [double]$v.rain -le 100
 }
-function Test-SuiteHeldCamera($frame,$handle,$flight) {
-    $handle -match '^[1-9]\d{0,9}$' -and [long]$handle -le 2147483647 -and
-        $frame.surface.cam -ceq $handle -and $frame.view.active -ne '0' -and
-        (!$flight -or $frame.view.active -eq '1')
+function Test-SuiteHeldCamera($frame,$handle,$flight,$request) {
+    $cam=$frame.camera
+    if ($handle -notmatch '^[1-9]\d{0,9}$' -or [long]$handle -gt 2147483647 -or
+        $frame.surface.cam -cne $handle -or $frame.view.active -ne '1' -or $cam.enabled -ne '1' -or
+        $cam.attempt -cne 'params' -or $cam.roll -in $null,'?' -or [Math]::Abs([double]$cam.roll) -gt 0.01) { return $false }
+    foreach ($axis in 'x','y','z') {
+        $target=$request["c$axis"]
+        $limit=0.01
+        if ($flight) {
+            $target=$frame.fields[$axis]
+            $limit=1
+            if ($axis -eq 'z' -and $target -notin $null,'?') { $target=[double]$target+1.5 }
+        }
+        if ($target -in $null,'?' -or $cam[$axis] -in $null,'?' -or
+            [Math]::Abs([double]$cam[$axis]-[double]$target) -gt $limit) { return $false }
+    }
+    $true
+}
+function Get-SuitePose($frame) {
+    $v=$frame.view; $c=$frame.camera
+    ($v.yaw,$v.pitch,$v.fov,$c.roll,$c.x,$c.y,$c.z) -join '/'
+}
+function Get-SuiteRainReading($frame) {
+    $v=$frame.view; $f=$frame.fields; $c=$frame.camera
+    [ordered]@{tick_ms=$frame.tick;age_ms=$v.age;rain=$v.rain;wet=$v.wet;interior=$frame.surface.interior
+        actor=@($f.x,$f.y,$f.z,$f.yaw);camera=@($c.x,$c.y,$c.z,$v.yaw,$v.pitch,$c.roll,$v.fov)
+        rendering=$v.active;game=$c.game;idle=$c.idle;attempt=$c.attempt}
 }
 function Receive-SuiteEvent($r,$line,$now) {
     if ($line -match 'vicity_gate\.luau: vise\.log dropped (\d+) lines?\b') {
@@ -929,16 +983,16 @@ function Receive-SuiteEvent($r,$line,$now) {
     if ($pos -lt 0) { return }
     $payload=$line.Substring($pos)
     $r.Trace.Add("$(Get-Stamp) $payload")
-    if ($payload.Length -gt 256 -or $payload -cmatch '[^ -~]' -or $payload -cnotmatch "^S93 run=$($r.Nonce) seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|view|surface|probe|skip|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
+    if ($payload.Length -gt 256 -or $payload -cmatch '[^ -~]' -or $payload -cnotmatch "^S93 run=$($r.Nonce) seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|camera|view|surface|probe|skip|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
     $n=[int]$Matches[1]; $tick=[long]$Matches[2]; $event=$Matches[3]; $detail=$Matches[4]
     if ($event -eq 'sample') { [void](Read-SuiteSample $detail -Scout:([bool]$r.Scout) -ProvenOnly:([bool]$r.ProvenOnly)) }
-    if ($event -in 'view','surface','probe') {
+    if ($event -in 'camera','view','surface','probe') {
         $obs=Read-SuiteObservation $event $detail -ProvenOnly:([bool]$r.ProvenOnly)
     }
     if ($n -ne $r.Seq+1 -or $tick -lt $r.Tick) { throw 'trace loss or duplicate' }
     $r.Seq=$n; $r.Tick=$tick
     if ($event -eq 'sample') { $r.Last=$now; return }
-    if ($event -in 'view','surface') { return }
+    if ($event -in 'camera','view','surface') { return }
     if ($event -eq 'probe') {
         if (!$r.Scout -and (!$obs.missing -or (Test-SuiteRequiredProbe $obs.missing))) { throw "route probe$detail" }
         if ($obs.missing -eq 'stream') { $r.Unstreamed=$true }
@@ -1009,15 +1063,22 @@ function Complete-SuitePoint($r) {
     $r.Seq=$r.Tick=$r.Stage=$r.Placed=0
 }
 function Read-SuiteFrames($trace,$nonce,[switch]$Scout,[switch]$ProvenOnly) {
-    $seq=0; $previous=-1; $view=$surface=$null
+    $seq=0; $previous=-1; $view=$surface=$camera=$null
     foreach ($line in $trace) {
-        if ($line -cnotmatch "^(\S+Z) S93 run=$nonce seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|surface|view|probe|skip|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
+        if ($line -cnotmatch "^(\S+Z) S93 run=$nonce seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|camera|surface|view|probe|skip|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
         $stamp=$Matches[1]; $n=[int]$Matches[2]; $tick=[long]$Matches[3]; $event=$Matches[4]; $detail=$Matches[5]
         $seq++
         if ($n -ne $seq -or $tick -lt $previous) { throw 'trace discontinuity' }
         $previous=$tick
+        if ($event -eq 'camera') {
+            if ($camera -or $view -or $ProvenOnly) { throw 'unexpected camera' }
+            $camera=Read-SuiteObservation camera $detail
+            $sampleTick=$tick
+            continue
+        }
         if ($event -eq 'view') {
             if ($view) { throw 'duplicate view' }
+            if ($camera -and $sampleTick -ne $tick) { throw 'unpaired camera' }
             $view=Read-SuiteObservation view $detail
             $sampleTick=$tick
             continue
@@ -1037,29 +1098,44 @@ function Read-SuiteFrames($trace,$nonce,[switch]$Scout,[switch]$ProvenOnly) {
         if ($event -eq 'sample') {
             $fields=Read-SuiteSample $detail -Scout:$Scout -ProvenOnly:$ProvenOnly
             if (!$ProvenOnly -and (!$surface -or $sampleTick -ne $tick)) { throw 'missing camera or surface' }
-        } elseif ($view) { throw 'missing sample' }
+        } elseif ($view -or $camera) { throw 'missing sample' }
         [pscustomobject]@{at=[DateTimeOffset]::Parse($stamp,$Inv);tick=$tick;event=$event;detail=$detail
-            fields=$fields;view=$view;surface=$surface}
-        $view=$surface=$null
+            fields=$fields;view=$view;surface=$surface;camera=$camera}
+        $view=$surface=$camera=$null
     }
-    if ($view) { throw 'missing sample' }
+    if ($view -or $camera) { throw 'missing sample' }
 }
-function Get-SuitePicture($dir,$visit) {
+function Get-SuitePicture($dir,$visit,$card) {
     if (!$visit.PictureUtc -or !$visit.EndUtc) { return 'unknown' }
     if ($visit.Pictures.Count -ne 4) { return 'missing picture request' }
     $until=[DateTimeOffset]::Parse($visit.EndUtc,$Inv).UtcDateTime
     $files=Get-ChildItem -LiteralPath "$dir\frames" -Filter 'frame-*.png' -File
     $names=@()
+    $previous=$null
     Add-Type -AssemblyName System.Drawing
     foreach ($stamp in $visit.Pictures) {
         $from=[DateTimeOffset]::Parse($stamp,$Inv).UtcDateTime
+        if ($previous -and $from -lt $previous.AddSeconds(2)) { return 'duplicate or overlapping picture request' }
+        $previous=$from
         $matchesInWindow=@($files | Where-Object {
             $_.Name -match '^frame-\d+\.png$' -and $_.CreationTimeUtc -ge $from -and
             $_.CreationTimeUtc -lt $from.AddSeconds(2) -and $_.CreationTimeUtc -lt $until
+        } | Sort-Object CreationTimeUtc,Name)
+        # capture::wanted saves every power of two even without a request.
+        # Such a frame alone cannot prove the gate's "now" was served.
+        $eligible=@(foreach ($file in $matchesInWindow) {
+            $number=[long]($file.BaseName.Substring(6))
+            $automatic=$number -gt 0 -and ($number -band ($number-1)) -eq 0
+            if ($card) {
+                $card.pictureCandidates+=@([ordered]@{request=$stamp;frame=$file.Name;automatic=$automatic
+                    delay_ms=($file.CreationTimeUtc-$from).TotalMilliseconds})
+            }
+            if (!$automatic) { $file }
         })
-        if ($matchesInWindow.Count -ne 1 -or $matchesInWindow[0].Name -in $names) { return 'missing or ambiguous burst' }
-        $names+=$matchesInWindow[0].Name
-        $img=[Drawing.Bitmap]::FromFile($matchesInWindow[0].FullName)
+        if (!$eligible.Count) { return 'missing requested frame' }
+        if ($eligible.Count -ne 1 -or $eligible[0].Name -in $names) { return 'duplicate picture' }
+        $names+=$eligible[0].Name
+        $img=[Drawing.Bitmap]::FromFile($eligible[0].FullName)
         try {
             # Reject a smooth gradient even with a large top-to-bottom range.
             $edges=0
@@ -1085,7 +1161,7 @@ function Save-SuiteCards($suite,$dir) {
         $point=$suite.Points[$i]; $visit=$visits[$i]
         $card=[ordered]@{label=$point.Name;validated=$false;status='diagnostic only';requested=$point.Teleport
             time=$point.Time;weather=$point.Weather;run=$visit.Nonce;start=$visit.StartUtc;end=$visit.EndUtc
-            pictures=$visit.Pictures;pins=@();issues=@();classification='unknown';controls_confirmed=[bool]$suite.ControlsOK}
+            pictures=$visit.Pictures;pictureCandidates=@();pins=@();issues=@();classification='unknown';controls_confirmed=[bool]$suite.ControlsOK}
         try {
             if (!$visit) { throw 'unvisited' }
             $lines=@($suite.Trace -like "* S93 run=$($visit.Nonce) *")
@@ -1094,7 +1170,7 @@ function Save-SuiteCards($suite,$dir) {
             $card.lastSurface=$lines -like '*event=surface *' | Select-Object -Last 1
             $card.unavailable=@($lines -like '*=unavailable ok=0*')
             if ($card.unavailable -like '*CAMERA::DESTROY_CAM=*') { $card.issues+='release failed DESTROY_CAM' }
-            $card.cameraConfirmed=$card.weatherConfirmed=$false
+            $card.cameraConfirmed=$card.weatherConfirmed=$card.weatherIdentityConfirmed=$false
             $card.groundProbes=@($lines -like '*event=probe ground=*')
             if ($visit.Skip) { throw $visit.Skip }
             if (!$visit.EndUtc -or $visit.Stage -ne 5) { throw 'incomplete visit' }
@@ -1108,13 +1184,22 @@ function Save-SuiteCards($suite,$dir) {
                 $card.request=Read-SuiteRequest ($ready[0] -replace '^.*event=view_ready','')
             }
             $water=$oncar=$blank=$tracking=$false
-            $handle=$last=$null
+            $handle=$last=$firstPose=$lastPositive=$null
             $unknown=$suite.ProvenOnly -or !$suite.ControlsOK
             foreach ($frame in (Read-SuiteFrames $lines $visit.Nonce -Scout -ProvenOnly:([bool]$suite.ProvenOnly))) {
                 if ($frame.event -ne 'sample') { continue }
                 if (!$suite.ProvenOnly -and ($tracking -or $frame.view.tracking -eq '1' -or $frame.at -ge $start)) {
                     $tracking=$true
                     Add-SuiteWeather $weather $point.Weather $frame.view
+                    # Preserve the first cut even during settle. Only rain
+                    # in the actual window determines scene acceptance.
+                    if ($point.Weather -eq 'RAIN' -and !$card.rainCut -and $frame.view.rain -ne '?') {
+                        if ([double]$frame.view.rain -gt 0) { $lastPositive=$frame }
+                        elseif ($lastPositive -and [double]$frame.view.rain -eq 0) {
+                            $card.rainCut=[ordered]@{lastPositive=Get-SuiteRainReading $lastPositive
+                                firstZero=Get-SuiteRainReading $frame;beforeWindow=($frame.at -lt $start)}
+                        }
+                    }
                 }
                 if ($frame.at -lt $start) { continue }
                 if ($last -and ($frame.at-$last).TotalMilliseconds -gt 500) { $issues.late=1 }
@@ -1133,28 +1218,40 @@ function Save-SuiteCards($suite,$dir) {
                 $scripted=$suite.Kind -in 'on-foot','flyover'
                 if ($scripted) {
                     if ($null -eq $handle) { $handle=$s.cam }
-                    if (!(Test-SuiteHeldCamera $frame $handle ($suite.Kind -eq 'flyover'))) { $issues.camera=1 }
+                    if (!(Test-SuiteHeldCamera $frame $handle ($suite.Kind -eq 'flyover') $card.request)) { $issues.camera=1 }
+                    if ($suite.Kind -eq 'on-foot') {
+                        $current=Get-SuitePose $frame
+                        if (!$firstPose) { $firstPose=$current }
+                        if ($firstPose -cne $current) { $issues.camera=1 }
+                    }
                 }
                 if ($card.request.applied -ne '1' -or ($card.request.scripted -eq '1') -ne $scripted -or
                     $card.request.fov -ne '60.00' -or !(Test-SuiteCamera $v $desired -8 60 ($suite.Kind -eq 'flyover'))) { $issues.camera=1 }
                 if ($suite.ProvenOnly -or !(Test-SuiteRain $v $point.Weather)) { $issues.weather=1 }
-                if ($issues.weather -or $v.paused -ne '1' -or $f.hour -ne "$($point.Time[0])" -or
+                if ($v.paused -ne '1' -or $f.hour -ne "$($point.Time[0])" -or
                     $f.minute -ne "$($point.Time[1])") { $issues.environment=1 }
                 $offset=($frame.at-$targets[$card.pins.Count]).TotalMilliseconds
                 if ($offset -lt 0) { continue }
                 if ($offset -gt 500) { $issues.late=1 }
-                foreach ($fields in $s,$v,$f) { if ($fields) { $fields.Remove(0) } }
-                $card.pins+=@([ordered]@{offset_ms=$offset;tick_ms=$frame.tick;sample=$f;view=$v;surface=$s})
+                foreach ($fields in $s,$v,$f,$frame.camera) { if ($fields) { $fields.Remove(0) } }
+                $card.pins+=@([ordered]@{offset_ms=$offset;tick_ms=$frame.tick;sample=$f;view=$v;surface=$s;camera=$frame.camera})
                 if ($card.pins.Count -eq 4) { break }
             }
             if ($card.pins.Count -eq 4 -and !$issues.late) {
-                if ($card.unavailable -match 'CAMERA::(CREATE_CAMERA|SET_CAM_|RENDER_SCRIPT_CAMS)') { $issues.camera=1 }
+                # Exploratory failures before the final attempt stay visible
+                # but only failures on the held path invalidate its evidence.
+                $heldLines=$false
+                foreach ($line in $lines) {
+                    if ($line -like '*event=probe attempt=params begin') { $heldLines=$true }
+                    if ($heldLines -and $line -match 'CAMERA::(CREATE_CAMERA\w*|SET_CAM_\w+|RENDER_SCRIPT_CAMS)=unavailable') { $issues.camera=1 }
+                }
                 $card.cameraConfirmed=!$issues.camera
                 $card.weatherConfirmed=!$issues.weather
+                $card.weatherIdentityConfirmed=$tracking
             }
             $card.issues+=@($issues.Keys)
             if ($card.pins.Count -ne 4) { $card.issues+='missing pins' }
-            $card.burst=Get-SuitePicture $dir $visit
+            $card.burst=Get-SuitePicture $dir $visit $card
             if ($visit.PictureUtc -and $card.burst -notlike 'review *') { $card.issues+=$card.burst; $unknown=$true }
             $card.classification=if ($blank -or $card.burst -like 'possible blank*') { 'blank or unstreamed' }
                 elseif ($water) { 'in water' }
@@ -1166,11 +1263,12 @@ function Save-SuiteCards($suite,$dir) {
         if ($suite.Kind -eq 'on-foot' -and !$suite.ProvenOnly -and $card.pins.Count -eq 4) {
             # Labels can differ (yard / yard2). Match by requested position and heading.
             $key=$point.Teleport -join ','
-            $angles=($card.pins | ForEach-Object { "$($_.view.yaw)/$($_.view.pitch)/$($_.view.fov)" }) -join ','
-            if (!$poses[$key]) { $poses[$key]=@{angles=$angles;cards=@()} }
+            $signature=($card.pins | ForEach-Object { Get-SuitePose $_ }) -join ','
+            $signature+="/$($card.request.cx)/$($card.request.cy)/$($card.request.cz)"
+            if (!$poses[$key]) { $poses[$key]=@{signature=$signature;cards=@()} }
             $pose=$poses[$key]
             $pose.cards+=$card
-            if ($pose.angles -cne $angles) { $pose.mismatch=$true }
+            if ($pose.signature -cne $signature) { $pose.mismatch=$true }
         }
     }
     foreach ($pose in $poses.Values) {
@@ -1186,7 +1284,7 @@ function Save-SuiteCards($suite,$dir) {
         if ($row) {
             $card.weatherValues=@($row.values.Keys | Sort-Object)
             if ($row.invalid) {
-                $card.weatherConfirmed=$false
+                $card.weatherIdentityConfirmed=$card.weatherConfirmed=$false
                 $card.issues+='weather identity'
             }
         }

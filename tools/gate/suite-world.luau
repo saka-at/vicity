@@ -6,6 +6,7 @@ local MODEL, SETTLE, SETUP = "@MODEL@", @SETTLE@, @SETUP@
 -- Script seconds between observer reads. Compare to receipt gaps before tuning.
 local SURVEY, TASK, CONTROL = @SURVEY@, @TASK@, @CONTROL@
 local PROVEN, CONFIRMED = @PROVEN@, @CONFIRMED@
+local CAMERA_PROBE, CAMERA_DELAY = @CAMERA_PROBE@, @CAMERA_DELAY@
 local VIEW = @VIEW@ -- absolute initial yaw, pitch, vertical field in degrees
 local SAMPLE_SECONDS = 0.1
 local t, seq, nextSample = 0, 0, 0
@@ -18,6 +19,8 @@ local applied, taskBlocked = false, false
 local relative = (VIEW[1]-START_YAW+180)%360-180
 local mobile = KIND == "drive" or KIND == "boat"
 local anchor, cameraStarted, cameraMatches, lastFrozen
+local attempt, trial, trialAt = "game", 0, 0
+local pausedByUs, weatherByUs = false, false
 local weatherAt, observed, weatherDrift
 local discover = SCOUT and not PROVEN and KIND == "on-foot"
 local loading, held = false, false
@@ -69,13 +72,44 @@ end
 -- Keep the compact ? in repeated fixed-width view and surface records.
 local missing = {}
 local function unavailable(name,reason)
-    if not missing[name] then
+    local key = if name:match("^CAMERA::SET_") or name:match("^CAMERA::CREATE_")
+        or name == "CAMERA::RENDER_SCRIPT_CAMS" then attempt..name else name
+    if not missing[key] then
         emit("probe",name.."=unavailable ok=0"..(reason or ""))
-        missing[name] = true
+        missing[key] = true
     end
 end
+-- The 0.3.1 host returns a hex ID or nil. Resolution says nothing about
+-- argument layout or effect. Never dispatch an unresolved camera call.
+local resolved = {}
+local function resolves(name)
+    if resolved[name] == nil then
+        local ok,id = pcall(vise.native.resolve,name)
+        resolved[name] = ok and modelText(id) ~= U
+        if SCOUT then
+            emit("probe",name.." resolve="..(if resolved[name] then id elseif ok then type(id) else "throw"))
+        end
+        if not resolved[name] then unavailable(name," return=unresolved") end
+    end
+    return resolved[name]
+end
+local function shape(result)
+    if not result[1] then return "throw" end
+    if result.n == 1 then return "void" end
+    if type(result[2]) == "boolean" then return tostring(result[2]) end
+    return type(result[2])
+end
 local function command(name,sig,...)
+    if not resolves(name) then return false end
     local result = table.pack(pcall(call,name,sig,...))
+    local first,second = ...
+    local action = if name == "CAMERA::RENDER_SCRIPT_CAMS" or sig == "b->" then tostring(first)
+        elseif name == "CAMERA::SET_CAM_ACTIVE" then tostring(second) else "set"
+    local key = attempt..name..action
+    if SCOUT and not seen[key] then
+        emit("probe",name.." attempt="..attempt.." action="..action.." sig="..sig.." return="..shape(result))
+        seen[key] = true
+    end
     -- Explicit nil and no results are both normal for void commands.
     -- Only the subsequent observation can establish the effect.
     if not result[1] or result[2] == false then
@@ -100,13 +134,16 @@ local function readable(sig,a,b,c)
     return true
 end
 local function read(name, sig, units, ...)
+    if name:sub(1,8) == "CAMERA::" and not resolves(name) then return nil end
     local result = table.pack(pcall(call, name, sig, ...))
     if not result[1] or not readable(sig,result[2],result[3],result[4])
         or (units == "deg" and result[2] < 0) then
-        unavailable(name)
+        unavailable(name,if PROVEN then nil else " return="..shape(result))
         return nil
     end
-    if SCOUT and not seen[name] then
+    local key = if units == "camera" or name:match("^CAMERA::GET_CAM_") or name:match("^CAMERA::IS_CAM_")
+        then attempt..name else name
+    if SCOUT and not seen[key] then
         local shape = {}
         for i = 2,math.min(result.n,if sig:sub(-2) == "v3" then 4 else 2) do
             local v = result[i]
@@ -114,7 +151,7 @@ local function read(name, sig, units, ...)
         end
         local detail = string.format("%s sig=%s candidate_units=%s raw=%s",name,sig,units,table.concat(shape,","))
         emit("probe",if PROVEN then detail else detail.." ok=1")
-        seen[name] = true
+        seen[key] = true
     end
     return result[2], result[3], result[4]
 end
@@ -164,31 +201,113 @@ end
 local function delta(a,b)
     return math.abs((a-b+180)%360-180)
 end
--- Reuse the ordinary flight signatures. Keep the standing anchor fixed
--- even if the actor moves later. Never steer the gameplay camera.
+-- VISE 0.3.1 freecam.luau and vise_game.hpp. The setters take radians
+-- (pitch, roll, yaw), then order and dirty flag. FOV alone is in degrees.
+local ANIMATED, SCRIPTED = 0x397ED48C, 0x019286A9
+local function render(on)
+    local ease = on and attempt == "eased"
+    return command("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",on,ease,if ease then 250 else 0,true,false,0)
+end
 local function aim(x,y,z)
     local pos = command("CAMERA::SET_CAM_COORD","i32,v3,b->",cam,x,y,z+1.5,true)
     local rot = command("CAMERA::SET_CAM_ROT","i32,v3,i32,b->",cam,math.rad(VIEW[2]),0,math.rad(VIEW[1]),2,true)
-    local field = not VIEW[3] or command("CAMERA::SET_CAM_FOV","i32,f32->",cam,VIEW[3])
+    local field = command("CAMERA::SET_CAM_FOV","i32,f32->",cam,VIEW[3])
     applied = applied and pos and rot and field
 end
-local function startCamera(x,y,z)
-    cameraStarted = true
-    if not x then unavailable("camera_position") return end
-    local handle = read("CAMERA::CREATE_CAMERA","u32,b->i32","camera",0x397ED48C,true)
-    if not handle or handle <= 0 then unavailable("CAMERA::CREATE_CAMERA") return end
+local function startCamera(label)
+    attempt, applied, cameraMatches = label, false, false
+    if SCOUT then emit("probe","attempt="..label.." begin") end
+    if not anchor then unavailable("camera_position") return end
+    -- Require the release path before acquiring a resource.
+    for _,name in ipairs({"SET_CAM_ACTIVE","RENDER_SCRIPT_CAMS","DESTROY_CAM","DOES_CAM_EXIST"}) do
+        if not resolves("CAMERA::"..name) then return end
+    end
+    local x,y,z = anchor[1],anchor[2],anchor[3]
+    local params = label == "params" or label == "eased"
+    local create = if params then "CAMERA::CREATE_CAMERA_WITH_PARAMS" else "CAMERA::CREATE_CAMERA"
+    local handle
+    if params then
+        handle = read(create,"u32,v3,v3,f32,b,i32->i32","camera",SCRIPTED,x,y,z+1.5,
+            math.rad(VIEW[2]),0,math.rad(VIEW[1]),VIEW[3],true,2)
+    else
+        handle = read(create,"u32,b->i32","camera",if label == "scripted" then SCRIPTED else ANIMATED,true)
+    end
+    if not handle or handle <= 0 then unavailable(create) return end
     cam = handle
+    if read("CAMERA::DOES_CAM_EXIST","i32->b","bool",cam) ~= true then return end
     applied = true
-    anchor = {x,y,z}
-    aim(x,y,z)
-    applied = command("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",true,false,0,true,false,0) and applied
+    if label == "r8" then return end -- separate creation, aim and render in the trace
+    if not params then aim(x,y,z) end
+    if applied then applied = command("CAMERA::SET_CAM_ACTIVE","i32,b->",cam,true) end
+    if applied then applied = render(true) end
+end
+local function stopCamera(failed)
+    if not cam then return end
+    if not render(false) then table.insert(failed,"RENDER_SCRIPT_CAMS") end
+    if not command("CAMERA::SET_CAM_ACTIVE","i32,b->",cam,false) then table.insert(failed,"SET_CAM_ACTIVE") end
+    if not command("CAMERA::DESTROY_CAM","i32,b->",cam,false) then table.insert(failed,"DESTROY_CAM") end
+    local exists = read("CAMERA::DOES_CAM_EXIST","i32->b","bool",cam)
+    if SCOUT then emit("probe","attempt="..attempt.." released="..cam.." exists="..flag(exists)) end
+    if exists ~= false then table.insert(failed,"DOES_CAM_EXIST") end
+    cam, applied = nil, false
+end
+-- Matched yard leads only. Stagger the r8 calls by two seconds, then
+-- observe each render request for three seconds with a one-second gap.
+-- The final, predeclared params attempt alone spans the measured window.
+local trials = {"r8","activated","scripted","eased"}
+local baselineStep = 0
+local function prepareCamera(age,x,y,z)
+    if not cameraStarted then
+        cameraStarted = true
+        if x then anchor = {x,y,z} end
+    end
+    if attempt == "params" then return true end
+    if not CAMERA_PROBE then
+        if age >= CAMERA_DELAY then startCamera("params") end
+        return false
+    end
+    if attempt == "game" then
+        if age < 3 or t-trialAt < 1 then return false end
+        trial, trialAt = trial+1, t
+        startCamera(trials[trial] or "params")
+    elseif attempt == "r8" and baselineStep < 2 then
+        if t-trialAt < 2 then return false end
+        trialAt, baselineStep = t, baselineStep+1
+        if cam and applied then
+            if baselineStep == 1 then aim(anchor[1],anchor[2],anchor[3])
+            else applied = render(true) end
+        end
+    elseif t-trialAt >= 3 then
+        local failed = {}
+        stopCamera(failed)
+        assert(#failed == 0,"trial release failed "..table.concat(failed,","))
+        attempt, trialAt = "game", t
+    end
+    return false
 end
 local function observe(actor,model,x,y,z,yaw,paused)
-    local pitch,_,rot = read("CAMERA::GET_FINAL_RENDERED_CAM_ROT","i32->v3","rad",2)
+    if SCOUT and cam and applied and not seen[attempt.."object"] and (attempt ~= "r8" or baselineStep == 1) then
+        -- Inspect the object separately from the rendered view. A correct
+        -- transform here does not imply the render switch took effect.
+        read("CAMERA::GET_CAM_COORD","i32->v3","m",cam)
+        read("CAMERA::GET_CAM_ROT","i32,i32->v3","rad",cam,2)
+        read("CAMERA::GET_CAM_FOV","i32->f32","deg",cam)
+        seen[attempt.."object"] = true
+    end
+    local pitch,roll,rot = read("CAMERA::GET_FINAL_RENDERED_CAM_ROT","i32->v3","rad",2)
     local cy = heading(rot)
     local cp = if type(pitch) == "number" then math.deg(pitch) else nil
     local fov = read("CAMERA::GET_FINAL_RENDERED_CAM_FOV","->f32","deg")
     local active = cam and read("CAMERA::IS_CAM_RENDERING","i32->b","bool",cam)
+    local cx,cyPos,cz = read("CAMERA::GET_FINAL_RENDERED_CAM_COORD","->v3","m")
+    local enabled = cam and read("CAMERA::IS_CAM_ACTIVE","i32->b","bool",cam)
+    local game = read("CAMERA::IS_GAMEPLAY_CAM_RENDERING","->b","bool")
+    local idle = read("CAMERA::IS_CINEMATIC_IDLE_CAM_RENDERING","->b","bool")
+    local gp,_,gy = read("CAMERA::GET_GAMEPLAY_CAM_ROT","i32->v3","rad",2)
+    local gf = read("CAMERA::GET_GAMEPLAY_CAM_FOV","->f32","deg")
+    emit("camera",string.format("attempt=%s x=%s y=%s z=%s roll=%s enabled=%s game=%s idle=%s gyaw=%s gpitch=%s gfov=%s",
+        attempt,coord(cx),coord(cyPos),coord(cz),fixed(roll and math.deg(roll),180,"%.2f"),flag(enabled),flag(game),flag(idle),
+        degrees(heading(gy)),fixed(gp and math.deg(gp),180,"%.2f"),fixed(gf,180,"%.2f")))
     local prev = read("MISC::GET_PREV_WEATHER_TYPE_HASH_NAME","->u32","hash32")
     local nextHash = read("MISC::GET_NEXT_WEATHER_TYPE_HASH_NAME","->u32","hash32")
     local frozen = read("MISC::_GET_WEATHER_TYPE_FROZEN","->b","bool")
@@ -196,7 +315,6 @@ local function observe(actor,model,x,y,z,yaw,paused)
     local rain = read("MISC::GET_RAIN_LEVEL","->f32","level")
     local wet = read("MISC::_GET_RAIN_PUDDLE_LEVEL","->f32","level")
     local inside = read("INTERIOR::GET_INTERIOR_FROM_ENTITY","h->i32","id",ped)
-    local scene = read("INTERIOR::IS_INTERIOR_SCENE","->b","bool")
     local water = read("ENTITY::IS_ENTITY_IN_WATER","h->b","bool",ped)
     local onCar = read("PED::IS_PED_ON_VEHICLE","h,b->b","bool",ped,false)
     local height = read("ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND","h,b->f32","m",actor,false)
@@ -218,12 +336,16 @@ local function observe(actor,model,x,y,z,yaw,paused)
         fixed(prev,4294967295,"%.0f"),fixed(nextHash,4294967295,"%.0f"),WEATHER,
         flag(frozen),fixed(rain,100,"%.6g"),fixed(wet,100,"%.3f"),flag(paused),math.floor((t-weatherAt)*1000),flag(tracking)))
     ground = if z and height and height >= 0 and coord(z-height) ~= "?" then z-height else nil
-    emit("surface",string.format("id=%s interior=%s water=%s oncar=%s boat=%s car=%s seat=%s ground=%s snap=%s loaded=%s rt=%s cam=%s scene=%s done",
+    emit("surface",string.format("id=%s interior=%s water=%s oncar=%s boat=%s car=%s seat=%s ground=%s snap=%s loaded=%s rt=%s cam=%s done",
         probeText(actor,"handle"),fixed(inside,2147483647,"%d"),flag(water),flag(onCar),flag(boat),flag(car),fixed(seatIndex,99,"%.0f"),
-        coord(ground),flag(snap),flag(loaded),fixed(rt,1,"%.3f"),fixed(cam,2147483647,"%d"),flag(scene)))
+        coord(ground),flag(snap),flag(loaded),fixed(rt,1,"%.3f"),fixed(cam,2147483647,"%d")))
     local desired = if mobile and yaw then yaw+relative else VIEW[1]
     local grounded = if KIND == "on-foot" then ground ~= nil and math.abs(z-ground) <= 2 else snap == true
-    cameraMatches = (mobile or (cam ~= nil and applied and active ~= false and (not ROUTE or active == true)))
+    local ref = if ROUTE then {x,y,z} else anchor
+    local tolerance = if ROUTE then 1 else 0.01
+    cameraMatches = (mobile or (cam ~= nil and applied and active == true and enabled == true
+        and cx and ref and ref[1] and math.abs(cx-ref[1]) <= tolerance and math.abs(cyPos-ref[2]) <= tolerance
+        and math.abs(cz-ref[3]-1.5) <= tolerance and roll and math.abs(math.deg(roll)) <= 0.01))
         and cy ~= nil and cp ~= nil and fov ~= nil and delta(cy,desired) <= 2
         and math.abs(cp-VIEW[2]) <= 2 and fov > 0 and math.abs(fov-VIEW[3]) <= 1
     latestView = CONFIRMED and cameraMatches and not taskBlocked and not unstreamed
@@ -316,29 +438,39 @@ local function clear()
     end
     call("STREAMING::CLEAR_FOCUS","->")
 end
-local function release()
+local function release(err)
     local failed = {}
     local function step(name, ...)
-        local ok,result = pcall(call,name,...)
-        if not ok or (not PROVEN and result == false) then table.insert(failed, name:match("::(.+)")) end
+        local ok = if PROVEN then pcall(call,name,...) else command(name,...)
+        if not ok then table.insert(failed, name:match("::(.+)")) end
     end
     if SURVEY and unsafe and origin then
         step("ENTITY::SET_ENTITY_COORDS_NO_OFFSET","h,v3,b,b,b,f32->",ped,origin[1],origin[2],origin[3],false,false,false,0)
     end
-    if cam then
-        if not command("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",false,false,0,true,false,0) then
-            table.insert(failed,"RENDER_SCRIPT_CAMS")
-        end
-        -- Rendering has already stopped. A missing optional destructor
-        -- must not prevent unfreeze, focus cleanup or the next point.
-        if not command("CAMERA::DESTROY_CAM","i32,b->",cam,false) then
-            emit("probe","release failed DESTROY_CAM done")
-        end
+    stopCamera(failed)
+    if weatherByUs then
+        step("MISC::CLEAR_OVERRIDE_WEATHER","->")
+        step("MISC::CLEAR_WEATHER_TYPE_PERSIST","->")
+        step("MISC::_SET_WEATHER_TYPE_FROZEN","b->",false)
     end
+    if pausedByUs then step("CLOCK::PAUSE_CLOCK","b->",false) end
     if held then step("ENTITY::FREEZE_ENTITY_POSITION","h,b->",ped,false) end
     if loading then step("STREAMING::LOAD_SCENE_STOP","->") end
     step("STREAMING::CLEAR_FOCUS","->")
-    if #failed == 0 then emit("release") else emit("failure","release failed "..table.concat(failed,",").." done") end
+    if pausedByUs or weatherByUs then
+        local paused = read("CLOCK::_IS_CLOCK_PAUSED","->b","bool")
+        local frozen = read("MISC::_GET_WEATHER_TYPE_FROZEN","->b","bool")
+        if SCOUT then emit("probe","cleanup paused="..flag(paused).." frozen="..flag(frozen)) end
+        if pausedByUs and paused ~= false then table.insert(failed,"clock") end
+        if weatherByUs and frozen ~= false then table.insert(failed,"weather") end
+    end
+    if err then emit("failure",err) end
+    if #failed > 0 then
+        emit("failure","release failed "..table.concat(failed,","):sub(1,128).." done")
+    elseif not err and SCOUT and not PROVEN and not mobile then
+        -- Allow the renderer to switch back before the gate reloads the VM.
+        transition("restored")
+    else emit("release") end
 end
 local function pose(seconds)
     local a,b = ROUTE.points[1],ROUTE.points[2]
@@ -351,12 +483,34 @@ local function pose(seconds)
 end
 local function environment(hour,minute,weather)
     call("CLOCK::SET_CLOCK_TIME","i32,i32,i32,b->",hour,minute,0,false)
-    call("CLOCK::PAUSE_CLOCK","b->",true)
+    if PROVEN then
+        call("CLOCK::PAUSE_CLOCK","b->",true)
+        call("MISC::SET_WEATHER_TYPE","u32,b,b,b,f32,b,b->",vise.joaat(weather),true,true,false,0,false,false)
+        call("MISC::_SET_WEATHER_TYPE_FROZEN","b->",true)
+        return
+    end
+    assert(resolves("MISC::CLEAR_OVERRIDE_WEATHER") and resolves("MISC::CLEAR_WEATHER_TYPE_PERSIST")
+        and resolves("MISC::_SET_WEATHER_TYPE_FROZEN") and resolves("CLOCK::PAUSE_CLOCK"),"no environment cleanup")
+    pausedByUs = true
+    assert(command("CLOCK::PAUSE_CLOCK","b->",true),"pause failed")
     weatherAt, observed, weatherDrift = t, nil, false
-    call("MISC::SET_WEATHER_TYPE","u32,b,b,b,f32,b,b->",vise.joaat(weather),true,true,false,0,false,false)
-    call("MISC::_SET_WEATHER_TYPE_FROZEN","b->",true)
+    weatherByUs = true
+    assert(command("MISC::SET_WEATHER_TYPE","u32,b,b,b,f32,b,b->",vise.joaat(weather),true,true,false,0,false,false),"weather failed")
+    assert(command("MISC::_SET_WEATHER_TYPE_FROZEN","b->",true),"freeze failed")
 end
 local function tick()
+    if phase == "restored" then
+        if t-since < 0.4 then return end
+        local game = read("CAMERA::IS_GAMEPLAY_CAM_RENDERING","->b","bool")
+        local idle = read("CAMERA::IS_CINEMATIC_IDLE_CAM_RENDERING","->b","bool")
+        local pitch,_,yaw = read("CAMERA::GET_FINAL_RENDERED_CAM_ROT","i32->v3","rad",2)
+        local fov = read("CAMERA::GET_FINAL_RENDERED_CAM_FOV","->f32","deg")
+        emit("probe",string.format("restored game=%s idle=%s yaw=%s pitch=%s fov=%s",flag(game),flag(idle),
+            degrees(heading(yaw)),fixed(pitch and math.deg(pitch),180,"%.2f"),fixed(fov,180,"%.2f")))
+        transition("over")
+        emit("release")
+        return
+    end
     if phase == "init" then
         if PROVEN and PROBE then
             emit("probe","unsupported:MISC::GET_CURR_WEATHER_STATE pointer-output camera=unknown indoors=unknown control=unknown")
@@ -378,7 +532,9 @@ local function tick()
         nextSample = math.max(nextSample+SAMPLE_SECONDS,t)
         actor,driver,model,speed,x,y,z,clock = state()
     end
-    if anchor and not ROUTE and applied then aim(anchor[1],anchor[2],anchor[3]) end
+    if anchor and not ROUTE and applied and (attempt ~= "r8" or baselineStep > 0) then
+        aim(anchor[1],anchor[2],anchor[3])
+    end
     if ROUTE then
         if phase == "settle" and cam then pose(0)
         elseif phase == "lead" or phase == "live" then pose(t-moving) end
@@ -485,10 +641,7 @@ local function tick()
             else transition("settle") end
         else transition("settle") end
     elseif phase == "settle" then
-        if not PROVEN and not mobile and not cameraStarted then
-            startCamera(x,y,z)
-            return
-        end
+        if not PROVEN and not mobile and not prepareCamera(age,x,y,z) then return end
         stable = if SCOUT or (latestView and speed < 0.5) then stable+1 else 0
         if not SCOUT and age >= SETTLE+5 and stable < 5 then
             latestView = false
@@ -534,8 +687,7 @@ vise.on_tick(function(dt)
     local ok,err = pcall(tick)
     if not ok then
         phase = "over"
-        pcall(emit,"failure",string.sub(string.gsub(tostring(err),"[^ -~]","?"),-128).." done")
-        pcall(release)
+        pcall(release,string.sub(string.gsub(tostring(err),"[^ -~]","?"),-128).." done")
     end
     flush()
 end)

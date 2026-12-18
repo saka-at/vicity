@@ -1,5 +1,5 @@
 # Offline only. Load gate functions without evaluating its command line or launch path.
-param([string]$Action,[string]$FromTrace,[switch]$ProvenOnly,[string]$Scene,[string]$Points,[string]$Job,[string]$A,[string]$B,[string]$Cache,
+param([string]$Action,[string]$FromTrace,[switch]$ProvenOnly,[switch]$CameraProbe,[string]$Scene,[string]$Points,[string]$Job,[string]$A,[string]$B,[string]$Cache,
     [string]$SeedSha,[string]$SaveSha,[string]$ReporterSha,[string]$Lane='warm',
     [string]$Size='Full7',[int]$Pairs=1,[switch]$Repeat,[switch]$Shot,
     [string]$Lab,[string]$GateRoot="$env:LOCALAPPDATA\vicity\vicity-gate")
@@ -90,7 +90,7 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
     $weather=@{}
     $name=if ($entry.id -eq 'wet-night') { 'RAIN' } else { 'CLEAR' }
     $tracking=$false
-    $handle=$null
+    $handle=$firstPose=$null
     $needsAxis=$entry.kind -in 'drive','boat' -and !$entry.task
     $axisSeen=$resetSeen=$false
     foreach ($frame in (Read-SuiteFrames $trace $nonce)) {
@@ -134,7 +134,12 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
         if ($entry.kind -in 'drive','boat') { $expected+=$yaw-$entry.heading_deg }
         if ($entry.kind -in 'on-foot','flyover') {
             if ($null -eq $handle) { $handle=$s.cam }
-            if (!(Test-SuiteHeldCamera $frame $handle ($entry.kind -eq 'flyover'))) { throw 'camera handle or rendering' }
+            if (!(Test-SuiteHeldCamera $frame $handle ($entry.kind -eq 'flyover') $request)) { throw 'camera handle, rendering or origin' }
+            if ($entry.kind -eq 'on-foot') {
+                $current=Get-SuitePose $frame
+                if (!$firstPose) { $firstPose=$current }
+                if ($firstPose -cne $current) { throw 'camera drift' }
+            }
         }
         if (!(Test-SuiteCamera $v $expected $entry.camera[1] $entry.camera[2] ($entry.kind -eq 'flyover'))) { throw 'camera drift' }
         $xyz=@(foreach ($k in 'x','y','z') { ConvertTo-Number $fields[$k] -100000 100000 $k })
@@ -325,17 +330,20 @@ function Assert-SurveyPath([string]$path,[string]$workspace,[switch]$New) {
         if ($item.PSIsContainer -ne ($current -ne $path)) { throw 'invalid survey path type' }
     }
 }
-function New-SuiteSurvey($points,$job,[string]$workspace=$PWD.Path,[switch]$ProvenOnly) {
+function New-SuiteSurvey($points,$job,[string]$workspace=$PWD.Path,[switch]$ProvenOnly,[switch]$CameraProbe) {
     Assert-SurveyPath $points $workspace
     Assert-SurveyPath $job $workspace -New
     $rows=@(Import-Csv -LiteralPath $points)
-    if (!$rows.Count -or $rows.Count -gt 20 -or ($rows[0].PSObject.Properties.Name -join ',') -cne 'x,y,z,heading,time,weather,label') { throw 'expected 1..20 points with x,y,z,heading,time,weather,label' }
-    $lines=@(if ($ProvenOnly) { 'name s93-scout-proven-survey' } else { 'name s93-scout-survey' })
+    if ($CameraProbe -and $ProvenOnly) { throw 'camera survey incompatible with ProvenOnly' }
+    $header='x,y,z,heading,time,weather,label'
+    if ($CameraProbe) { $header+=',settle' }
+    if (!$rows.Count -or $rows.Count -gt 20 -or ($rows[0].PSObject.Properties.Name -join ',') -cne $header) { throw "expected 1..20 points with $header" }
+    $lines=@(if ($ProvenOnly) { 'name s93-scout-proven-survey' } elseif ($CameraProbe) { 'name s93-scout-camera-survey' } else { 'name s93-scout-survey' })
     foreach ($line in (Get-Content -LiteralPath "$root93\house.scenario")) {
         if ($line -like 'segment *') { break }
         if ($line -notlike 'name *') { $lines+=$line }
     }
-    $seen=@{}
+    $seen=@{}; $firstPoint=$null
     foreach ($r in $rows) {
         if ($r.label -cnotmatch '^[a-z0-9-]{1,32}\z' -or $seen[$r.label] -or $r.weather -cnotin $Weathers -or
             $r.time -cnotmatch '^([01]\d|2[0-3]):([0-5]\d)\z') { throw "invalid survey point $($r.label)" }
@@ -347,6 +355,11 @@ function New-SuiteSurvey($points,$job,[string]$workspace=$PWD.Path,[switch]$Prov
             (ConvertTo-Number $r.$key (-$bound) $bound $key).ToString($Inv)
         }
         $settle=if ($r.weather -in 'RAIN','THUNDER') { 30 } else { 10 }
+        if ($CameraProbe) {
+            if (!$firstPoint) { $firstPoint=$coords -join ' ' }
+            $minimum=if (($coords -join ' ') -ceq $firstPoint) { 30 } else { 10 }
+            $settle=(ConvertTo-Number $r.settle $minimum 120 'settle').ToString($Inv)
+        }
         $lines+=@("segment $($r.label) 30","teleport $($coords -join ' ')","time $($hm[0]) $($hm[1])","weather $($r.weather)","settle $settle")
     }
     New-Item -ItemType Directory -Path $job | Out-Null
@@ -358,6 +371,7 @@ function New-SuiteSurvey($points,$job,[string]$workspace=$PWD.Path,[switch]$Prov
 function Get-SuiteGetters($folder) {
     if (!$folder) { throw 'supply -FromTrace run folder' }
     $columns=[ordered]@{
+        camera='x','y','z','roll','enabled','game','idle','gyaw','gpitch','gfov'
         view='yaw','pitch','fov','active','prev','next','frozen','rain','wet','paused'
         surface='scene','cam','interior','water','oncar','boat','car','seat','ground','snap','loaded','rt'
         sample='x','y','z','yaw','speed','hour','minute','driver','model'
@@ -376,7 +390,7 @@ function Get-SuiteGetters($folder) {
     }
     $groups=@($lines | Group-Object { $_.Split(' ')[2].Substring(4) })
     if (!$groups.Count) { throw 'empty trace' }
-    $binary='scene','interior','water','oncar','active','frozen','paused','boat','car','snap','loaded','driver','rain','wet','speed','rt'
+    $binary='enabled','game','idle','scene','interior','water','oncar','active','frozen','paused','boat','car','snap','loaded','driver','rain','wet','speed','rt'
     foreach ($group in $groups) {
         $run=$group.Name
         $visit=@{}
@@ -396,7 +410,7 @@ function Get-SuiteGetters($folder) {
         $live=$false
         foreach ($line in $observations) {
             if ($line -match ' event=motion_ready(?: |$)') { $live=$true; continue }
-            if ($line -cnotmatch ' event=(view|sample|surface)( .+)$') { continue }
+            if ($line -cnotmatch ' event=(camera|view|sample|surface)( .+)$') { continue }
             $event=$Matches[1]; $detail=$Matches[2]
             $obs=if ($event -eq 'sample') { Read-SuiteSample $detail -Scout -ProvenOnly:$legacy }
                 else { Read-SuiteObservation $event $detail }
@@ -459,6 +473,7 @@ function Get-SuiteGetters($folder) {
 if ($MyInvocation.InvocationName -eq '.') { return }
 try {
     if ($ProvenOnly -and $Action -ne 'Scout') { throw 'ProvenOnly requires Scout' }
+    if ($CameraProbe -and $Action -ne 'Scout') { throw 'CameraProbe requires Scout' }
     if ($Action -eq 'Getters') {
         Get-SuiteGetters $FromTrace
         exit 0
@@ -474,7 +489,7 @@ try {
     if (!$Job) { throw 'supply -Job absolute new directory' }
     if ($Action -eq 'Scout') {
         if (!$Lab) { $Lab=$PWD.Path }
-        New-SuiteSurvey $Points $Job $Lab -ProvenOnly:$ProvenOnly
+        New-SuiteSurvey $Points $Job $Lab -ProvenOnly:$ProvenOnly -CameraProbe:$CameraProbe
         exit 0
     }
     $name=Split-Path -Leaf $Job

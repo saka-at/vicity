@@ -190,16 +190,19 @@ before Collect.
   not affect this scene.
 * Plan refuses either engine executable without the literal ASCII text `Present did not plainly succeed`.
 
-### Revision 8 lab probe (AMD, unscored)
+### Revision 9 lab probe (AMD, unscored)
 
-Launch 1 uses the seven-row survey below in one process. Give the
-coordinator's private gate copy its lane file. Use the matching staged
+Launch 1 uses the nine visits below in one process. Verify the staged
+manifest and the coordinator's private lane before creating the job.
+The stage ships without that file. Accept the coordinator's copy at
+`gate\suite-lane.local.json` only with SHA-256
+`257265A8B1EAFE32688A6AF77802409C6F7E545F521B9AEA6D046802088A3EAD`. Use the matching staged
 reporter. Generate the survey offline with the Scout command below.
 Replace the paths and lane switches in this held shot row with the
 approved reference, exact lane, disposable seed and new job path.
 
 ~~~text
-s93r8a-survey|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_SHADER_OPT=1011967,VICITY_ALIAS_SHARE=0|<LAB>\A\shader-replace|<LAB>\survey01\survey.scenario|<LAB>\seeded|shot
+s93r9a-survey|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_SHADER_OPT=1011967,VICITY_ALIAS_SHARE=0|<LAB>\A\shader-replace|<LAB>\survey01\survey.scenario|<LAB>\seeded|shot
 ~~~
 
 Use fresh batch names and row labels every time. The held runner skips
@@ -212,35 +215,51 @@ Pass the following to held\batch21.ps1 for this and all subsequent jobs.
 -RunnerArgs "-Gate <STAGE>\gate\gate.ps1 -Reporter <STAGE>\vicity-gate.exe"
 ```
 
-Require seven distinct nonces, ordered placements and releases, 28 distinct
-nonblank pictures, no host drops, gaps, skip, stale evidence, script errors
-or unexpected rejection. Check the segment duration, 500 ms maximum sample
-gap, pin delays and picture deadlines below. Require clean engine exit,
-no Present failures, interference, pad, quality or ownership errors, and
-verified restoration. Run Getters on the resulting folder. Stop on any
-failure. Keep the intentional scout FAIL/2 and every diagnostic.
+Start the lab report with at most 40 lines. Give build, adapter, labels,
+verdict and restoration, each A/B result, counts and worst delays, camera
+attempts and holds, repeated pose differences, IDs, rain changes, candidate
+controls, flight decision and evidence location. Put per-sample data after it.
 
-* Require the clock requested by each row, paused=1 and the weather and
-  held camera checks below. Inspect wet-night pavement and rain decay
-  against request age, interior, scene and puddles. No rain override.
-* At yard, wet and yard2 require first placement, loaded exterior ped,
-  water=oncar=interior=0, measured ground within 2 m, xy <= 1 m and
-  |dz| <= 2 m from the original seed before the 0.4 m lift. Check yaw
-  90/180/90. Yard positions must repeat within 0.01 m on each axis,
-  with identical rendered angles and FOV at corresponding pins to
-  0.01 degree and matching framing in all four pictures.
-* Metro is a second RAIN request. It read exterior in r7. Require a
-  stable positive interior ID and visual interior at interior-spawn,
-  oncar=1 atop the mixer and water=1 at water-surface. Compare each with
-  yard and inspect pictures. The interior candidate is the exact r6 w109
-  spawn with ID 126465 before placement. That observation alone cannot
-  confirm an interior. Keep controls unset and scoring blocked.
-* Launch 2 only after all of launch 1 passes. Copy low-flyover.scenario,
-  changing only name to s93-scout-flight. Use a fresh held shot row and
-  the same checks for one visit and four pictures. Require active=1,
-  noon CLEAR, yaw 0, pitch -8, FOV 60, loaded ped, x=-1100 and z=48
-  within 1 m, northward y increments of 40 +/-2 m per 10 s and visible
-  clearance. No replay, task, third launch, approval or timed run.
+**Gate A** must pass before flight. Keep both rows unscored.
+
+* Require only scout/visual rejection (exit 2), engine exit 0, clean Present,
+  CPU, quality, pad and ownership checks, bench restored and lock released.
+  No failure, skip, stale trace, sequence gap or drop. Require nine complete
+  nonces and releases, 30,000 through 30,499 ms per segment, gaps and pin
+  lags at most 500 ms, and 36 distinct nonblank pictures under the rule below.
+* Inspect every camera trial and teardown. Diagnostic attempts may fail to
+  render. Every acquired camera must be released. Require successful render
+  off, deactivation, destruction, exists=0, cleanup paused=frozen=0 and
+  restored gameplay or idle view. Check pictures and the next visit too.
+  All nine final params holds must pass the camera checks below.
+* Require first placement at yard, wet and yard2. Check actor heading
+  90/180/90, loaded exterior, dry footing off vehicles, ground within 2 m,
+  XY error <= 1 m and absolute Z error <= 2 m from the seed. Compare both
+  yards and all three wet visits, including identical framing in the pictures.
+* Require exact clock, pause and freeze, expected weather identity and
+  CLEAR rain zero throughout. Run Getters and inspect both weather rows.
+
+**Gate B** blocks only the affected scene. Record each result.
+
+* Require positive rain throughout each wet window and separately at metro.
+  Tabulate the last positive and first zero, elapsed weather and camera
+  times, actor and camera XYZ, orientation, FOV, gameplay and idle flags,
+  wetness and interior. Compare matched ages across visits and pictures.
+  The rainCut card field pairs the last positive and first zero since
+  settle when that transition occurs. Its actor array is XYZ and yaw.
+  Its camera array is XYZ, yaw, pitch, roll and FOV. No forced precipitation.
+  A rain failure alone clears weatherConfirmed while the separate Gate A
+  weatherIdentityConfirmed can still pass.
+* Confirm loaded interior-spawn with one positive ID throughout and an
+  indoor picture. Confirm mixer oncar=1 and water-surface water=1 at all
+  pins against pictures and exterior yard controls. Leave approvals unset.
+
+**Launch 2** only after Gate A. Copy low-flyover.scenario changing only
+name to s93-scout-flight. One held shot row with the same checks for one
+visit and four pictures. Require noon CLEAR, yaw 0, pitch -8, FOV 60,
+x=-1100 and z=48 within 1 m, northward y increments of 40 +/-2 m per
+10 s and visible clearance. Record loaded state. Stop after this row.
+No replay, task, third launch, approval or timed run.
 
 One synthetic sample follows.
 
@@ -248,24 +267,31 @@ One synthetic sample follows.
 S93 run=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa seq=165 tick_ms=15089 event=sample x=-1102.213 y=789.837 z=5.900 yaw=0.00 speed=0.00 hour=12 minute=0 actor=ped driver=0 model=0x6B13B6B43F959856
 ```
 
-Outside ProvenOnly, each sample has two preceding records with the same tick. `view` reports final
+Outside ProvenOnly, each sample has camera, view and surface records
+with the same tick. The camera record gives the attempt, final rendered
+XYZ and roll, handle enabled state, gameplay and cinematic idle rendering
+flags and separate gameplay yaw, pitch and FOV. `view` reports final
 rendered yaw, pitch and FOV in degrees, rendering state, requested weather
 name, previous and next IDs, freeze, rain, puddles, clock pause and script
 milliseconds since the weather request (age_ms). s=1 begins at settle.
 Require readable equal unsigned endpoints, constant from settle through
 the end pin, frozen=1, identical across visits for a name and distinct
-between names within that launch. The request uses vise.joaat. Its input
+between names within that launch. Even for a single name require the
+recorded read-back ID (CLEAR 3476688673, RAIN 794157758, AMD r8b
+survey on 2026-12-18). Unknown names fail identity. Recheck on host or
+title changes. The request uses vise.joaat. Its input
 hash need not be the observed ID. Every window sample including all four
 pins needs rain > 0 for RAIN and rain = 0 for CLEAR. No puddle threshold.
 
 The surface record includes actor identity, ped interior ID (zero is
 the exterior candidate), water and standing-on-vehicle flags, boat/car
 classification, estimated ground Z (actor Z minus height above ground),
-snap, collision, optional accelerator, camera handle and a separate
-guarded interior-scene flag. Check the returned seat and driver -1 identity.
+snap, collision, optional accelerator, and camera handle.
+IS_INTERIOR_SCENE was unavailable on every r8 visit and has been dropped. Check the returned seat and driver -1 identity.
 Speed is vector magnitude in presumed m/s. Exact units, flags, VISE revision
 and observer cost need a rig check. Optional calls are protected individually.
-A failed call emits `event=probe NAME=unavailable ok=0` once, including a
+A failed call emits `event=probe NAME=unavailable ok=0` once per name
+(per attempt for camera commands), including a
 failure after a successful read. Repeated fields use `?` or `unknown` for
 unavailable or inapplicable values. A signed hash or negative FOV is unusable.
 Scouts retain missing XYZ. Timed runs reject it as `missing position`.
@@ -276,35 +302,42 @@ Loading and UI callbacks emit none. `tick_ms` is capture time even when
 delivery waits. A host drop reports `script log budget exceeded by host`
 separately from a sequence gap.
 
-Standing visits create a camera at the first settle actor XYZ plus
-(0,0,1.5) m. Read the initial target in view_ready fields cx, cy and cz. Hold those world coordinates and reapply rotation and FOV
-every tick until release. Flight moves the same offset along the route.
-Scouts use the point heading, pitch -8 and FOV 60 degrees. Timed definitions
-supply their own view. Vehicle replay only observes the gameplay view.
-A void or nil return cannot establish the effect. Compare the view_ready
-request and applied=1 with every rendered sample, including marker, +10 s,
-+20 s and end. Require circular yaw and pitch errors <= 2 degrees and FOV
-error <= 1 degree. Require a stable positive handle and reject active=0.
-Unknown rendering state is diagnostic on foot. Flight requires active=1.
-Check cameraConfirmed and weatherConfirmed on every card. Later identity
-conflicts and repeated point pin differences invalidate earlier cards too.
+The first settle actor XYZ plus (0,0,1.5) m fixes the standing origin.
+Compare view_ready cx/cy/cz with actual final camera coordinates on every
+window sample (0.01 m per axis). Flight moves the offset with the ped
+(1 m allowance). Use the point heading, pitch -8 and FOV 60 degrees in
+scouts. Timed definitions supply their own view. Vehicle replay only
+observes the gameplay view. Require applied=1, one positive handle,
+enabled=1 and active=1 (IS_CAM_RENDERING), roll within 0.01 degree,
+circular yaw and pitch errors <= 2 degrees and FOV error <= 1 degree.
+Standing XYZ, roll, yaw, pitch and FOV must hold at printed precision
+on every sample and match at corresponding repeat pins. Review both
+cameraConfirmed and weatherConfirmed and all card issues.
 
-| Native | AMD evidence and limits |
-|---|---|
-| CAMERA::CREATE_CAMERA, RENDER_SCRIPT_CAMS | Ordinary s106-fly-1/2/3 reported route camera, proving a nonzero handle and nonthrowing render-on request. No rendered-state proof. |
-| CAMERA::SET_CAM_COORD, SET_CAM_ROT | Attempted in those flights under pcall with ignored results. Unproven. |
-| CAMERA::SET_CAM_FOV, IS_CAM_RENDERING, DESTROY_CAM | Guarded, unproven in these runs. Stop rendering and attempt destruction even on errors. |
-| CAMERA::SET_GAMEPLAY_CAM_RELATIVE_HEADING, SET_GAMEPLAY_CAM_RELATIVE_PITCH | Each throws on all six r7 w111 visits. Removed from executable paths. |
-| CAMERA::GET_FINAL_RENDERED_CAM_ROT and GET_FINAL_RENDERED_CAM_FOV | Numeric readings at r6 w109 spawn and throughout r7 w111. Scripted framing remains unverified. |
-| MISC::GET_PREV_WEATHER_TYPE_HASH_NAME, GET_NEXT_WEATHER_TYPE_HASH_NAME, _GET_WEATHER_TYPE_FROZEN, GET_RAIN_LEVEL, _GET_RAIN_PUDDLE_LEVEL | Read in r7 w111. Two distinct weather IDs, only frozen=1, mixed rain at wet, wetness zero and positive. No documented rain setter in the scout evidence. |
-| INTERIOR::GET_INTERIOR_FROM_ENTITY, IS_INTERIOR_SCENE | First read positive at w109 spawn and zero at w111 pins, still one-sided. Second is a guarded guess with no arguments, diagnostic only. |
+**Camera experiment**. The first point and each exact repeat in
+`-CameraProbe` run these leads within settle. Observe gameplay for 3 s.
+For r8, create DEFAULT_ANIMATED_CAMERA (0x397ED48C), wait 2 s, aim,
+wait 2 s, then switch rendering on. Each render trial lasts 3 s followed
+by off, deactivate, destroy and a 1 s gap. Activated adds SET_CAM_ACTIVE
+before render. Scripted changes the type to DEFAULT_SCRIPTED_CAMERA
+(0x019286A9). Eased uses CREATE_CAMERA_WITH_PARAMS and 250 ms easing.
+The final params attempt uses that constructor and immediate rendering
+on every visit, including flight. No automatic fallback. Inspect the
+object's own transform, final view and gameplay independently.
+The immediate switch arguments are on, no ease, zero ms, force relative
+if paused, no blend-out structure, options zero. Reapply coordinates,
+rotation (radians, order 2) and FOV (degrees) each tick until teardown.
+Names are checked with vise.native.resolve. A resolution or a successful
+void call cannot establish an effect.
 
-A guarded call can still have an unsafe native signature. There is no
-dependency on idle or cinematic controls. Camera, clock and weather
-readings share sample ticks to expose drift while paused or frozen.
-
-Check against the [VISE 0.3.1 host and title profile](https://github.com/letilav0/VISE/tree/v0.3.1)
-before enabling any local getter set. An installed plugin can differ.
+Sources for the layouts and attempts are the
+[VISE SDK](https://github.com/letilav0/VISE/blob/v0.3.1/sdk/include/vise_game.hpp),
+[Luau freecam](https://github.com/letilav0/VISE/blob/v0.3.1/scripts/examples/freecam.luau),
+[trainer](https://github.com/letilav0/VISE/blob/v0.3.1/plugins/vise-menu/src/trainer.cpp)
+and [profile](https://github.com/letilav0/VISE/blob/v0.3.1/profiles/natives.1.0.2.1.json).
+Installed behavior needs AMD verification. In r8 the handle existed as
+a numeric return, IS_CAM_RENDERING was false throughout, SET_CAM_FOV and
+DESTROY_CAM reported no failure and their effects were unproven.
 
 ### Survey and moving scouts
 
@@ -312,18 +345,20 @@ Make an ASCII CSV from known candidates. Use 1 to 20 unique lowercase labels
 (letters, digits and hyphens, at most 32 characters). Use these documented candidates for launch 1.
 
 ```csv
-x,y,z,heading,time,weather,label
--1118,791,6,90,12:00,CLEAR,yard
--1108,820,6,180,23:00,RAIN,wet
--1118,791,6,90,12:00,CLEAR,yard2
--488,1252,6.5,90,23:00,RAIN,metro-negative
--1102.213,789.837,5.5,180,12:00,CLEAR,mixer
-0,790,7,270,12:00,CLEAR,water-surface
-2004.827,1593.852,25.718,25.49,12:00,CLEAR,interior-spawn
+x,y,z,heading,time,weather,label,settle
+-1118,791,6,90,12:00,CLEAR,yard,30
+-1108,820,6,180,23:00,RAIN,wet,30
+-1118,791,6,90,12:00,CLEAR,yard2,30
+-1108,820,6,180,23:00,RAIN,wet-short,20
+-488,1252,6.5,90,23:00,RAIN,metro-negative,30
+-1108,820,6,180,23:00,RAIN,wet-long,40
+-1102.213,789.837,5.5,180,12:00,CLEAR,mixer,10
+0,790,7,270,12:00,CLEAR,water-surface,10
+2004.827,1593.852,25.718,25.49,12:00,CLEAR,interior-spawn,10
 ```
 
 ```powershell
-& "$gate\suite.ps1" Scout -Lab $lab -Points "$lab\points.csv" -Job "$lab\survey01"
+& "$gate\suite.ps1" Scout -CameraProbe -Lab $lab -Points "$lab\points.csv" -Job "$lab\survey01"
 & "$gate\suite.ps1" Check -Scene house
 ```
 
@@ -332,8 +367,13 @@ Use simple absolute paths inside the existing workspace selected by `-Lab`
 an existing parent. Traversal, links, wildcards and device names are refused.
 Scout writes only `survey01\survey.scenario`. Use that path in field seven
 of the held shot row above. One process visits the points in order, one script
-reload per point after release, with 10 s settle (30 for rain/thunder),
-3 s guard and a 30 s segment each.
+reload per point after release, 3 s guard and a 30 s segment each.
+CameraProbe requires the extra settle column (10 to 120 seconds, at least
+30 on the first point and its repeats). For rain beyond 30 seconds it
+delays camera start by the excess. This shifts wet-long creation 10 s
+relative to the weather request compared with wet and wet-short. Without
+CameraProbe omit the settle column. Ordinary surveys settle for 10 s
+(30 for rain/thunder).
 
 Leave unknown Z empty or use `?` to seed the search at zero. A placement
 scout or survey can try three heights, with a new streaming request each
@@ -372,10 +412,12 @@ trace too. Pictures are requested at marker +5/+10/+15/+20 s in **visual jobs on
 Use the UTC `segment <id> starts`, `suite picture <id> offset_s=... utc=...`
 and `segment <id> ends` lines. The offline shots reader needs a separate diagnostic
 mode accepting only the intentional scout/visual rejection and clean restore.
-Match exactly one frame by creation UTC within two seconds of each request
-and before segment end. Ignore the automatic 0/4/28/78 startup group.
-Missing or ambiguous bursts and smooth gradients need
-review. A collision-ready point can still have a blank image.
+Require exactly one non-power-of-two frame by creation UTC in
+[request, request + 2 s) and strictly before segment end. The engine's
+capture::wanted automatically saves powers of two. Keep all candidates,
+delays and automatic flags on the card. An automatic frame alone cannot
+prove request delivery. Reject missing, competing or reused frames,
+overlapping requests and blank or smooth images. Check all four pictures.
 
 Scout and picture jobs deliberately receive a measurement rejection even when
 successful (expected gate FAIL, exit 2). Investigate every other error. Check
@@ -418,6 +460,9 @@ For rain the sign must hold throughout, even if the positive amount varies.
 hashes and other fields without binary controls show `n/a`. Inspect the
 reported nonces, cards and pictures before copying the final JSON member
 into the private manifest. A spawn reading cannot fill a control.
+The r8b Getters candidate for surface.interior is two-sided (yard 0,
+interior-spawn 126465). Verify complete post-placement visits and
+independent pictures before recording in the private manifest.
 For each of `interior`, `water` and `oncar`, replace both nulls with objects
 containing `run` (the 32-character lowercase hex visit nonce) and `value`
 (the observed integer). Require a zero from the dry outdoor yard and a
