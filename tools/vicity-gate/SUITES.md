@@ -163,13 +163,37 @@ side only under this rule. The runs must be independent: each run (its
 play clock start) given once, never twice on one side or on both. B must
 differ from A (an A/A comparison measures the noise). There must be at least
 3 + 3 runs, or `--min-pairs <n>` more (never fewer; the phone route needs
-6 + 6); summaries carry no suite or scenario minimum. In the order of their
-play clocks the runs must alternate sides, each pair's two runs one after
-the other. Then, per board figure, with `d` the B - A difference of each
-pair and `SE = sd(d) / sqrt(n)` (`sd` with `n - 1`), a side is named only
-when `sd(d) > 0` and `|mean(d)| > t95(n - 1) * SE`. The verdict needs average
+6 + 6); summaries carry no suite or scenario minimum.
+
+Pairing. The files are given as `a1 b1 a2 b2 ...`: A is every file at an
+odd place, B every file at an even place. The runs, ordered by their play
+clock starts (`gameplay.start`), must form consecutive blocks of two runs,
+each block holding one A and one B. Pair k is block k, and its `d` is B
+minus A of that block, whatever order the files were given in. So
+`A B A B ...`, the lab's balanced `A B B A A B B A ...` and `B A A B ...`
+qualify; `A A B B ...`, `A A A B B B` or any block holding two runs of one
+side do not (`no verdict: the runs are not interleaved in time`). The output
+lists the pairs as blocks (`pairs (blocks of two in play clock order): 1 a1
+b1, 2 b2 a2, ...`, each block's runs in play order). Runs that form no blocks
+are paired as given, for the numbers only.
+
+Days. Every run must start on one calendar day in local time (this PC's
+time zone, or `--utc-offset +HH:MM` / `-HH:MM`); the lab never pools runs of
+different days. `--allow-multi-day` lifts this. The output prints the day or
+days of the runs (`day of the runs (local time): 2026-12-18`), and runs of
+several days without the flag get `no verdict: the runs are from more than
+one day`.
+
+Then, per board figure, with `d` the B - A difference of each pair and
+`SE = sd(d) / sqrt(n)` (`sd` with `n - 1`), a side is named only when
+`sd(d) > 0` and `|mean(d)| > t95(n - 1) * SE`. The verdict needs average
 fps and p99 frame ms to name the same side. Otherwise the numbers are
-printed with `no verdict: <reason>`, such as `n too small`.
+printed with `no verdict: <reason>`, such as `n too small`. A refused or
+undecided comparison names no side for any figure; JSON `verdict.rule`
+records the pairing, the pairs' files, the days and their zone.
+
+The verdict is a screening aid, not a merge decision: a merge decision still
+needs the lab's predeclared reading rule.
 
 `suite compare` takes a single pair per scene: an observation. It names no
 winner and uses no significance threshold. Repeats are needed to

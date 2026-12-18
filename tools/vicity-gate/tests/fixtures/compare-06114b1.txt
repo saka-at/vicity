@@ -1,5 +1,6 @@
 A: a  B: b
 B differs from A in: build aaaaaaaaaaaa -> bbbbbbbbbbbb
+day of the runs (UTC+00:00): 2030-03-17
 whole gameplay after the skip (unscored: diagnostic only, never a winner):
   pair 1: median fps 50.0 -> 60.0 (+10.00), median frame ms 20.0 -> 16.7 (-3.30)
   pair 2: median fps 50.0 -> 60.0 (+10.00), median frame ms 20.0 -> 16.7 (-3.30)
@@ -20,5 +21,5 @@ scored leaderboard figures (per frame):
   frames over 50 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
   frames over 100 ms a minute: A 0.00, B - A = +0.00 ± 0.00; 95% interval +0.00 to +0.00: no verdict
   ms a frame per 1,000 draws: A 6.78, B - A = -3.36 ± 0.00; 95% interval -3.36 to -3.36: no verdict
-decision rule: at least 3 + 3 independent runs (the default 3 (the summaries carry no suite or scenario minimum; a route that needs more, the phone 6 + 6, is given with --min-pairs)), interleaved, B differing from A; per figure d = B - A of each pair, SE = sd(d) / sqrt(n), a side only when sd(d) > 0 and |mean(d)| > t95(n - 1) * SE; the verdict when average fps and p99 frame ms name the same side
+decision rule: at least 3 + 3 independent runs (the default 3 (the summaries carry no suite or scenario minimum; a route that needs more, the phone 6 + 6, is given with --min-pairs)), B differing from A, in play clock order consecutive blocks of two runs each holding one A and one B (pair k = block k), every run from one calendar day (UTC+00:00); per figure d = B - A of each pair, SE = sd(d) / sqrt(n), a side only when sd(d) > 0 and |mean(d)| > t95(n - 1) * SE; the verdict when average fps and p99 frame ms name the same side (a screening aid: a merge decision still needs the lab's predeclared reading rule)
 verdict (scored board: average fps and p99 frame ms): no verdict: the same run is given more than once (a = b = a = b = a = b): each run counts once, runs must be independent

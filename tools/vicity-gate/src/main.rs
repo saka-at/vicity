@@ -8,7 +8,8 @@
 //! vicity-gate perf <perf.csv> [--json <out>] [--mark <n>] [--min-draws <n>]
 //! vicity-gate compare <a1.json> <b1.json> [<a2.json> <b2.json> ...] [--json <out>]
 //!                        [--intended <build|NAME,...>] [--allow-fail] [--allow-other-adapters] [--force]
-//!                        [--other-pc] [--pass <standard|yours>] [--min-pairs <n>]
+//!                        [--other-pc] [--pass <standard|yours>] [--min-pairs <n>] [--allow-multi-day]
+//!                        [--utc-offset <+HH:MM|-HH:MM>]
 //! vicity-gate suite check <definition> <set> [--json <out>]
 //! vicity-gate suite compare <definition> <A> <B> [--json <out>]
 //! ```
@@ -28,7 +29,10 @@ vicity-gate report <log> [--json <out>] [--perf <perf.csv>] [--min-play-s <n>] [
 vicity-gate perf <perf.csv> [--json <out>] [--mark <n>] [--min-draws <n>]
 vicity-gate compare <a1.json> <b1.json> [<a2.json> <b2.json> ...] [--json <out>] [--intended <build|NAME,...>]
                  [--allow-fail] [--allow-other-adapters] [--force] [--other-pc] [--pass <standard|yours>] [--min-pairs <n>]
-  (a winner needs at least 3 independent, interleaved pairs, or --min-pairs (more); a file may be a launcher Benchmark report: the summary of its pass, standard unless --pass names another)
+                 [--allow-multi-day] [--utc-offset <+HH:MM|-HH:MM>]
+  (a winner needs at least 3 independent pairs, or --min-pairs (more), in play clock order blocks of two runs with one A
+  and one B each (A B A B, A B B A ...), all from one calendar day of this PC's time zone (or of --utc-offset) unless
+  --allow-multi-day; a file may be a launcher Benchmark report: the summary of its pass, standard unless --pass names another)
 vicity-gate suite check <definition> <set> [--json <out>]
 vicity-gate suite compare <definition> <A> <B> [--json <out>]
 report: PASS 0, FAIL 2, ERROR 3. compare: 0, or 2 for refusal or --force. perf: 0, or 2 with no frames.
@@ -193,7 +197,8 @@ fn run_perf(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_compare(args: &[String]) -> Result<i32, String> {
-    let a = Args::read(args, &["allow-fail", "allow-other-adapters", "force", "other-pc"], &["json", "intended", "pass", "min-pairs"])?;
+    let a = Args::read(args, &["allow-fail", "allow-other-adapters", "force", "other-pc", "allow-multi-day"],
+        &["json", "intended", "pass", "min-pairs", "utc-offset"])?;
     let mut summaries = Vec::new();
     for f in &a.files {
         let text = std::fs::read_to_string(f).map_err(|e| format!("reading {}: {e}", f.display()))?;
@@ -210,6 +215,15 @@ fn run_compare(args: &[String]) -> Result<i32, String> {
         allow_other_adapters: a.has("allow-other-adapters"),
         other_pc: a.has("other-pc"),
         min_pairs: a.option("min-pairs").map(|n| n.parse::<usize>().map_err(|_| format!("--min-pairs: not a count: {n}"))).transpose()?,
+        allow_multi_day: a.has("allow-multi-day"),
+        zone: match a.option("utc-offset") {
+            Some(v) => compare::Zone::Fixed(utc_offset(v).ok_or_else(|| format!("--utc-offset: +HH:MM or -HH:MM, not {v}"))?),
+            None if local_offset(0).is_some() => compare::Zone::Local(local_offset),
+            None => {
+                eprintln!("vicity-gate: this PC's time zone could not be read; the runs' days are read in UTC");
+                compare::Zone::Utc
+            }
+        },
     };
     let outcome = compare::compare(&summaries, &options)?;
     print!("{}", outcome.text);
@@ -217,6 +231,83 @@ fn run_compare(args: &[String]) -> Result<i32, String> {
         write_json(Path::new(out), &outcome.json)?;
     }
     Ok(if outcome.refused { 2 } else { 0 })
+}
+
+/// `+HH:MM` / `-HH:MM` in seconds.
+fn utc_offset(v: &str) -> Option<i64> {
+    let (sign, rest) = match v.as_bytes().first()? {
+        b'+' => (1, &v[1..]),
+        b'-' => (-1, &v[1..]),
+        _ => return None,
+    };
+    let (h, m) = rest.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m) = (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?);
+    ((0..=14).contains(&h) && (0..60).contains(&m)).then_some(sign * (h * 3600 + m * 60))
+}
+
+/// This PC's offset from UTC, in seconds, at `unix_s` seconds since 1970
+/// (its daylight saving time included).
+#[cfg(windows)]
+fn local_offset(unix_s: i64) -> Option<i64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    unsafe extern "system" {
+        fn SystemTimeToTzSpecificLocalTime(zone: *const std::ffi::c_void, utc: *const SystemTime, local: *mut SystemTime) -> i32;
+    }
+    let (y, m, d) = report::civil_from_days(unix_s.div_euclid(86_400));
+    let rest = unix_s.rem_euclid(86_400);
+    let utc = SystemTime {
+        year: u16::try_from(y).ok()?,
+        month: m as u16,
+        day: d as u16,
+        hour: (rest / 3600) as u16,
+        minute: (rest / 60 % 60) as u16,
+        second: (rest % 60) as u16,
+        ..SystemTime::default()
+    };
+    let mut local = SystemTime::default();
+    // SAFETY: both structures are SYSTEMTIME's layout and live through the call; a null zone is the current one.
+    if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0 {
+        return None;
+    }
+    let days = report::days_from_civil(local.year.into(), local.month.into(), local.day.into());
+    let local_s = days * 86_400 + i64::from(local.hour) * 3600 + i64::from(local.minute) * 60 + i64::from(local.second);
+    Some(local_s - unix_s)
+}
+
+/// This PC's offset from UTC, in seconds, at `unix_s` seconds since 1970.
+#[cfg(all(unix, target_pointer_width = "64"))]
+fn local_offset(unix_s: i64) -> Option<i64> {
+    unsafe extern "C" {
+        fn localtime_r(time: *const i64, out: *mut [i64; 16]) -> *mut [i64; 16];
+    }
+    let mut tm = [0i64; 16];
+    // SAFETY: 128 bytes hold any libc's struct tm; its first six ints (sec, min, hour, mday, mon, year) are standard.
+    if unsafe { localtime_r(&unix_s, &mut tm) }.is_null() {
+        return None;
+    }
+    // SAFETY: reading the start of the buffer as C ints.
+    let f: &[i32; 6] = unsafe { &*tm.as_ptr().cast::<[i32; 6]>() };
+    let days = report::days_from_civil(i64::from(f[5]) + 1900, i64::from(f[4]) + 1, i64::from(f[3]));
+    Some(days * 86_400 + i64::from(f[2]) * 3600 + i64::from(f[1]) * 60 + i64::from(f[0]) - unix_s)
+}
+
+#[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+fn local_offset(_: i64) -> Option<i64> {
+    None
 }
 
 fn run_suite(args: &[String]) -> Result<i32, String> {
@@ -255,6 +346,27 @@ fn main() {
         Err(e) => {
             eprintln!("vicity-gate: {e}");
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_offsets_and_this_pcs_zone() {
+        assert_eq!(utc_offset("+00:00"), Some(0));
+        assert_eq!(utc_offset("+05:45"), Some(5 * 3600 + 45 * 60));
+        assert_eq!(utc_offset("-03:30"), Some(-(3 * 3600 + 30 * 60)));
+        for bad in ["", "6", "+6:00", "+15:00", "+06:60", "06:00", "+06:0x", "+-6:00"] {
+            assert_eq!(utc_offset(bad), None, "{bad}");
+        }
+        // This PC's zone answers, within the world's offsets, in whole minutes.
+        #[cfg(any(windows, all(unix, target_pointer_width = "64")))]
+        for t in [0, 1_900_000_000, 1_900_000_000 + 180 * 86_400] {
+            let o = local_offset(t).expect("this PC's time zone");
+            assert!(o.abs() <= 14 * 3600 && o % 60 == 0, "{t}: {o}");
         }
     }
 }

@@ -257,7 +257,7 @@ impl Lab {
         }
         let out = Command::new(BIN).current_dir(&self.0)
             .args(["compare", "a", "b", "a", "b", "a", "b", "--json", "out.json"])
-            .args(flags).output().unwrap();
+            .args(utc(flags)).output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         assert_eq!(out.status.code(), Some(if refused { 2 } else { 0 }), "{text} {:?}", String::from_utf8_lossy(&out.stderr));
         let json = Json::parse(&fs::read_to_string(result).unwrap()).unwrap();
@@ -284,11 +284,21 @@ impl Lab {
             names.push(name);
         }
         let out = Command::new(BIN).current_dir(&self.0)
-            .arg("compare").args(&names).args(["--json", "out.json"]).args(flags).output().unwrap();
+            .arg("compare").args(&names).args(["--json", "out.json"]).args(utc(flags)).output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap() + &String::from_utf8_lossy(&out.stderr);
         let json = fs::read_to_string(&result).ok().map_or(Json::Null, |t| Json::parse(&t).unwrap());
         (out.status.code(), text, json)
     }
+}
+
+/// `flags`, the runs' days read in UTC unless they name a zone (the tests'
+/// days must not depend on this PC's zone).
+fn utc<'a>(flags: &[&'a str]) -> Vec<&'a str> {
+    let mut all = flags.to_vec();
+    if !flags.contains(&"--utc-offset") {
+        all.extend(["--utc-offset", "+00:00"]);
+    }
+    all
 }
 
 fn pass(name: &str, summary: &Json, issue: Option<&str>) -> Json {
@@ -937,4 +947,80 @@ fn segment_medians_are_labelled_frame_line_medians() {
     assert!(!text.contains("per-second"), "{text}");
     let Some(Json::Arr(segments)) = json.get("segments") else { panic!("{text}") };
     assert!(segments[0].get("scope").and_then(Json::str).unwrap().starts_with("segments' frame-line medians"), "{text}");
+}
+
+/// Runs played in the order `pattern` gives (`A B B A ...`, run k at k * 1000
+/// s), given as a1 b1 a2 b2 ... (the i-th A with the i-th B); B builds `b`
+/// with the pin variant, and each pair's jitter varies a little.
+fn played(lab: &Lab, pattern: &str) -> Vec<Json> {
+    let jitter = [(0, 1), (1, 2), (2, 0)];
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for (k, side) in pattern.chars().filter(|c| !c.is_whitespace()).enumerate() {
+        match side {
+            'A' => { let j = jitter[a.len() % 3].0; a.push(lab.run("a", 110, "", k + 1, j)); }
+            'B' => { let j = jitter[b.len() % 3].1; b.push(lab.run("b", 110, "pin", k + 1, j)); }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(a.len(), b.len());
+    a.into_iter().zip(b).flat_map(|(a, b)| [a, b]).collect()
+}
+
+#[test]
+fn balanced_interleavings_decide_and_blocks_of_one_side_do_not() {
+    // Round three: the lab's balanced batches (A B B A A B B A ...) form, in
+    // play clock order, blocks of two with one A and one B each; pair k is block k.
+    let lab = Lab::new();
+    for pattern in ["A B B A A B B A A B B A", "A B A B A B", "A B B A A B", "B A A B B A"] {
+        let runs = played(&lab, pattern);
+        let refs: Vec<&Json> = runs.iter().collect();
+        let (code, text, json) = lab.compare_runs(&refs, &[]);
+        assert_eq!(code, Some(0), "{pattern}: {text}");
+        assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{pattern}: {text}");
+        assert_eq!(json.at(&["verdict", "rule", "pairing"]).and_then(Json::str), Some("play clock blocks"), "{text}");
+        assert!(text.contains("pairs (blocks of two in play clock order): 1 "), "{text}");
+        assert!(text.contains("day of the runs (UTC+00:00): 2030-03-17\n"), "{text}");
+    }
+    // A B B A: the second block plays b2 before a2.
+    let runs = played(&lab, "A B B A A B");
+    let refs: Vec<&Json> = runs.iter().collect();
+    let (_, text, _) = lab.compare_runs(&refs, &[]);
+    assert!(text.contains("pairs (blocks of two in play clock order): 1 a1 b1, 2 b2 a2, 3 a3 b3\n"), "{text}");
+    // A block of two runs of one side: no verdict, the numbers still printed.
+    for pattern in ["A A B B A A B B", "A A B B A B", "A B A A B B", "A A A B B B"] {
+        let runs = played(&lab, pattern);
+        let refs: Vec<&Json> = runs.iter().collect();
+        let (code, text, json) = lab.compare_runs(&refs, &[]);
+        no_verdict(code, &text, &json, "not interleaved");
+        assert_eq!(json.at(&["verdict", "rule", "pairing"]).and_then(Json::str), Some("as given (no play clock blocks)"), "{text}");
+    }
+}
+
+#[test]
+fn runs_of_more_than_one_day_are_not_pooled() {
+    // At UTC+05:45 the first run (18:03:20 UTC, 23:48:20 there) is on one
+    // day and the others (from 00:05:00) the next: no verdict without
+    // --allow-multi-day.
+    let lab = Lab::new();
+    let runs = played(&lab, "A B B A A B");
+    let refs: Vec<&Json> = runs.iter().collect();
+    let (code, text, json) = lab.compare_runs(&refs, &["--utc-offset", "+05:45"]);
+    no_verdict(code, &text, &json, "more than one day (2030-03-17, 2030-03-18, UTC+05:45)");
+    assert!(text.contains("days of the runs (UTC+05:45): 2030-03-17, 2030-03-18\n"), "{text}");
+    assert!(text.contains("every run from one calendar day (UTC+05:45)"), "{text}");
+    let (code, text, json) = lab.compare_runs(&refs, &["--utc-offset", "+05:45", "--allow-multi-day"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{text}");
+    assert_eq!(json.at(&["verdict", "rule", "allow_multi_day"]), Some(&Json::Bool(true)), "{text}");
+    let Some(Json::Arr(days)) = json.at(&["verdict", "rule", "days"]) else { panic!("{text}") };
+    assert_eq!(days.len(), 2, "{text}");
+    // One day in UTC: decided.
+    let (code, text, json) = lab.compare_runs(&refs, &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(json.at(&["verdict", "winner"]).and_then(Json::str), Some("B"), "{text}");
+    // A bad zone is an error.
+    for bad in ["6", "+6:00", "+15:00", "+06:60", "06:00"] {
+        let (code, text, _) = lab.compare_runs(&refs, &["--utc-offset", bad]);
+        assert_eq!(code, Some(1), "{bad}: {text}");
+    }
 }

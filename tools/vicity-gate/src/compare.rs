@@ -33,6 +33,46 @@ pub struct Options {
     /// The fewest A/B pairs a verdict needs (`--min-pairs`, never under
     /// [`MIN_PAIRS`]): a route that needs more says so. None: [`MIN_PAIRS`].
     pub min_pairs: Option<usize>,
+    /// Pool runs of more than one calendar day (`--allow-multi-day`): the lab
+    /// never does, so a verdict otherwise needs every run from one day.
+    pub allow_multi_day: bool,
+    /// The time zone the runs' calendar days are read in.
+    pub zone: Zone,
+}
+
+/// The time zone of a calendar day.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Zone {
+    /// UTC (the default of the library; the command reads this PC's zone).
+    #[default]
+    Utc,
+    /// A fixed offset from UTC, in seconds (`--utc-offset`).
+    Fixed(i64),
+    /// This PC's zone: the offset from UTC, in seconds, at a time given in
+    /// seconds since 1970 (None: unknown, then UTC).
+    Local(fn(i64) -> Option<i64>),
+}
+
+impl Zone {
+    fn name(self) -> String {
+        match self {
+            Zone::Utc => "UTC".into(),
+            Zone::Fixed(s) => format!("UTC{}{:02}:{:02}", if s < 0 { '-' } else { '+' }, s.abs() / 3600, s.abs() / 60 % 60),
+            Zone::Local(_) => "local time".into(),
+        }
+    }
+
+    /// The calendar day (`2026-12-18`) of `unix_us` microseconds since 1970.
+    pub fn day(self, unix_us: i64) -> String {
+        let s = unix_us.div_euclid(1_000_000);
+        let offset = match self {
+            Zone::Utc => 0,
+            Zone::Fixed(o) => o,
+            Zone::Local(f) => f(s).unwrap_or(0),
+        };
+        let (y, m, d) = crate::report::civil_from_days((s + offset).div_euclid(86_400));
+        format!("{y:04}-{m:02}-{d:02}")
+    }
 }
 
 /// The fewest independent, interleaved A/B pairs (3 + 3 runs) for a verdict:
@@ -823,8 +863,10 @@ pub(crate) fn admit_scene(summaries: &[(String, Selection)]) -> Result<(Vec<Stri
 /// Why no side may be named at all (empty: the runs can decide). The lab's
 /// rule: every run independent (no run given twice, on one side or both),
 /// B differing from A in something (an A/A comparison measures the noise),
-/// at least `min` pairs, and the pairs interleaved in time.
-fn undecidable(runs: &[Run], a_b_differ: bool, min: usize, min_from: &str) -> Vec<String> {
+/// at least `min` pairs, the runs in blocks of one A and one B (see
+/// [`blocks`]), and every run from one calendar day of `zone` unless
+/// `multi_day` allows more.
+fn undecidable(runs: &[Run], a_b_differ: bool, min: usize, min_from: &str, zone: Zone, multi_day: bool) -> Vec<String> {
     let mut why = Vec::new();
     let mut by_identity: BTreeMap<i64, Vec<&str>> = BTreeMap::new();
     for r in runs {
@@ -847,20 +889,39 @@ fn undecidable(runs: &[Run], a_b_differ: bool, min: usize, min_from: &str) -> Ve
         why.push(format!("n too small ({pairs} pair{}; at least {min} + {min} independent, interleaved runs: {min_from})",
             if pairs == 1 { "" } else { "s" }));
     }
-    if why.is_empty() && !interleaved(runs) {
-        why.push("the runs are not interleaved in time (A B A B ..., each pair's two runs one after the other)".into());
+    if why.is_empty() && blocks(runs).is_none() {
+        why.push("the runs are not interleaved in time: in play clock order they must form consecutive blocks of two, \
+            each one A and one B (A B A B, A B B A, B A A B ...; not A A B B)".into());
+    }
+    let days = days(runs, zone);
+    if days.len() > 1 && !multi_day {
+        why.push(format!("the runs are from more than one day ({}, {}): the lab never pools across days \
+            (--allow-multi-day to compare them anyway)", days.into_iter().collect::<Vec<_>>().join(", "), zone.name()));
     }
     why
 }
 
-/// In the order of their play clocks, the runs alternate sides and each pair's
-/// two runs follow one another (a1 b1 a2 b2 ..., or b1 a1 b2 a2 ...).
-fn interleaved(runs: &[Run]) -> bool {
-    let mut order: Vec<(i64, usize)> = runs.iter().enumerate().filter_map(|(i, r)| Some((r.identity?, i))).collect();
+/// The calendar days (in `zone`) of the runs whose play clock start is known.
+fn days(runs: &[Run], zone: Zone) -> BTreeSet<String> {
+    runs.iter().filter_map(|r| r.identity).map(|id| zone.day(id)).collect()
+}
+
+/// The A/B pairs by time: the runs (A at even places of the arguments, B at
+/// odd) in the order of their play clock starts, taken two at a time; each
+/// block must hold one A and one B, and pair k is block k, as (A, B) indices.
+/// None when a run's play clock start is unknown, two runs share one, or a
+/// block holds two runs of one side.
+fn blocks(runs: &[Run]) -> Option<Vec<(usize, usize)>> {
+    let mut order: Vec<(i64, usize)> = runs.iter().enumerate().map(|(i, r)| Some((r.identity?, i))).collect::<Option<_>>()?;
     order.sort_unstable();
-    order.len() == runs.len()
-        && order.windows(2).all(|w| w[0].1 % 2 != w[1].1 % 2)
-        && order.chunks(2).all(|c| c.len() == 2 && c[0].1 / 2 == c[1].1 / 2)
+    if order.len() % 2 != 0 || order.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None;
+    }
+    order.chunks(2).map(|c| match (c[0].1 % 2, c[1].1 % 2) {
+        (0, 1) => Some((c[0].1, c[1].1)),
+        (1, 0) => Some((c[1].1, c[0].1)),
+        _ => None,
+    }).collect()
 }
 
 pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome, String> {
@@ -871,7 +932,12 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         return Err(format!("--min-pairs: at least {MIN_PAIRS} (the lab's rule: {MIN_PAIRS} + {MIN_PAIRS} runs)"));
     }
     let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
-    let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = (runs.iter().step_by(2).collect(), runs.iter().skip(1).step_by(2).collect());
+    // Pair k is the k-th block of two in play clock order (see blocks); when
+    // the runs form no such blocks, the pairs as given (a1 b1 a2 b2 ...), for
+    // the numbers only (undecidable then says why no side is named).
+    let by_time = blocks(&runs);
+    let pairing: Vec<(usize, usize)> = by_time.clone().unwrap_or_else(|| (0..runs.len() / 2).map(|k| (2 * k, 2 * k + 1)).collect());
+    let (a_runs, b_runs): (Vec<&Run>, Vec<&Run>) = pairing.iter().map(|&(a, b)| (&runs[a], &runs[b])).unzip();
     let Admission { mut refusals, mut notes, stalls } = admission(summaries, &runs, o, false);
     // Every A alike, every B alike.
     for (side, group) in [("A", &a_runs), ("B", &b_runs)] {
@@ -947,6 +1013,16 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     }
     let _ = writeln!(text, "A: {}  B: {}", a_runs[0].file, b_runs[0].file);
     let _ = writeln!(text, "B differs from A in: {diff_text}");
+    if let Some(order) = &by_time {
+        let named: Vec<String> = order.iter().enumerate().map(|(k, &(a, b))| {
+            let (first, second) = if runs[a].identity < runs[b].identity { (a, b) } else { (b, a) };
+            format!("{} {} {}", k + 1, runs[first].file, runs[second].file)
+        }).collect();
+        let _ = writeln!(text, "pairs (blocks of two in play clock order): {}", named.join(", "));
+    }
+    let run_days: Vec<String> = days(&runs, o.zone).into_iter().collect();
+    let _ = writeln!(text, "day{} of the runs ({}): {}", if run_days.len() == 1 { "" } else { "s" }, o.zone.name(),
+        if run_days.is_empty() { "unknown".to_owned() } else { run_days.join(", ") });
     let pairs = a_runs.len();
     // Whole gameplay and the segments' per-second medians first, labelled:
     // they include time outside the scored rows and never decide (#119).
@@ -1024,7 +1100,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     } else {
         format!("the default {MIN_PAIRS} (the summaries carry no suite or scenario minimum; a route that needs more, the phone 6 + 6, is given with --min-pairs)")
     };
-    let block = undecidable(&runs, !diff.is_empty(), min, &min_from);
+    let block = undecidable(&runs, !diff.is_empty(), min, &min_from, o.zone, o.allow_multi_day);
     let mut board = Vec::new();
     let mut decided: BTreeMap<&str, Option<&str>> = BTreeMap::new();
     let mut no_spread = false;
@@ -1071,9 +1147,12 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     };
     let _ = writeln!(
         text,
-        "decision rule: at least {min} + {min} independent runs ({min_from}), interleaved, B differing from A; \
-         per figure d = B - A of each pair, SE = sd(d) / sqrt(n), a side only when sd(d) > 0 and \
-         |mean(d)| > t95(n - 1) * SE; the verdict when {} and {} name the same side",
+        "decision rule: at least {min} + {min} independent runs ({min_from}), B differing from A, \
+         in play clock order consecutive blocks of two runs each holding one A and one B (pair k = block k), \
+         {}; per figure d = B - A of each pair, SE = sd(d) / sqrt(n), a side only when sd(d) > 0 and \
+         |mean(d)| > t95(n - 1) * SE; the verdict when {} and {} name the same side \
+         (a screening aid: a merge decision still needs the lab's predeclared reading rule)",
+        if o.allow_multi_day { "runs of more than one day allowed (--allow-multi-day)".to_owned() } else { format!("every run from one calendar day ({})", o.zone.name()) },
         VERDICT[0], VERDICT[1]
     );
     let label = format!("verdict (scored board: {} and {})", VERDICT[0], VERDICT[1]);
@@ -1092,11 +1171,16 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
                 .with("pairs", pairs)
                 .with("min_pairs", min)
                 .with("min_pairs_from", if o.min_pairs.is_some() { "--min-pairs" } else { "default" })
+                .with("pairing", if by_time.is_some() { "play clock blocks" } else { "as given (no play clock blocks)" })
+                .with("pair_files", a_runs.iter().zip(&b_runs).map(|(a, b)| Json::from(vec![Json::from(a.file.as_str()), Json::from(b.file.as_str())])).collect::<Vec<_>>())
+                .with("days", run_days.iter().map(|d| Json::from(d.as_str())).collect::<Vec<_>>())
+                .with("day_zone", o.zone.name())
+                .with("allow_multi_day", o.allow_multi_day)
                 .with("standard_error", "sd(d) / sqrt(n), d = B - A of each pair, sd with n - 1")
                 .with("side", "sd(d) > 0 and |mean(d)| > t95(n - 1) * SE")),
     );
     if pairs < 2 {
-        let _ = writeln!(text, "One pair proves nothing: runs of the same build differ by more than most changes. Run at least 3 A/B pairs (A B A B ...).");
+        let _ = writeln!(text, "One pair proves nothing: runs of the same build differ by more than most changes. Run at least 3 A/B pairs (A B A B or A B B A ...).");
     }
     Ok(Outcome { refused, text, json })
 }
@@ -1183,10 +1267,10 @@ mod tests {
         }
     }
 
-    /// Each its own run, interleaved: run `i`'s times `i` days on.
+    /// Each its own run, interleaved, all on one day: run `i`'s times `i` hours on.
     fn named(v: Vec<Json>) -> Vec<(String, Selection)> {
         v.into_iter().enumerate().map(|(i, j)| {
-            let own = Json::parse(&j.pretty().replace("1970-01-01T", &format!("1970-01-{:02}T", i + 1))).unwrap();
+            let own = Json::parse(&j.pretty().replace("1970-01-01T00:", &format!("1970-01-01T{i:02}:"))).unwrap();
             (format!("{}{}.json", if i % 2 == 0 { "a" } else { "b" }, i / 2 + 1), admitted(own))
         }).collect()
     }
@@ -1295,19 +1379,40 @@ mod tests {
             play_s: 0.0, play_source: String::new(), skip_s: None, fps: None, ms: None, board: None,
         };
         let runs = |times: &[i64]| times.iter().enumerate().map(|(i, &t)| run(&format!("r{i}"), Some(t))).collect::<Vec<_>>();
-        let why = |times: &[i64], differ: bool| undecidable(&runs(times), differ, 3, "test").join("; ");
+        let why = |times: &[i64], differ: bool| undecidable(&runs(times), differ, 3, "test", Zone::Utc, false).join("; ");
         assert_eq!(why(&[1, 2, 3, 4, 5, 6], true), "");
         assert_eq!(why(&[2, 1, 4, 3, 6, 5], true), "", "B A B A ...");
         assert!(why(&[1, 4, 2, 5, 3, 6], true).contains("not interleaved"), "A A A B B B");
-        assert!(why(&[2, 1, 3, 4, 6, 5], true).contains("not interleaved"), "B A A B ...");
+        // Round three: blocks of two in time, each one A and one B.
+        assert_eq!(why(&[2, 1, 3, 4, 6, 5], true), "", "B A A B B A");
+        assert_eq!(why(&[1, 2, 4, 3, 5, 6], true), "", "A B B A A B");
+        assert!(why(&[1, 3, 2, 4, 5, 6], true).contains("not interleaved"), "A A B B A B");
+        assert!(why(&[1, 2, 3, 5, 4, 6], true).contains("not interleaved"), "A B A A B B");
         assert!(why(&[1, 2, 1, 2, 1, 2], true).contains("the same run is given more than once (r0 = r2 = r4, r1 = r3 = r5)"));
         assert!(why(&[1, 1, 3, 4, 5, 6], true).contains("more than once (r0 = r1)"), "one run on both sides");
         assert!(why(&[1, 2, 3, 4, 5, 6], false).contains("A/A"));
         assert!(why(&[1, 2, 3, 4], true).contains("n too small (2 pairs; at least 3 + 3"));
-        assert!(undecidable(&runs(&[1, 2, 3, 4, 5, 6]), true, 6, "--min-pairs").join("").contains("n too small (3 pairs; at least 6 + 6"));
+        assert!(undecidable(&runs(&[1, 2, 3, 4, 5, 6]), true, 6, "--min-pairs", Zone::Utc, false).join("").contains("n too small (3 pairs; at least 6 + 6"));
         let mut unknown = runs(&[1, 2, 3, 4, 5, 6]);
         unknown[3].identity = None;
-        assert!(undecidable(&unknown, true, 3, "test").join("").contains("r3: which run it is"));
+        assert!(undecidable(&unknown, true, 3, "test", Zone::Utc, false).join("").contains("r3: which run it is"));
+        assert_eq!(blocks(&unknown), None);
+        // Pair k is block k: A B B A A B pairs (r0, r1), (r2, r3), (r4, r5) by time.
+        let abba = runs(&[1, 2, 4, 3, 5, 6]);
+        assert_eq!(blocks(&abba), Some(vec![(0, 1), (2, 3), (4, 5)]));
+        // Given in another order (a1 at 1, b1 at 4, a2 at 3, b2 at 2): blocks by time.
+        assert_eq!(blocks(&runs(&[1, 4, 3, 2, 5, 6])), Some(vec![(0, 3), (2, 1), (4, 5)]));
+        // Days: the same hour is one day in one zone, two in another.
+        const H: i64 = 3_600_000_000;
+        let late = runs(&[20 * H, 21 * H, 22 * H, 23 * H, 24 * H + H / 2, 25 * H]);
+        assert!(undecidable(&late, true, 3, "test", Zone::Utc, false).join("").contains("more than one day (1970-01-01, 1970-01-02, UTC)"));
+        assert_eq!(undecidable(&late, true, 3, "test", Zone::Utc, true).join(""), "");
+        assert_eq!(undecidable(&late, true, 3, "test", Zone::Fixed(-2 * 3600), false).join(""), "");
+        assert_eq!(Zone::Fixed(-2 * 3600).name(), "UTC-02:00");
+        assert_eq!(Zone::Fixed(5 * 3600 + 1800).day(0), "1970-01-01");
+        assert_eq!(Zone::Fixed(-1).day(0), "1969-12-31");
+        assert_eq!(Zone::Local(|_| Some(3600)).day(23 * H), "1970-01-02");
+        assert_eq!(Zone::Local(|_| None).day(23 * H), "1970-01-01");
     }
 
     #[test]
