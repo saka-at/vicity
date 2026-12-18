@@ -1335,4 +1335,41 @@ mod tests {
         assert_eq!(RING.head.load(Relaxed), head);
         assert_eq!(ACTIVE.load(Relaxed), 0);
     }
+
+    // Review r3 reproductions: each asserts what r4 must do.
+    #[test]
+    fn review_repro_a_span_in_progress_at_the_stop_is_in_the_file() {
+        let ring = Ring::<8>::new();
+        let mut writer = Writer::new(Vec::new(), 1000, 0, 0).unwrap();
+        // A PSO make running on thread 6 since qpc 10 when the capture stops.
+        let _running = Span { kind: Kind::PsoMake, start: 10, cycles: 0 };
+        writer.drain(&ring).unwrap();
+        writer.end(&ring, 99, 0, true).unwrap();
+        let csv = String::from_utf8(writer.out).unwrap();
+        assert!(csv.contains(",PsoMake,"), "open span missing: {csv}");
+    }
+
+    #[test]
+    fn review_repro_the_row_cap_still_ends_with_end() {
+        let ring = Ring::<8>::new();
+        let mut writer = Writer::new(Vec::new(), 1000, 0, 0).unwrap();
+        writer.rows = MAX_ROWS - 1;
+        writer.row(1, sample(1)).unwrap();
+        writer.end(&ring, 99, 0, true).unwrap();
+        let csv = String::from_utf8(writer.out).unwrap();
+        assert!(csv.lines().last().unwrap().contains(",End,"), "no End after the cap");
+    }
+
+    #[test]
+    fn review_repro_short_lock_holds_are_never_summed() {
+        let ring = Ring::<8>::new();
+        let mut writer = Writer::new(Vec::new(), 1_000_000, 0, 50).unwrap();
+        for (at, kind) in [(1000, Kind::LockTaken), (1030, Kind::LockFree), (11000, Kind::LockTaken), (11030, Kind::LockFree)] {
+            ring.push(Event { kind, qpc: at, tid: 300, queue: UNKNOWN, ..Event::default() });
+        }
+        writer.drain(&ring).unwrap();
+        writer.end(&ring, 20000, 0, true).unwrap();
+        let csv = String::from_utf8(writer.out).unwrap();
+        assert!(!csv.contains(",LockHold,300,0,0,-2,"), "holds folded into a sum: {csv}");
+    }
 }
