@@ -14,17 +14,30 @@ local phase, since, stable = "init", 0, 0
 local ped, target, cam, dest, moving, boardAt
 local snap, origin, taskSent, latestView, unsafe
 local ground, attempts, unstreamed = nil, 0, false
-local fovSet, taskBlocked = false, false
+local applied, taskBlocked = false, false
+local relative = (VIEW[1]-START_YAW+180)%360-180
+local aimTicks, referenceFov = 0, VIEW[3]
 local discover = SCOUT and not PROVEN and KIND == "on-foot"
 local loading, held = false, false
 local U = "unknown"
+-- Timestamp and number at capture. Only the tick callback writes to VISE.
+-- The initial getter burst drains in FIFO order, even after a failure.
+local pending = {}
+local function enqueue(line)
+    assert(#line <= 256, "trace overflow")
+    table.insert(pending,line)
+end
+local function flush()
+    for _ = 1,math.min(8,#pending) do
+        vise.log(table.remove(pending,1))
+    end
+end
 local function emit(event, data)
     -- VISE passed 256 payload bytes. Budget nine digits for each counter.
     assert(seq < 999999999 and t < 1000000, "trace counter overflow")
+    local line = string.format("S93 run=%s seq=%d tick_ms=%d event=%s %s", ID, seq+1, math.floor(t*1000), event, data or "")
+    enqueue(line)
     seq += 1
-    local line = string.format("S93 run=%s seq=%d tick_ms=%d event=%s %s", ID, seq, math.floor(t*1000), event, data or "")
-    assert(#line <= 256, "trace overflow")
-    vise.log(line)
 end
 local function call(name, sig, ...)
     return vise.native.call(name, sig, ...)
@@ -53,9 +66,9 @@ end
 -- Report once, including a failure after an initially successful sample.
 -- Keep the compact ? in repeated fixed-width view and surface records.
 local missing = {}
-local function unavailable(name)
+local function unavailable(name,reason)
     if not missing[name] then
-        emit("probe",name.."=unavailable ok=0")
+        emit("probe",name.."=unavailable ok=0"..(reason or ""))
         missing[name] = true
     end
 end
@@ -64,7 +77,8 @@ local function command(name,sig,...)
     -- A void native may return no results. An explicit nil/false is
     -- unavailable, not evidence that the host implemented the command.
     if not result[1] or (result.n > 1 and not result[2]) then
-        unavailable(name)
+        local reason = if not result[1] then "throw" elseif result[2] == nil then "nil" else "false"
+        unavailable(name," return="..reason)
         return false
     end
     return true
@@ -148,12 +162,18 @@ end
 local function delta(a,b)
     return math.abs((a-b+180)%360-180)
 end
-local function aim(x,y,z,yaw)
-    local movingVehicle = KIND == "drive" or KIND == "boat"
-    local angle = math.rad(VIEW[1] + (if movingVehicle then yaw-START_YAW else 0))
-    local back = if ROUTE then 0 elseif movingVehicle then 7 else 3
-    call("CAMERA::SET_CAM_COORD","i32,v3,b->",cam,x+math.sin(angle)*back,y-math.cos(angle)*back,z+(if movingVehicle then 2.5 else 1.5),true)
-    call("CAMERA::SET_CAM_ROT","i32,v3,i32,b->",cam,math.rad(VIEW[2]),0,angle,2,true)
+-- Only the existing flight uses a script camera. The two gameplay
+-- signatures and radians are candidates. Require rendered read-back.
+local function aim(x,y,z)
+    local pos = command("CAMERA::SET_CAM_COORD","i32,v3,b->",cam,x,y,z+1.5,true)
+    local rot = command("CAMERA::SET_CAM_ROT","i32,v3,i32,b->",cam,math.rad(VIEW[2]),0,math.rad(VIEW[1]),2,true)
+    applied = applied and pos and rot
+end
+local function alignGameplay()
+    local h = command("CAMERA::SET_GAMEPLAY_CAM_RELATIVE_HEADING","f32->",math.rad(relative))
+    local p = command("CAMERA::SET_GAMEPLAY_CAM_RELATIVE_PITCH","f32,f32->",math.rad(VIEW[2]),1.0)
+    applied = (aimTicks == 0 or applied) and h and p
+    aimTicks += 1
 end
 -- VISE 0.3.1, title 1.0.2.1. No pointer outputs. A blend is unresolved
 -- unless both endpoints agree. Never substitute the requested hash.
@@ -185,23 +205,28 @@ local function observe(actor,model,x,y,z,yaw,paused)
     emit("view",string.format("yaw=%s pitch=%s fov=%s active=%s prev=%s next=%s want=%s frozen=%s rain=%s wet=%s paused=%s",
         degrees(cy),fixed(cp,180,"%.2f"),fixed(fov,180,"%.2f"),flag(active),
         fixed(prev,4294967295,"%.0f"),fixed(nextHash,4294967295,"%.0f"),fixed(want,4294967295,"%.0f"),
-        flag(frozen),fixed(rain,100,"%.3f"),fixed(wet,100,"%.3f"),flag(paused)))
+        flag(frozen),fixed(rain,100,"%.6g"),fixed(wet,100,"%.3f"),flag(paused)))
     ground = if z and height and height >= 0 and coord(z-height) ~= "?" then z-height else nil
     emit("surface",string.format("id=%s interior=%s water=%s oncar=%s boat=%s car=%s seat=%s ground=%s snap=%s loaded=%s rt=%s done",
         probeText(actor,"handle"),fixed(inside,2147483647,"%d"),flag(water),flag(onCar),flag(boat),flag(car),fixed(seatIndex,99,"%.0f"),
         coord(ground),flag(snap),flag(loaded),fixed(rt,1,"%.3f")))
     local mobile = KIND == "drive" or KIND == "boat"
-    local desired = if mobile and yaw then VIEW[1]+yaw-START_YAW else VIEW[1]
-    latestView = CONFIRMED and fovSet and not taskBlocked and not unstreamed
-        and active == true and cy ~= nil and cp ~= nil and fov ~= nil and delta(cy,desired) <= 5
-        and math.abs(cp-VIEW[2]) <= 5 and math.abs(fov-VIEW[3]) <= 2
+    local desired = if mobile and yaw then yaw+relative else VIEW[1]
+    if SCOUT and not referenceFov and phase == "settle" and t-since >= SETTLE
+        and (cam or aimTicks == 5) and fov and fov > 0 and fov <= 180 then
+        referenceFov = fov
+    end
+    local grounded = if KIND == "on-foot" then ground ~= nil and math.abs(z-ground) <= 2 else snap == true
+    latestView = CONFIRMED and applied and not taskBlocked and not unstreamed
+        and (not ROUTE or active == true) and cy ~= nil and cp ~= nil and fov ~= nil and delta(cy,desired) <= 2
+        and (KIND ~= "on-foot" or (yaw ~= nil and delta(cy-yaw,relative) <= 2))
+        and math.abs(cp-VIEW[2]) <= 2 and referenceFov ~= nil and math.abs(fov-referenceFov) <= 1
         and match and frozen == true and paused == true and inside == 0 and loaded == true and water == false and onCar == false
-        and (ROUTE ~= nil or snap == true) and (not mobile or (seatIndex == -1 and boat == (KIND == "boat") and car == (KIND == "drive")))
-        and (WEATHER ~= "RAIN" or (type(rain) == "number" and rain <= 100 and rain >= 0.0005))
+        and (ROUTE ~= nil or grounded) and (not mobile or (seatIndex == -1 and boat == (KIND == "boat") and car == (KIND == "drive")))
+        and (WEATHER ~= "RAIN" or (type(rain) == "number" and rain <= 100 and rain > 0))
     if discover and phase ~= "load" then
         unsafe = unsafe or water == true or onCar == true or unstreamed
     end
-    if cam and not ROUTE and x and yaw then aim(x,y,z,yaw) end
 end
 local function state()
     local p = read("PLAYER::GET_PLAYER_PED","i32->h","handle",0)
@@ -263,7 +288,7 @@ local function stream(point)
     call("STREAMING::SET_FOCUS_POS_AND_VEL","v3,v3->",point[1],point[2],point[3],0,0,0)
     local ok,started = pcall(call,"STREAMING::LOAD_SCENE_START_SPHERE","v3,f32,i32->b",point[1],point[2],point[3],60,0)
     loading = ok and started == true
-    vise.log("suite "..ID.." LOAD_SCENE_START_SPHERE ok="..tostring(ok).." raw="..tostring(started))
+    enqueue("suite "..ID.." LOAD_SCENE_START_SPHERE ok="..tostring(ok).." raw="..string.sub(tostring(started),1,64))
     call("STREAMING::REQUEST_COLLISION_AT_COORD","v3->",point[1],point[2],point[3])
     stable = 0
 end
@@ -312,7 +337,7 @@ local function pose(seconds)
     assert(f < 1,"flight exhausted")
     local x,y,z = a[1]+f*dx,a[2]+f*dy,a[3]+f*dz
     call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET","h,v3,b,b,b,f32->",ped,x,y,z,false,false,false,0)
-    aim(x,y,z,START_YAW)
+    aim(x,y,z)
 end
 local function environment(hour,minute,weather)
     call("CLOCK::SET_CLOCK_TIME","i32,i32,i32,b->",hour,minute,0,false)
@@ -342,12 +367,9 @@ local function tick()
         nextSample = math.max(nextSample+SAMPLE_SECONDS,t)
         actor,driver,model,speed,x,y,z,clock = state()
     end
-    if not sample and cam and target ~= ped then
-        -- Keep a moving chase view smooth between telemetry samples.
-        local cx,cy,cz = vector("ENTITY::GET_ENTITY_COORDS",target)
-        local angle = heading(read("ENTITY::GET_ENTITY_HEADING","h->f32","rad",target))
-        assert(cx and angle,"missing chase pose")
-        aim(cx,cy,cz,angle)
+    if not PROVEN and not ROUTE and phase == "settle" and age >= SETTLE and aimTicks < 5 then
+        alignGameplay()
+        return -- only test a fresh read on a later tick
     end
     if ROUTE then
         if phase == "settle" and cam then pose(0)
@@ -373,15 +395,7 @@ local function tick()
     if not sample then return end
     if phase == "load" then
         if discover and age >= 20 then
-            -- A bad height may leave collision outside the load sphere.
-            -- Retry near the datum before marking the load unresolved.
-            if attempts == 0 and dest[3] ~= 0 then
-                clear()
-                stream({TP[1],TP[2],0,TP[4]})
-                attempts += 1
-                transition("load")
-                return
-            end
+            -- A load miss says nothing about altitude. Keep the requested seed.
             maxLoadMs = math.floor(age*1000)
             unstreamed = true
             emit("probe","stream=unavailable ok=0")
@@ -409,11 +423,10 @@ local function tick()
         transition("placed")
     elseif phase == "placed" then
         if age < 1 then return end
-        local retry = discover and not unsafe and not unstreamed and attempts < 2 and
-            (dest[3] == 0 or snap ~= true or (not ground and not missing["ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND"])
-                or (ground and (math.abs(z-dest[3]) > 2 or math.abs(z-ground) > 2)))
+        local retry = discover and not unsafe and not unstreamed and attempts < 2 and ground ~= nil
+            and (dest[3] == 0 or math.abs(z-dest[3]) > 2 or math.abs(z-ground) > 2)
         if SCOUT then
-            if not PROVEN then emit("probe","ground="..coord(ground).." attempt="..tostring(attempts+1).." done") end
+            if not PROVEN then emit("probe","ground="..(if ground then coord(ground) else "unavailable").." attempt="..tostring(attempts+1).." done") end
             if not retry then placed(x,y,z,clock) end
         else
             local distance = (x-dest[1])^2 + (y-dest[2])^2 + (z-dest[3])^2
@@ -424,7 +437,7 @@ local function tick()
             -- Retry with fresh streaming and another full second after snap.
             -- The lift below the call site adds the remaining 0.4 m.
             attempts += 1
-            local seed = if ground then ground+0.6 elseif attempts == 1 then 16 else 0
+            local seed = ground+0.6
             stream({TP[1],TP[2],seed,TP[4]})
             transition("load")
             return
@@ -464,21 +477,28 @@ local function tick()
             else transition("settle") end
         else transition("settle") end
     elseif phase == "settle" then
-        if not PROVEN and not cam then
-            cam = call("CAMERA::CREATE_CAMERA","u32,b->i32",0x397ED48C,true)
-            assert(type(cam) == "number" and cam ~= 0,"camera fallback")
-            if x then aim(x,y,z,START_YAW) else aim(dest[1],dest[2],dest[3],START_YAW) end
-            fovSet = command("CAMERA::SET_CAM_FOV","i32,f32->",cam,VIEW[3])
-            call("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",true,false,0,true,false,0)
+        if ROUTE and not cam then
+            local handle = read("CAMERA::CREATE_CAMERA","u32,b->i32","camera",0x397ED48C,true)
+            assert(handle and handle > 0,"camera fallback")
+            cam = handle
+            applied = true
+            aim(dest[1],dest[2],dest[3])
+            if VIEW[3] then applied = command("CAMERA::SET_CAM_FOV","i32,f32->",cam,VIEW[3]) and applied end
+            applied = command("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",true,false,0,true,false,0) and applied
             return
         end
+        if not PROVEN and not ROUTE and aimTicks < 5 then return end
         stable = if SCOUT or (latestView and speed < 0.5) then stable+1 else 0
         if not SCOUT and age >= SETTLE+5 and stable < 5 then
             latestView = false
         elseif stable < 5 or age < SETTLE then return end
         emit("world_done","max_load_ms="..tostring(maxLoadMs))
         if PROVEN then emit("view_ready","created_cam=unknown camera=unknown")
-        else emit("view_ready","created_cam=1 verified="..flag(latestView == true)) end
+        else
+            emit("view_ready",string.format("created_cam=%s verified=%s applied=%s yaw=%s rel=%s pitch=%s fov=%s frozen=1",
+                flag(cam ~= nil),flag(latestView == true),flag(applied),degrees(VIEW[1]),degrees(relative),
+                fixed(VIEW[2],89,"%.2f"),fixed(referenceFov,180,"%.2f")))
+        end
         moving = t
         transition("lead")
     elseif phase == "lead" then
@@ -507,7 +527,7 @@ local function tick()
     end
 end
 vise.on_tick(function(dt)
-    if phase == "over" then return end
+    if phase == "over" then flush() return end
     if type(dt) == "number" and dt > 0 then t += dt end
     local ok,err = pcall(tick)
     if not ok then
@@ -515,4 +535,5 @@ vise.on_tick(function(dt)
         pcall(emit,"failure",string.sub(string.gsub(tostring(err),"[^ -~]","?"),-128).." done")
         pcall(release)
     end
+    flush()
 end)

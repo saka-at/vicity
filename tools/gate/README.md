@@ -203,6 +203,10 @@ scenarios\suite-v1\sunset.scenario, changing only `name` to `s93-scout-probe`,
 s93-probe01|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_SHADER_OPT=1011967,VICITY_ALIAS_SHARE=0|<LAB>\A\shader-replace|<LAB>\probe.scenario|<LAB>\seeded|shot
 ```
 
+Use fresh batch names and row labels every time. The held runner skips
+an existing row log and can still exit zero. Require a matching
+`done <label> exit=...` in the new batch log and inspect the row verdict.
+
 Pass the following to held\batch21.ps1 for this and all subsequent jobs.
 
 ```powershell
@@ -227,8 +231,9 @@ S93 run=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa seq=165 tick_ms=15089 event=sample x=-1
 Outside ProvenOnly, each sample has two preceding records with the same tick. `view` reports final
 rendered yaw, pitch and FOV in degrees, camera rendering, previous/next and
 requested weather hashes, freeze, rain and puddle levels, clock pause.
-Only equal endpoints matching the request support stable weather. A transition
-or missing read is unresolved. Check actual wet pavement visually.
+Require both endpoints equal to the request, frozen=1 and positive
+rain for RAIN. Inspect wetness through settle in s93.log and wet pavement
+in the pictures. There is no puddle threshold.
 `surface` records hex actor identity, ped interior ID (zero is the exterior
 candidate), ped water and standing-on-vehicle flags, boat/car classification,
 estimated ground Z (actor Z minus height above ground), snap result, collision
@@ -240,8 +245,23 @@ failure after a successful read. Repeated fields use `?` or `unknown` for
 unavailable or inapplicable values. A signed hash or negative FOV is unusable.
 Scouts retain missing XYZ. Timed runs reject it as `missing position`.
 An incomplete record fails as `truncated trace`.
-The camera uses a fixed script view, 3 m behind on foot, 7 m following vehicle
-heading, or 1.5 m above the flight actor. Scouts request pitch -8 and FOV 60.
+Only the tick callback writes logs. The FIFO emits at most eight lines
+per tick (including streaming and cleanup), each at most 256 ASCII bytes.
+Loading and UI callbacks emit none. `tick_ms` is capture time even when
+delivery waits. A host drop reports `script log budget exceeded by host`
+separately from a sequence gap.
+
+After settle, gameplay scouts request relative heading zero and pitch -8
+degrees for five ticks. Check the packed `view_ready` request against the
+rendered `view` samples. A missing setter, explicit nil or false leaves
+`applied=0` even if a reading happens to match. A void return alone cannot
+prove success. Flight retains the scripted view 1.5 m above the actor and
+requires active=1. Gameplay has no script handle and shows active=?.
+Scouts leave FOV alone and use the first settled reading as the reference.
+Only a flight with an explicit scene FOV sets it. Check `cameraConfirmed`
+and `weatherConfirmed` on each card. Both need four on-time pins, with
+no drift through the end pin. These are diagnostic checks only.
+
 Check against the [VISE 0.3.1 host and title profile](https://github.com/letilav0/VISE/tree/v0.3.1)
 before enabling any local getter set. An installed plugin can differ.
 
@@ -274,8 +294,9 @@ Leave unknown Z empty or use `?` to seed the search at zero. A placement
 scout or survey can try three heights, with a new streaming request each
 time (up to 20 s each) and a second after each placement. It estimates
 ground from the observed actor Z and height, then retries one metre above
-that estimate when needed. A low seed without a usable height may need a
-higher probe. Inspect `groundProbes` and `placement`. The final `dz` stays
+that estimate when needed. Without a usable height it keeps the original
+seed and reports `ground=unavailable`. An unknown snap return alone never
+causes a retry. A load timeout never changes the seed. Inspect `groundProbes` and `placement`. The final `dz` stays
 relative to the original seed. Missing readings, large offsets, water and
 vehicles still get pictures. A load timeout can leave the actor over empty
 space. Never treat a placement attempt as evidence of collision. After an
@@ -336,7 +357,20 @@ guard_ms=3000 and validated=false. Set boot_presses to the scouted maximum
 (1..40 A presses at 3 s intervals, stopping at play detection). Set
 getters_confirmed=true on each verified scene and finally the suite only after
 checking camera, weather, exterior, clock, geometry, class and seat on the rig.
-Also fill `getters-confirmed` in that private manifest from real scout cards.
+To extract getter evidence from a kept run without changing the manifest:
+
+```powershell
+& "$gate\suite.ps1" Getters -FromTrace $runFolder
+```
+
+The command lists distinct sampled values (including preparation) from
+`s93.log`. For an incomplete visit it also reads matching lines from
+`s93-source.log` if present. Only complete continuous visits with a stable
+reading from motion readiness to release supply control candidates.
+`both=True` means zero and positive readings on separate visits. Angles,
+hashes and other fields without binary controls show `n/a`. Inspect the
+reported nonces, cards and pictures before copying the final JSON member
+into the private manifest. A spawn reading cannot fill a control.
 For each of `interior`, `water` and `oncar`, replace both nulls with objects
 containing `run` (the 32-character lowercase hex visit nonce) and `value`
 (the observed integer). Require a zero from the dry outdoor yard and a
@@ -355,7 +389,8 @@ The record never certifies a route.
 * `heading_deg` is initial actor yaw. `headings_deg` gives all four actor
   headings, starting with that value. `camera` is [initial yaw,pitch,FOV]
   in degrees. Vehicle yaw follows the actor with the same initial offset.
-  Allow 5 degrees circular heading/yaw, 5 pitch and 2 FOV. `minute_of_day`
+  Allow 5 degrees actor heading, 2 circular camera yaw, 2 pitch and 1 FOV
+  at marker, 10 s, 20 s and end. `minute_of_day`
   must match the scenario. Keep any blend, interior, missing or wrong read
   out of comparisons.
 * `setup` is an ordered array of strings `seconds pad-step` relative to settled

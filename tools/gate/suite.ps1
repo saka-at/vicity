@@ -1,5 +1,5 @@
 # Offline only. Load gate functions without evaluating its command line or launch path.
-param([string]$Action,[switch]$ProvenOnly,[string]$Scene,[string]$Points,[string]$Job,[string]$A,[string]$B,[string]$Cache,
+param([string]$Action,[string]$FromTrace,[switch]$ProvenOnly,[string]$Scene,[string]$Points,[string]$Job,[string]$A,[string]$B,[string]$Cache,
     [string]$SeedSha,[string]$SaveSha,[string]$ReporterSha,[string]$Lane='warm',
     [string]$Size='Full7',[int]$Pairs=1,[switch]$Repeat,[switch]$Shot,
     [string]$Lab,[string]$GateRoot="$env:LOCALAPPDATA\vicity\vicity-gate")
@@ -91,7 +91,12 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
     $axisSeen=$resetSeen=$false
     foreach ($frame in (Read-SuiteFrames $trace $nonce)) {
         if ($frame.event -eq 'world_done') { Assert-SuiteLoad $frame.detail }
-        if ($frame.event -eq 'view_ready' -and $frame.detail -ne ' created_cam=1 verified=1') { throw 'missing camera handle or verification' }
+        if ($frame.event -eq 'view_ready') {
+            $request=Read-SuiteRequest $frame.detail
+            if ($request.applied -ne '1' -or $request.verified -ne '1' -or ($request.scripted -eq '1') -ne ($entry.kind -eq 'flyover')) {
+                throw 'missing camera application or verification'
+            }
+        }
         if ($frame.event -ne 'sample') { $events+=$frame.event; continue }
         $at=$frame.at; $fields=$frame.fields; $v=$frame.view; $s=$frame.surface
         if ($needsAxis -and $at -ge $start -and $s.rt -ne '?') {
@@ -106,10 +111,11 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
         if ($s.id -eq 'unknown' -or ($identity -and $s.id -cne $identity)) { throw 'actor identity changed' }
         $identity=$s.id
         if ($s.interior -ne '0' -or $s.loaded -ne '1' -or $s.water -ne '0' -or $s.oncar -ne '0' -or
-            ($entry.kind -ne 'flyover' -and $s.snap -ne '1') -or ($entry.kind -eq 'drive' -and ($s.boat -ne '0' -or $s.car -ne '1')) -or
+            ($entry.kind -eq 'on-foot' -and ($s.ground -eq '?' -or [math]::Abs([double]$fields.z-[double]$s.ground) -gt 2)) -or
+            ($entry.kind -in 'drive','boat' -and $s.snap -ne '1') -or ($entry.kind -eq 'drive' -and ($s.boat -ne '0' -or $s.car -ne '1')) -or
             ($entry.kind -eq 'boat' -and $s.boat -ne '1')) { throw 'interior, surface or load state' }
-        if ($v.want -eq '?' -or $v.prev -ne $v.want -or $v.next -ne $v.want -or $v.frozen -ne '1' -or $v.paused -ne '1' -or
-            '?' -in $fields.hour,$fields.minute -or ([int]$fields.hour*60+[int]$fields.minute) -ne $entry.minute_of_day -or ($entry.id -eq 'wet-night' -and ($v.rain -eq '?' -or [double]$v.rain -le 0))) { throw 'weather or clock' }
+        if (!(Test-SuiteWeather $v ($entry.id -eq 'wet-night')) -or $v.paused -ne '1' -or
+            '?' -in $fields.hour,$fields.minute -or ([int]$fields.hour*60+[int]$fields.minute) -ne $entry.minute_of_day) { throw 'weather or clock' }
         if ($entry.kind -in 'boat','drive' -and ($actor -ne 'vehicle' -or $s.seat -ne '-1' -or $fields.driver -ne '1' -or
             $fields.model -cne $entry.model)) { throw 'seat/model lost' }
         if ($entry.kind -in 'on-foot','flyover' -and $actor -ne 'ped') { throw 'unexpected vehicle' }
@@ -117,10 +123,10 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
         $yaw=ConvertTo-Number $fields.yaw 0 360 'yaw'
         $expected=[double]$entry.camera[0]
         if ($entry.kind -in 'drive','boat') { $expected+=$yaw-$entry.heading_deg }
-        if ($v.active -ne '1' -or '?' -in $v.yaw,$v.pitch,$v.fov -or
-            [math]::Abs(([double]$v.yaw-$expected+900)%360-180) -gt 5 -or
-            [math]::Abs([double]$v.pitch-$entry.camera[1]) -gt 5 -or
-            [math]::Abs([double]$v.fov-$entry.camera[2]) -gt 2) { throw 'camera drift' }
+        if ($entry.kind -eq 'on-foot' -and !(Test-SuiteCamera $v ($expected+$yaw-$entry.heading_deg) $entry.camera[1] $entry.camera[2] $false)) {
+            throw 'relative camera drift'
+        }
+        if (!(Test-SuiteCamera $v $expected $entry.camera[1] $entry.camera[2] ($entry.kind -eq 'flyover'))) { throw 'camera drift' }
         $xyz=@(foreach ($k in 'x','y','z') { ConvertTo-Number $fields[$k] -100000 100000 $k })
         if ($entry.kind -eq 'on-foot') { Assert-Checkpoint $entry 0 $xyz $speed }
         $target=if ($index -eq 3) { $end } else { $start.AddSeconds(10*$index) }
@@ -337,9 +343,100 @@ function New-SuiteSurvey($points,$job,[string]$workspace=$PWD.Path,[switch]$Prov
     $lines | Set-Content -LiteralPath "$job\survey.scenario" -Encoding ascii
     Write-Host "diagnostic only / validated=false / $job\survey.scenario"
 }
+# Print observations even for an incomplete probe, but never offer spawn,
+# mixed readings, or discontinuous visits as two-sided control evidence.
+function Get-SuiteGetters($folder) {
+    if (!$folder) { throw 'supply -FromTrace run folder' }
+    $columns=[ordered]@{
+        view='yaw','pitch','fov','active','prev','next','frozen','rain','wet','paused'
+        surface='interior','water','oncar','boat','car','seat','ground','snap','loaded','rt'
+        sample='x','y','z','yaw','speed','hour','minute','driver','model'
+    }
+    $values=[ordered]@{}
+    $controls=[ordered]@{}
+    foreach ($event in $columns.Keys) {
+        foreach ($field in $columns[$event]) { $values["$event.$field"]=@{} }
+    }
+    $recorded=(Get-SuiteManifest $root93).'getters-confirmed'
+    $source=Join-Path $folder 's93-source.log'
+    $lines=Get-Content -LiteralPath (Join-Path $folder 's93.log')
+    $groups=@($lines | Group-Object {
+        if ($_ -cnotmatch '^\S+Z S93 run=([a-f0-9]{32}) ') { throw 'invalid trace header' }
+        $Matches[1]
+    })
+    if (!$groups.Count) { throw 'empty trace' }
+    $binary='interior','water','oncar','active','frozen','paused','boat','car','snap','loaded','driver','rain','wet','speed','rt'
+    foreach ($group in $groups) {
+        $run=$group.Name
+        $visit=@{}
+        $legacy=[bool]($group.Group -match ' created_cam=unknown camera=unknown')
+        try {
+            $frames=@(Read-SuiteFrames $group.Group $run -Scout -ProvenOnly:$legacy)
+            $complete=(($frames.event -ne 'sample') -join ',') -eq 'setup,world_done,view_ready,motion_ready,release'
+        } catch {
+            Write-Warning "$run incomplete evidence - $_"
+            $complete=$false
+        }
+        $observations=$group.Group
+        if (!$complete -and (Test-Path -LiteralPath $source -PathType Leaf)) {
+            # A host drop stops gate capture. Recover diagnostics only.
+            $observations=@($observations)+@(Get-Content -LiteralPath $source | Where-Object { $_.Contains("S93 run=$run ") })
+        }
+        $live=$false
+        foreach ($line in $observations) {
+            if ($line -match ' event=motion_ready(?: |$)') { $live=$true; continue }
+            if ($line -cnotmatch ' event=(view|sample|surface)( .+)$') { continue }
+            $event=$Matches[1]; $detail=$Matches[2]
+            $obs=if ($event -eq 'sample') { Read-SuiteSample $detail -Scout -ProvenOnly:$legacy }
+                else { Read-SuiteObservation $event $detail }
+            foreach ($field in $columns[$event]) {
+                $value=$obs[$field]
+                $key="$event.$field"
+                if ($value -notin '?','unknown') { $values[$key][$value]=$true }
+                if ($complete -and $live) {
+                    if (!$visit[$key]) { $visit[$key]=@{} }
+                    $visit[$key][$value]=$true
+                }
+            }
+        }
+        foreach ($key in $visit.Keys) {
+            if ($visit[$key].Count -ne 1) { continue }
+            $value=@($visit[$key].Keys)[0]
+            $field=$key.Split('.')[1]
+            if ($field -notin $binary -or
+                $value -in '?','unknown' -or [double]$value -lt 0 -or ($field -eq 'interior' -and [long]$value -gt 2147483647)) { continue }
+            $side=if ([double]$value -eq 0) { 'negative' } else { 'positive' }
+            if ($field -in 'interior','oncar','water' -and $recorded.$field.$side.run -ceq $run -and
+                $recorded.$field.$side.value -eq [int]$value) { "$field $side matches recorded value and run $run" }
+            if (!$controls[$key]) { $controls[$key]=[ordered]@{negative=$null;positive=$null} }
+            if (!$controls[$key][$side]) {
+                $number=if ($field -in 'interior','water','oncar') { [int]$value } else { [double]$value }
+                $controls[$key][$side]=[ordered]@{run=$run;value=$number}
+            }
+        }
+    }
+    foreach ($key in $values.Keys) {
+        $seen=($values[$key].Keys | Sort-Object) -join ','
+        if (!$seen) { $seen='unavailable' }
+        $pair=$controls[$key]
+        $both=if ($key.Split('.')[1] -in $binary) { [bool]($pair.negative -and $pair.positive) } else { 'n/a' }
+        "$key values=$seen both=$both negative=$($pair.negative.run) positive=$($pair.positive.run)"
+    }
+    $record=[ordered]@{}
+    foreach ($field in 'interior','water','oncar') {
+        $record[$field]=$controls["surface.$field"]
+        if (!$record[$field]) { $record[$field]=[ordered]@{negative=$null;positive=$null} }
+    }
+    "Candidate only - verify visits against pictures before recording"
+    @{ 'getters-confirmed'=$record } | ConvertTo-Json -Depth 5 -Compress
+}
 if ($MyInvocation.InvocationName -eq '.') { return }
 try {
     if ($ProvenOnly -and $Action -ne 'Scout') { throw 'ProvenOnly requires Scout' }
+    if ($Action -eq 'Getters') {
+        Get-SuiteGetters $FromTrace
+        exit 0
+    }
     if ($Action -eq 'Check') {
         $manifest=Get-SuiteManifest $root93
         if ($Scene -cnotin $manifest.scenes.id) { throw 'supply -Scene with one of the seven IDs' }
@@ -366,7 +463,7 @@ try {
         Write-Host "-JobFile $Job\$name.txt -RunnerArgs `"-Gate $Here\gate.ps1 -Reporter $reporter`""
         exit 0
     }
-    if ($Action -ne 'Collect') { throw 'expected Check, Scout, Plan or Collect' }
+    if ($Action -ne 'Collect') { throw 'expected Check, Scout, Getters, Plan or Collect' }
     if (!$Lab) { throw 'supply -Lab for held logs' }
     $saved=Get-Content -Raw -LiteralPath "$Job\plan.json" | ConvertFrom-Json
     $plan=New-Matrix $saved.config
