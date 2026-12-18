@@ -139,6 +139,15 @@ class Reader(unittest.TestCase):
                 gate(edges)
                 self.check(text, *opts, "--segment", "phone1", code=2)
 
+    def test_legacy_failure_does_not_invent_zero_telemetry(self):
+        c = capture()
+        c.rows[0][6] = 5
+        meters(c)
+        out = self.check(file(c, flags=19), "--stats", code=2)
+        self.assertIn("I/O total and sample count unavailable", out)
+        self.assertNotIn("io_total_ms=", out)
+        self.assertIn("flags=19", out)
+
     def test_loss_stats_survive_early_rejection(self):
         c = capture()
         meters(c)

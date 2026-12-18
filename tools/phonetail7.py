@@ -1123,6 +1123,12 @@ def failed_stats(path):
     print("UNVERIFIED diagnostic telemetry (no conclusions)")
     try:
         with open(path, "rb") as file:
+            header = file.readline(512)
+            anchor = file.readline(512).split(b",")
+            # r5 left both Clock fields at their default zero. The exit
+            # log alone had those measurements.
+            clock_counters = (header == HEADER and len(anchor) == 18 and anchor[3] == b"Anchor"
+                              and anchor[6] in (b"6", b"7"))
             size = file.seek(0, 2)
             print(f"bytes={size}")
             file.seek(max(0, size - (4 << 20)))
@@ -1142,7 +1148,10 @@ def failed_stats(path):
                         print(f"cap={r.why} anomalies={r.frame} drains={r.done} longest_ms={ms*r.graphics:.3f} "
                               f"total_ms={ms*r.compute:.3f} io_max_ms={ms*r.fence:.3f} high_water={r.lists}")
                     if r.kind == "Clock":
-                        print(f"io_total_ms={ms*r.graphics:.3f} samples={r.compute}")
+                        if clock_counters:
+                            print(f"io_total_ms={ms*r.graphics:.3f} samples={r.compute}")
+                        else:
+                            print("I/O total and sample count unavailable for this format")
                     if r.kind == "End":
                         print(f"rows={r.row+1} flags={r.lists} head={r.target} tail={r.done} dropped={int(f[15])} "
                               f"skipped={r.compute} discarded={r.graphics} closed={r.fence} stop={r.qpc}")
