@@ -207,34 +207,86 @@ Pass the following to held\batch21.ps1 for this and all subsequent jobs.
 -RunnerArgs "-Gate <STAGE>\gate\gate.ps1 -Reporter <STAGE>\vicity-gate.exe"
 ```
 
-The local probe requests the coast at noon, then the indoor metro negative at
-23:00 RAIN with a 90 degree turn. Look in the run's s93.log and s93-source.log.
-Check both `event=probe placed` lines. Each compares the first read at least
-one script second after the move with the requested scene point. Check
-`d` in metres against 1 m and the metro clock against `hour=23 minute=0`.
-RAIN is a request. Neither weather nor interior status is read back.
-Probe handles are lowercase byte hex. Samples carry actor type and driver
-status (0, 1 or unknown). XYZ and speed come from three numeric returns.
-Positions are metres, speed is reported in m/s pending a moving check, and
-yaw is converted from radians to degrees. Incomplete or non-printable
-samples fail with `truncated trace`. This example uses synthetic values.
+The probe requests the sunset candidate at noon, then the metro negative at
+23:00 RAIN. Inspect both `event=probe placed` lines in s93.log and s93-source.log.
+The first fresh sample at least one script second after each placement gives
+`xy` = horizontal miss in metres and `dz` = actor Z minus requested Z
+**before** the +0.4 m ped or +0.8 m car lift. Ground snap and entity origin
+affect dz. Metro uses only the lift. Screen fixed feet at xy <= 1 m and
+|dz| <= 2 m separately. Neither proves settling. Frozen checkpoints still
+use **3D distance to the observed pin**.
+
+One synthetic sample follows.
 
 ```text
 S93 run=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa seq=165 tick_ms=15089 event=sample x=-1102.213 y=789.837 z=5.900 yaw=0.00 speed=0.00 hour=12 minute=0 actor=ped driver=0 model=0x6B13B6B43F959856
 ```
 
-Look for the raw LOAD_SCENE_START_SPHERE result in s93-source.log. Only
-a true start requires scene-loaded confirmation. Collision must be ready
-within 20 s at each placement. Slow collision at the far metro point can end
-the probe early with `collision/load timeout` before release. The gate requires
-`max_load_ms` in the script's world_done reply, so keep the two files together.
-An unoccupied actor cannot probe the driver getter safely. Repeat in an
-occupied discovery session. Use `s93-scout-<local-id>` with a single 30 s
-ground segment for manual discovery without the automatic metro move.
+Each sample has two preceding records with the same tick. `view` reports final
+rendered yaw, pitch and FOV in degrees, camera rendering, previous/next and
+requested weather hashes, freeze, rain and puddle levels, clock pause.
+Only equal endpoints matching the request support stable weather. A transition
+or missing read is unresolved. Check actual wet pavement visually.
+`surface` records hex actor identity, ped interior ID (zero is the exterior
+candidate), ped water and standing-on-vehicle flags, boat/car classification,
+estimated ground Z (actor Z minus height above ground), snap result, collision
+and optional accelerator response. Check the returned seat and driver -1 identity.
+Speed is vector magnitude in presumed m/s. Exact units, flags, VISE revision
+and observer cost need a rig check. Missing values use ? or unknown. Missing
+XYZ fails as `missing position`. A malformed sample fails as `truncated trace`.
+The camera uses a fixed script view, 3 m behind on foot, 7 m following vehicle
+heading, or 1.5 m above the flight actor. Scouts request pitch -8 and FOV 60.
+Check against the [VISE 0.3.1 host and title profile](https://github.com/letilav0/VISE/tree/v0.3.1)
+before enabling any local getter set. An installed plugin can differ.
+
+### Survey and moving scouts
+
+Make an ASCII CSV from known candidates. Use 1 to 20 unique lowercase labels
+(letters, digits and hyphens, at most 32 characters). These two rows reproduce
+earlier requests, with no claim about what is visible.
+
+```csv
+x,y,z,heading,time,weather,label
+-1118,791,6,90,12:00,CLEAR,yard
+-1108,820,6,180,23:00,RAIN,wet
+```
+
+```powershell
+& "$gate\suite.ps1" Scout -Points "$lab\points.csv" -Job "$lab\survey01"
+& "$gate\suite.ps1" Check -Scene house
+```
+
+Scout only writes `survey01\survey.scenario`. Use that path in field seven
+of the held shot row above. One process visits the points in order, one script
+reload per point after release, with 10 s settle (30 for rain/thunder),
+3 s guard and a 30 s segment each. A 20 s load timeout skips the point.
+A bad snap, water, standing on a vehicle, missing surface data or suspect
+height at placement requests a return to the previous position and skips
+the point. A roof at the expected height cannot be ruled out. Use plausible
+street elevations and inspect every burst. Other errors abort the survey.
+Keep the unvisited cards. Never use a survey for timing.
+
+For a single location or a flight, copy its scenario, change only `name` to
+`s93-scout-<local-id>` and use the same held runner. Use the checked-in
+low-flyover corridor to record the first moving pins. Each scout produces
+`s93-<segment>.json` in the run folder with the nonce, requests, receipt
+times, issues and four sampled pins when available. Inspect the complete
+trace too. Pictures are requested at marker +5/+10/+15/+20 s in **visual jobs only**.
+Use the UTC `segment <id> starts`, `suite picture <id> offset_s=... utc=...`
+and `segment <id> ends` lines. The offline shots reader needs a separate diagnostic
+mode accepting only the intentional scout/visual rejection and clean restore.
+Match exactly one frame by creation UTC within two seconds of each request
+and before segment end. Ignore the automatic 0/4/28/78 startup group.
+Missing or ambiguous bursts and smooth gradients need
+review. A collision-ready point can still have a blank image.
+
 Scout and picture jobs deliberately receive a measurement rejection even when
-successful (expected gate FAIL, exit 2). Investigate every other error. A
-failed getter, missing view or unusable control sequence needs investigation,
-never a substituted request value.
+successful (expected gate FAIL, exit 2). Investigate every other error. Check
+is offline, tests only the named definition and lane, and ignores the suite
+master switch. Plan and actual non-scout runs require both confirmations.
+Use `powershell -NoProfile -ExecutionPolicy Bypass -File` with suite.ps1 for
+a single-line refusal and exit 1. Refusals throw inside a caller script so a
+wrapper cannot silently return success unless it explicitly handles the error.
 
 ### Freeze the data
 
@@ -243,7 +295,7 @@ three followed by sunset, wet-night, low-flyover, water). Keep the common header
 and one 30 s world segment. Replace every angle-bracket line with scouted
 coordinates or ordinary timed pad lines. Remove unused trial lines. Verify even
 the sunset seed. Feet stay still. Teleport the occupied cars to the road,
-and only the pedestrian to the dock. Start each drive and boat with nonzero
+and only the pedestrian to the dock. Start each pad replay with nonzero
 right trigger at zero. Use exactly two flight points, at least 38 seconds
 apart at the chosen speed, with room for observed motion, a 3 s guard, the
 segment and release. No lap. Keep pictures separate with Plan -Shot.
@@ -251,30 +303,60 @@ segment and release. No lap. Keep pictures separate with Plan -Shot.
 Edit `scenarios\suite-v1\routes.json` locally. Keep version, order, kind,
 guard_ms=3000 and validated=false. Set boot_presses to the scouted maximum
 (1..40 A presses at 3 s intervals, stopping at play detection). Set
-getters_confirmed=true only after verifying the by-value co-op candidates in
-VISE, including position, speed, radians, clock, model and driver as applicable.
+getters_confirmed=true on each verified scene and finally the suite only after
+checking camera, weather, exterior, clock, geometry, class and seat on the rig.
 This enables timed observation. It never certifies a route.
 
 * `pins` is four numerical [x,y,z] arrays for the observed actor at the marker,
   10 s, 20 s and end. Use actual vehicle centres for car and boat. Tighten
-  `radius_m` as needed. Moving pins must all be more than two radii apart.
-* `heading_deg` is the measured initial actor yaw in degrees, 0 to 360.
-  The 5 degree comparison wraps at 360 before display rounding.
-  `camera` is a scouting note in the form `mode yaw pitch fov`, a single word
-  and three numbers in degrees. Inspect the shot separately. The note supplies
-  no camera evidence.
+  `radius_m` within the limits of 1 m on foot and 5 m to the declared cap
+  for motion. Moving pins must all be more than two radii apart.
+* `heading_deg` is initial actor yaw. `headings_deg` gives all four actor
+  headings, starting with that value. `camera` is [initial yaw,pitch,FOV]
+  in degrees. Vehicle yaw follows the actor with the same initial offset.
+  Allow 5 degrees circular heading/yaw, 5 pitch and 2 FOV. `minute_of_day`
+  must match the scenario. Keep any blend, interior, missing or wrong read
+  out of comparisons.
 * `setup` is an ordered array of strings `seconds pad-step` relative to settled
   door/dock or pedestrian placement, e.g. `"0 press Y 150"` only if confirmed.
   Finish alignment and release setup inputs before timing. Use [] if unneeded
   on foot. Both drives need `door` = [x,y,z,yaw_degrees]. Drives and boat
-  need a recorded boarding sequence, `seat` = -1 and `model` as the exact
-  trace string (`0x` followed by 16 hex digits, preserving case, e.g.
+  need a boarding task or recorded sequence, `seat` = -1 and `model` as the exact
+  trace string (`0x` followed by 16 uppercase hex digits, e.g.
   `"0x6B13B6B43F959856"` is the observed pedestrian model).
   Leave irrelevant fields null.
 * `scenario_sha256` is SHA-256 over UTF-8 normalized scenario lines joined by
   LF without final LF. From the staged gate directory, obtain it after edits
   with `. .\suite.ps1` then `(Read-Scenario "$PWD\scenarios\suite-v1\city.scenario").Sha`
   for each ID. Preserve the frozen directory through collection.
+
+### Vehicle discovery and replay
+
+Use the isolated progress-70 bench only. Require a reproducible empty parked
+car or moored boat within 8 m. With a confirmed model, seat and door/dock,
+set the local scene's `vehicle_confirmed=true`. Set `task` to [destination X,
+Y,Z,speed in m/s], remove **all** timed pad lines and set setup to [] to
+try a nearby model lookup, driver warp and one straight drive task at the
+end of the script guard. Verify the class, operator and movement separately.
+There is no verified spawn lifecycle. Boat task handling is unproven.
+A car is placed at the road start after boarding. The boat stays afloat
+at the dock. Never substitute a ped or flight for either.
+
+If the task fails, set task to null and record each real route separately.
+Use two 30 s foreground manual scouts per vehicle on the bench. In the first,
+start on foot at the door/dock, board at the segment marker and let the
+vehicle rest. Take the boarding lines from `input-recorded-segments.txt`
+into setup, trimming idle time and releasing controls. In the second, replay
+setup with `name s93-scout-replay-<id>`, the actual segment ID and no timed
+pad steps, then drive by hand for the full marked 30 s. Save the original
+two recordings privately. Copy the second segment's timed steps into
+`<id>.scenario`, starting with positive right trigger at zero. Verify with a
+fresh unattended replay scout. A reproducible start remains essential.
+Set `control_hash` to the lab-confirmed decimal u32 accelerator control for
+group 0. Until mapped, rt stays ? and Plan blocks pad drives. Collect requires
+a positive title control read in the first second and a zero after the end.
+Parsing, sampled response and actual motion are distinct. Per-command HLE
+delivery, boot presses, automatic releases and full neutral remain unproved.
 
 ### Plan and Collect
 
@@ -319,8 +401,8 @@ tool failure. No winner or cross-scene score.
 `gate_admitted` requires the ordinary comparison and clean terminal and
 provenance checks. `route_observed` covers the available actor trace,
 checkpoints, timing, input writes and activity screen. Log timestamps are
-receipt times. `view_ready` acknowledges preparation only. Camera rendering,
-weather, interior, actual control, input consumption, complete stream coverage
+receipt times. `view_ready` acknowledges preparation only.
+Player control, per-step consumption, complete stream coverage
 and continuous quality remain unknown. The stream estimate sums only logged
 events inside kept intervals. Review pictures, traffic, speed, streaming,
 environment, camera, boat wake and setup manually before using diagnostics.
@@ -443,7 +525,7 @@ CPU and GPU time from the game: for numbers to compare, leave the PC alone or ex
 
 ## Pictures
 
-The layer saves a frame as a PNG right before each segment's clock starts (`frames\`, through `VICITY_CAPTURE`),
+Outside suite mode the layer saves a frame as a PNG right before each segment's clock starts (`frames\`, through `VICITY_CAPTURE`),
 so that a run shows where it was and in what light; the gate's line `picture asked at ... for segment ...` says
 which is which (the frame saved next after that moment). A saved frame is shown without frame generation and read
 back from the card, which costs that frame some time: the segment's picture is taken outside the measurement for

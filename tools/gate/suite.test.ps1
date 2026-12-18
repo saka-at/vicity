@@ -1,4 +1,5 @@
 # Windows PowerShell 5.1. Synthetic files only, no launcher or executable.
+param([string]$Luau)
 . "$PSScriptRoot\suite.ps1"
 $passed=0
 function Check($ok,$what) {
@@ -31,6 +32,10 @@ $poll=[scriptblock]::Create($loops[0].Extent.Text.Replace('[VicityGate.Mem]','[S
 
 $model='0x6B13B6B43F959856'
 $sample="sample x=0.000 y=0.000 z=0.000 yaw=0.00 speed=1.00 hour=12 minute=0 actor=vehicle driver=1 model=$model"
+$view='view yaw=0.00 pitch=0.00 fov=60.00 active=1 prev=1 next=1 want=1 frozen=1 rain=0.000 wet=0.000 paused=1'
+$surface="surface id=$('b'*32) interior=0 water=0 oncar=0 boat=0 car=1 seat=-1 ground=0.000 snap=1 loaded=1 rt=0.550 done"
+$placed='probe placed x=0.000 y=0.000 z=1.824 req_x=0.000 req_y=0.000 req_z=0.000 xy=0.000 dz=1.824 hour=12 minute=0 done'
+$getter='probe CLOCK::GET_CLOCK_HOURS sig=->i32 candidate_units=hour raw=number:12 ok=1'
 function Invoke-TestLoop($case) {
     $Bin=$runDir=Join-Path $tmp $case
     New-Item -ItemType Directory $Bin | Out-Null
@@ -40,6 +45,7 @@ function Invoke-TestLoop($case) {
     [IO.File]::WriteAllText($liveFile,'')
     [SuiteTestCounters]::Memory=$null; $MemoryStopMB=100
     $id=if ($case -in 'append','retry','missed') { 'city' } else { 'low-flyover' }
+    if ($case -in 'probe','survey') { $id=$case }
     $path="$tmp\$id.scenario"
     $sc=Read-Scenario $path
     $suite=Get-SuiteRoute (Get-SuiteManifest $tmp) $tmp $path $sc $policy
@@ -47,7 +53,7 @@ function Invoke-TestLoop($case) {
     $suite.Boot=if ($case -eq 'cap') { 2 } else { 4 }
     $clock=@{Elapsed=@{TotalSeconds=0.0}}
     $proc=@{HasExited=$false;Handle=$clock}
-    $Foreground=$NoPictures=$true; $MaxBackgroundCpuPercent=12
+    $frames=$Bin; $Foreground=$true; $NoPictures=$case -ne 'probe'; $MaxBackgroundCpuPercent=12
     $PlayDraws=1000; $PlayLines=2; $WorldTimeout=45; $BootTimeout=600
     $phase='boot'; $why=''; $ended=$firstFrame=$false; $segIndex=-1
     $seg=$pictureAt=$stallAt=$null; $routeId=''; $routeRan=$false; $held=@{}
@@ -68,6 +74,7 @@ function Invoke-TestLoop($case) {
         }
     }
     function Write-Reply($event) {
+        if ($event -like 'sample x=0.000 y=0.000 *') { Write-Reply $view; Write-Reply $surface }
         $fake.seq++
         $tick=[int]($clock.Elapsed.TotalSeconds*1000)
         $line="S93 run=$($suite.Nonce) seq=$($fake.seq) tick_ms=$tick event=$event`n"
@@ -79,11 +86,12 @@ function Invoke-TestLoop($case) {
             if ($case -eq 'retry') { $fake.padLock.Dispose() }
             return
         }
-        if (++$fake.polls -gt 120) { throw "poll limit $case $phase" }
+        if (++$fake.polls -gt 200) { throw "poll limit $case $phase" }
         $t=$clock.Elapsed.TotalSeconds
         $clock.Elapsed.TotalSeconds=switch ($phase) {
             boot { if (!$t) { 1 } else { $t+3 } }
             warmup { $phaseEnd }
+            next { $t+0.1 }
             prepare { if ($case -eq 'late') { $phaseEnd } else { $t+1 } }
             guard { $t+0.5 }
             segment { $t+0.5 }
@@ -92,6 +100,11 @@ function Invoke-TestLoop($case) {
         }
     }
     function Read-NewLines {
+        if ($case -eq 'probe' -and (Test-Path -LiteralPath "$frames\now")) {
+            # File consumption is observed on the following half-second poll.
+            $fake.pictureTimes+=@($now-$segStart)
+            Remove-Item -LiteralPath "$frames\now"
+        }
         if ($case -eq "device-$phase") { return 'host GPU device removed' }
         if ($phase -eq 'segment') {
             if ($case -eq 'quitTimed') { $proc.HasExited=$true; return }
@@ -116,18 +129,31 @@ function Invoke-TestLoop($case) {
                 }
             }
             if (!$suite.Stage) {
+                if ($case -eq 'probe') { Write-Reply $getter; Write-Reply $placed }
+                if ($case -eq 'survey' -and !$segIndex) {
+                    Write-Reply 'skip unstreamed'
+                    Write-Reply 'release'
+                    $fake.seq=0
+                    $fake.scriptLock.Dispose()
+                    $fake.scriptLock=$null
+                    return
+                }
                 Write-Reply 'setup'
                 if ($suite.Setup.Count) { return }
             }
             if ($case -eq 'noEvidence') { Write-Reply 'world_done'; return }
             if ($case -eq 'collision') { Write-Reply 'world_done max_load_ms=20000'; return }
             Write-Reply 'world_done max_load_ms=19999'
-            Write-Reply 'view_ready created_cam=1 camera=unknown'
+            Write-Reply 'view_ready created_cam=1 verified=1'
             Write-Reply 'motion_ready'
             if ($case -eq 'duplicate') { $fake.seq--; Write-Reply 'motion_ready' }
             Write-Reply $sample
             if ($case -eq 'stall') { return 'vicity_gpu::stall: no frame begun for 30 s (stub)' }
         } elseif ($phase -eq 'guard' -or $phase -eq 'segment') {
+            if ($case -eq 'probe' -and $phase -eq 'segment' -and !$fake.metro) {
+                $fake.metro=$true
+                Write-Reply ($placed.Replace('dz=1.824 hour=12','dz=-1.671 hour=23'))
+            }
             if ($case -eq 'stale') { return }
             if ($case -eq 'early') { Write-Reply 'release'; return }
             if ($phase -eq 'guard' -and $now -ge $suite.Ready+3) {
@@ -151,6 +177,61 @@ function Invoke-TestLoop($case) {
       suite=$suite;rejections=$rejections;step=$stepIndex}
 }
 
+# Optional stock Luau CLI with a synthetic, by-value VISE host.
+function Test-LuauRoute($route,$segment) {
+    $stub=@'
+local tickFn
+local player,empty,car = string.rep("\1",16),string.rep("\0",16),string.rep("\2",16)
+local occupied = false
+local x,y,z,yaw,h,m,w,active,pitch,rotation = 0,0,0,0,12,0,1,false,0,0
+local function invoke(name,sig,a,b,c,d)
+    local n=name:match("::(.+)")
+    if n=="GET_PLAYER_PED" then return player
+    elseif n=="GET_VEHICLE_PED_IS_USING" then return if occupied then car else empty
+    elseif n=="GET_SEAT_PED_IS_USING" then return -1
+    elseif n=="GET_CLOSEST_VEHICLE" then return car
+    elseif n=="GET_PED_IN_VEHICLE_SEAT" then return if occupied then player else empty
+    elseif n=="TASK_WARP_PED_INTO_VEHICLE" then occupied=true
+    elseif n=="TASK_VEHICLE_DRIVE_STRAIGHT_TO_POINT" then print("task sent")
+    elseif n=="GET_ENTITY_SPEED" or n=="GET_INTERIOR_FROM_ENTITY" or n=="GET_CONTROL_NORMAL" then return 0
+    elseif n=="GET_ENTITY_MODEL" then return "0x6b13b6b43f959856"
+    elseif n=="GET_ENTITY_COORDS" then return x,y,z
+    elseif n=="GET_ENTITY_SPEED_VECTOR" then return 0,0,0
+    elseif n=="SET_ENTITY_COORDS_NO_OFFSET" then x,y,z=b,c,d
+    elseif n=="SET_ENTITY_HEADING" then yaw=b
+    elseif n=="GET_ENTITY_HEADING" then return if yaw == 0 then math.rad(359.996) else yaw
+    elseif n=="GET_ENTITY_HEIGHT_ABOVE_GROUND" then return 0.4
+    elseif n=="SET_CLOCK_TIME" then h,m=a,b
+    elseif n=="GET_CLOCK_HOURS" then return h
+    elseif n=="GET_CLOCK_MINUTES" then return m
+    elseif n=="CREATE_CAMERA" then return 1
+    elseif n=="RENDER_SCRIPT_CAMS" then active=a
+    elseif n=="IS_CAM_RENDERING" then return active
+    elseif n=="SET_CAM_ROT" then pitch,rotation=b,d
+    elseif n=="GET_FINAL_RENDERED_CAM_ROT" then return pitch,0,rotation
+    elseif n=="GET_FINAL_RENDERED_CAM_FOV" then return 60
+    elseif n=="SET_WEATHER_TYPE" then w=a
+    elseif n=="GET_PREV_WEATHER_TYPE_HASH_NAME" or n=="GET_NEXT_WEATHER_TYPE_HASH_NAME" then return w
+    elseif n=="IS_ENTITY_IN_WATER" or n=="IS_PED_ON_VEHICLE" or n=="IS_THIS_MODEL_A_BOAT" then return false
+    elseif n=="GET_RAIN_LEVEL" or n=="_GET_RAIN_PUDDLE_LEVEL" then return 0.5 end
+    return true
+end
+local vise={native={call=invoke,handle_valid=function(a) return a ~= empty end},
+    on_tick=function(fn) tickFn=fn end, log=print, joaat=function(s) return if s=="RAIN" then 9 else 4000000000 end}
+'@
+    $code=$stub+[Environment]::NewLine+(Get-SuiteLua $route $segment)+[Environment]::NewLine+'for i=1,800 do tickFn(0.1) end'
+    [IO.File]::WriteAllText("$tmp\stub.luau",$code)
+    $output=@(& $Luau "$tmp\stub.luau")
+    Check ($LASTEXITCODE -eq 0 -and $output[-1] -like '*event=release*' -and !($output -match 'event=failure')) "Luau execution $($output -match 'event=failure')"
+    $route.Ended=100
+    foreach ($line in $output) { Receive-SuiteEvent $route $line 1 }
+    $framesOut=@(Read-SuiteFrames $route.Trace $route.Nonce)
+    Check ($framesOut.Count -gt 400 -and $framesOut[0].fields.yaw -eq '0.00' -and $framesOut[0].fields.model -ceq $model) 'Luau observation roundtrip'
+    if ($route.Probe) {
+        Check (@($output -match ' xy=0.000 dz=0.400 ').Count -eq 2 -and ($output -match 'prev=9 next=9 want=9')) 'Luau horizontal and vertical, weather change'
+    }
+    if ($route.Entry.task) { Check (@($output -eq 'task sent').Count -eq 1) 'one task' }
+}
 $notes=New-Object Collections.Generic.List[string]
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -197,10 +278,36 @@ try {
     Check $r.Scout 'local probe'
     $probe=([IO.File]::ReadAllText($path) -replace 'name s93-v1-sunset','name s93-scout-probe' -replace 'segment sunset 30','segment probe 30' -replace 'time \d+ \d+','time 12 0')
     [IO.File]::WriteAllText("$tmp\probe.scenario",$probe)
+    if ($Luau) { Test-LuauRoute (Get-SuiteRoute $m $src $path $sc $policy) $sc.Segments[0] }
     $sc.Save='other'
     Reject { Get-SuiteRoute $m $src $path $sc $policy } 'preset differs'
-    $root93=$tmp
     $m.boot_presses=4; $m.getters_confirmed=$true
+    [IO.File]::WriteAllLines("$tmp\points.csv",@('x,y,z,heading,time,weather,label','0,0,1,90,12:00,CLEAR,test1','1,2,3,240,23:00,RAIN,test2'))
+    New-SuiteSurvey "$tmp\points.csv" "$tmp\generated"
+    $root93=$tmp
+    Copy-Item "$tmp\generated\survey.scenario" "$tmp\survey.scenario"
+    $survey=Read-Scenario "$tmp\survey.scenario"
+    Check ($survey.Segments.Count -eq 2 -and $survey.Segments[1].Settle -eq 30) 'multi-point survey'
+    $survey.Segments[1].Seconds=20
+    Reject { Get-SuiteRoute $m $src $path $survey $policy } 'invalid 30'
+    $survey.Segments[1].Seconds=30
+    $survey.Name='s93-scout-other'
+    Reject { Get-SuiteRoute $m $src $path $survey $policy } 'header'
+    $flightPath="$src\low-flyover.scenario"
+    $fly=Read-Scenario $flightPath
+    $fly.Name='s93-scout-flight'
+    Check ((Get-SuiteRoute $m $src $flightPath $fly $policy).Kind -eq 'flyover') 'scout motion'
+    if ($Luau) { Test-LuauRoute (Get-SuiteRoute $m $src $flightPath $fly $policy) $fly.Segments[0] }
+    $fly.Segments[0].Route.Speed=20
+    Reject { Get-SuiteRoute $m $src $flightPath $fly $policy } 'corridor'
+    foreach ($action in 'Plan','Check') {
+        $command="& '$Here\suite.ps1' $action -Scene house"
+        Set-Content "$tmp\wrapper.ps1" $command -Encoding ascii
+        $ErrorActionPreference='Continue'
+        $result= & powershell -NoProfile -ExecutionPolicy Bypass -File "$tmp\wrapper.ps1" 2>$null
+        $ErrorActionPreference='Stop'
+        Check ($LASTEXITCODE -ne 0) "wrapper refusal $action"
+    }
     foreach ($entry in $m.scenes) {
         $id=$entry.id; $path="$tmp\$id.scenario"
         $draft=Get-Content -Raw -LiteralPath "$src\$id.scenario"
@@ -213,17 +320,38 @@ try {
         if ($entry.kind -eq 'drive') { $entry.door=@(0,0,0,90) }
         if ($entry.seat) { $entry.setup=@('0 press Y 100'); $entry.model=$model }
         $entry.heading_deg=90
-        $entry.camera='test 0 0 60'
+        $entry.getters_confirmed=$true
+        $entry.camera=@(0,0,60)
+        $entry.headings_deg=@(90,90,90,90)
+        if ($entry.seat) { $entry.vehicle_confirmed=$true; $entry.control_hash=123 }
         $route=Get-SuiteRoute $m $tmp $path $sc $policy
         $lua=Get-SuiteLua $route $sc.Segments[0]
         Check ($lua -notmatch '@\w+@' -and !$route.Scout -and $lua.Contains($route.Nonce)) "render $id"
         if ($id -eq 'city') {
             Check ($lua.Contains('START_YAW = false, 90')) 'heading remains in degrees'
-            foreach ($bad in '123','0x123', '0x6B13B6B43F95985Z') {
+            $sc.Segments[0].Teleport[3]=90
+            $rendered=Get-SuiteLua $route $sc.Segments[0]
+            Check ($rendered.Contains('{ 0.0, 0.0, 0.0, 1.5708 }, {0,0,0,1.570796')) 'teleport and door radians'
+            foreach ($bad in $model.ToLowerInvariant(),'123','0x123', '0x6B13B6B43F95985Z') {
                 $entry.model=$bad
                 Reject { Get-SuiteRoute $m $tmp $path $sc $policy } 'driver setup'
             }
             $entry.model=$model
+            $entry.task=@(10,20,30,4)
+            Reject { Get-SuiteRoute $m $tmp $path $sc $policy } 'without replay'
+            $entry.setup=@()
+            $sc.Segments[0].Steps=@()
+            $auto=Get-SuiteRoute $m $tmp $path $sc $policy
+            Check ((Get-SuiteLua $auto $sc.Segments[0]).Contains('false, {10,20,30,4}, 123')) 'task opt in'
+            if ($Luau) { Test-LuauRoute $auto $sc.Segments[0] }
+            $entry.vehicle_confirmed=$false
+            Reject { Get-SuiteRoute $m $tmp $path $sc $policy } 'unconfirmed'
+            $entry.vehicle_confirmed=$true
+            $entry.task=$null
+            $entry.setup=@('0 press Y 100')
+            $sc.Name='s93-scout-replay-city'
+            Check ((Get-SuiteRoute $m $tmp $path $sc $policy).Setup.Count -eq 1) 'manual drive after boarding'
+            $sc=Read-Scenario $path
             $entry.pins[1]=@(0,0,0)
             Reject { Get-SuiteRoute $m $tmp $path $sc $policy } 'overlap'
             $entry.pins[1]=@(100,0,0)
@@ -244,6 +372,29 @@ try {
     [IO.File]::WriteAllText("$tmp\B\shader-replace\Z",'def')
     Reject { New-Matrix $cfg } 'replacement digest differs'
     [IO.File]::WriteAllText("$tmp\B\shader-replace\Z",'abc')
+    # Reproduce the actual refusal: good digest, four pins, unconfirmed
+    # getters. Exercise -File, a dot-sourcing wrapper and isolated Check.
+    $cli="$tmp\cli"
+    $defs="$cli\scenarios\suite-v1"
+    New-Item -ItemType Directory $defs | Out-Null
+    foreach ($item in 'suite.ps1','gate.ps1','activity-check.ps1') { Copy-Item "$Here\$item" $cli }
+    Copy-Item $LaneFile "$cli\suite-lane.local.json"
+    Copy-Item "$tmp\house.scenario" $defs
+    $draftPlan=Get-Content -Raw "$tmp\routes.json" | ConvertFrom-Json
+    $draftPlan.getters_confirmed=$false
+    $draftPlan.scenes[0].getters_confirmed=$false
+    $draftPlan | ConvertTo-Json -Depth 10 | Set-Content "$defs\routes.json"
+    $planArgs="Plan -Job $Job -A $($cfg.a) -B $($cfg.b) -Cache $($cfg.cache) -SeedSha $($cfg.seed) -SaveSha $($cfg.save) -ReporterSha $($cfg.reporter)"
+    $prefix="-NoProfile -ExecutionPolicy Bypass -File"
+    $refusal=& cmd.exe /c "powershell $prefix $cli\suite.ps1 $planArgs 2>&1"
+    Check ($LASTEXITCODE -eq 1 -and @($refusal).Count -eq 1 -and $refusal -match '4 pins, scene confirmed=False') "explicit plan refusal $refusal"
+    Set-Content "$tmp\wrapper.ps1" @(". '$cli\suite.ps1'","& '$cli\suite.ps1' $planArgs") -Encoding ascii
+    $refusal=& cmd.exe /c "powershell $prefix $tmp\wrapper.ps1 2>&1"
+    Check ($LASTEXITCODE -ne 0 -and ($refusal -join ' ') -match 'unresolved or invalid route house') 'nested plan fails'
+    $draftPlan.scenes[0].getters_confirmed=$true
+    $draftPlan | ConvertTo-Json -Depth 10 | Set-Content "$defs\routes.json"
+    $one=& powershell -NoProfile -ExecutionPolicy Bypass -File "$cli\suite.ps1" Check -Scene house
+    Check ($LASTEXITCODE -eq 0 -and $one -match 'diagnostic only') 'per-scene check without other files or master confirmation'
     $plan=New-Matrix $cfg
     Check ($plan.lane_sha256 -ceq $policy.Sha -and $plan.replacement_sha256 -ceq $policy.Replacement) 'plan pins both digests'
     Check (($plan.rows.side -join '') -eq 'ABBAAB' -and $plan.rows.Count -eq 6) 'Smoke3 order'
@@ -301,13 +452,13 @@ try {
     # Fill the actual Luau templates at their maximum widths without running VISE.
     function Format-Template($template,$values) {
         $parts=$template -split '%[sd]'
-        Check ($parts.Count -eq $values.Count+1) 'template field count'
+        Check ($parts.Count -eq $values.Count+1) "template field count $template vs $($values.Count)"
         $out=$parts[0]
-        for ($i=0;$i -lt $values.Count;$i++) { $out+=$values[$i]+$parts[$i+1] }
+        for ($i=0;$i -lt $values.Count;$i++) { $out+=[string]$values[$i]+$parts[$i+1] }
         $out
     }
     $body=[regex]::Match($lua,'emit\("sample",string.format\("([^"]+)"').Groups[1].Value
-    $header=[regex]::Match($lua,'vise.log\(string.format\("([^"]+)"').Groups[1].Value
+    $header=[regex]::Match($lua,'local line = string.format\("([^"]+)"').Groups[1].Value
     $min='-100000.000'
     $detail=Format-Template $body @($min,$min,$min,'359.99','1000.00','hour=23 minute=59','vehicle','unknown',$model)
     $longest=Format-Template $header @($nonce,'999999999','999999999','sample',$detail)
@@ -315,19 +466,76 @@ try {
     $state=@{Nonce=$nonce;Seq=999999998;Tick=0;Trace=New-Object Collections.Generic.List[string]}
     Receive-SuiteEvent $state "[INFO] $longest" 1
     Check ($state.Last -eq 1) 'worst case accepted'
-    foreach ($bad in $longest.Substring(0,$longest.IndexOf('sample')+3),$longest.Substring(0,$longest.Length-1),"$longest$([char]0)",("$([char]127)"+$longest),
+    foreach ($bad in $longest.Substring(0,$longest.IndexOf('sample')+3),$longest.Substring(0,$longest.Length-1),"$longest$([char]0)",$longest.Replace('model=',"model=$([char]127)"),
         $longest.Replace(" x=$min",''),$longest.Replace(" y=$min",''),$longest.Replace(" z=$min",'')) {
         Reject { Receive-SuiteEvent $state $bad 2 } '^truncated trace$'
     }
     Check ($state.Last -eq 1) 'bad sample never refreshes trace'
-    $trace=@(foreach ($i in -4..301) {
+    $maxPlaced=[regex]::Match($lua,'emit\("probe",string.format\("(placed [^"]+)"').Groups[1].Value
+    $maxProbe=[regex]::Match($lua,'emit\("probe", string.format\("([^"]+)"').Groups[1].Value
+    $maxView=[regex]::Match($lua,'emit\("view",string.format\("([^"]+)"').Groups[1].Value
+    $maxSurface=[regex]::Match($lua,'emit\("surface",string.format\("([^"]+)"').Groups[1].Value
+    $vector=('number:-1.23456789e+100,'*3).TrimEnd(',')
+    foreach ($bodyText in @(
+        (Format-Template $maxPlaced (@($min)*6+@('300000.000','-200000.000','hour=23 minute=59')))
+        (Format-Template $maxProbe @('ENTITY::GET_ENTITY_SPEED_VECTOR','h,b->v3','m/s',$vector,1))
+        (Format-Template $maxView @('359.99','-180.00','180.00',1,4294967295,4294967295,4294967295,1,'-100.000','-100.000',1))
+        (Format-Template $maxSurface @(('a'*32),2147483647,0,0,1,0,-99,$min,1,1,'-1.000'))
+    )) {
+        $full=Format-Template $header @($nonce,'999999999','999999999','surface',$bodyText)
+        Check ($full.Length -le 256) "trace budget $full"
+    }
+    $sampleExample=(Select-String '^S93 run=' "$Here\README.md").Line
+    foreach ($form in $sample,$sample.Replace('yaw=0.00','yaw=-0.00'),$sample.Replace('x=0.000','x=-0.000'),
+        ($sample -replace 'yaw=0.00 speed=1.00 hour=12 minute=0','yaw=? speed=? hour=? minute=?' -replace 'vehicle driver=1 model=.*','ped driver=unknown model=unknown'),
+        ($sampleExample -replace '^.*event=','')) {
+        $fakeState=@{Nonce=$nonce;Seq=0;Tick=0;Trace=New-Object Collections.Generic.List[string]}
+        foreach ($part in $view,$surface,$form) { Receive-SuiteEvent $fakeState "S93 run=$nonce seq=$($fakeState.Seq+1) tick_ms=1 event=$part" 1 }
+        $framesOut=@(Read-SuiteFrames $fakeState.Trace $nonce)
+        Check ($framesOut.Count -eq 1 -and $framesOut[0].fields.x) "both parsers $form"
+    }
+    foreach ($bad in 'hour=99','minute=60','speed=1000.01') {
+        $wrong=$sample -replace (($bad.Split('=')[0])+'=\S+'),$bad
+        Reject { Read-SuiteSample $wrong.Substring(6) } 'truncated trace'
+    }
+    $missing=$sample.Replace('x=0.000','x=?')
+    Reject { Receive-SuiteEvent $fakeState "S93 run=$nonce seq=4 tick_ms=1 event=$missing" 2 } 'missing position'
+    Check ($fakeState.Trace.Count -eq 4 -and $fakeState.Seq -eq 3) 'preserve rejected sample'
+    Reject { Read-SuiteFrames $fakeState.Trace $nonce } 'missing position'
+    Reject { Receive-SuiteEvent $fakeState "S93 run=$nonce seq=4 tick_ms=1 event=sam" 2 } 'truncated trace'
+    Check ($fakeState.Trace[-1].EndsWith('event=sam')) 'preserve rejected header'
+    Reject { Read-SuiteObservation probe ' placed x=0.' } 'truncated'
+    $seq=0
+    $trace=@(foreach ($i in -4..302) {
         $at=$start.AddMilliseconds(100*$i).UtcDateTime.ToString('o')
-        $what=if ($i -lt 0) { @('setup','world_done max_load_ms=500','view_ready','motion_ready')[$i+4] }
-            elseif ($i -eq 301) { 'release' } else { $sample.Replace('x=0.',"x=$i.") }
-        "$at S93 run=$nonce seq=$($i+5) tick_ms=$($i+5) event=$what"
+        $what=if ($i -lt 0) { @('setup','world_done max_load_ms=500','view_ready created_cam=1 verified=1','motion_ready')[$i+4] }
+            elseif ($i -eq 302) { 'release' } else { $sample.Replace('x=0.',"x=$i.") }
+        if ($i -in (0..301)) {
+            "$at S93 run=$nonce seq=$((++$seq)) tick_ms=$($i+5) event=$view"
+            $ground=if ($i -gt 1) { $surface.Replace('0.550','0.000') } else { $surface }
+            "$at S93 run=$nonce seq=$((++$seq)) tick_ms=$($i+5) event=$ground"
+        }
+        "$at S93 run=$nonce seq=$((++$seq)) tick_ms=$($i+5) event=$what"
     })
     $entry=$m.scenes[1]
+    $entry.heading_deg=0; $entry.headings_deg=@(0,0,0,0)
+    $m.scenes[5].heading_deg=0; $m.scenes[5].headings_deg=@(0,0,0,0)
     Assert-Trace $trace $nonce $entry $start $start.AddSeconds(30)
+    foreach ($mutation in @(
+        @('pitch=0.00','pitch=5.01','camera'),@('fov=60.00','fov=62.01','camera'),
+        @('active=1','active=0','camera'),@('prev=1','prev=2','weather'),
+        @('seat=-1','seat=0','seat'),@('minute=0','minute=1','clock'),
+        @('interior=0','interior=1','interior'),@('loaded=1','loaded=0','load'),
+        @('rt=0.550','rt=0.000','response'),@('rt=0.000','rt=0.550','response'),
+        @('x=100.000 y=0.000 z=0.000 yaw=0.00','x=100.000 y=0.000 z=0.000 yaw=5.01','heading|camera')
+    )) {
+        Reject { Assert-Trace ($trace -replace $mutation[0],$mutation[1]) $nonce $entry $start $start.AddSeconds(30) } $mutation[2]
+    }
+    $cardRun=@{Nonce=$nonce;StartUtc=$start.UtcDateTime.ToString('o');EndUtc=$start.AddSeconds(30).UtcDateTime.ToString('o')
+        Points=@(@{Name='trial';Time=@(12,0);Weather='CLEAR'});Trace=($trace -replace 'pitch=0.00','pitch=-8.00');Stage=5;Visits=@();Kind='drive';Entry=$entry}
+    Save-SuiteCards $cardRun $tmp
+    $card=Get-Content -Raw "$tmp\s93-trial.json" | ConvertFrom-Json
+    Check ($card.pins.Count -eq 4 -and $card.pins[2].sample.x -eq '200.000' -and !$card.issues.Count) "moving card $($card.issues)"
     Reject { Assert-Trace ($trace -replace 'max_load_ms=500','max_load_ms=20000') $nonce $entry $start $start.AddSeconds(30) } 'collision/load timeout'
     Reject { Assert-Trace ($trace -replace 'driver=1','driver=0') $nonce $entry $start $start.AddSeconds(30) } 'seat'
     Reject { Assert-Trace ($trace -replace 'x=100.000 ','x=0.000 ') $nonce $entry $start $start.AddSeconds(30) } 'checkpoint.*receipt time.*sampling artefact.*radius'
@@ -336,7 +544,7 @@ try {
     Reject { Assert-Trace ($trace -replace ' z=0.000','') $nonce $entry $start $start.AddSeconds(30) } 'truncated trace'
     Reject { Assert-Trace ($trace -replace 'model=0x',"model=$([char]0)0x") $nonce $entry $start $start.AddSeconds(30) } 'truncated trace'
     Reject { Assert-Trace ($trace -replace 'event=sample .*','event=sam') $nonce $entry $start $start.AddSeconds(30) } 'truncated trace'
-    $flight=$trace -replace 'actor=vehicle','actor=ped' -replace 'view_ready','view_ready created_cam=1 camera=unknown'
+    $flight=$trace -replace 'actor=vehicle','actor=ped'
     Assert-Trace $flight $nonce $m.scenes[5] $start $start.AddSeconds(30)
     Reject { Assert-Trace ($flight -replace 'created_cam=1','created_cam=unknown') $nonce $m.scenes[5] $start $start.AddSeconds(30) } 'missing camera'
     $span=@{name='city';duration_ms=30000;scored_us=30000000;intervals=@(,@(-100,900,$true))}
@@ -418,18 +626,12 @@ try {
     Check ($badArm.why -match 'say-once') 'boot Present rejection propagated'
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $logPath="$tmp\vise.log"
-    # Raw [INFO] records, sequence 165 from each r3 s93-source.log.
-    foreach ($hex in @(
-        '5b494e464f5d205339332072756e3d3938353438316633623035333461373739323036343462386433613835613762207365713d313635207469636b5f6d733d3135333133206576656e743d73616d706c6520686f75723d3132206d696e7574653d30207961773d362e3238333138333537343637363531342073706565643d302e303030303034313838303033333630333035343536207065643d8ead3d5d911f9c0110af246b03000200206163746f723d8ead3d5d911f9c0110af246b0300020020637265617465645f63616d3d756e6b6e6f776e20696e646f6f72733d756e6b6e6f776e20776561746865723d756e6b6e6f776e20793d3738392e383337313538323033'
-        '5b494e464f5d205339332072756e3d3330643135643038633438623431316139343137313261623062323038643864207365713d313635207469636b5f6d733d3135303839206576656e743d73616d706c6520686f75723d3132206d696e7574653d30207961773d362e3238333138353030353138373938382073706565643d302e303030303036313837333736363931363838363033207065643dada3e0800fae14d4d9b1246b03000200206163746f723dada3e0800fae14d4d9b1246b0300020020637265617465645f63616d3d756e6b6e6f776e20696e646f6f72733d756e6b6e6f776e20776561746865723d756e6b6e6f776e20793d3738392e383336393735303937'
-    )) {
-        $bytes=[byte[]]([regex]::Matches($hex,'..') | ForEach-Object { [Convert]::ToByte($_.Value,16) })
-        [IO.File]::WriteAllBytes($logPath,($bytes+[byte]10))
-        $cut=@{Source=Get-SuiteCursor $logPath 0;Nonce=[Text.Encoding]::ASCII.GetString($bytes,15,32)
-            Seq=164;Tick=0;Trace=New-Object Collections.Generic.List[string]}
-        Reject { Read-SuiteTrace $cut } '^truncated trace$'
-        Check (!$cut.Last -and $cut.Seq -eq 164) 'cut scout line rejected before advancing'
-    }
+    # Isolate a cut final field with otherwise valid synthetic bytes.
+    $raw="[INFO] S93 run=$nonce seq=165 tick_ms=1 event=$sample"
+    [IO.File]::WriteAllText($logPath,$raw.Substring(0,$raw.Length-1)+"`n")
+    $cut=@{Source=Get-SuiteCursor $logPath 0;Nonce=$nonce;Seq=164;Tick=0;Trace=New-Object Collections.Generic.List[string]}
+    Reject { Read-SuiteTrace $cut } '^truncated trace$'
+    Check (!$cut.Last -and $cut.Seq -eq 164) 'cut scout line rejected before advancing'
     $reader=@{Log=$logPath;Offset=0L;Buffer='';Nonce=$nonce;Seq=0;Tick=0;Trace=New-Object Collections.Generic.List[string]}
     [IO.File]::WriteAllText($logPath,"S93 run=$nonce seq=1 tick_ms=1 event=sam")
     $reader.Source=Get-SuiteCursor $logPath 0
@@ -495,6 +697,25 @@ try {
     $probeRoute=Get-SuiteRoute $m $tmp "$tmp\probe.scenario" $sc $five
     Assert-SuiteOptions $five
     Check ($probeRoute.Probe -and $five.More.Count -eq 5) 'five held defaults and lane-specific preset'
+    Add-Type -AssemblyName System.Drawing
+    $shotsDir="$tmp\pictures"
+    New-Item -ItemType Directory "$shotsDir\frames" | Out-Null
+    $burst=@{Pictures=@();PictureUtc=[DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o');EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(5).ToString('o')}
+    $burst.Pictures=@($burst.PictureUtc)*4
+    $blank=New-Object Drawing.Bitmap 128,72
+    try {
+        $blank.Save("$shotsDir\frames\frame-100.png",[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $blank.Dispose() }
+    Check ((Get-SuitePicture $shotsDir $burst) -like 'possible blank*') 'blank burst'
+    $burst.EndUtc=$burst.PictureUtc
+    Check ((Get-SuitePicture $shotsDir $burst) -like 'missing*') 'reject burst outside markers'
+    $probeLoop=Invoke-TestLoop probe
+    Check ($probeLoop.suite.Stage -eq 5 -and $probeLoop.suite.Placed -eq 2 -and $probeLoop.suite.PictureUtc -and
+        $probeLoop.fake.pictureTimes.Count -eq 4 -and !@(0..3 | Where-Object { $probeLoop.fake.pictureTimes[$_] -ne 5.5+5*$_ }).Count) "full scout with probes, placed and picture $($probeLoop.why) $($probeLoop.suite.Placed) $($probeLoop.fake.pictureTimes) $($probeLoop.rejections)"
+    $multi=Invoke-TestLoop survey
+    Check ($multi.suite.Stage -eq 5 -and $multi.suite.Visits.Count -eq 1 -and (Test-Path "$tmp\survey\s93-test2.json")) "survey after skipped point $($multi.why)"
+    $skipped=Get-Content "$tmp\survey\s93-test1.json" -Raw | ConvertFrom-Json
+    Check ($skipped.issues -contains 'unstreamed' -and !$skipped.validated) 'unstreamed visit retained'
     $ok=Invoke-TestLoop happy
     Check ($ok.why -eq 'the scenario is done' -and !$ok.rejections.Count -and $ok.suite.Stage -eq 5) "complete flight with watched script locked against reload ($($ok.why))"
     $order=@($ok.notes -match '^route ready:|^segment ' )
