@@ -69,6 +69,7 @@ impl Lab {
                 fs::create_dir_all(&dir).unwrap();
                 let mut proof = Json::obj()
                     .with("schema", "vicity-scene-proof/1")
+                    .with("output", "2560x1440")
                     .with("fallback", false)
                     .with("manual_input", false)
                     .with("manual_held", false)
@@ -142,6 +143,10 @@ impl Lab {
                 }
                 gate(0, &format!("build input=scenario:{hash}"));
                 gate(0, "setting game.frame_generation=off");
+                gate(0, "setting gate.audited_scene=2560x1440 to 2560x1440");
+                gate(0, "setting VICITY_RESOLUTION=2560x1440");
+                gate(0, "setting VICITY_UPSCALER=off");
+                gate(0, "setting game.scaling_mode=1/1");
                 gate(0, "setting VICITY_FRAME_RATE=0");
                 gate(10, "play clock starts at 10 s");
                 gate(12, &format!("world step confirmed: {id}"));
@@ -374,6 +379,74 @@ fn wrong_render_fg_rt_and_workload() {
 }
 
 #[test]
+fn native_requires_both_observations_even_with_a_matching_audit() {
+    let lab = Lab::new(SMOKE);
+    for key in ["render", "output"] {
+        let file = lab.0.join("A/city/proof.json");
+        let original = get(&file);
+        let Json::Obj(mut fields) = original.clone() else { panic!() };
+        fields.retain(|(k, _)| k != key);
+        save(&file, Json::Obj(fields));
+        let (text, json) = lab.cli("check", 2);
+        assert!(text.contains(&format!("missing {key}")), "{text}");
+        assert_eq!(json.get("tested").unwrap().num(), Some(2.));
+        save(&file, original);
+        lab.bad_proof("city", key, Json::Null, &format!("wrong {key}"));
+        lab.bad_proof("city", key, "3840x2160", &format!("wrong {key}"));
+    }
+}
+
+#[test]
+fn native_rejects_matching_fsr_runs() {
+    let lab = Lab::new(SMOKE);
+    for side in ["A", "B"] {
+        let dir = lab.0.join(side).join("city");
+        change_log(&dir, "VICITY_UPSCALER=off", "VICITY_UPSCALER=fsr");
+    }
+    // Equal dimensions alone cannot rule out an active upscaler.
+    lab.refuses("wrong VICITY_UPSCALER");
+    for side in ["A", "B"] {
+        let dir = lab.0.join(side).join("city");
+        change_log(&dir, "to 2560x1440", "to 3840x2160");
+        change_log(&dir, "VICITY_RESOLUTION=2560x1440", "VICITY_RESOLUTION=3840x2160");
+        let file = dir.join("proof.json");
+        let mut proof = get(&file);
+        set(&mut proof, "output", "3840x2160");
+        save(&file, proof);
+    }
+    let (text, json) = lab.cli("compare", 2);
+    assert_eq!(json.get("tested").unwrap().num(), Some(2.));
+    for side in ["A", "B"] {
+        assert!(text.contains(&format!("{side}: wrong output")), "{text}");
+        assert!(text.contains(&format!("{side}: conflicting audited render dimensions")), "{text}");
+    }
+}
+
+#[test]
+fn native_requires_exact_audit_and_consistent_settings() {
+    for (key, value, wrong, why) in [
+        (
+            "gate.audited_scene",
+            "2560x1440 to 2560x1440",
+            "2560x1440 to 3840x2160",
+            "conflicting audited render dimensions",
+        ),
+        ("VICITY_RESOLUTION", "2560x1440", "3840x2160", "wrong VICITY_RESOLUTION"),
+        ("VICITY_UPSCALER", "off", "fsr", "wrong VICITY_UPSCALER"),
+        ("game.scaling_mode", "1/1", "default", "wrong game.scaling_mode"),
+    ] {
+        let lab = Lab::new(SMOKE);
+        let dir = lab.0.join("A/city");
+        let setting = format!("setting {key}=");
+        change_log(&dir, &format!("{setting}{value}"), &format!("{setting}{wrong}"));
+        lab.refuses(why);
+        change_log(&dir, &setting, "omitted ");
+        let (text, _) = lab.cli("check", 2);
+        assert!(text.contains(&format!("missing {key}")), "{text}");
+    }
+}
+
+#[test]
 fn mismatched_build_settings_save_and_scenario() {
     let lab = Lab::new(SMOKE);
     let dir = lab.0.join("B/city");
@@ -456,9 +529,105 @@ fn rejected_launcher_pass_and_relocated_exclusions() {
     capture(&lab.0.join("A/city"), 50, 22, false);
     capture(&dir, 50, 26, false);
     lab.refuses("different scored intervals");
-    capture(&dir, 50, 22, false);
+    // The matched exclusion at +5..7 s misses both checkpoints.
+    capture(&lab.0.join("A/city"), 50, 26, false);
     let result = lab.result();
     assert!(!result.refused, "{}", result.text);
+}
+
+fn checkpoint_time(dir: &Path, index: usize, ms: usize) {
+    let path = dir.join("proof.json");
+    let mut proof = get(&path);
+    set(&mut items(&mut proof, "checkpoints")[index], "at_ms", ms);
+    save(&path, proof);
+}
+
+#[test]
+fn matching_exclusions_cannot_hide_a_checkpoint() {
+    let lab = Lab::new(SMOKE);
+    for side in ["A", "B"] {
+        let dir = lab.0.join(side).join("city");
+        // The low-draw second and its successor leave eight seconds kept.
+        capture(&dir, 50, 22, false);
+        checkpoint_time(&dir, 0, 2250);
+    }
+    for mode in ["check", "compare"] {
+        let (text, json) = lab.cli(mode, 2);
+        assert_eq!(json.get("tested").unwrap().num(), Some(2.));
+        assert!(text.contains("city (drive) diagnostic-only"), "{text}");
+        let reason = "checkpoint early at 2250 ms in excluded interval";
+        assert!(text.contains(&format!("A: {reason}")), "{text}");
+        assert_eq!(text.contains(&format!("B: {reason}")), mode == "compare");
+        assert!(json.pretty().contains(reason));
+        assert!(!text.contains("different scored intervals"));
+    }
+}
+
+#[test]
+fn checkpoint_uses_the_row_starting_at_a_shared_boundary() {
+    let lab = Lab::new(SMOKE);
+    let dir = lab.0.join("A/city");
+    capture(&dir, 50, 23, false); // excluded [2000,4000)
+    let (text, _) = lab.cli("check", 2);
+    assert!(text.contains("checkpoint early at 2000 ms in excluded interval"), "{text}");
+    checkpoint_time(&dir, 0, 1999);
+    lab.cli("check", 0);
+    capture(&dir, 50, 21, false); // excluded [0,2000)
+    checkpoint_time(&dir, 0, 2000);
+    lab.cli("check", 0);
+    capture(&dir, 50, 28, false);
+    let (text, _) = lab.cli("check", 2);
+    assert!(text.contains("checkpoint late at 8000 ms in excluded interval"), "{text}");
+}
+
+#[test]
+fn trailing_partial_row_does_not_cover_a_checkpoint() {
+    let definition = SMOKE.replace("8500", "10000");
+    let lab = Lab::new(&definition);
+    let dir = lab.0.join("A/city");
+    let path = dir.join("perf.csv");
+    let mut csv = fs::read_to_string(&path).unwrap();
+    // The row ending after the marker is outside the board. Nine seconds remain.
+    for t in 19..=31 {
+        let end = (epoch(&dir) + t) * 1000;
+        csv = csv.replace(&format!("{end},{t},"), &format!("{},{}.6,", end - 400, t - 1));
+    }
+    fs::write(path, &csv).unwrap();
+    summarise(&dir, &csv);
+    checkpoint_time(&dir, 1, 9599);
+    lab.cli("check", 0);
+    checkpoint_time(&dir, 1, 9600);
+    // Keep the checkpoint diagnosis even if the total also falls short.
+    for minimum in ["8000", "9500"] {
+        fs::write(lab.0.join("suite.json"), control(&definition).replace("8000", minimum)).unwrap();
+        let (text, _) = lab.cli("check", 2);
+        assert!(text.contains("checkpoint late at 9600 ms has no scored interval"), "{text}");
+    }
+}
+
+#[test]
+fn malformed_checkpoint_interval_is_never_kept() {
+    let lab = Lab::new(SMOKE);
+    let file = lab.0.join("A/city/summary.json");
+    let mut summary = get(&file);
+    let span = &mut items(member(member(&mut summary, "board"), "eligibility"), "segments")[0];
+    items(span, "intervals")[2] = Json::parse("[2000,3000,1]").unwrap();
+    save(&file, summary);
+    lab.refuses("invalid eligibility interval");
+}
+
+#[test]
+fn dropped_work_invalidates_even_a_kept_checkpoint_row() {
+    let lab = Lab::new(SMOKE);
+    let dir = lab.0.join("A/city");
+    let path = dir.join("perf.csv");
+    let csv = fs::read_to_string(&path)
+        .unwrap()
+        .replace(",23,50,20,20,20,3000,0,", ",23,50,20,20,20,3000,1,");
+    fs::write(path, &csv).unwrap();
+    summarise(&dir, &csv);
+    let (text, _) = lab.cli("check", 2);
+    assert!(text.contains("missing CSV drop count or dropped work"), "{text}");
 }
 
 #[test]
@@ -711,8 +880,7 @@ fn summary_identity_and_segments() {
         set(member(j, "settings"), "game.frame_generation", "on")
     });
     check("conflicting audited render dimensions", |j| {
-        let settings = member(j, "settings");
-        *settings = settings.clone().with("gate.audited_scene", "1280x720 to 2560x1440");
+        set(member(j, "settings"), "gate.audited_scene", "1280x720 to 2560x1440")
     });
     check("invalid SHA-256 launcher_sha256", |j| {
         set(member(member(j, "identity"), "build"), "launcher_sha256", "bad")

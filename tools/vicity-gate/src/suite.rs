@@ -4,6 +4,7 @@ mod sha256;
 use crate::{board, compare, json::Json, perf, report};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, String>;
@@ -279,7 +280,7 @@ fn near(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
 }
 
 impl Scene {
-    fn progress(&self, proof: &Json, duration: u64) -> Result<()> {
+    fn progress(&self, proof: &Json, duration: u64, intervals: &[(Range<f64>, bool)]) -> Result<()> {
         let spec = &self.spec;
         let radius = number(spec, "position_tolerance_m")?;
         let slack = number(spec, "distance_tolerance_m")?;
@@ -315,6 +316,16 @@ impl Scene {
                     cp.id
                 ));
             }
+            // Both clocks are relative to the segment marker. At a shared
+            // boundary the new row owns the sample, as in the gate collector.
+            let at = time as f64;
+            let index = intervals.partition_point(|(row, _)| row.end <= at);
+            let Some((_, kept)) = intervals.get(index).filter(|(row, _)| row.contains(&at)) else {
+                return Err(format!("checkpoint {} at {time} ms has no scored interval", cp.id));
+            };
+            if !kept {
+                return Err(format!("checkpoint {} at {time} ms in excluded interval", cp.id));
+            }
             last_time = time;
             last_distance = distance;
         }
@@ -333,6 +344,9 @@ impl Scene {
         for key in ["suite", "lane", "traversal", "render", "fg", "rt", "preset"] {
             expect(proof, key, field(suite, key)?.clone())?;
         }
+        // The six-target audit reports the configured display mode. Require a
+        // separate observation of the Present back buffer for a native run.
+        expect(proof, "output", string(suite, "render")?)?;
         for key in ["id", "kind", "weather", "minute_of_day", "indoors", "camera"] {
             expect(proof, key, field(&self.spec, key)?.clone())?;
         }
@@ -359,17 +373,25 @@ impl Scene {
             return Err("expected one eligibility segment".into());
         };
         let origin = count(span, "origin_ms")? as f64;
+        // Admission checks row order and continuity. measure() independently
+        // rebuilds the entire map from the log and CSV before a scene counts.
+        let intervals = array(span, "intervals")?
+            .iter()
+            .map(|row| {
+                if let Json::Arr(parts) = row
+                    && let [Json::Num(start), Json::Num(end), Json::Bool(keep)] = parts.as_slice()
+                    && start < end
+                {
+                    return Ok((*start..*end, *keep));
+                }
+                Err("invalid eligibility interval".into())
+            })
+            .collect::<Result<Vec<_>>>()?;
         // A kept row can straddle the start marker. Its presents also need
         // readiness, even when the marker itself came late enough.
-        let first = array(span, "intervals")?
+        let first = intervals
             .iter()
-            .find_map(|row| match row {
-                Json::Arr(parts) => match parts.as_slice() {
-                    [Json::Num(start), _, Json::Bool(true)] => Some(*start),
-                    _ => None,
-                },
-                _ => None,
-            })
+            .find_map(|(row, keep)| keep.then_some(row.start))
             .ok_or("no kept intervals")?;
         for key in ["world_ready_ms", "camera_ready_ms", "route_ready_ms"] {
             if count(proof, key)? as f64 >= origin + first.min(0.) {
@@ -386,10 +408,11 @@ impl Scene {
         if count(proof, "duration_ms")? != duration {
             return Err("truncated route or wrong duration".into());
         }
+        self.progress(proof, duration, &intervals)?;
         if count(span, "scored_us")? < count(&self.spec, "min_scored_ms")? * 1000 {
             return Err("insufficient scored time".into());
         }
-        self.progress(proof, duration)
+        Ok(())
     }
 
     fn identity(&self, suite: &Json, summary: &Json) -> Result<()> {
@@ -407,11 +430,13 @@ impl Scene {
         string(field(summary, "adapter")?, "name")?;
         let settings = field(summary, "settings")?;
         expect(settings, "game.frame_generation", "off")?;
-        if let Some(audit) = settings.get("gate.audited_scene") {
-            if audit.str().and_then(|s| s.split_once(" to ")).map(|(size, _)| size) != Some(string(suite, "render")?) {
-                return Err("conflicting audited render dimensions".into());
-            }
+        let size = string(suite, "render")?;
+        if string(settings, "gate.audited_scene")? != format!("{size} to {size}") {
+            return Err("conflicting audited render dimensions".into());
         }
+        expect(settings, "VICITY_RESOLUTION", size)?;
+        expect(settings, "VICITY_UPSCALER", "off")?;
+        expect(settings, "game.scaling_mode", "1/1")?;
         if summary.get("person_input") != Some(&Json::Null) {
             return Err("manual input or missing person_input".into());
         }

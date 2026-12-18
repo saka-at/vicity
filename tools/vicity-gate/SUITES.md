@@ -34,7 +34,7 @@ The fixtures show all required fields. The top-level `schema` is
 | `full7-v1` | Smoke3 then `sunset` exterior RT on foot, `wet-night` outdoor reflections on foot, `low-flyover` scripted flyover, `water` boat |
 
 All scenes inherit `lane` (cold or warm), `traversal` (first or revisit),
-`render` (actual input width x height), `preset`, `rt` (true for Full7)
+`render` (native input and output width x height), `preset`, `rt` (true for Full7)
 and `fg` (false). Pin the title, save tree and settings by SHA-256,
 and each scene's scenario separately. Use the gate's normalized scenario
 text (`Scenario::hashed_text`). Write UTF-8 with LF or CRLF line endings.
@@ -71,6 +71,42 @@ a proof-reported `streamed_triangles` of at least `min_streamed_triangles`.
 The producer must sum triangles over kept rows. The validator checks only
 the reported total and does not reconstruct it from the optional RT audit.
 
+### Scored checkpoint coverage
+
+Each observed `checkpoints[].at_ms` must also fall in a kept row of that
+run's only `board.eligibility.segments[].intervals` array. The checker
+uses the same segment-relative clock for both. A row `[start, end, true]`
+covers `start <= at_ms < end`. The row starting at a shared boundary owns
+the sample. A false keep flag, a gap or an uncovered tail invalidates that
+checkpoint, even if both arms omit the same work and meet the time minimum.
+An exclusion elsewhere still has to pass ordinary admission and matching.
+CSV drops invalidate the run independently of the keep flag.
+
+Step B must map observed sample times to the marker clock. The diagnostic
+trace's script ticks and log receipt times alone cannot establish that
+mapping. Withhold proof if timing uncertainty could change row membership.
+This check covers the observed instant at row precision. It establishes
+neither a minimum surrounding duration nor coverage through the end marker.
+
+### Native output
+
+For these v1 suites the definition's `render` pins both dimensions. For
+native 1440p the proof must state `"render": "2560x1440"` and
+`"output": "2560x1440"`. Step B must observe the actual scene input
+and the Present back buffer respectively, covering all kept work including
+any pre-marker portion of the first row. Check the initial and final modes
+and track changes between them, including changes with the same viewport.
+Emit each value only for a single verified size throughout. Omit it on a
+mode change, missing coverage or unknown size. Either omission fails.
+
+The checker also requires the exact `settings.gate.audited_scene` string
+`2560x1440 to 2560x1440` for that lane, matching `VICITY_RESOLUTION`,
+`VICITY_UPSCALER=off`, `game.scaling_mode=1/1` and
+`game.frame_generation=off`. The audit's output comes from the configured
+display mode. It cannot supply the proof's `output`. The checker trusts
+the producer's observations and cannot detect an unreported mode switch.
+Keep upscaled runs separate using the ordinary gate comparison.
+
 ## Evidence contract and gaps
 
 For a flyover require exactly one gate message for that segment with
@@ -103,7 +139,8 @@ trigger resets. A partial write or acknowledgement cannot claim that ID.
     {"id": "late", "at_ms": 8000, "position": [120, 1, 0], "distance_m": 120}
   ],
   "end": [150, 1, 0], "end_distance_m": 150,
-  "render": "2560x1440", "fg": false, "rt": true, "preset": "Ultra",
+  "render": "2560x1440", "output": "2560x1440",
+  "fg": false, "rt": true, "preset": "Ultra",
   "streamed_triangles": 120,
   "requested": ["accelerate-1", "neutral"],
   "written": ["accelerate-1", "neutral"],
@@ -120,7 +157,7 @@ trigger resets. A partial write or acknowledgement cannot claim that ID.
 | Start, duration and readiness | `segments[].start/end/world_step`, `board.eligibility.segments[].origin_ms/duration_ms`, play clock, gate-lines world confirmation and delayed route acknowledgement | Independent world, camera and route readiness times. Bind proof to segment start in Unix ms and observed route duration. |
 | Camera and environment | Scenario directives, world-step status, optional clock-held and route camera messages in gate-lines and VISE log | Observed camera throughout, explicit no-fallback result, weather, local time and interior state. A successful native call alone cannot verify them. |
 | Geometry and progress | Requested teleport and flight points in scenario text | Observed XYZ and heading at start, ordered IDs with elapsed ms, XYZ and cumulative metres, actual end XYZ and distance. |
-| Render and quality | Requested settings including `game.frame_generation`. Optional `-VerifyRender` six-target audit in log and `settings.gate.audited_scene` | Scene-wide actual input dimensions, active RT and preset, runtime FG-off confirmation. A conflicting audit or FG setting fails. |
+| Render and quality | Requested settings and six-target audit via `-VerifyRender` in log and `settings.gate.audited_scene` | Require the audit plus observed `render` and `output` as above, active RT and preset, runtime FG-off confirmation. |
 | Workload | CSV `draws`, `dropped`, board exclusions and kept time. Optional activity check exports `rt-stream.csv` with frame, segment and triangle counts | Streamed triangles aligned to kept rows. The optional RT audit alone does not prove complete coverage. |
 | Replay and resets | Scenario requests, `pad step not written` failures in gate-lines, some input log lines (summary retains at most 16) | Complete ordered requested, written and consumed IDs including neutral reset acknowledgements. |
 | Interference | Pad changes in `input-recorded.txt`, reconstructed entry holds in `input-recorded-segments.txt`, `person_input` and report note when detected | Positive observation of no held/manual input across devices and no menu input after world control. Silence is insufficient. V1 conservatively rejects any recorded human pad use. |
