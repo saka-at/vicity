@@ -2,7 +2,6 @@
   "_comment": "Invented fixture, placeholder coordinates, counters and hashes. Not a shipped route.",
   "schema": "vicity-suite/1", "suite": "smoke3-v1", "validated": false,
   "lane": "warm", "traversal": "first",
-  "vicity_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "title_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "save": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
   "settings_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",

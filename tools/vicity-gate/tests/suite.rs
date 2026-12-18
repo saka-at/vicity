@@ -16,10 +16,20 @@ const SMOKE: &str = include_str!("fixtures/smoke3-v1.json");
 const FULL: &str = include_str!("fixtures/full7-v1.json");
 const EPOCH: u64 = 1_900_000_000;
 
+fn epoch(dir: &Path) -> u64 {
+    if dir.parent().unwrap().ends_with("B") {
+        EPOCH + 100
+    } else {
+        EPOCH
+    }
+}
+
+const ROUTE: &str = "route started: low-flyover, seen 0 s after its start (2 legs, 300 m a lap; camera: the route's)";
+
 struct Lab(PathBuf);
 impl Drop for Lab {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 fn get(file: &Path) -> Json {
@@ -68,7 +78,7 @@ impl Lab {
                     .with("world_ready_ms", 2000usize)
                     .with("camera_ready_ms", 7000usize)
                     .with("route_ready_ms", 9900usize)
-                    .with("start_unix_ms", (EPOCH + 20) * 1000);
+                    .with("start_unix_ms", (epoch(&dir) + 20) * 1000);
                 for key in ["suite", "lane", "traversal", "fg", "rt", "render", "preset"] {
                     proof = proof.with(key, suite.get(key).unwrap().clone());
                 }
@@ -102,7 +112,10 @@ impl Lab {
                 let hash = scene.get("scenario_sha256").unwrap().str().unwrap();
                 let mut log = String::new();
                 let mut line = |t: u64, target: &str, msg: &str| {
-                    log.push_str(&format!("{}  INFO {target}: {msg}\n", format_time((EPOCH + t) as f64)))
+                    log.push_str(&format!(
+                        "{}  INFO {target}: {msg}\n",
+                        format_time((epoch(&dir) + t) as f64)
+                    ))
                 };
                 line(
                     1,
@@ -133,6 +146,9 @@ impl Lab {
                 gate(10, "play clock starts at 10 s");
                 gate(12, &format!("world step confirmed: {id}"));
                 gate(20, &format!("segment {id} starts"));
+                if id == "low-flyover" {
+                    gate(20, ROUTE);
+                }
                 gate(30, &format!("segment {id} ends"));
                 gate(35, "stop requested (the window's close) at 35 s");
                 gate(36, "vicity-engine.exe exited with 0x00000000 (ended normally)");
@@ -156,7 +172,16 @@ impl Lab {
             result.text
         );
         assert!(result.json.pretty().contains(why), "{}", result.json.pretty());
-        assert!(result.json.get("winner").is_none());
+        let Json::Arr(scenes) = result.json.get("scenes").unwrap() else {
+            panic!()
+        };
+        assert!(
+            scenes
+                .iter()
+                .any(|scene| scene.get("reasons").unwrap().pretty().contains(why)),
+            "{}",
+            result.text
+        );
     }
     fn bad_proof(&self, scene: &str, key: &str, value: impl Into<Json>, why: &str) {
         let path = self.0.join("B").join(scene).join("proof.json");
@@ -196,11 +221,15 @@ fn capture(dir: &Path, fps: usize, low: u64, stall: bool) {
             vec![(1_000_000 / fps).to_string(); fps].join(" ")
         };
         let draws = if low == t { 500 } else { 3000 };
-        let end = (EPOCH + t) * 1000 + offset;
+        let end = (epoch(dir) + t) * 1000 + offset;
         let clock = t as f64 + offset as f64 / 1000.;
         csv.push_str(&format!("{end},{clock},{fps},20,20,20,{draws},0,{times}\n"));
     }
     fs::write(dir.join("perf.csv"), &csv).unwrap();
+    summarise(dir, &csv);
+}
+
+fn summarise(dir: &Path, csv: &str) {
     let mut run = report::summarise(
         "vicity.log",
         &fs::read_to_string(dir.join("vicity.log")).unwrap(),
@@ -209,7 +238,7 @@ fn capture(dir: &Path, fps: usize, low: u64, stall: bool) {
             ..Default::default()
         },
     );
-    run.perf = perf::parse(&csv).unwrap();
+    run.perf = perf::parse(csv).unwrap();
     save(&dir.join("summary.json"), run.to_json());
 }
 
@@ -221,6 +250,8 @@ fn examples_are_diagnostic_only() {
         let (human, json) = lab.cli("check", 2);
         assert!(human.contains("unvalidated route") && human.contains("average 50.000 fps"));
         assert_eq!(json.get("tested").unwrap().num(), Some(0.));
+        assert!(human.contains("validated=false"));
+        assert_eq!(json.get("validated"), Some(&Json::Bool(false)));
     }
 }
 
@@ -242,7 +273,9 @@ fn malformed_definitions_cannot_change_slots() {
 fn startup_jitter_and_stale_clock() {
     let lab = Lab::new(SMOKE);
     for field in ["world_ready_ms", "route_ready_ms", "camera_ready_ms"] {
-        lab.bad_proof("city", field, 10100usize, field);
+        for time in [10000usize, 10100] {
+            lab.bad_proof("city", field, time, &format!("timing began before {field}"));
+        }
     }
     lab.bad_proof("city", "start_unix_ms", 100usize, "start_unix_ms");
     lab.bad_proof("city", "terminal_ok", false, "terminal_ok");
@@ -275,6 +308,9 @@ fn missing_checkpoint_same_duration_and_truncated_route() {
         vec![cps[1].clone(), cps[0].clone()],
         "wrong checkpoint",
     );
+    let mut equal = cps.clone();
+    set(&mut equal[1], "at_ms", 2000usize);
+    lab.bad_proof("city", "checkpoints", equal, "checkpoint times must increase");
     for key in ["at_ms", "distance_m", "position"] {
         let mut changed = cps.clone();
         set(
@@ -283,7 +319,7 @@ fn missing_checkpoint_same_duration_and_truncated_route() {
             if key == "position" {
                 Json::from(vec![Json::from(0.); 3])
             } else {
-                Json::from(1.)
+                Json::from(if key == "at_ms" { 7000. } else { 1. })
             },
         );
         lab.bad_proof("city", "checkpoints", changed, "checkpoint");
@@ -344,14 +380,16 @@ fn mismatched_build_settings_save_and_scenario() {
     let file = dir.join("vicity.log");
     let log = fs::read_to_string(&file).unwrap();
     for (before, after, why) in [
-        ("vicity_sha256=a", "vicity_sha256=f", "vicity_sha256"),
-        ("settings_sha256=d", "settings_sha256=f", "settings_sha256"),
+        ("vicity_sha256=a", "vicity_sha256=f", "mixed B vicity_sha256"),
+        ("vicity_sha256=a", "vicity_sha256=g", "invalid SHA-256 vicity_sha256"),
+        ("title_sha256=b", "title_sha256=f", "wrong title_sha256"),
+        ("settings_sha256=d", "settings_sha256=f", "wrong settings_sha256"),
         ("save=c", "save=f", "wrong save"),
         ("scenario:2", "scenario:1", "wrong input"),
         (
             "VICITY_FRAME_RATE=0",
             "VICITY_FRAME_RATE=60",
-            "different build or settings",
+            "different settings: VICITY_FRAME_RATE",
         ),
     ] {
         fs::write(&file, log.replace(before, after)).unwrap();
@@ -455,9 +493,396 @@ fn faster_aggregate_prints_slower_drive_first() {
         capture(&lab.0.join("B").join(id), fps, 0, false);
     }
     let (text, json) = lab.cli("compare", 0);
-    assert!(text.starts_with("REGRESSION: city average_fps 50 -> 25"), "{text}");
+    let mut changes = text.lines().filter(|l| l.contains("(one pair, observed)"));
+    assert_eq!(
+        changes.next(),
+        Some("worse in B (one pair, observed): city average_fps 50 -> 25")
+    );
+    assert!(text.contains("better in B (one pair, observed): house average_fps 50 -> 100"));
+    assert!(!text.contains("REGRESSION") && text.contains("no statistical winner"));
     assert!(text.contains("city p99_ms 20 -> 40") && text.contains("complete 3/3"));
     assert_eq!(text.matches(" scored").count(), 3);
     assert_eq!(json.get("refused"), Some(&Json::Bool(false)));
-    assert!(json.get("winner").is_none());
+    for (key, first) in [
+        ("worse_in_b", "city average_fps 50 -> 25"),
+        ("better_in_b", "house average_fps 50 -> 100"),
+    ] {
+        let Json::Arr(changes) = json.get(key).unwrap() else {
+            panic!()
+        };
+        assert_eq!(changes[0].str(), Some(first));
+    }
+}
+
+#[test]
+fn suite_usage() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vicity-gate"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("suite check <definition>") && text.contains("suite compare <definition>"));
+}
+
+#[test]
+fn two_builds_and_repeat_provenance() {
+    let lab = Lab::new(SMOKE);
+    let (text, json) = lab.cli("compare", 0);
+    assert!(text.contains("A/A repeat"));
+    assert_eq!(json.get("repeat"), Some(&Json::Bool(true)));
+    let definition = json.get("definition_sha256").unwrap().str().unwrap();
+    assert_eq!(definition.len(), 64);
+    assert!(text.contains(&format!("validated=true definition_sha256={definition}")));
+    assert_eq!(json.get("validated"), Some(&Json::Bool(true)));
+    assert_eq!(json.get("adapter").unwrap().str(), Some("Synthetic"));
+    assert!(text.contains("adapter=Synthetic"));
+    for (key, c) in [
+        ("title_sha256", "b"),
+        ("save", "c"),
+        ("settings_sha256", "d"),
+        ("launcher_sha256", "e"),
+    ] {
+        assert_eq!(json.get(key), Some(&Json::from(c.repeat(64))));
+        assert!(text.contains(&format!("{key}={}", c.repeat(64))));
+    }
+    let Json::Arr(scenes) = json.get("scenes").unwrap() else {
+        panic!()
+    };
+    for (scene, c) in scenes.iter().zip(["1", "2", "3"]) {
+        let id = scene.get("id").unwrap().str().unwrap();
+        assert_eq!(scene.get("scenario_sha256"), Some(&Json::from(c.repeat(64))));
+        assert!(text.contains(&format!("{id} scenario_sha256={}", c.repeat(64))));
+        change_log(&lab.0.join("B").join(id), &"a".repeat(64), &"f".repeat(64));
+    }
+    let (text, changed) = lab.cli("compare", 0);
+    assert_eq!(changed.get("repeat"), Some(&Json::Bool(false)));
+    assert!(!text.contains("A/A repeat"));
+    for (side, c) in [("A", "a"), ("B", "f")] {
+        assert_eq!(changed.at(&[side, "vicity_sha256"]), Some(&Json::from(c.repeat(64))));
+        assert!(text.contains(&format!("{side} vicity_sha256={}", c.repeat(64))));
+    }
+    assert_eq!(changed.get("definition_sha256"), json.get("definition_sha256"));
+    fs::write(lab.0.join("suite.json"), control(SMOKE) + " ").unwrap();
+    assert_ne!(
+        lab.result().json.get("definition_sha256"),
+        json.get("definition_sha256")
+    );
+    change_log(&lab.0.join("B/city"), "VICITY_FRAME_RATE=0", "VICITY_FRAME_RATE=60");
+    lab.refuses("different settings: VICITY_FRAME_RATE");
+}
+
+fn change_log(dir: &Path, before: &str, after: &str) {
+    let file = dir.join("vicity.log");
+    let log = fs::read_to_string(&file).unwrap();
+    assert!(log.contains(before));
+    fs::write(file, log.replace(before, after)).unwrap();
+    capture(dir, 50, 0, false);
+}
+
+#[test]
+fn mixed_set_is_never_scored() {
+    for (from, to, reason) in [
+        ("adapter=Synthetic", "adapter=Different", "mixed adapter across suite"),
+        (
+            "launcher_sha256=e",
+            "launcher_sha256=f",
+            "mixed launcher_sha256 across suite",
+        ),
+        (
+            "vicity_sha256=a",
+            "vicity_sha256=f",
+            "mixed A vicity_sha256 across suite",
+        ),
+    ] {
+        let lab = Lab::new(SMOKE);
+        for side in ["A", "B"] {
+            change_log(&lab.0.join(side).join("streaming"), from, to);
+        }
+        let (text, json) = lab.cli("check", 2);
+        assert!(text.contains(reason), "{text}");
+        assert_eq!(json.get("tested").unwrap().num(), Some(0.));
+        lab.refuses(reason);
+    }
+}
+
+#[test]
+fn same_segment_on_both_sides() {
+    let lab = Lab::new(SMOKE);
+    let a = lab.0.join("A");
+    let result = Suite::parse(&control(SMOKE)).unwrap().evaluate(&a, Some(&a));
+    assert!(result.refused && result.text.matches("same segment start on both sides").count() == 3);
+}
+
+#[test]
+fn missing_a_keeps_b_stall_label() {
+    let lab = Lab::new(SMOKE);
+    fs::remove_file(lab.0.join("A/city/summary.json")).unwrap();
+    capture(&lab.0.join("B/city"), 50, 0, true);
+    let result = lab.result();
+    assert!(
+        result.refused && result.text.contains("note: run B/city: stall"),
+        "{}",
+        result.text
+    );
+    assert!(!result.text.contains("pair 1"));
+}
+
+#[test]
+fn lossy_log_like_report() {
+    let lab = Lab::new(SMOKE);
+    let file = lab.0.join("B/city/vicity.log");
+    let mut bytes = fs::read(&file).unwrap();
+    bytes.extend_from_slice(b"unrelated \xff\n");
+    fs::write(file, bytes).unwrap();
+    let result = lab.result();
+    assert!(!result.refused, "{}", result.text);
+}
+
+#[test]
+fn gate_input_and_exit_evidence() {
+    let lab = Lab::new(SMOKE);
+    let file = lab.0.join("B/city/vicity.log");
+    let log = fs::read_to_string(&file).unwrap();
+    for (from, to, reason) in [
+        ("stop requested", "pad step not written", "B: pad step not written"),
+        ("stop requested", ROUTE, "B: scripted flyover substitution"),
+        ("stop requested", "no stop", "B: log does not confirm PASS"),
+        ("0x00000000", "0x00000001", "B: log missing zero exit code"),
+        ("0x00000000", "unavailable", "B: log missing zero exit code"),
+        ("stop requested", "killed", "B: log reports killed process"),
+    ] {
+        fs::write(&file, log.replace(from, to)).unwrap();
+        lab.refuses(reason);
+    }
+}
+
+#[test]
+fn flyover_needs_matching_gate_acknowledgement() {
+    let lab = Lab::new(FULL);
+    let file = lab.0.join("B/low-flyover/vicity.log");
+    let log = fs::read_to_string(&file).unwrap();
+    for (changed, why) in [
+        (log.replace(ROUTE, ""), "missing gate route start"),
+        (
+            log.replace("gate.ps1: route started", "other: route started"),
+            "missing gate route start",
+        ),
+        (log.replace("the route's", "the game's"), "route camera fallback"),
+        (
+            log.replace("the route's", "unknown"),
+            "missing route camera confirmation",
+        ),
+        (
+            log.replace("seen 0", "seen 0.1"),
+            "route start contradicts route_ready_ms",
+        ),
+        (log.replace("low-flyover, seen", "city, seen"), "invalid route start"),
+        (log.replace("stop requested", ROUTE), "duplicate route start"),
+    ] {
+        fs::write(&file, changed).unwrap();
+        lab.refuses(why);
+    }
+}
+
+fn member<'a>(j: &'a mut Json, key: &str) -> &'a mut Json {
+    let Json::Obj(fields) = j else { panic!() };
+    &mut fields.iter_mut().find(|(k, _)| k == key).unwrap().1
+}
+fn items<'a>(j: &'a mut Json, key: &str) -> &'a mut Vec<Json> {
+    let Json::Arr(v) = member(j, key) else { panic!() };
+    v
+}
+
+#[test]
+fn summary_identity_and_segments() {
+    let lab = Lab::new(SMOKE);
+    let path = lab.0.join("B/city/summary.json");
+    let original = get(&path);
+    let check = |why: &str, edit: fn(&mut Json)| {
+        let mut j = original.clone();
+        edit(&mut j);
+        save(&path, j);
+        lab.refuses(&format!("B: {why}"));
+    };
+    check("manual input or missing person_input", |j| {
+        set(j, "person_input", "held")
+    });
+    check("wrong game.frame_generation", |j| {
+        set(member(j, "settings"), "game.frame_generation", "on")
+    });
+    check("conflicting audited render dimensions", |j| {
+        let settings = member(j, "settings");
+        *settings = settings.clone().with("gate.audited_scene", "1280x720 to 2560x1440");
+    });
+    check("invalid SHA-256 launcher_sha256", |j| {
+        set(member(member(j, "identity"), "build"), "launcher_sha256", "bad")
+    });
+    check("invalid name", |j| set(member(j, "adapter"), "name", " "));
+    check("expected one segment", |j| {
+        let v = items(j, "segments");
+        v.push(v[0].clone());
+    });
+    check("wrong name", |j| set(&mut items(j, "segments")[0], "name", "house"));
+    check("wrong world_step", |j| {
+        set(&mut items(j, "segments")[0], "world_step", "unconfirmed")
+    });
+}
+
+#[test]
+fn observed_duration_and_kept_time() {
+    let lab = Lab::new(SMOKE);
+    let dir = lab.0.join("B/city");
+    let file = dir.join("summary.json");
+    let original = get(&file);
+    for (field, n, why) in [
+        ("duration_ms", 9999usize, "observed duration too short"),
+        ("duration_ms", 10500, "observed duration overrun"),
+        ("scored_us", 7999999, "insufficient scored time"),
+    ] {
+        let mut j = original.clone();
+        let segment = &mut items(member(member(&mut j, "board"), "eligibility"), "segments")[0];
+        set(segment, field, n);
+        save(&file, j);
+        lab.refuses(why);
+    }
+}
+
+#[test]
+fn readiness_precedes_straddling_row() {
+    let lab = Lab::new(SMOKE);
+    let dir = lab.0.join("B/city");
+    let path = dir.join("perf.csv");
+    let marker = (epoch(&dir) + 20) * 1000;
+    let csv = fs::read_to_string(&path)
+        .unwrap()
+        .replace(&format!("{marker},20,"), &format!("{},19.9,", marker - 100));
+    fs::write(path, &csv).unwrap();
+    summarise(&dir, &csv);
+    lab.refuses("B: timing began before route_ready_ms");
+}
+
+fn invalid(text: &str, why: &str) {
+    let err = Suite::parse(text).err().expect("definition should fail");
+    assert!(err.contains(why), "{err}, expected {why}");
+}
+
+#[test]
+fn definition_structure_and_windows() {
+    let mut def = Json::parse(SMOKE).unwrap();
+    let scenes = items(&mut def, "scenes");
+    scenes.swap(1, 2);
+    invalid(&def.pretty(), "city: wrong id");
+    let mut def = Json::parse(SMOKE).unwrap();
+    let scenes = items(&mut def, "scenes");
+    scenes[2] = scenes[1].clone();
+    invalid(&def.pretty(), "streaming: wrong id");
+    let mut def = Json::parse(SMOKE).unwrap();
+    let scenes = items(&mut def, "scenes");
+    scenes.push(scenes[0].clone());
+    invalid(&def.pretty(), "expected 3 scenes");
+    let mut def = Json::parse(SMOKE).unwrap();
+    items(&mut items(&mut def, "scenes")[1], "checkpoints").clear();
+    invalid(&def.pretty(), "city: missing checkpoints");
+    invalid(&SMOKE.replace("\"checkpoints\"", "\"other\""), "missing checkpoints");
+    for from in [2500, 2499, 1500] {
+        invalid(&SMOKE.replace("7500", &from.to_string()), "invalid checkpoint late");
+    }
+    invalid(
+        &SMOKE
+            .replace("1500, \"to_ms\": 2500", "2500, \"to_ms\": 2500")
+            .replace("7500, \"to_ms\": 8500", "2500, \"to_ms\": 2500"),
+        "invalid checkpoint late",
+    );
+    invalid(&SMOKE.replace("2500", "1499"), "invalid checkpoint early");
+}
+
+#[test]
+fn definition_numbers_and_hashes() {
+    for n in ["0", "4999", "3600001"] {
+        invalid(&SMOKE.replace("10000", n).replace("8000", "1"), "invalid duration");
+    }
+    for n in ["NaN", "Infinity", "-Infinity"] {
+        invalid(&SMOKE.replace("10000", n), "expected a value");
+    }
+    invalid(&SMOKE.replace("10000", "1e999"), "non-finite number");
+    invalid(
+        &SMOKE.replace("\"validated\": false", "\"validated\": 1"),
+        "expected boolean validated",
+    );
+    invalid(
+        &SMOKE.replace("\"validated\": false", "\"validated\": false, \"Validated\": true"),
+        "duplicate key Validated",
+    );
+    for (field, c) in [
+        ("title_sha256", "b"),
+        ("save", "c"),
+        ("settings_sha256", "d"),
+        ("scenario_sha256", "1"),
+    ] {
+        invalid(
+            &SMOKE.replace(&format!("\"{field}\""), "\"absent\""),
+            &format!("missing {field}"),
+        );
+        invalid(&SMOKE.replace(&c.repeat(64), ""), &format!("invalid {field}"));
+        for bad in ["a".repeat(63), "g".repeat(64)] {
+            invalid(&SMOKE.replace(&c.repeat(64), &bad), &format!("invalid SHA-256 {field}"));
+        }
+    }
+}
+
+#[test]
+fn bounded_tolerances_and_strict_zero() {
+    let mut strict = SMOKE.to_owned();
+    for (key, current) in [
+        ("position_tolerance_m", 2),
+        ("distance_tolerance_m", 3),
+        ("heading_tolerance_deg", 5),
+    ] {
+        let field = format!("\"{key}\": {current}");
+        invalid(
+            &SMOKE.replace(&field, &format!("\"{key}\": -1")),
+            &format!("invalid {key}"),
+        );
+        strict = strict.replace(&field, &format!("\"{key}\": 0"));
+    }
+    for (field, new, why) in [
+        ("heading_tolerance_deg", 180, "invalid heading"),
+        ("position_tolerance_m", 30, "position tolerance reaches"),
+        ("position_tolerance_m", 999999, "position tolerance reaches"),
+        ("distance_tolerance_m", 999999, "invalid route distance"),
+    ] {
+        let mut def = Json::parse(SMOKE).unwrap();
+        set(&mut items(&mut def, "scenes")[1], field, new as usize);
+        invalid(&def.pretty(), why);
+    }
+    // A non-adjacent checkpoint can be the closest point to the start.
+    invalid(&SMOKE.replace("[120, 1, 0]", "[2, 1, 0]"), "position tolerance reaches");
+    let lab = Lab::new(&strict);
+    assert!(!lab.result().refused);
+    lab.bad_proof("city", "heading_deg", 0.001, "wrong heading");
+    lab.bad_proof(
+        "city",
+        "start",
+        vec![Json::from(0.001), Json::from(1.), Json::from(0.)],
+        "wrong start position",
+    );
+    lab.bad_proof("city", "end_distance_m", 150.001, "truncated route");
+}
+
+#[test]
+fn unknown_fields_and_extra_folders_do_not_fill_slots() {
+    let lab = Lab::new(&SMOKE.replace("\"schema\":", "\"extra\": 123, \"schema\":"));
+    let proof = lab.0.join("B/city/proof.json");
+    save(&proof, get(&proof).with("unknown", true));
+    let extra = lab.0.join("B/extra");
+    fs::create_dir(&extra).unwrap();
+    fs::write(extra.join("summary.json"), "invalid").unwrap();
+    let result = lab.result();
+    assert!(
+        !result.refused && result.text.contains("complete 3/3"),
+        "{}",
+        result.text
+    );
+    fs::remove_file(proof).unwrap();
+    lab.refuses("B: proof.json");
 }

@@ -1,4 +1,6 @@
 //! Offline, one gate run per scene. See SUITES.md for the two v1 contracts.
+mod sha256;
+
 use crate::{board, compare, json::Json, perf, report};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -74,9 +76,13 @@ fn expect(j: &Json, key: &str, wanted: impl Into<Json>) -> Result<()> {
     Ok(())
 }
 
+fn valid_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 fn hash(j: &Json, key: &str) -> Result<()> {
     let h = string(j, key)?;
-    if h.len() != 64 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !valid_hash(h) {
         return Err(format!("invalid SHA-256 {key}"));
     }
     Ok(())
@@ -99,6 +105,8 @@ const SLOTS: [(&str, &str); 7] = [
     ("low-flyover", "flyover"),
     ("water", "boat"),
 ];
+
+const SHARED_HASHES: [&str; 3] = ["title_sha256", "save", "settings_sha256"];
 
 struct Checkpoint {
     id: String,
@@ -129,11 +137,10 @@ impl Scene {
         if count(spec, "minute_of_day")? >= 1440 || !matches!(spec.get("indoors"), Some(Json::Bool(_))) {
             return Err("invalid environment".into());
         }
-        position(spec, "start")?;
-        position(spec, "end")?;
-        number(spec, "position_tolerance_m")?;
-        number(spec, "distance_tolerance_m")?;
-        if number(spec, "heading_deg")? >= 360. || number(spec, "heading_tolerance_deg")? > 180. {
+        let mut points = vec![position(spec, "start")?, position(spec, "end")?];
+        let radius = number(spec, "position_tolerance_m")?;
+        let slack = number(spec, "distance_tolerance_m")?;
+        if number(spec, "heading_deg")? >= 360. || number(spec, "heading_tolerance_deg")? >= 180. {
             return Err("invalid heading or tolerance".into());
         }
         let duration = count(spec, "duration_ms")?;
@@ -160,31 +167,44 @@ impl Scene {
         let mut checkpoints = Vec::new();
         let mut names = BTreeSet::new();
         let mut last_distance = 0.;
-        let mut earliest = 0;
+        let mut previous_end = None;
         for cp in array(spec, "checkpoints")? {
             let name = string(cp, "id")?;
             let from = count(cp, "from_ms")?;
             let to = count(cp, "to_ms")?;
             let distance = number(cp, "distance_m")?;
-            earliest = from.max(earliest + 1);
-            if !names.insert(name) || earliest > to || to > duration || distance < last_distance {
+            if !names.insert(name)
+                || previous_end.is_some_and(|end| from <= end)
+                || to == 0
+                || from > to
+                || to > duration
+                || distance < last_distance
+            {
                 return Err(format!("invalid checkpoint {name}"));
             }
+            previous_end = Some(to);
+            let point = position(cp, "position")?;
+            points.push(point);
             last_distance = distance;
             checkpoints.push(Checkpoint {
                 id: name.into(),
                 from,
                 to,
-                point: position(cp, "position")?,
+                point,
                 distance,
             });
         }
         let end = number(spec, "end_distance_m")?;
-        if checkpoints.is_empty()
-            || end < last_distance
-            || (kind != "on-foot" && end <= number(spec, "distance_tolerance_m")?)
-        {
+        let moving = kind != "on-foot" || end > 0.;
+        if checkpoints.is_empty() || end < last_distance || (moving && end <= slack) {
             return Err("missing checkpoints or invalid route distance".into());
+        }
+        if moving {
+            for (i, &p) in points.iter().enumerate() {
+                if points[..i].iter().any(|&q| near(p, q, radius)) {
+                    return Err("position tolerance reaches another pinned point".into());
+                }
+            }
         }
         Ok(Self {
             id,
@@ -196,11 +216,12 @@ impl Scene {
     }
 }
 
-/// All scenes inherit one cache lane, traversal, build and rendering configuration.
+/// All scenes inherit one cache lane, traversal and rendering configuration.
 pub struct Suite {
     spec: Json,
     scenes: Vec<Scene>,
     validated: bool,
+    definition_sha256: String,
 }
 
 impl Suite {
@@ -220,7 +241,7 @@ impl Suite {
         {
             return Err("invalid lane or traversal".into());
         }
-        for key in ["vicity_sha256", "title_sha256", "save", "settings_sha256"] {
+        for key in SHARED_HASHES {
             hash(&spec, key)?;
         }
         expect(&spec, "fg", false)?;
@@ -248,6 +269,7 @@ impl Suite {
             spec,
             scenes,
             validated,
+            definition_sha256: sha256::digest(text.as_bytes()),
         })
     }
 }
@@ -278,8 +300,10 @@ impl Scene {
         for (cp, seen) in self.checkpoints.iter().zip(observed) {
             let time = count(seen, "at_ms")?;
             let distance = number(seen, "distance_m")?;
+            if time <= last_time {
+                return Err("checkpoint times must increase".into());
+            }
             if string(seen, "id")? != cp.id
-                || time <= last_time
                 || !(cp.from..=cp.to).contains(&time)
                 || time > duration
                 || distance < last_distance
@@ -353,7 +377,13 @@ impl Scene {
             }
         }
         let duration = count(span, "duration_ms")?;
-        if count(proof, "duration_ms")? != duration || duration < self.duration || duration - self.duration >= 500 {
+        if duration < self.duration {
+            return Err("observed duration too short".into());
+        }
+        if duration - self.duration >= 500 {
+            return Err("observed duration overrun".into());
+        }
+        if count(proof, "duration_ms")? != duration {
             return Err("truncated route or wrong duration".into());
         }
         if count(span, "scored_us")? < count(&self.spec, "min_scored_ms")? * 1000 {
@@ -364,9 +394,10 @@ impl Scene {
 
     fn identity(&self, suite: &Json, summary: &Json) -> Result<()> {
         let build = summary.at(&["identity", "build"]).ok_or("missing build")?;
-        for key in ["vicity_sha256", "title_sha256", "save", "settings_sha256"] {
+        for key in SHARED_HASHES {
             expect(build, key, string(suite, key)?)?;
         }
+        hash(build, "vicity_sha256")?;
         hash(build, "launcher_sha256")?;
         expect(
             build,
@@ -390,16 +421,41 @@ impl Scene {
     // Reconstruct from the actual presents. Never accept an estimated board or
     // silently replace the saved summary (including launcher provenance).
     fn measure(&self, dir: &Path, summary: &Json) -> Result<Metrics> {
-        let log = read(dir, "vicity.log")?;
-        for line in log.lines() {
-            if line.contains("gate.ps1: pad step not written") {
+        let log = read_lossy(dir, "vicity.log")?;
+        let mut started = false;
+        for msg in log.lines().filter_map(report::gate_message) {
+            if msg.starts_with("pad step not written") {
                 return Err("pad step not written".into());
             }
-            if line.contains("gate.ps1: route started:")
-                && (self.kind != "flyover" || line.contains("camera: the game's"))
-            {
-                return Err("scripted flyover substitution or camera fallback".into());
+            let Some(route) = msg.strip_prefix("route started: ") else {
+                continue;
+            };
+            if self.kind != "flyover" {
+                return Err("scripted flyover substitution".into());
             }
+            if started {
+                return Err("duplicate route start".into());
+            }
+            started = true;
+            if route.contains("camera: the game's") {
+                return Err("route camera fallback".into());
+            }
+            let (delay, camera) = route
+                .strip_prefix(self.id)
+                .and_then(|r| r.strip_prefix(", seen "))
+                .and_then(|r| r.split_once(" s after its start"))
+                .ok_or("invalid route start")?;
+            if !camera.trim_end_matches(')').ends_with("camera: the route's") {
+                return Err("missing route camera confirmation".into());
+            }
+            // The gate rounds to tenths of a second. Only zero is compatible
+            // with the independent requirement that readiness precede timing.
+            if !matches!(delay, "0" | "0.0") {
+                return Err("route start contradicts route_ready_ms".into());
+            }
+        }
+        if self.kind == "flyover" && !started {
+            return Err("missing gate route start".into());
         }
         let thresholds = field(summary, "thresholds")?;
         let t = report::Thresholds {
@@ -408,10 +464,16 @@ impl Scene {
             ..Default::default()
         };
         let mut run = report::summarise("vicity.log", &log, &t);
-        if run.verdict != report::Verdict::Pass || run.exit_code != Some(0) || run.gate.killed.is_some() {
-            return Err("log does not confirm PASS and clean exit".into());
+        if run.gate.killed.is_some() {
+            return Err("log reports killed process".into());
         }
-        run.perf = perf::parse(&read(dir, "perf.csv")?)?;
+        if run.exit_code != Some(0) {
+            return Err("log missing zero exit code".into());
+        }
+        if run.verdict != report::Verdict::Pass {
+            return Err("log does not confirm PASS".into());
+        }
+        run.perf = perf::parse(&read_lossy(dir, "perf.csv")?)?;
         let regenerated = run.to_json();
         for key in [
             "identity",
@@ -448,12 +510,14 @@ impl Scene {
     }
 }
 
-fn read(dir: &Path, name: &str) -> Result<String> {
-    std::fs::read_to_string(dir.join(name)).map_err(|e| format!("{name}: {e}"))
+fn read_lossy(dir: &Path, name: &str) -> Result<String> {
+    let bytes = std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn read_json(dir: &Path, name: &str) -> Result<Json> {
-    parse(&read(dir, name)?).map_err(|e| format!("{name}: {e}"))
+    let text = std::fs::read_to_string(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    parse(&text).map_err(|e| format!("{name}: {e}"))
 }
 
 const METRICS: [&str; 5] = [
@@ -476,6 +540,31 @@ impl Metrics {
     }
 }
 
+// Only publish a pin when the supplied evidence identifies a single value.
+#[derive(Default)]
+struct Pin(BTreeSet<String>);
+
+impl Pin {
+    fn record(&mut self, value: Option<&str>) {
+        if let Some(s) = value {
+            self.0.insert(s.to_owned());
+        }
+    }
+
+    fn record_hash(&mut self, summary: &Json, key: &str) {
+        self.record(
+            summary
+                .at(&["identity", "build", key])
+                .and_then(Json::str)
+                .filter(|h| valid_hash(h)),
+        );
+    }
+
+    fn value(&self) -> Option<&str> {
+        self.0.first().filter(|_| self.0.len() == 1).map(String::as_str)
+    }
+}
+
 impl Suite {
     /// Check a set, or compare the matched scenes of two sets. A single
     /// observation per side gives descriptive changes, never a statistical win.
@@ -483,7 +572,12 @@ impl Suite {
         let mut scenes = Vec::new();
         let mut tested = 0;
         let mut details = String::new();
-        let mut regressions = Vec::new();
+        let mut worse = Vec::new();
+        let mut better = Vec::new();
+        let mut pending = Vec::new();
+        let mut builds = [Pin::default(), Pin::default()];
+        let mut adapter = Pin::default();
+        let mut launcher = Pin::default();
         let mut notes = Vec::new();
         for scene in &self.scenes {
             let mut summaries = Vec::new();
@@ -492,7 +586,8 @@ impl Suite {
             if !self.validated {
                 reasons.push("unvalidated route".to_string());
             }
-            for (side, root) in [("A", Some(a)), ("B", b)] {
+            let mut first_start = None;
+            for ((side, root), build) in [("A", Some(a)), ("B", b)].into_iter().zip(&mut builds) {
                 let Some(root) = root else { continue };
                 let dir = root.join(scene.id);
                 let name = format!("{side}/{}", scene.id);
@@ -505,6 +600,20 @@ impl Suite {
                         continue;
                     }
                 };
+                build.record_hash(&summary, "vicity_sha256");
+                launcher.record_hash(&summary, "launcher_sha256");
+                adapter.record(
+                    summary
+                        .at(&["adapter", "name"])
+                        .and_then(Json::str)
+                        .filter(|s| !s.trim().is_empty()),
+                );
+                if let Ok([segment]) = array(&summary, "segments")
+                    && let Some(start) = segment.get("start").and_then(Json::str).and_then(report::parse_time)
+                    && first_start.replace(start) == Some(start)
+                {
+                    reasons.push("same segment start on both sides".into());
+                }
                 let proof = read_json(&dir, "proof.json").and_then(|p| scene.evidence(&self.spec, &summary, &p));
                 for result in [proof, scene.identity(&self.spec, &summary)] {
                     if let Err(e) = result {
@@ -520,23 +629,40 @@ impl Suite {
                 }
                 summaries.push((name, summary));
             }
-            if !summaries.is_empty() {
-                match compare::admit_scene(&summaries) {
-                    Ok((errors, stalls)) => {
-                        reasons.extend(errors);
-                        notes.extend(stalls);
-                    }
-                    Err(e) => reasons.push(e),
+            match compare::admit_scene(&summaries) {
+                Ok((errors, stalls)) => {
+                    reasons.extend(errors);
+                    notes.extend(stalls);
                 }
+                Err(e) => reasons.push(e),
             }
+            pending.push((scene, reasons, metrics));
+        }
+
+        // Delay scoring until even the last scene has been checked for a
+        // change of build, adapter or launcher.
+        let mut conflicts = Vec::new();
+        for (key, pin) in [
+            ("A vicity_sha256", &builds[0]),
+            ("B vicity_sha256", &builds[1]),
+            ("adapter", &adapter),
+            ("launcher_sha256", &launcher),
+        ] {
+            if pin.0.len() > 1 {
+                conflicts.push(format!("mixed {key} across suite"));
+            }
+        }
+        for (scene, mut reasons, metrics) in pending {
+            reasons.extend(conflicts.iter().cloned());
             let status = if reasons.is_empty() {
                 tested += 1;
                 if let [Some(left), Some(right)] = metrics.as_slice() {
                     for (i, key) in METRICS.iter().enumerate() {
                         let (x, y) = (left.0[i], right.0[i]);
-                        let worse = if i == 0 { y < x } else { y > x };
-                        if worse {
-                            regressions.push(format!("{} {key} {x} -> {y}", scene.id));
+                        if x != y {
+                            let decline = if i == 0 { y < x } else { y > x };
+                            let changes = if decline { &mut worse } else { &mut better };
+                            changes.push(format!("{} {key} {x} -> {y}", scene.id));
                         }
                     }
                 }
@@ -548,6 +674,7 @@ impl Suite {
             let mut entry = Json::obj()
                 .with("id", scene.id)
                 .with("kind", scene.kind)
+                .with("scenario_sha256", scene.spec.get("scenario_sha256").unwrap().clone())
                 .with("status", status)
                 .with("reasons", strings(reasons));
             for (side, m) in ["A", "B"].into_iter().zip(metrics) {
@@ -564,9 +691,6 @@ impl Suite {
         let refused = tested != required;
         let status = if refused { "incomplete" } else { "complete" };
         let mut text = String::new();
-        for change in &regressions {
-            let _ = writeln!(text, "REGRESSION: {change}");
-        }
         let mut json = Json::obj()
             .with("schema", "vicity-suite-result/1")
             .with("comparison", b.is_some());
@@ -576,7 +700,46 @@ impl Suite {
             json = json.with(key, value);
         }
         let _ = writeln!(text, "{status} {tested}/{required}");
+        let _ = writeln!(
+            text,
+            "validated={} definition_sha256={}",
+            self.validated, self.definition_sha256
+        );
+        json = json
+            .with("validated", self.validated)
+            .with("definition_sha256", self.definition_sha256.as_str());
+        for key in SHARED_HASHES {
+            let value = self.spec.get(key).and_then(Json::str).unwrap();
+            let _ = writeln!(text, "{key}={value}");
+            json = json.with(key, value);
+        }
+        for scene in &self.scenes {
+            let hash = scene.spec.get("scenario_sha256").and_then(Json::str).unwrap();
+            let _ = writeln!(text, "{} scenario_sha256={hash}", scene.id);
+        }
+        for (key, pin) in [("adapter", &adapter), ("launcher_sha256", &launcher)] {
+            let _ = writeln!(text, "{key}={}", pin.value().unwrap_or("unavailable"));
+            json = json.with(key, pin.value());
+        }
+        for (side, build) in ["A", "B"]
+            .into_iter()
+            .zip(&builds)
+            .take(if b.is_some() { 2 } else { 1 })
+        {
+            let _ = writeln!(text, "{side} vicity_sha256={}", build.value().unwrap_or("unavailable"));
+            json = json.with(side, Json::obj().with("vicity_sha256", build.value()));
+        }
         if b.is_some() {
+            let repeat = builds[0].value().zip(builds[1].value()).map(|(x, y)| x == y);
+            json = json.with("repeat", repeat);
+            if repeat == Some(true) {
+                text.push_str("A/A repeat (same engine build)\n");
+            }
+            for (direction, changes) in [("worse", &worse), ("better", &better)] {
+                for change in changes {
+                    let _ = writeln!(text, "{direction} in B (one pair, observed): {change}");
+                }
+            }
             text.push_str(if refused {
                 "REFUSED: incomplete comparison, no winner\n"
             } else {
@@ -592,7 +755,8 @@ impl Suite {
             .with("tested", tested)
             .with("required", required)
             .with("refused", refused)
-            .with("regressions", strings(regressions))
+            .with("worse_in_b", strings(worse))
+            .with("better_in_b", strings(better))
             .with("scenes", scenes)
             .with("notes", strings(notes));
         compare::Outcome { refused, text, json }

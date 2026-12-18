@@ -5,7 +5,9 @@ No routes have been validated. [Smoke3](tests/fixtures/smoke3-v1.json) and
 workload minima and tolerances for tests only. A definition with
 `"validated": false` always produces diagnostic numbers only. The flag is
 an assertion by the owner after scouting **every** route on the Windows rig.
-It cannot be inferred from a successful capture.
+It cannot be inferred from a successful capture. Anyone can edit this flag
+today. Before any route ships, the crate must pin owner-approved definitions
+by content and check those pins before accepting a validation claim.
 
 ```text
 vicity-gate suite check smoke3-v1.json A --json check.json
@@ -33,28 +35,49 @@ The fixtures show all required fields. The top-level `schema` is
 
 All scenes inherit `lane` (cold or warm), `traversal` (first or revisit),
 `render` (actual input width x height), `preset`, `rt` (true for Full7)
-and `fg` (false). Pin the title, ViCity, save tree and settings by SHA-256,
+and `fg` (false). Pin the title, save tree and settings by SHA-256,
 and each scene's scenario separately. Use the gate's normalized scenario
-text (`Scenario::hashed_text`). The proposed driver records
+text (`Scenario::hashed_text`). Write UTF-8 with LF or CRLF line endings.
+Remove comments from `#` onward, trim and skip empty lines, collapse
+whitespace to single spaces and join with LF without a final newline.
+Hash those UTF-8 bytes. Avoid bare CR line breaks because PowerShell and
+Rust split them differently. The proposed driver records
 `build settings_sha256=<hex>` over the effective settings, omitting
 `report::PER_RUN_SETTINGS`. Use UTF-8 `key=value` lines sorted by key,
 joined with LF and no final newline. The validator compares the reported
 digests to the definition and checks the actual pair's settings for differences.
 It trusts the producer to compute hashes and observe the run honestly.
 
+The engine is the only configuration difference allowed between A and B.
+Each side pins one `vicity_sha256` from its summaries across all scenes.
+Omit this field from the shared definition. Use one adapter name and one
+launcher hash throughout both sets. A conflict makes the whole suite
+diagnostic. Equal build hashes indicate an A/A repeat. Each pair needs
+distinct segment start times, including repeats.
+
 Each scene pins weather, minute of day (0–1439), indoors, camera, start
 and end XYZ in metres, initial heading in degrees and ordered checkpoint
 IDs. The same Euclidean position tolerance applies to start, checkpoints
-and end. Heading wraps at 360°. Distance is cumulative along the path.
+and end. For moving routes keep it below the smallest gap between any two
+pinned points and keep distance tolerance below the total distance.
+Stationary on-foot references may reuse a point. Use nonnegative tolerances
+and a heading tolerance below 180 degrees. Heading wraps at 360°. Distance is cumulative along the path.
 Require a nondecreasing distance within tolerance at each checkpoint and
-the end. Checkpoint times increase strictly within inclusive windows from
+the end. Checkpoint times increase strictly within disjoint inclusive windows from
 the segment start. The observed duration must reach the requested duration
 (5–3600 s), with less than 500 ms overrun. Require at least `min_scored_ms`
 of kept presents, `min_draws` per frame in each kept CSV row and
-`min_streamed_triangles` summed over kept rows. Raising a scene minimum
-rejects insufficient work without changing the board's exclusions.
+a proof-reported `streamed_triangles` of at least `min_streamed_triangles`.
+The producer must sum triangles over kept rows. The validator checks only
+the reported total and does not reconstruct it from the optional RT audit.
 
 ## Evidence contract and gaps
+
+For a flyover require exactly one gate message for that segment with
+`route started` and `camera: the route's`. The gate rounds the delay after
+segment start to tenths of a second. A positive delay contradicts the
+required pre-start readiness under this conservative rule. A zero delay
+still needs independent readiness evidence. Other kinds reject route starts.
 
 An invented example of `A/city/proof.json` for the Smoke3 fixture follows.
 No current gate emits this sidecar. A producer must observe these values
@@ -116,10 +139,21 @@ No scoring is possible with today's logs alone.
 
 Exit 0 means complete, 2 incomplete and 1 invalid command, definition or
 output error. Human output and optional `vicity-suite-result/1` JSON include
-every required scene, reasons, notes, tested and required counts. A compared
-scene counts only when both sides and their pairing pass. Diagnostic numbers,
-when reconstructible, never count. For each admitted pair any drop in average
-FPS or increase in nearest-rank p99 ms, >50 or >100 ms frames per minute,
-or maximum ms is printed first as a regression. These are observed changes
-from A to B. One pair per scene cannot establish a statistical winner.
-No cross-scene aggregate or ranking is produced.
+every required scene, reasons, notes, tested and required counts. The
+header and JSON report `validated`, `definition_sha256` over the exact
+definition file bytes (including whitespace and any BOM), the shared hashes,
+each scene's scenario hash, adapter name, launcher hash and each side's
+engine hash. Unavailable or conflicting pins appear as unavailable (JSON
+`null`). A compared scene counts only when both sides and their pairing
+pass. Diagnostic numbers, when reconstructible, never count.
+
+For admitted pairs, list worse observations before better ones. Lower
+average FPS or higher p99 ms, >50 or >100 ms frames per minute, or maximum
+ms is worse. For p99, `board.rs` sorts frame times from fastest to slowest
+and takes zero-based index `floor(n * 0.99)`, capped at the last index.
+With 100 frames this is the longest frame.
+
+A single pair per scene is an observation. The tool names no winner and
+uses no significance threshold. Repeats are needed to distinguish a
+difference from run-to-run spread. There is no cross-scene aggregate or
+ranking.
