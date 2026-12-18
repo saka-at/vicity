@@ -3,7 +3,10 @@ local SCOUT, START_YAW = @SCOUT@, @START_YAW@
 local ID, KIND, PROBE = "@ID@", "@MODE@", @PROBE@
 local TP, DOOR, TIME, WEATHER, ROUTE = @TP@, @DOOR@, @TIME@, @WEATHER@, @ROUTE@
 local MODEL, SETTLE, SETUP = "@MODEL@", @SETTLE@, @SETUP@
+-- Script seconds between observer reads. Compare to receipt gaps before tuning.
+local SAMPLE_SECONDS = 0.1
 local t, seq, nextSample = 0, 0, 0
+local maxLoadMs, metroSince = 0, nil
 local phase, since, stable = "init", 0, 0
 local ped, target, cam, dest, moving, boardAt
 local loading, held = false, false
@@ -18,13 +21,19 @@ end
 -- Scalar and by-value vector candidates from co-op. Enable timed use only
 -- after checking this VISE build. Never pass native output pointers.
 local seen = {}
+-- Never use tostring's exponent form for numeric u64 values. Preserve
+-- decimal strings verbatim if VISE supplies an exact representation.
+local function modelText(value)
+    if type(value) == "number" then return string.format("%.0f",value) end
+    return tostring(value)
+end
 local function read(name, sig, units, ...)
     local result = table.pack(pcall(call, name, sig, ...))
     if SCOUT and not seen[name] then
         local shape = {}
         for i = 2, result.n do
             local v = result[i]
-            table.insert(shape, typeof(v) .. ":" .. tostring(v))
+            table.insert(shape, typeof(v) .. ":" .. (if units == "hash" then modelText(v) else tostring(v)))
             if type(v) == "table" then
                 for k, item in pairs(v) do
                     table.insert(shape, tostring(k) .. "=" .. tostring(item))
@@ -58,7 +67,8 @@ local function state()
     if occupied then
         driver = read("VEHICLE::GET_PED_IN_VEHICLE_SEAT","h,i32->h","handle",vehicle,-1)
     end
-    local model = read("ENTITY::GET_ENTITY_MODEL","h->u64","hash",actor)
+    local rawModel = read("ENTITY::GET_ENTITY_MODEL","h->u64","hash",actor)
+    local model = if rawModel then modelText(rawModel) else U
     local x,y,z = vector("ENTITY::GET_ENTITY_COORDS",actor)
     local yaw = read("ENTITY::GET_ENTITY_HEADING","h->f32","rad",actor)
     local a,b,c = vector("ENTITY::GET_ENTITY_SPEED_VECTOR",actor)
@@ -66,8 +76,7 @@ local function state()
     local hour = read("CLOCK::GET_CLOCK_HOURS","->i32","hour")
     local minute = read("CLOCK::GET_CLOCK_MINUTES","->i32","minute")
     local paused = read("CLOCK::_IS_CLOCK_PAUSED","->b","bool")
-    if t >= nextSample then
-        nextSample = math.max(nextSample+0.1,t)
+    do
         local fields = {actor=actor or U,x=x or U,y=y or U,z=z or U,yaw=yaw or U,speed=speed or U,
             ped=ped,vehicle=vehicle or U,model=model or U,driver=driver or U,camera=U,created_cam=cam or U,
             paused=if paused == nil then U else paused,hour=hour or U,minute=minute or U,weather=U,indoors=U}
@@ -87,7 +96,7 @@ local function state()
             local diff = yaw-START_YAW
             assert(math.abs(math.atan2(math.sin(diff),math.cos(diff))) <= math.rad(5),"wrong heading")
         end
-        if target ~= ped then assert(driver == ped and tostring(model) == MODEL,"seat/model lost") end
+        if target ~= ped then assert(driver == ped and model == MODEL,"seat/model lost") end
     end
     return actor,driver,model,speed,x,y,z
 end
@@ -97,9 +106,21 @@ end
 local function stream(point)
     dest = point
     call("STREAMING::SET_FOCUS_POS_AND_VEL","v3,v3->",point[1],point[2],point[3],0,0,0)
-    loading = call("STREAMING::LOAD_SCENE_START_SPHERE","v3,f32,i32->b",point[1],point[2],point[3],60,0)
-    assert(loading == true,"scene load refused")
-    transition("load")
+    local ok,started = pcall(call,"STREAMING::LOAD_SCENE_START_SPHERE","v3,f32,i32->b",point[1],point[2],point[3],60,0)
+    loading = ok and started == true
+    vise.log("suite "..ID.." LOAD_SCENE_START_SPHERE ok="..tostring(ok).." raw="..tostring(started))
+    call("STREAMING::REQUEST_COLLISION_AT_COORD","v3->",point[1],point[2],point[3])
+    stable = 0
+end
+local function streamReady(age)
+    assert(age < 20,"collision/load timeout")
+    call("STREAMING::REQUEST_COLLISION_AT_COORD","v3->",dest[1],dest[2],dest[3])
+    local scene = not loading or call("STREAMING::IS_LOAD_SCENE_LOADED","->b") == true
+    local collision = call("ENTITY::HAS_COLLISION_LOADED_AROUND_POSITION","v3->b",dest[1],dest[2],dest[3])
+    stable = if scene and collision == true then stable+1 else 0
+    if stable < 3 or age < 0.5 then return false end
+    maxLoadMs = math.max(maxLoadMs,math.floor(age*1000))
+    return true
 end
 local function clear()
     if loading then
@@ -109,10 +130,12 @@ local function clear()
     call("STREAMING::CLEAR_FOCUS","->")
 end
 local function release()
-    if cam then call("CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",false,false,0,true,false,0) end
-    if held then call("ENTITY::FREEZE_ENTITY_POSITION","h,b->",ped,false) end
-    clear()
-    emit("release")
+    local ok = true
+    if cam then ok = pcall(call,"CAMERA::RENDER_SCRIPT_CAMS","b,b,i32,b,b,i32->",false,false,0,true,false,0) end
+    if held then ok = pcall(call,"ENTITY::FREEZE_ENTITY_POSITION","h,b->",ped,false) and ok end
+    if loading then ok = pcall(call,"STREAMING::LOAD_SCENE_STOP","->") and ok end
+    ok = pcall(call,"STREAMING::CLEAR_FOCUS","->") and ok
+    if ok then emit("release") else emit("failure","release failed") end
 end
 local function pose(seconds)
     local a,b = ROUTE.points[1],ROUTE.points[2]
@@ -140,17 +163,32 @@ local function tick()
         target = ped
         environment(TIME[1],TIME[2],WEATHER)
         stream(DOOR or TP)
+        transition("load")
         return
     end
     local age = t-since
-    local actor,driver,model,speed,x,y,z = state()
+    -- Keep flight motion and release on the tick clock. Only advance
+    -- observation-dependent phases on fresh samples, never cached state.
+    local sample = t >= nextSample
+    local actor,driver,model,speed,x,y,z
+    if sample then
+        nextSample = math.max(nextSample+SAMPLE_SECONDS,t)
+        actor,driver,model,speed,x,y,z = state()
+    end
+    if ROUTE then
+        if phase == "settle" then pose(0)
+        elseif phase == "lead" or phase == "live" then pose(t-moving) end
+    end
+    if phase == "live" and age >= 36 then
+        if SCOUT and not seen["VEHICLE::GET_PED_IN_VEHICLE_SEAT"] then emit("probe","unsupported:VEHICLE::GET_PED_IN_VEHICLE_SEAT no occupied vehicle") end
+        transition("over")
+        release()
+        return
+    end
+    if not sample then return end
     if phase == "load" then
-        assert(age < 20,"collision/load timeout")
+        if not streamReady(age) then return end
         local a,b,c = dest[1],dest[2],dest[3]
-        call("STREAMING::REQUEST_COLLISION_AT_COORD","v3->",a,b,c)
-        local ok = call("STREAMING::IS_LOAD_SCENE_LOADED","->b") == true and call("ENTITY::HAS_COLLISION_LOADED_AROUND_POSITION","v3->b",a,b,c)
-        stable = if ok == true then stable+1 else 0
-        if stable < 3 or age < 0.5 then return end
         if ROUTE then
             held = true
             call("ENTITY::FREEZE_ENTITY_POSITION","h,b->",ped,true)
@@ -184,39 +222,38 @@ local function tick()
     elseif phase == "board" then
         if age < SETUP+1 then return end
         if KIND == "drive" or KIND == "boat" then
-            stable = if actor ~= ped and driver == ped and tostring(model) == MODEL and speed < 0.5 then stable+1 else 0
+            stable = if actor ~= ped and driver == ped and model == MODEL and speed < 0.5 then stable+1 else 0
             if stable < 5 then return end
             target = actor
-            if KIND == "drive" then stream(TP) else transition("settle") end
+            if KIND == "drive" then
+                stream(TP)
+                transition("load")
+            else transition("settle") end
         else transition("settle") end
     elseif phase == "settle" then
-        if ROUTE then pose(0) end
         stable = if SCOUT or speed < 0.5 then stable+1 else 0
         if stable < 5 or age < SETTLE then return end
-        emit("world_done")
+        emit("world_done","max_load_ms="..tostring(maxLoadMs))
         emit("view_ready","created_cam="..tostring(cam or U).." camera=unknown")
         moving = t
         transition("lead")
     elseif phase == "lead" then
         if ROUTE then
-            pose(age)
             if age < 0.2 or (x-TP[1])^2+(y-TP[2])^2+(z-TP[3])^2 < 1 then return end
         end
         emit("motion_ready")
         transition("live")
     elseif phase == "live" then
         if not SCOUT and not ROUTE and age < 3 then assert(speed < 0.5,"moved before guard") end
-        if ROUTE then pose(t-moving) end
         if PROBE and age > 10 and dest == TP then
-            dest = {-488,1252,6.5,math.pi/2}
             environment(23,0,"RAIN")
+            stream({-488,1252,6.5,math.pi/2})
+            metroSince = t
+        elseif metroSince and streamReady(t-metroSince) then
             call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET","h,v3,b,b,b,f32->",ped,dest[1],dest[2],dest[3]+0.4,false,false,false,0)
             call("ENTITY::SET_ENTITY_HEADING","h,f32->",ped,dest[4])
-        end
-        if age >= 36 then
-            if SCOUT and not seen["VEHICLE::GET_PED_IN_VEHICLE_SEAT"] then emit("probe","unsupported:VEHICLE::GET_PED_IN_VEHICLE_SEAT no occupied vehicle") end
-            transition("over")
-            release()
+            clear()
+            metroSince = nil
         end
     end
 end
@@ -226,7 +263,7 @@ vise.on_tick(function(dt)
     local ok,err = pcall(tick)
     if not ok then
         phase = "over"
-        emit("failure",tostring(err))
+        pcall(emit,"failure",tostring(err))
         pcall(release)
     end
 end)

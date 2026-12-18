@@ -120,6 +120,29 @@ batch runner after the lab's normal preflight, ownership smoke and STOP checks.
 Keep the gate folder beside its matching prebuilt vicity-gate.exe. Use unique
 job and row names with simple absolute paths without spaces. Keep every failure.
 
+### Timing and observation limits
+
+* Do not compare suite numbers with ordinary gate runs. The observer runs
+  during timing. A callback runs every tick, flight updates every tick, and
+  the full getters and trace logging run about every 0.1 s. Shorter changes
+  can go unseen. The observer's cost is unknown.
+* The gate uses receipt times. It guards for 3 s after motion readiness and
+  rejects a start 0.5 s or more late. During guard and timing, a sample older
+  than 0.6 s aborts the run. Buffered VISE logs can cause false rejections.
+  Check receipt gaps against `tick_ms` in s93.log.
+* The segment must span 30,000 through 30,499 ms. The script releases at
+  36 s on its own clock after motion readiness. Early release fails. After
+  the end marker the gate drains for at least 0.5 s and waits at most 10 s
+  for release. This allows roughly 7 s of extra lag beyond the expected
+  3 s to release. It does not establish that the clocks agree.
+* Checkpoints use the first sample received 0 to 500 ms after each target.
+  At 30 m/s that can mean 15 m of travel against a 5 m flight radius.
+  Sampling can cause a miss. Keep the rejection and inspect the trace.
+* The engine logs each non-plain Present result code only once per process.
+  Even a boot warning can hide a repeat. Any `Present did not plainly succeed`
+  through the exact end marker disqualifies the route. Later warnings do
+  not affect this scene.
+
 ### First launch and discovery
 
 The following example assumes the lab supplies the reference executable and
@@ -135,12 +158,16 @@ s93-probe01|D:\lab\A\vicity-engine.exe|native1440|off|VICITY_RENDER_AUDIT=1||D:\
 Pass the following to held\batch21.ps1 for this and all subsequent jobs.
 
 ```powershell
--RunnerArgs "-Gate D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints\gate\gate.ps1 -Reporter D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints\vicity-gate.exe"
+-RunnerArgs "-Gate D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints-r2\gate\gate.ps1 -Reporter D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints-r2\vicity-gate.exe"
 ```
 
 The local probe requests the coast at noon, then the indoor metro negative at
 23:00 RAIN with a 90 degree turn. Look in the run's s93.log and s93-source.log.
 Check raw types, candidate units and handle equality on the staged VISE build.
+Look for the raw LOAD_SCENE_START_SPHERE result in s93-source.log. Only
+a true start requires scene-loaded confirmation. Collision must be ready
+within 20 s at each placement, including the metro move. The gate requires
+`max_load_ms` in the script's world_done reply, so keep the two files together.
 An unoccupied actor cannot probe the driver getter safely. Repeat in an
 occupied discovery session. Use `s93-scout-<local-id>` with a single 30 s
 ground segment for manual discovery without the automatic metro move.
@@ -180,7 +207,10 @@ This enables timed observation. It never certifies a route.
   Finish alignment and release setup inputs before timing. Use [] if unneeded
   on foot. Both drives need `door` = [x,y,z,yaw_degrees]. Drives and boat
   need a recorded boarding sequence, `seat` = -1 and `model` as the exact
-  decimal hash string from the trace. Leave irrelevant fields null.
+  decimal hash string from the trace. Numeric hashes use fixed decimal
+  (`%.0f`) without an exponent. A floating-point binding can lose low bits
+  above 2^53. Leave getters unconfirmed if exact identity is uncertain.
+  Leave irrelevant fields null.
 * `scenario_sha256` is SHA-256 over UTF-8 normalized scenario lines joined by
   LF without final LF. From the staged gate directory, obtain it after edits
   with `. .\suite.ps1` then `(Read-Scenario "$PWD\scenarios\suite-v1\city.scenario").Sha`
@@ -194,7 +224,7 @@ for the staged save tree (gate build save), declared seed and reporter
 cache preparation and provenance. A cold label alone proves nothing.
 
 ```powershell
-$gate = 'D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints\gate'
+$gate = 'D:\GTA6\builds\lead-20\bin\lab-g22-scene-checkpoints-r2\gate'
 $job = 'D:\lab\full01'
 & "$gate\suite.ps1" Plan -Job $job -Size Full7 -Lane warm -Pairs 1 `
   -A D:\lab\A\vicity-engine.exe -B D:\lab\B\vicity-engine.exe -Cache D:\lab\seeded `
@@ -210,10 +240,13 @@ Use independent job directories for different lanes. Collect expects one
 completed held batch per plan, default lab logs and gate output root. Pass
 -Lab and -GateRoot for offline copies with matching runner paths. It preserves
 run files and held logs under `<job>\<lane>\first\<pair>\<side>\<id>` and
-ordinary compare text/JSON beside the side directories. Keep originals.
+raw compare text/JSON beside the side directories as
+`<id>.diagnostic-only.txt` and `<id>.diagnostic-only.json`. Keep originals.
 Collect once to a fresh archive. Results in results.jsonl give each pair's
 A, B and B-A in average FPS, p99 ms, >50/min, >100/min, max ms order.
-Empty arrays mean unavailable. Exit 2 means incomplete, 1 invalid plan or
+Each row carries the diagnostic status and tested count. Empty arrays mean
+unavailable. B-A requires all five numeric values on both sides in addition
+to route observation and admission. Exit 2 means incomplete, 1 invalid plan or
 tool failure. No winner or cross-scene score.
 
 `gate_admitted` requires the ordinary comparison and clean terminal and

@@ -14,6 +14,129 @@ function Reject([scriptblock]$action,$pattern) {
     throw "expected $pattern"
 }
 function Add-Line($message) { $notes.Add($message) }
+# Extract the gate's actual polling loop, excluding all launch, ownership and
+# shutdown statements. Substitute only the native memory/CPU counter provider.
+class SuiteTestCounters {
+    static [object] Read() { return $null }
+    static [double] Cpu([object]$handle) { return $handle.Elapsed.TotalSeconds }
+}
+$loops=@(foreach ($statement in $ast.EndBlock.Statements) {
+    if ($statement -is [Management.Automation.Language.TryStatementAst]) {
+        $statement.Body.Statements | Where-Object { $_ -is [Management.Automation.Language.WhileStatementAst] }
+    }
+})
+if ($loops.Count -ne 1) { throw 'expected one top-level gate polling loop' }
+$poll=[scriptblock]::Create($loops[0].Extent.Text.Replace('[VicityGate.Mem]','[SuiteTestCounters]'))
+
+function Invoke-TestLoop($case) {
+    $Bin=$runDir=Join-Path $tmp $case
+    New-Item -ItemType Directory $Bin | Out-Null
+    $worldScript="$Bin\watched.luau"; $liveFile="$Bin\input-live.txt"; $vise="$Bin\vise.log"
+    if ($case -ne 'missing') { [IO.File]::WriteAllText("$Bin\vise_core.dll",'stub') }
+    [IO.File]::WriteAllText($vise,"old log`n")
+    [IO.File]::WriteAllText($liveFile,'')
+    $id=if ($case -in 'append','retry') { 'city' } else { 'low-flyover' }
+    $path="$tmp\$id.scenario"
+    $sc=Read-Scenario $path
+    $suite=Get-SuiteRoute (Get-SuiteManifest $tmp) $tmp $path $sc
+    $suite.Boot=if ($case -eq 'cap') { 2 } else { 4 }
+    $clock=@{Elapsed=@{TotalSeconds=0.0}}
+    $proc=@{HasExited=$false;Handle=$clock}
+    $Foreground=$NoPictures=$true; $MaxBackgroundCpuPercent=12
+    $PlayDraws=1000; $PlayLines=2; $WorldTimeout=45; $BootTimeout=600
+    $phase='boot'; $why=''; $ended=$firstFrame=$false; $segIndex=-1
+    $seg=$pictureAt=$stallAt=$null; $routeId=''; $routeRan=$false; $held=@{}
+    $run=$nextPress=$bootFrom=$nextMem=0
+    $notes=New-Object Collections.Generic.List[string]
+    $rejections=New-Object Collections.Generic.List[string]
+    $ran=New-Object Collections.Generic.List[object]
+    $cpuSamples=New-Object Collections.Generic.List[object]
+    $fake=@{seq=0;retries=0;polls=0}
+    function Measure-GateOutsideCpu($previous,$current) {
+        if (!$fake.cpu) { $fake.cpu=$previous }
+        return 0
+    }
+    function Add-Line($message) {
+        $notes.Add($message)
+        if ($case -eq 'partial' -and $message -like 'pad request * stick r 0 0') {
+            [IO.File]::AppendAllText($liveFile,'broken')
+        }
+    }
+    function Write-Reply($event) {
+        $fake.seq++
+        $tick=[int]($clock.Elapsed.TotalSeconds*1000)
+        $line="S93 run=$($suite.Nonce) seq=$($fake.seq) tick_ms=$tick event=$event`n"
+        [IO.File]::AppendAllText($vise,$line)
+    }
+    function Start-Sleep($Milliseconds) {
+        if ($Milliseconds -eq 10) {
+            $fake.retries++
+            if ($case -eq 'retry') { $fake.padLock.Dispose() }
+            return
+        }
+        if (++$fake.polls -gt 120) { throw "poll limit $case $phase" }
+        $t=$clock.Elapsed.TotalSeconds
+        $clock.Elapsed.TotalSeconds=switch ($phase) {
+            boot { if (!$t) { 1 } else { $t+3 } }
+            warmup { $phaseEnd }
+            prepare { if ($case -eq 'late') { $phaseEnd } else { $t+1 } }
+            guard { $t+0.5 }
+            segment { $t+0.5 }
+            drain { if ($case -eq 'timeout') { $phaseEnd+0.1 } else { $t+1 } }
+            default { throw "unexpected phase $phase" }
+        }
+    }
+    function Read-NewLines {
+        if ($phase -eq 'boot') {
+            # The second qualifying draw line coincides with a due press.
+            $draws=if ($now -ge 7) { 1200 } else { 500 }
+            return "t vicity_gpu::host: 60 fps, $draws draws/frame"
+        }
+        if ($phase -eq 'prepare') {
+            if (!$fake.scriptLock) { $fake.scriptLock=[IO.File]::OpenRead($worldScript) }
+            switch ($case) {
+                'exit' { $proc.HasExited=$true; return }
+                rotate { [IO.File]::WriteAllText($vise,''); return }
+                failure { Write-Reply 'failure actor lost'; return }
+                nonce {
+                    [IO.File]::AppendAllText($vise,"S93 run=old seq=1 tick_ms=1 event=motion_ready`n")
+                    return
+                }
+            }
+            if (!$suite.Stage) {
+                Write-Reply 'setup'
+                if ($suite.Setup.Count) { return }
+            }
+            if ($case -eq 'noEvidence') { Write-Reply 'world_done'; return }
+            if ($case -eq 'collision') { Write-Reply 'world_done max_load_ms=20000'; return }
+            Write-Reply 'world_done max_load_ms=19999'
+            Write-Reply 'view_ready created_cam=3 camera=unknown'
+            Write-Reply 'motion_ready'
+            if ($case -eq 'duplicate') { $fake.seq--; Write-Reply 'motion_ready' }
+            Write-Reply 'sample'
+        } elseif ($phase -eq 'guard' -or $phase -eq 'segment') {
+            if ($case -eq 'stale') { return }
+            if ($case -eq 'early') { Write-Reply 'release'; return }
+            if ($phase -eq 'guard' -and $now -ge $suite.Ready+3) {
+                # Log polling itself took 125 ms. Never timestamp at the deadline.
+                $clock.Elapsed.TotalSeconds+=0.125
+                if ($case -in 'append','retry') { $fake.padLock=[IO.File]::OpenRead($liveFile) }
+            }
+            Write-Reply 'sample'
+        } elseif ($phase -eq 'drain' -and $case -ne 'timeout') {
+            Write-Reply 'release'
+        }
+    }
+    try { . $poll } finally {
+        if ($fake.padLock) { $fake.padLock.Dispose() }
+        if ($fake.scriptLock) { $fake.scriptLock.Dispose() }
+    }
+    if ($case -eq 'vanished') { Remove-Item -LiteralPath $vise }
+    Save-SuiteTrace $suite $runDir $why $rejections
+    @{phase=$phase;why=$why;ended=$ended;notes=$notes;ran=$ran;cpu=$cpuSamples;fake=$fake
+      suite=$suite;rejections=$rejections;step=$stepIndex}
+}
+
 $notes=New-Object Collections.Generic.List[string]
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -73,7 +196,7 @@ try {
     Receive-SuiteEvent $r 'S93 run=old seq=1 tick_ms=1 event=setup' 0
     Check ($r.Stage -eq 0) 'ignore stale'
     function EventLine($event) { "S93 run=$($r.Nonce) seq=$($r.Seq+1) tick_ms=1 event=$event" }
-    foreach ($ev in 'setup','world_done') { Receive-SuiteEvent $r (EventLine $ev) 1 }
+    foreach ($ev in 'setup','world_done max_load_ms=500') { Receive-SuiteEvent $r (EventLine $ev) 1 }
     $r.Kind='flyover'
     Reject { Receive-SuiteEvent $r (EventLine 'view_ready fallback') 2 } 'fallback'
     Receive-SuiteEvent $r (EventLine 'view_ready created_cam=3 camera=unknown') 2
@@ -88,6 +211,7 @@ try {
     Reject { Get-SuitePhase $r segment 7 6 } 'stale'
     Reject { Receive-SuiteEvent $r (EventLine 'release') 4 } 'early'
     $liveFile="$tmp\pad.txt"
+    [IO.File]::WriteAllText($liveFile,'')
     Send-SuitePad $r 'press A'
     Send-SuitePad $r 'trigger r 0.55'
     Reset-SuitePad $r
@@ -105,29 +229,34 @@ try {
     $runner="gate: $dir`nexit 0"
     Assert-Terminal $s $runner '' $batch $row $dir
     Reject { Assert-Terminal $s "gate: $dir`nexit 3" '' $batch $row $dir } 'runner'
+    Reject { Assert-Terminal $s "PASS`nRESTORE FAILED`ngate: $dir`nexit 3" '' $batch $row $dir } 'restoration'
     Reject { Assert-Terminal $s $runner '' ($batch+'STOP file') $row $dir } 'batch'
     Reject { Assert-Terminal $s $runner '' ($batch+$batch) $row $dir } 'batch'
     $start=[DateTimeOffset]::Parse('2026-01-01T12:00:00Z')
     $nonce='a'*32
     $trace=@(foreach ($i in -4..301) {
         $at=$start.AddMilliseconds(100*$i).UtcDateTime.ToString('o')
-        $what=if ($i -lt 0) { @('setup','world_done','view_ready','motion_ready')[$i+4] }
+        $what=if ($i -lt 0) { @('setup','world_done max_load_ms=500','view_ready','motion_ready')[$i+4] }
             elseif ($i -eq 301) { 'release' } else { "sample actor=1 ped=2 driver=2 vehicle=1 model=123 speed=1 yaw=0 x=$i y=0 z=0" }
         "$at S93 run=$nonce seq=$($i+5) tick_ms=$($i+5) event=$what"
     })
     $entry=$m.scenes[1]
     Assert-Trace $trace $nonce $entry $start $start.AddSeconds(30)
+    Reject { Assert-Trace ($trace -replace 'max_load_ms=500','max_load_ms=20000') $nonce $entry $start $start.AddSeconds(30) } 'collision/load timeout'
     Reject { Assert-Trace ($trace -replace 'driver=2','driver=3') $nonce $entry $start $start.AddSeconds(30) } 'seat'
-    Reject { Assert-Trace ($trace -replace 'x=100 ','x=0 ') $nonce $entry $start $start.AddSeconds(30) } 'checkpoint'
+    Reject { Assert-Trace ($trace -replace 'x=100 ','x=0 ') $nonce $entry $start $start.AddSeconds(30) } 'checkpoint.*receipt time.*sampling artefact.*radius'
     Reject { Assert-Trace ($trace -replace 'actor=1','actor=1 indoors=true') $nonce $entry $start $start.AddSeconds(30) } 'indoor'
+    Reject { Assert-Trace ($trace -replace 'actor=1','actor=1 indoors=true weather=RAIN') $nonce $m.scenes[4] $start $start.AddSeconds(30) } 'indoor'
     $span=@{name='city';duration_ms=30000;scored_us=30000000;intervals=@(,@(-100,900,$true))}
     $s.board=@{eligibility=@{schema='vicity-eligibility/2';confidence='row';segments=@($span)};figures=@{rows_left_out=0}}
     $s.segments=@(@{name='city';start='2026-01-01T12:00:00Z';end='2026-01-01T12:00:30Z';world_step='confirmed'})
     $ready="2026-01-01T11:59:59.950Z  INFO gate.ps1: route ready: city run=$nonce camera=unknown"
     Reject { Assert-Window $s city @($ready) $trace $entry } 'exposure'
-    $lines=@($ready.Replace('59.950','57.000'),'2026-01-01T12:00:01Z Present did not plainly succeed')
+    $lines=@($ready.Replace('59.950','57.000'))
     $lines+=@('2026-01-01T12:00:00Z  INFO gate.ps1: segment city starts','2026-01-01T12:00:30Z  INFO gate.ps1: segment city ends')
-    Reject { Assert-Window $s city $lines $trace $entry } 'plainly'
+    foreach ($time in '11:59:30','12:00:01','12:00:30') {
+        Reject { Assert-Window $s city ($lines+"2026-01-01T${time}Z Present did not plainly succeed") $trace $entry } 'say-once'
+    }
     $GateRoot=$tmp
     Check ((Get-Arm $plan $row $dir $batch $entry).why -match 'found 0') 'missing label'
     foreach ($time in '123456','123457') { New-Item -ItemType Directory "$tmp\20260101-$time-L20-$($row.label)" | Out-Null }
@@ -157,13 +286,30 @@ try {
     Reject { Assert-SuiteQuality ($values -replace 'ultra','low') } 'Ultra'
     $values | Set-Content "$dir\settings.txt"
     $trace | Set-Content "$dir\s93.log"
-    $log=@($lines -replace '12:00:01Z','12:00:30Z')+@("t  INFO gate.ps1: suite hashes $($plan.hashes)",
+    $log=$lines+@("t  INFO gate.ps1: suite hashes $($plan.hashes)",
         't  INFO gate.ps1: measurement ends at 40 s: the scenario is done','pad parsed=7 consumption=unknown',
         'wait for every pipeline being made on=true','RT audit active: host top level built',
         '2026-01-01T12:00:00.500Z  INFO RT audit: submitted streamed triangles frame=1 triangles=20')
+    Check ((Assert-Window $s city $log $trace $entry) -eq 20) 'no Present warning'
+    foreach ($ms in 29999,30500) {
+        $span.duration_ms=$ms
+        Reject { Assert-Window $s city $log $trace $entry } 'duration'
+    }
+    $span.duration_ms=30499
+    $s.segments[0].end='2026-01-01T12:00:30.499Z'
+    $longTrace=$trace -replace '12:00:30.0000000Z','12:00:30.4990000Z' -replace '12:00:30.1000000Z','12:00:30.5990000Z'
+    $longTrace=$longTrace -replace '12:00:29.9000000Z','12:00:30.0000000Z'
+    Check ((Assert-Window $s city ($log -replace '2026-01-01T12:00:30Z',$s.segments[0].end) $longTrace $entry) -eq 20) '30499 ms accepted'
+    $span.duration_ms=30000
+    $s.segments[0].end='2026-01-01T12:00:30Z'
+    $log+='2026-01-01T12:00:30.001Z Present did not plainly succeed'
     $log | Set-Content "$dir\vicity.log"
     $arm=Get-Arm $plan $row "$tmp\archive" $batch $entry
     Check ($arm.stream -eq 20 -and !$arm.why.Count) "held archive $($arm.why)"
+    $log+='2026-01-01T11:58:00Z Present did not plainly succeed'
+    $log | Set-Content "$dir\vicity.log"
+    $badArm=Get-Arm $plan $row "$tmp\bad-present" $batch $entry
+    Check ($badArm.why -match 'say-once') 'boot Present rejection propagated'
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $logPath="$tmp\vise.log"
     $reader=@{Log=$logPath;Offset=0L;Buffer='';Nonce=$nonce;Seq=0;Tick=0;Trace=New-Object Collections.Generic.List[string]}
@@ -189,20 +335,64 @@ try {
     Reject { Assert-SuiteOptions } 'setting conflict'
     $Set.Profile='Ultra'; $More.VICITY_SHADER_REPLACE='other'
     Reject { Assert-SuiteOptions } 'switch conflict'
-    $source=[IO.File]::ReadAllText("$Here\gate.ps1")
-    Check ($source.Contains('if (!$suite -and $seg.Route') -and $source.Contains('$cpuStart = $now')) 'ordinary reload only and CPU origin'
-    Check ($lua.Contains('assert(age < 20') -and $source.Contains('missing VISE')) 'no collision timeout success'
-    Check ($source.IndexOf('if ($run -ge $PlayLines)') -lt $source.IndexOf('if ($suite.Pad.Count -lt')) 'draw threshold wins over boot'
+    $ok=Invoke-TestLoop happy
+    Check ($ok.why -eq 'the scenario is done' -and !$ok.rejections.Count -and $ok.suite.Stage -eq 5) "complete flight with watched script locked against reload ($($ok.why))"
+    $order=@($ok.notes -match '^route ready:|^segment ' )
+    Check ($order.Count -eq 3 -and $order[0] -like 'route ready:*' -and $order[1] -like '* starts' -and $order[2] -like '* ends' -and
+        $ok.suite.Trace[-1] -match 'event=release' -and $ok.suite.Tick/1000 -gt $ok.suite.Ended) 'ready, start, end, release'
+    $window=$ok.ran[0]
+    Check ($window.From -eq $ok.suite.Ready+3.125 -and $window.To-$window.From -eq 30) 'fresh marker after guard and full duration'
+    Check ($ok.fake.cpu -eq $window.From -and $ok.cpu[0].From -eq 0 -and $ok.cpu.Count -eq 30 -and $ok.cpu[-1].From -eq 29) 'CPU starts at marker and covers segment'
+    Check (@($ok.suite.Pad -eq 'press A').Count -eq 3) 'play detection wins over fourth press'
+    $cap=Invoke-TestLoop cap
+    Check (@($cap.suite.Pad -eq 'press A').Count -eq 2) 'boot cap'
+    $quit=Invoke-TestLoop 'exit'
+    Check ($quit.ended -and $quit.phase -eq 'prepare' -and !$quit.ran.Count -and $quit.notes[-1] -like 'ended by itself*') 'exit while preparing'
+    Check ($quit.rejections -like 'suite incomplete*') 'exit recorded as rejection'
+    $vanished=Invoke-TestLoop vanished
+    Check ($vanished.rejections -like 'VISE source archive failed:*') 'lost pinned log recorded after loop'
+    $failures=@{noEvidence='missing load evidence';timeout='release timeout';early='early release';missing='missing VISE';failure='failure actor lost'
+        nonce='readiness timeout';late='readiness timeout';duplicate='trace loss or duplicate';stale='stale trace'
+        collision='collision/load timeout';rotate='VISE log rotated'}
+    foreach ($case in $failures.Keys) {
+        $failed=Invoke-TestLoop $case
+        Check ($failed.why -match $failures[$case] -and $failed.why -in $failed.rejections -and
+            ($case -eq 'timeout' -or !$failed.suite.Start)) "$case rejected ($($failed.why))"
+    }
+    $failed=Invoke-TestLoop append
+    Check ($failed.why -match 'pad write .*failed' -and $failed.fake.retries -eq 4 -and $failed.step -eq 0 -and
+        $failed.suite.Pad[-1] -eq 'press Y 100') "failed timed append ($($failed.why))"
+    $retry=Invoke-TestLoop retry
+    Check ($retry.why -eq 'the scenario is done' -and $retry.fake.retries -eq 1 -and @($retry.suite.Pad -eq 'trigger r 0.55').Count -eq 1) 'transient append retried once'
+    $partial=Invoke-TestLoop partial
+    Check ($partial.why -match 'partial pad write' -and $partial.suite.Pad[-1] -eq 'stick l 0 0' -and $partial.phase -eq 'drain') 'partial neutral reset rejected'
     function Get-Arm($plan,$row,$dest) {
         if ($row.id -eq 'city' -and $row.side -eq 'B') { return @{why=@('missing drive')} }
-        @{why=@();shared='same';terminal=$true;summary=@{start=$row.label;board=@{figures=@{fps=@{average=1};frame_ms=@{p99=2;longest=3};over_50_ms_per_minute=0;over_100_ms_per_minute=0}}}}
+        $fig=@{fps=@{average=1};frame_ms=@{p99=2;longest=3};over_50_ms_per_minute=0;over_100_ms_per_minute=0}
+        if ($row.id -eq 'house' -and $row.side -eq 'A') { $fig.frame_ms.p99=$null }
+        if ($row.id -eq 'water' -and $row.side -eq 'B') { $fig.fps.average='1' }
+        if ($row.id -eq 'sunset') { $fig.Remove('over_50_ms_per_minute') }
+        $reasons=@()
+        if ($row.id -eq 'wet-night' -and $row.side -eq 'A') { $reasons=$badArm.why }
+        @{why=$reasons;shared='same';terminal=$true;summary=@{start=$row.label;board=@{figures=$fig}}}
     }
-    function Invoke-Pair { @{comparable=$true;refused=$false} }
+    function Invoke-Pair($a,$b,$output,$repeat) {
+        Check ($output -like '*.diagnostic-only') 'label raw compare files'
+        @{comparable=$true;refused=$false}
+    }
     New-Item -ItemType Directory $Job | Out-Null
     $Lab=$tmp
     Check ((Collect-Matrix $plan) -eq 2) 'incomplete suite'
     $records=@(Get-Content "$Job\results.jsonl" | ForEach-Object { $_ | ConvertFrom-Json })
     Check ($records.Count -eq 7 -and !$records[1].route_observed -and !$records[1].'B-A'.Count -and $records[2].'B-A'.Count -eq 5) 'no pairing across holes'
+    Check ([IO.File]::ReadAllBytes("$Job\results.jsonl")[0] -eq 123) 'BOM-free results'
+    foreach ($record in $records) {
+        Check ($record.status -ceq 'diagnostic only / validated=false / tested 0 of 7' -and $record.validated -eq $false) 'diagnostic row'
+    }
+    foreach ($i in 0,3,6) {
+        Check (!$records[$i].'B-A'.Count -and $records[$i].reasons -match 'non-numeric') 'invalid figures withhold delta'
+    }
+    Check (!$records[4].route_observed -and !$records[4].'B-A'.Count -and $records[4].reasons -match 'say-once') 'Present blocks comparison'
     "Suite checks passed ($passed)"
 } finally {
     if ([IO.Path]::GetDirectoryName($tmp) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and (Split-Path -Leaf $tmp) -match '^[a-f0-9]{32}$') {

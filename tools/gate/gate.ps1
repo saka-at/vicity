@@ -514,6 +514,8 @@ function Get-WorldLua([string]$id, $g, [string]$mode = 'step', [bool]$afterRoute
 function Get-Heading($a, $b) { [Math]::Atan2(-($b[0] - $a[0]), $b[1] - $a[1]) * 180 / [Math]::PI }
 
 # Suite-only helpers. Plan imports the parser and these functions without running the gate.
+# Gate receipt time, in seconds. Revisit only with evidence of VISE flush cadence.
+$SuiteStaleSeconds = 0.6
 function Get-SuiteManifest($root) {
     $m = Get-Content -Raw -LiteralPath "$root\routes.json" | ConvertFrom-Json
     if ($m.version -cne 's93-v1' -or $m.validated -isnot [bool] -or $m.validated -or $m.guard_ms -ne 3000 -or
@@ -633,8 +635,23 @@ function Send-SuitePad($r,$text) {
     $expected=($r.Pad -join "`n")
     if ($expected) { $expected+="`n" }
     Add-Line "pad request $id $text"
-    [IO.File]::AppendAllText($liveFile,$line,[Text.Encoding]::ASCII)
-    if ([IO.File]::ReadAllText($liveFile) -cne ($expected+$line)) { throw "partial pad write $id" }
+    # Match Send-Pad's five attempts. A failed append can still have written
+    # bytes. Re-read before retrying so a press is never sent twice.
+    for ($attempt=1; $attempt -le 5; $attempt++) {
+        try {
+            if ($attempt -gt 1) {
+                $actual=[IO.File]::ReadAllText($liveFile)
+                if ($actual -ceq ($expected+$line)) { break }
+                if ($actual -cne $expected) { throw "partial pad write $id" }
+            }
+            [IO.File]::AppendAllText($liveFile,$line,[Text.Encoding]::ASCII)
+            if ([IO.File]::ReadAllText($liveFile) -cne ($expected+$line)) { throw "partial pad write $id" }
+            break
+        } catch [IO.IOException] {
+            if ($attempt -eq 5) { throw "pad write $id failed: $_" }
+            Start-Sleep -Milliseconds 10
+        }
+    }
     $r.Pad+=$text
     if ($text -match '^(down|press) (\w+)') { $r.Pending[$Matches[2]]=$true }
     if ($text -match '^up (\w+)') { $r.Pending.Remove($Matches[1]) }
@@ -662,6 +679,11 @@ function Assert-SuitePad($r,$lines) {
         }
     }
 }
+function Assert-SuiteLoad($detail) {
+    if ($detail -notmatch ' max_load_ms=(\d+)(?: |$)' -or [long]$Matches[1] -ge 20000) {
+        throw 'collision/load timeout or missing load evidence'
+    }
+}
 function Receive-SuiteEvent($r,$line,$now) {
     if ($line -notmatch "S93 run=$($r.Nonce) seq=(\d+) tick_ms=(\d+) event=(\w+)(.*)$") { return }
     $n=[int]$Matches[1]; $tick=[long]$Matches[2]; $event=$Matches[3]; $detail=$Matches[4]
@@ -670,11 +692,12 @@ function Receive-SuiteEvent($r,$line,$now) {
     $r.Seq=$n; $r.Tick=$tick
     if ($event -eq 'sample') { $r.Last=$now; return }
     if ($event -eq 'probe' -and $r.Scout) { return }
-    if ($event -ne @('setup','world_done','view_ready','motion_ready','release')[$r.Stage] -or $detail -match 'fallback') { throw "route $event $detail" }
+    if ($event -ne @('setup','world_done','view_ready','motion_ready','release')[$r.Stage] -or $detail -match 'fallback') { throw "route $event$detail" }
     $r.Stage++
     switch ($event) {
         setup { $r.SetupAt=$now; $r.Index=0 }
         world_done {
+            Assert-SuiteLoad $detail
             if ($r.Index -ne $r.Setup.Count) { throw 'incomplete setup' }
             Add-Line "world step confirmed: $($seg.Name) $(Get-WorldText $seg)"
         }
@@ -689,7 +712,7 @@ function Receive-SuiteEvent($r,$line,$now) {
 function Get-SuitePhase($r,$phase,$now,$deadline) {
     if ($phase -eq 'prepare' -and $now -ge $deadline) { throw 'suite readiness timeout' }
     if ($r.Stage -lt 4) { return 'prepare' }
-    if (!$r.Last -or $now-$r.Last -gt 0.6) { throw 'stale trace' }
+    if (!$r.Last -or $now-$r.Last -gt $SuiteStaleSeconds) { throw 'stale trace' }
     if ($phase -eq 'segment') { return $phase }
     if ($now -lt $r.Ready+3) { return 'guard' }
     if ($now -ge $r.Ready+3.5) { throw 'late start' }
@@ -706,6 +729,14 @@ function Assert-SuiteQuality($values) {
     }
     if ('VICITY_RENDER_AUDIT=1' -notin $values -or 'VICITY_MNK=0' -notin $values -or
         $values -match '^VICITY_RT=off|^VICITY_(XESS_FG|FRAME_GENERATION)=[234]') { throw 'suite controller, render or generation settings' }
+}
+function Save-SuiteTrace($suite,$runDir,$why,$rejections) {
+    [IO.File]::WriteAllLines("$runDir\s93.log",$suite.Trace.ToArray())
+    if ($suite.Source) {
+        try { Copy-Item -LiteralPath $suite.Source.Log -Destination "$runDir\s93-source.log" }
+        catch { $rejections.Add("VISE source archive failed: $_") }
+    }
+    if ($why -ne 'the scenario is done' -or $suite.Stage -ne 5) { $rejections.Add("suite incomplete $why") }
 }
 function Get-SuiteCursor($path,$offset) {
     @{Log=$path;Offset=$offset;Buffer='';Created=[IO.File]::GetCreationTimeUtc($path)}
@@ -1995,9 +2026,7 @@ try {
     if ($null -ne $memLow) { Add-Line "commit left lowest $memLow MB at $([Math]::Round($memLowAt, 1)) s into the run (the system's, sampled every 0.5 s)" }
 
     if ($suite) {
-        [IO.File]::WriteAllLines("$runDir\s93.log",$suite.Trace.ToArray())
-        if ($suite.Source) { Copy-Item -LiteralPath $suite.Source.Log -Destination "$runDir\s93-source.log" }
-        if ($why -ne 'the scenario is done' -or $suite.Stage -ne 5) { $rejections.Add("suite incomplete $why") }
+        Save-SuiteTrace $suite $runDir $why $rejections
         try {
             $parsed=@(Select-String -LiteralPath $errLog -SimpleMatch 'input live:' | ForEach-Object { $_.Line -replace "$([char]27)\[[0-9;]*[A-Za-z]", '' })
             Assert-SuitePad $suite $parsed

@@ -13,7 +13,7 @@ $ast=[Management.Automation.Language.Parser]::ParseFile("$Here\gate.ps1",[ref]$t
 if ($errors) { throw "$errors" }
 foreach ($node in $ast.EndBlock.Statements) {
     if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -or
-        ($node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -in '$Buttons','$Weathers')) {
+        ($node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -in '$Buttons','$Weathers','$SuiteStaleSeconds')) {
         . ([scriptblock]::Create($node.Extent.Text))
     }
 }
@@ -67,8 +67,11 @@ function Assert-Terminal($s,$runner,$err,$batch,$row,$dir) {
         $batch[-1] -notmatch ' batch end$' -or
         ($batch -match 'STOP file|stopped|duplicate label|failed|ownership lost|batch error|unexpected exit|not ours|refused')) { throw 'batch incomplete or unsafe' }
 }
-function Assert-Checkpoint($entry,$index,$point) {
-    if ((Get-SuiteDistance $entry.pins[$index] $point) -gt $entry.radius_m) { throw "missed checkpoint $index" }
+function Assert-Checkpoint($entry,$index,$point,$speed) {
+    if ((Get-SuiteDistance $entry.pins[$index] $point) -gt $entry.radius_m) {
+        $travel=[math]::Round($speed*0.5,2)
+        throw "missed checkpoint $index (receipt time, possible sampling artefact if speed x 0.5 s = $travel m approaches or exceeds radius $($entry.radius_m) m)"
+    }
 }
 function Assert-Trace($trace,$nonce,$entry,$start,$end) {
     $seq=0; $last=$null; $index=0; $events=@(); $actor=$null; $previous=-1
@@ -77,6 +80,7 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
         $seq++
         if ([int]$Matches[2] -ne $seq -or [long]$Matches[3] -lt $previous) { throw 'trace discontinuity' }
         $previous=[long]$Matches[3]
+        if ($Matches[4] -eq 'world_done') { Assert-SuiteLoad $Matches[5] }
         if ($Matches[4] -ne 'sample') { $events+=$Matches[4]; continue }
         $at=[DateTimeOffset]::Parse($Matches[1],$Inv)
         if ($at -lt $start -or $index -eq 4) { continue }
@@ -93,14 +97,14 @@ function Assert-Trace($trace,$nonce,$entry,$start,$end) {
             $fields.model -ne $entry.model -or $fields.vehicle -ne $actor)) { throw 'seat/model lost' }
         if ($entry.kind -in 'on-foot','flyover' -and $actor -ne $fields.ped) { throw 'unexpected vehicle' }
         if ($entry.kind -eq 'flyover' -and $fields.created_cam -notmatch '^-?[1-9]\d*$') { throw 'missing camera handle' }
-        [void](ConvertTo-Number $fields.speed 0 1000 'speed')
+        $speed=ConvertTo-Number $fields.speed 0 1000 'speed'
         [void](ConvertTo-Number $fields.yaw -1000 1000 'yaw')
         $xyz=@(foreach ($k in 'x','y','z') { ConvertTo-Number $fields[$k] -100000 100000 $k })
-        if ($entry.kind -eq 'on-foot') { Assert-Checkpoint $entry 0 $xyz }
+        if ($entry.kind -eq 'on-foot') { Assert-Checkpoint $entry 0 $xyz $speed }
         $target=if ($index -eq 3) { $end } else { $start.AddSeconds(10*$index) }
         $offset=($at-$target).TotalMilliseconds
         if ($offset -gt 500) { throw "late checkpoint $index" }
-        if ($offset -ge 0) { Assert-Checkpoint $entry $index $xyz; $index++ }
+        if ($offset -ge 0) { Assert-Checkpoint $entry $index $xyz $speed; $index++ }
     }
     if ($index -ne 4 -or ($events -join ',') -cne 'setup,world_done,view_ready,motion_ready,release') { throw 'incomplete trace' }
 }
@@ -115,8 +119,8 @@ function Assert-Window($s,$id,$lines,$trace,$entry) {
     if ($ready.Count -ne 1 -or $ready[0] -notmatch "^(\S+Z)\s+INFO gate.ps1: route ready: $id run=([a-f0-9]{32}) ") { throw 'missing or duplicate ready' }
     $nonce=$Matches[2]
     if ([DateTimeOffset]::Parse($Matches[1],$Inv) -ge $start.AddMilliseconds([math]::Min(0.0,[double]$span.intervals[0][0]))) { throw 'ready after exposure' }
-    # Summary timestamps are rounded to ms. Use the original gate timestamps
-    # at both edges for the [start,end) present test.
+    # The engine reports each non-S_OK code only once per process. Even a
+    # boot warning can mask a repeat. Use the unrounded end marker, inclusive.
     $from=@($lines -match " INFO gate.ps1: segment $id starts$")
     $to=@($lines -match " INFO gate.ps1: segment $id ends$")
     if ($from.Count -ne 1 -or $to.Count -ne 1) { throw 'missing or duplicate segment markers' }
@@ -125,7 +129,7 @@ function Assert-Window($s,$id,$lines,$trace,$entry) {
     if ([Math]::Abs(($start-$realStart).TotalMilliseconds) -gt 1 -or [Math]::Abs(($end-$realEnd).TotalMilliseconds) -gt 1) { throw 'marker drift' }
     foreach ($line in ($lines -match 'Present did not plainly succeed')) {
         $at=[DateTimeOffset]::Parse($line.Split(' ')[0],$Inv)
-        if ($at -ge $realStart -and $at -lt $realEnd) { throw 'Present did not plainly succeed' }
+        if ($at -le $realEnd) { throw 'Present did not plainly succeed by segment end (engine say-once per result code can hide repeats)' }
     }
     Assert-Trace $trace $nonce $entry $start $end
     $issues=@(Get-ActivityIssues $lines)
@@ -192,7 +196,14 @@ function Invoke-Pair($a,$b,$output,$repeat) {
 }
 function Get-Figures($arm) {
     $f=$arm.summary.board.figures
-    if ($f) { @($f.fps.average,$f.frame_ms.p99,$f.over_50_ms_per_minute,$f.over_100_ms_per_minute,$f.frame_ms.longest) }
+    if (!$f) { return }
+    $values=@($f.fps.average,$f.frame_ms.p99,$f.over_50_ms_per_minute,$f.over_100_ms_per_minute,$f.frame_ms.longest)
+    foreach ($v in $values) {
+        # Only finite JSON numbers. PowerShell arithmetic coerces null to zero.
+        if ($v -isnot [int] -and $v -isnot [long] -and $v -isnot [double] -and $v -isnot [decimal]) { return }
+        if ([double]::IsNaN($v) -or [double]::IsInfinity($v)) { return }
+    }
+    $values
 }
 function Collect-Matrix($plan) {
     $c=$plan.config
@@ -209,7 +220,8 @@ function Collect-Matrix($plan) {
     $starts=@($arms.Values | ForEach-Object { if ($_.summary) { $_.summary.start } })
     $usable=0; $errorCode=0
     $rows=@($plan.rows | Where-Object side -eq A)
-    Write-Host "diagnostic only / validated=false / tested 0 of $($rows.Count)"
+    $status="diagnostic only / validated=false / tested 0 of $($rows.Count)"
+    Write-Host $status
     Write-Host 'A, B and B-A in order of average fps, p99 ms, >50/min, >100/min, max ms. Trace uses receipt time. Camera, weather, interior, consumption and stream coverage unknown.'
     foreach ($row in $rows) {
         $p=$row.pair; $id=$row.id
@@ -222,21 +234,23 @@ function Collect-Matrix($plan) {
         $admitted=$false; $notes=@()
         if ($left.summary -and $right.summary -and !$c.shot) {
             try {
-                $outcome=Invoke-Pair $left.dir $right.dir "$path\$p\$id" $c.repeat
+                $outcome=Invoke-Pair $left.dir $right.dir "$path\$p\$id.diagnostic-only" $c.repeat
                 $admitted=($outcome.comparable -eq $true -and !$outcome.refused -and $left.terminal -and $right.terminal)
                 if ($outcome.refused) { $why+="comparison refused $($outcome.reasons)" }
                 $notes=@($outcome.notes)+@($outcome.warnings)
             } catch { $why+="tool failure $_"; $errorCode=1 }
         }
         $x=@(Get-Figures $left); $y=@(Get-Figures $right); $delta=@()
+        if ($x.Count -ne 5) { $why+='A missing or non-numeric figures' }
+        if ($y.Count -ne 5) { $why+='B missing or non-numeric figures' }
         if ($observed -and $admitted -and $x.Count -eq 5 -and $y.Count -eq 5) {
             $delta=@(0..4 | ForEach-Object { [math]::Round($y[$_]-$x[$_],2) })
             $usable++
         }
         $data=[ordered]@{scene=$id;lane=$c.lane;visit='first';pair=$p;A=$x;B=$y;'B-A'=$delta;gate_admitted=$admitted
-            route_observed=$observed;reasons=$why;notes=$notes;stream_estimate=@($left.stream,$right.stream);validated=$false}
+            route_observed=$observed;reasons=$why;notes=$notes;stream_estimate=@($left.stream,$right.stream);status=$status;validated=$false}
         $json=$data | ConvertTo-Json -Compress -Depth 6
-        Add-Content -LiteralPath "$Job\results.jsonl" -Value $json -Encoding UTF8
+        [IO.File]::AppendAllText("$Job\results.jsonl",$json+[Environment]::NewLine)
         Write-Host $json
     }
     Write-Host "usable diagnostic pairs $usable of $($rows.Count)"
