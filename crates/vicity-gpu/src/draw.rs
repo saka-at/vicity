@@ -4826,7 +4826,7 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(span_count as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         let us = started.elapsed().as_micros() as u64;
-        pass.end(u64::from(full_why.is_some()), slots.len() as u64, span_count as u32);
+        pass.end_with(|| (u64::from(full_why.is_some()), slots.len() as u64, span_count as u32));
         HEAP_BUFFER_MICROS.fetch_add(us, Ordering::Relaxed);
         heap_pass_counted(us, full_why.map(|w| (why[3], w)));
         crate::longframe::heap_pass(us, full_why.is_some());

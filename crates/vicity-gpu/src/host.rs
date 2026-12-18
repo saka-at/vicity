@@ -6545,13 +6545,14 @@ pub(crate) fn settle_now(why: usize) {
     };
     crate::phonetail::stage(why, crate::phonetail::Kind::SubmissionWait);
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
+    crate::phonetail::lock_ask(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_SETTLE);
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    crate::phonetail::lock_taken(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_SETTLE);
     crate::phonetail::stage(why, crate::phonetail::Kind::SubmittedLock);
-    crate::phonetail::lock_taken(crate::phonetail::LOCK_SETTLE);
     drop(locking);
     host.settle(&mut submitted, why);
+    crate::phonetail::lock_free(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_SETTLE);
     drop(submitted);
-    crate::phonetail::lock_free(crate::phonetail::LOCK_SETTLE);
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -7258,11 +7259,11 @@ unsafe fn execute(queue: &ID3D12CommandQueue, of: D3D12_COMMAND_LIST_TYPE, lists
             wrong_type(made, of, site);
         }
     }
-    // r3: the call itself, at every site (target = the site's text address).
+    // r3: the call itself, at every site (target = a stable id of the site text).
     let sent = crate::phonetail::begin(crate::phonetail::Kind::Ecl);
     // SAFETY: as the caller says.
     unsafe { queue.ExecuteCommandLists(lists) };
-    sent.end(site.as_ptr() as u64, of.0 as u64, lists.len() as u32);
+    sent.end_with(|| (crate::phonetail::site_id(site), of.0 as u64, lists.len() as u32));
 }
 
 /// [`execute`]'s refusal of a list of type `made` for a queue of type `of`.
@@ -10777,8 +10778,8 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
+        crate::phonetail::lock_free(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_OWN);
         drop(submitted);
-        crate::phonetail::lock_free(crate::phonetail::LOCK_OWN);
         number
     }
 
@@ -10828,8 +10829,9 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         // (A call sent in groups hands it from one group to the next, [`sendprep`].)
         let mut submitted = sendprep::held(&self.submitted).unwrap_or_else(|| {
+            crate::phonetail::lock_ask(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_SUBMIT);
             let taken = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-            crate::phonetail::lock_taken(crate::phonetail::LOCK_SUBMIT);
+            crate::phonetail::lock_taken(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_SUBMIT);
             taken
         });
         #[cfg(feature = "diagnostics")]
@@ -11516,8 +11518,8 @@ impl Host {
         // need wait for them): to the release thread, so the caller hears
         // that the submission is done with no destruction waited for (none
         // counts on these objects being gone, as at the relay's landing).
+        crate::phonetail::lock_free(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_SUBMIT);
         drop(submitted);
-        crate::phonetail::lock_free(crate::phonetail::LOCK_SUBMIT);
         bury(this_submission);
         working(was_working);
         None
@@ -15730,7 +15732,10 @@ impl Host {
             }
         }
         let locking = crate::phonetail::begin(crate::phonetail::Kind::PresenterLock);
+        crate::phonetail::lock_ask(crate::phonetail::LOCK_PRESENTER, crate::phonetail::LOCK_PRESENT);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // Declared after the guard: drops (stamps the release) just before it.
+        let _presenter_held = crate::phonetail::hold(crate::phonetail::LOCK_PRESENTER, crate::phonetail::LOCK_PRESENT);
         locking.end(0, 0, 0);
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {

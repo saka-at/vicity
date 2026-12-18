@@ -11,3 +11,6 @@ crates/vicity-formats/key-sources/** -text
 # Match the lab reader SHA-256 on Windows checkouts.
 tools/phonetail.py text eol=lf
 tools/phonetail3.py text eol=lf
+tools/phonetail4.py text eol=lf
+# Written by the engine writer test with a CRC-32 of its bytes: keep them exact.
+tools/phonetail4-fixture.csv -text

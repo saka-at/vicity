@@ -640,8 +640,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     let made = p.made.get();
     if let Some(missed) = missed {
-        let kind = match wait_kind { "smooth_budget" => 1, "protected" => 2, "unbounded" => 3, "frame_budget" => 4, _ => 0 };
-        missed.end(kind, u64::from(p.computes()), u32::from(matches!(made, Some(Some(_)))));
+        missed.end_with(|| {
+            let kind = match wait_kind { "smooth_budget" => 1, "protected" => 2, "unbounded" => 3, "frame_budget" => 4, _ => 0 };
+            (kind, u64::from(p.computes()), u32::from(matches!(made, Some(Some(_)))))
+        });
     }
     // Only now, with the outcome taken: the note cannot change which draws run.
     if waited_us.get() >= 1000 {

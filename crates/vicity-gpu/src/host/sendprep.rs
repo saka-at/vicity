@@ -437,15 +437,16 @@ fn send_cut(
         return false;
     }
     // Taken before planning, and held up to the last group's sending.
+    crate::phonetail::lock_ask(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_CUT);
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    crate::phonetail::lock_taken(crate::phonetail::LOCK_CUT);
+    crate::phonetail::lock_taken(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_CUT);
     let planning = std::time::Instant::now();
     let bounds = plan(lists);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     if !count_plan(m, lists.len(), &bounds, add) {
         // The caller sends the call as one submission, which takes the lock.
+        crate::phonetail::lock_free(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_CUT);
         drop(guard);
-        crate::phonetail::lock_free(crate::phonetail::LOCK_CUT);
         return false;
     }
     let groups = bounds.len() - 1;
@@ -518,11 +519,10 @@ impl Handing {
 impl Drop for Handing {
     fn drop(&mut self) {
         let hand = HAND.with_borrow_mut(Option::take);
-        let held = hand.as_ref().is_some_and(|h| h.guard.is_some());
-        drop(hand);
-        if held {
-            crate::phonetail::lock_free(crate::phonetail::LOCK_HAND);
+        if crate::phonetail::on() && hand.as_ref().is_some_and(|h| h.guard.is_some()) {
+            crate::phonetail::lock_free(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_HAND);
         }
+        drop(hand);
     }
 }
 
@@ -546,8 +546,8 @@ fn take_held<'a>(lock: &'a Mutex<[u64; 2]>) -> Option<MutexGuard<'a, [u64; 2]>> 
 /// call's next group if one follows, else let go.
 pub(super) fn keep(guard: MutexGuard<'_, [u64; 2]>) {
     if mode() == OFF {
+        crate::phonetail::lock_free(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_KEEP);
         drop(guard);
-        crate::phonetail::lock_free(crate::phonetail::LOCK_KEEP);
         return;
     }
     keep_held(guard);
@@ -568,11 +568,10 @@ fn keep_held(guard: MutexGuard<'_, [u64; 2]>) {
             });
         }
     });
-    let freed = guard.is_some();
-    drop(guard);
-    if freed {
-        crate::phonetail::lock_free(crate::phonetail::LOCK_KEEP);
+    if crate::phonetail::on() && guard.is_some() {
+        crate::phonetail::lock_free(crate::phonetail::LOCK_SUBMISSION, crate::phonetail::LOCK_KEEP);
     }
+    drop(guard);
 }
 
 /// The interval's line every 5 s; called at each call with the switch on.
