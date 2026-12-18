@@ -240,7 +240,20 @@ and message on nonempty lines. Malformed lines, suspect warning fragments,
 non-finite numbers and replacement characters invalidate coverage. The one
 exception after a verified exit is an isolated ASCII word of one to ten
 letters, one space and one replacement character. That line is too short
-to contain a marker or warning and never supplies evidence.
+to contain a marker or warning and never supplies evidence. The other is
+the shader translator's note on a program whose structure walks became host
+ray queries, which a cold shader cache prints with no time: `RT-HOST`, 16
+lowercase hex digits, `: `, a decimal count without leading zeros,
+` sites as host ray queries, ` and `in place of the walks`, optionally
+followed by ` (with candidate bodies; counted)`, the whole line and ending
+in LF. Its other notes (a program translated with its walks) carry free text
+and stay malformed, as does any cut, damaged or joined copy.
+
+A known limit: a host warning cut inside the log with the next timestamped
+line joined to it, and no damaged byte, is read as one line whose message
+is no prefix of the warning and holds none of the fragments checked, so it
+is not refused. Bytes would have to be lost inside the file with writing
+going on after them; a cut at the end of the file is refused.
 
 For each segment (or gameplay after the skip), take rows ending from one
 second after the start through the end, inclusive. Reject a candidate
@@ -287,8 +300,10 @@ interior row as space-separated integer microseconds and each exclusion as
 duration and headlines before scoring. Pool all retained frames per run.
 Round FPS (frame count times one million divided by total microseconds)
 and p99 ms (zero-based sorted index `floor(99 * frames / 100)`) to the
-nearest hundredth, ties up, with integer arithmetic. Comparison JSON
-`common_rows` lists the kept count per stretch. Regenerate older summaries
+nearest hundredth, ties up, with integer arithmetic. Only for such a
+mixed batch does the comparison JSON have `common_rows`, the kept count per
+stretch, and `verdict.source` `common interior rows` (otherwise
+`board.interior`). Regenerate older summaries
 from complete logs and CSVs to establish the stricter warning check.
 
 ### Standalone comparison
