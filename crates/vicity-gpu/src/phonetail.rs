@@ -323,7 +323,9 @@ struct Recorder<const N: usize, W: Write> {
     /// Producers past the first enable check and not yet done ([`record`]).
     /// The stop waits (bounded, on the exiting thread) for zero.
     active: AtomicU32,
-    output: Mutex<Option<Writer<W>>>,
+    /// Boxed: `None` is then all zero bytes, so the engine's static (with
+    /// its 18 MiB ring) stays zero-initialized (.bss), not in the image.
+    output: Mutex<Option<Box<Writer<W>>>>,
 }
 
 impl<const N: usize, W: Write> Recorder<N, W> {
@@ -1357,7 +1359,7 @@ fn finish<const N: usize, W: Write>(rec: &Recorder<N, W>, quiet_tries: u32, busy
     match writer.drain(&rec.ring).and_then(|()| writer.end(&rec.ring, stop, closed, quiet)) {
         Ok(()) => {
             writer.report(quiet, rec.ring.head.load(Acquire), rec.ring.tail.load(Acquire));
-            Some(writer)
+            Some(*writer)
         }
         Err(error) => {
             tracing::warn!(%error, "phone tail final drain failed");
@@ -1411,7 +1413,7 @@ pub(crate) fn start() {
         for slot in &REC.ring.slots {
             slot.ready.store(false, Relaxed);
         }
-        *REC.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+        *REC.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(writer));
         ONE_QUEUE.store(std::env::var_os("VICITY_ONE_QUEUE").is_some_and(|v| v == "1"), Relaxed);
         TIMER.store(timer, SeqCst);
         REC.started.store(true, SeqCst);
@@ -1874,6 +1876,14 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_recorder_is_zero_initialized() {
+        // Option<Box<_>>::None is the null pointer: nothing in REC needs
+        // non-zero bytes, so the 18 MiB static stays out of the image.
+        // (The release exe's size shows it: r5 staged report.)
+        assert_eq!(size_of::<Option<Box<Writer<std::fs::File>>>>(), size_of::<usize>());
+    }
+
+    #[test]
     fn site_ids_are_stable() {
         assert_eq!(site_id(""), 0x811c_9dc5);
         assert_eq!(site_id("a"), 0xe40c_292c);
@@ -1922,7 +1932,7 @@ mod tests {
     /// A capture in progress: writer, started, admission open.
     fn armed<const N: usize>() -> Recorder<N, Vec<u8>> {
         let rec = Recorder::new();
-        *rec.output.lock().unwrap() = Some(writer(0));
+        *rec.output.lock().unwrap() = Some(Box::new(writer(0)));
         rec.started.store(true, SeqCst);
         rec.on.store(true, SeqCst);
         rec
@@ -2009,7 +2019,7 @@ mod tests {
         assert!(!tick(&rec));
         assert!(finish(&rec, 5, 5, || {}).is_none());
         let w = rec.output.lock().unwrap().take().unwrap();
-        let file = csv(w);
+        let file = csv(*w);
         assert!(file.contains(",Submit,") && !file.contains(",End,"));
     }
 
