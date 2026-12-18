@@ -1,5 +1,5 @@
 # Offline only. Load gate functions without evaluating its command line or launch path.
-param([string]$Action,[string]$Job,[string]$A,[string]$B,[string]$Cache,
+param([string]$Action,[string]$Scene,[string]$Points,[string]$Job,[string]$A,[string]$B,[string]$Cache,
     [string]$SeedSha,[string]$SaveSha,[string]$ReporterSha,[string]$Lane='warm',
     [string]$Size='Full7',[int]$Pairs=1,[switch]$Repeat,[switch]$Shot,
     [string]$Lab,[string]$GateRoot="$env:LOCALAPPDATA\vicity\vicity-gate")
@@ -86,34 +86,53 @@ function Assert-Checkpoint($entry,$index,$point,$speed) {
     }
 }
 function Assert-Trace($trace,$nonce,$entry,$start,$end) {
-    $seq=0; $last=$null; $index=0; $events=@(); $actor=$null; $previous=-1
-    foreach ($line in $trace) {
-        if ($line -cnotmatch "^(\S+Z) S93 run=$nonce seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|probe|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
-        if ($Matches[4] -eq 'sample') { $fields=Read-SuiteSample $line $Matches[5] }
-        $seq++
-        if ([int]$Matches[2] -ne $seq -or [long]$Matches[3] -lt $previous) { throw 'trace discontinuity' }
-        $previous=[long]$Matches[3]
-        if ($Matches[4] -eq 'world_done') { Assert-SuiteLoad $Matches[5] }
-        if ($Matches[4] -eq 'view_ready' -and $entry.kind -eq 'flyover' -and $Matches[5] -notlike '* created_cam=1 *') { throw 'missing camera handle' }
-        if ($Matches[4] -ne 'sample') { $events+=$Matches[4]; continue }
-        $at=[DateTimeOffset]::Parse($Matches[1],$Inv)
+    $last=$null; $index=0; $events=@(); $actor=$identity=$null
+    $needsAxis=$entry.kind -in 'drive','boat' -and !$entry.task
+    $axisSeen=$resetSeen=$false
+    foreach ($frame in (Read-SuiteFrames $trace $nonce)) {
+        if ($frame.event -eq 'world_done') { Assert-SuiteLoad $frame.detail }
+        if ($frame.event -eq 'view_ready' -and $frame.detail -ne ' created_cam=1 verified=1') { throw 'missing camera handle or verification' }
+        if ($frame.event -ne 'sample') { $events+=$frame.event; continue }
+        $at=$frame.at; $fields=$frame.fields; $v=$frame.view; $s=$frame.surface
+        if ($needsAxis -and $at -ge $start -and $s.rt -ne '?') {
+            if ($at -lt $start.AddSeconds(1) -and [double]$s.rt -gt 0) { $axisSeen=$true }
+            if ($at -gt $end -and [double]$s.rt -eq 0) { $resetSeen=$true }
+        }
         if ($at -lt $start -or $index -eq 4) { continue }
         if ($last -and ($at-$last).TotalMilliseconds -gt 500) { throw 'sample gap' }
         $last=$at
         if (!$fields.actor -or $fields.actor -eq 'unknown' -or ($actor -and $fields.actor -ne $actor)) { throw 'actor lost' }
         $actor=$fields.actor
-        if ($entry.kind -in 'boat','drive' -and ($actor -ne 'vehicle' -or $fields.driver -ne '1' -or
+        if ($s.id -eq 'unknown' -or ($identity -and $s.id -cne $identity)) { throw 'actor identity changed' }
+        $identity=$s.id
+        if ($s.interior -ne '0' -or $s.loaded -ne '1' -or $s.water -ne '0' -or $s.oncar -ne '0' -or
+            ($entry.kind -ne 'flyover' -and $s.snap -ne '1') -or ($entry.kind -eq 'drive' -and ($s.boat -ne '0' -or $s.car -ne '1')) -or
+            ($entry.kind -eq 'boat' -and $s.boat -ne '1')) { throw 'interior, surface or load state' }
+        if ($v.prev -ne $v.want -or $v.next -ne $v.want -or $v.frozen -ne '1' -or $v.paused -ne '1' -or
+            '?' -in $fields.hour,$fields.minute -or ([int]$fields.hour*60+[int]$fields.minute) -ne $entry.minute_of_day -or ($entry.id -eq 'wet-night' -and ($v.rain -eq '?' -or [double]$v.rain -le 0))) { throw 'weather or clock' }
+        if ($entry.kind -in 'boat','drive' -and ($actor -ne 'vehicle' -or $s.seat -ne '-1' -or $fields.driver -ne '1' -or
             $fields.model -cne $entry.model)) { throw 'seat/model lost' }
         if ($entry.kind -in 'on-foot','flyover' -and $actor -ne 'ped') { throw 'unexpected vehicle' }
         $speed=ConvertTo-Number $fields.speed 0 1000 'speed'
-        [void](ConvertTo-Number $fields.yaw 0 360 'yaw')
+        $yaw=ConvertTo-Number $fields.yaw 0 360 'yaw'
+        $expected=[double]$entry.camera[0]
+        if ($entry.kind -in 'drive','boat') { $expected+=$yaw-$entry.heading_deg }
+        if ($v.active -ne '1' -or '?' -in $v.yaw,$v.pitch,$v.fov -or
+            [math]::Abs(([double]$v.yaw-$expected+900)%360-180) -gt 5 -or
+            [math]::Abs([double]$v.pitch-$entry.camera[1]) -gt 5 -or
+            [math]::Abs([double]$v.fov-$entry.camera[2]) -gt 2) { throw 'camera drift' }
         $xyz=@(foreach ($k in 'x','y','z') { ConvertTo-Number $fields[$k] -100000 100000 $k })
         if ($entry.kind -eq 'on-foot') { Assert-Checkpoint $entry 0 $xyz $speed }
         $target=if ($index -eq 3) { $end } else { $start.AddSeconds(10*$index) }
         $offset=($at-$target).TotalMilliseconds
         if ($offset -gt 500) { throw "late checkpoint $index" }
-        if ($offset -ge 0) { Assert-Checkpoint $entry $index $xyz $speed; $index++ }
+        if ($offset -ge 0) {
+            Assert-Checkpoint $entry $index $xyz $speed
+            if ([math]::Abs(($yaw-$entry.headings_deg[$index]+540)%360-180) -gt 5) { throw "heading at checkpoint $index" }
+            $index++
+        }
     }
+    if ($needsAxis -and (!$entry.control_hash -or !$axisSeen -or !$resetSeen)) { throw 'missing positive or neutral control response' }
     if ($index -ne 4 -or ($events -join ',') -cne 'setup,world_done,view_ready,motion_ready,release') { throw 'incomplete trace' }
 }
 function Assert-Window($s,$id,$lines,$trace,$entry) {
@@ -233,7 +252,7 @@ function Collect-Matrix($plan) {
     $rows=@($plan.rows | Where-Object side -eq A)
     $status="diagnostic only / validated=false / tested 0 of $($rows.Count)"
     Write-Host $status
-    Write-Host 'A, B and B-A in order of average fps, p99 ms, >50/min, >100/min, max ms. Trace uses receipt time. Camera, weather, interior, consumption and stream coverage unknown.'
+    Write-Host 'A, B and B-A in order of average fps, p99 ms, >50/min, >100/min, max ms. Trace uses receipt time. Camera and environment sampled. Per-command delivery and stream coverage unknown.'
     foreach ($row in $rows) {
         $p=$row.pair; $id=$row.id
         $left=$arms["$p\A\$id"]; $right=$arms["$p\B\$id"]
@@ -269,9 +288,43 @@ function Collect-Matrix($plan) {
     if ($usable -ne $rows.Count) { return 2 }
     return 0
 }
+function New-SuiteSurvey($points,$job) {
+    $rows=@(Import-Csv -LiteralPath $points)
+    if (!$rows.Count -or $rows.Count -gt 20 -or ($rows[0].PSObject.Properties.Name -join ',') -cne 'x,y,z,heading,time,weather,label') { throw 'expected 1..20 points with x,y,z,heading,time,weather,label' }
+    $lines=@('name s93-scout-survey')
+    foreach ($line in (Get-Content -LiteralPath "$root93\house.scenario")) {
+        if ($line -like 'segment *') { break }
+        if ($line -notlike 'name *') { $lines+=$line }
+    }
+    $seen=@{}
+    foreach ($r in $rows) {
+        if ($r.label -cnotmatch '^[a-z0-9-]{1,32}\z' -or $seen[$r.label] -or $r.weather -cnotin $Weathers -or
+            $r.time -cnotmatch '^([01]\d|2[0-3]):([0-5]\d)\z') { throw "invalid survey point $($r.label)" }
+        $hm=$r.time.Split(':')
+        $seen[$r.label]=$true
+        $coords=foreach ($key in 'x','y','z','heading') {
+            $bound=if ($key -eq 'heading') { 360 } else { 100000 }
+            (ConvertTo-Number $r.$key (-$bound) $bound $key).ToString($Inv)
+        }
+        $settle=if ($r.weather -in 'RAIN','THUNDER') { 30 } else { 10 }
+        $lines+=@("segment $($r.label) 30","teleport $($coords -join ' ')","time $($hm[0]) $($hm[1])","weather $($r.weather)","settle $settle")
+    }
+    New-Item -ItemType Directory -Path $job | Out-Null
+    $lines | Set-Content -LiteralPath "$job\survey.scenario" -Encoding ascii
+    Write-Host "diagnostic only / validated=false / $job\survey.scenario"
+}
 if ($MyInvocation.InvocationName -eq '.') { return }
 try {
+    if ($Action -eq 'Check') {
+        $manifest=Get-SuiteManifest $root93
+        if ($Scene -cnotin $manifest.scenes.id) { throw 'supply -Scene with one of the seven IDs' }
+        $path="$root93\$Scene.scenario"
+        $null=Get-SuiteRoute $manifest $root93 $path (Read-Scenario $path) (Read-SuiteLane $LaneFile) -Single
+        Write-Host "diagnostic only / validated=false / $Scene definition complete"
+        exit 0
+    }
     if (!$Job) { throw 'supply -Job absolute new directory' }
+    if ($Action -eq 'Scout') { New-SuiteSurvey $Points $Job; exit 0 }
     $name=Split-Path -Leaf $Job
     if ($Action -eq 'Plan') {
         $c=[ordered]@{name=$name;a=$A;b=$B;cache=$Cache;lane=$Lane;size=$Size;pairs=$Pairs;seed=$SeedSha;save=$SaveSha
@@ -284,11 +337,17 @@ try {
         Write-Host "-JobFile $Job\$name.txt -RunnerArgs `"-Gate $Here\gate.ps1 -Reporter $reporter`""
         exit 0
     }
-    if ($Action -ne 'Collect') { throw 'expected Plan or Collect' }
+    if ($Action -ne 'Collect') { throw 'expected Check, Scout, Plan or Collect' }
     if (!$Lab) { throw 'supply -Lab for held logs' }
     $saved=Get-Content -Raw -LiteralPath "$Job\plan.json" | ConvertFrom-Json
     $plan=New-Matrix $saved.config
     if ($saved.config.name -cne $name -or ($plan | ConvertTo-Json -Depth 10) -cne ($saved | ConvertTo-Json -Depth 10) -or
         ($plan.rows.line -join '|') -cne ((Get-Content -LiteralPath "$Job\$name.txt") -join '|')) { throw 'plan drift' }
     exit (Collect-Matrix $plan)
-} catch { [Console]::Error.WriteLine("suite: $_ $($_.ScriptStackTrace)"); exit 1 }
+} catch {
+    $reason="suite $Action refused - " + ($_.Exception.Message -replace '\s+',' ')
+    # An inner script's exit 1 only sets LASTEXITCODE in a -File wrapper.
+    if ($MyInvocation.ScriptName) { throw $reason }
+    [Console]::Error.WriteLine($reason)
+    exit 1
+}

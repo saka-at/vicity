@@ -580,12 +580,34 @@ function Get-SuiteManifest($root) {
 function Get-SuiteDistance($a,$b) {
     [Math]::Sqrt([Math]::Pow($a[0]-$b[0],2)+[Math]::Pow($a[1]-$b[1],2)+[Math]::Pow($a[2]-$b[2],2))
 }
-function Get-SuiteRoute($m,$root,$path,$scenario,$policy) {
+function Assert-SuiteFlight($g) {
+    if ($g.Route.Points.Count -ne 2 -or (Get-SuiteDistance $g.Route.Points[0] $g.Route.Points[1]) -lt 38*$g.Route.Speed) {
+        throw 'need straight corridor through release'
+    }
+}
+function Set-SuiteVehicle($r,$entry,$g) {
+    if ($entry.vehicle_confirmed -isnot [bool] -or !$entry.vehicle_confirmed -or "$($entry.seat)" -ne '-1' -or
+        $entry.model -isnot [string] -or $entry.model -cnotmatch '^0x[0-9A-F]{16}\z') { throw 'driver setup or model unconfirmed' }
+    if ($entry.kind -eq 'drive') {
+        if ($entry.door.Count -ne 4) { throw 'missing driver door' }
+        foreach ($v in $entry.door) { [void](ConvertTo-Number $v -100000 100000 'door') }
+    }
+    if ($null -ne $entry.task) {
+        if ($entry.task -isnot [array] -or $entry.task.Count -ne 4 -or $entry.setup.Count -or $g.Steps.Count) { throw 'task needs destination and speed without replay' }
+        foreach ($v in $entry.task[0..2]) { [void](ConvertTo-Number $v -100000 100000 'destination') }
+        [void](ConvertTo-Number $entry.task[3] 1 100 'target speed')
+    } elseif (!$entry.setup.Count -or (!($r.Scout -and !$g.Steps.Count) -and !@($g.Steps | Where-Object { $_.T -eq 0 -and $_.Text -cmatch '^trigger r (.+)$' -and [double]$Matches[1] -gt 0 }).Count)) {
+        throw 'driver setup or throttle'
+    }
+    $r.Kind=$entry.kind; $r.Entry=$entry
+}
+function Get-SuiteRoute($m,$root,$path,$scenario,$policy,[switch]$Single) {
     if (!$policy -or $scenario.Save -cne $policy.Preset) { throw "suite preset differs (expected $($policy.Preset), got $($scenario.Save))" }
     $g = $scenario.Segments[0]
     $id = $g.Name
     $probe = $scenario.Name -ceq 's93-scout-probe'
     $scout = $scenario.Name -cmatch '^s93-scout-[a-z0-9-]+$'
+    $survey = $scenario.Name -ceq 's93-scout-survey'
     $fixed = @{Intro='Skip';Controls='Controller only';Profile='Ultra';DetailPreset='Ultra';Console='Series X'
         RayTracing='Profile';Resolution='1440p';Upscaler='Off';UpscaleQuality='Native';FrameRate='Uncapped'
         FrameGen='Off';Compile='Complete';Overlay='Off';Mods='Off';Multiplayer='Off';FirstPerson='Off'
@@ -594,44 +616,69 @@ function Get-SuiteRoute($m,$root,$path,$scenario,$policy) {
         if ($scenario.Set[$k] -cne $fixed[$k]) { throw "suite requires $k=$($fixed[$k])" }
     }
     if ($scenario.Set.Count -ne $fixed.Count -or $scenario.Env.Count -or
-        $scenario.Segments.Count -ne 1 -or $scenario.MenuButton -ne 'A' -or $scenario.MenuPeriod -ne 3 -or
+        (!$survey -and $scenario.Segments.Count -ne 1) -or $scenario.MenuButton -ne 'A' -or $scenario.MenuPeriod -ne 3 -or
         $scenario.Warmup -ne 10 -or !$g.Teleport -or !$g.Time -or !$g.Weather) { throw 'suite header or world' }
-    $r = @{Probe=$probe;Scout=$scout;Boot=40;Setup=@();Kind='on-foot';Nonce=[guid]::NewGuid().ToString('N')
+    $r = @{Survey=$survey;Probe=$probe;Scout=$scout;Placed=0;Boot=40;Setup=@();Kind='on-foot';Nonce=[guid]::NewGuid().ToString('N')
         Seq=0;Tick=0;Stage=0;Pad=@();Pending=@{};Buffer='';Offset=0L;Trace=New-Object Collections.Generic.List[string]}
-    if ($scout) {
-        if ($g.Route -or $g.Seconds -ne 30) { throw 'use a 30 s ground scout' }
-        if ($probe -and ($g.Time[0] -ne 12 -or $g.Time[1] -ne 0 -or $g.Weather -ne 'CLEAR')) { throw 'probe requires CLEAR noon' }
-        return $r
-    }
     $entry = $m.scenes | Where-Object id -CEQ $id
-    if (!$entry -or $scenario.Name -cne "s93-v1-$id" -or [IO.Path]::GetFullPath($path) -ne "$root\$id.scenario" -or
+    if ($scout) {
+        $r.Points=@($scenario.Segments)
+        $r.Visits=@()
+        if ($scenario.Segments.Count -gt 20) { throw 'at most 20 survey points' }
+        foreach ($point in $scenario.Segments) {
+            if ($point.Seconds -ne 30 -or !$point.Teleport -or !$point.Time -or !$point.Weather -or $point.Settle -lt 10 -or
+                ($survey -and ($point.Name -cnotmatch '^[a-z0-9-]{1,32}$' -or $point.Route -or $point.Steps.Count))) { throw 'invalid 30 s scout point' }
+        }
+        if ($probe -and ($g.Route -or $g.Time[0] -ne 12 -or $g.Time[1] -ne 0 -or $g.Weather -ne 'CLEAR')) { throw 'probe requires CLEAR noon' }
+        if ($g.Route) {
+            Assert-SuiteFlight $g
+            if ($g.Steps.Count) { throw 'no flight pad steps' }
+            $r.Kind='flyover'
+        }
+        # Only the explicit replay prefix can opt into a local boarding recipe.
+        if (!$scenario.Name.StartsWith('s93-scout-replay-')) { return $r }
+        if ($entry.kind -notin 'drive','boat' -or $g.Route) { throw 'replay needs city, streaming or water' }
+    }
+    if (!$scout -and (!$entry -or $scenario.Name -cne "s93-v1-$id" -or [IO.Path]::GetFullPath($path) -ne "$root\$id.scenario" -or
         $entry.scenario_sha256 -ne $scenario.Sha -or $g.Seconds -ne 30 -or $g.Settle -lt 10 -or
-        $m.getters_confirmed -isnot [bool] -or !$m.getters_confirmed -or "$($m.boot_presses)" -notmatch '^([1-9]|[1-3]\d|40)$' -or
+        (!$Single -and ($m.getters_confirmed -isnot [bool] -or !$m.getters_confirmed)) -or
+        $entry.getters_confirmed -isnot [bool] -or !$entry.getters_confirmed -or "$($m.boot_presses)" -notmatch '^([1-9]|[1-3]\d|40)$' -or
         ($entry | ConvertTo-Json -Depth 8) -match '[<>]' -or !$entry.camera -or $entry.setup -isnot [array] -or
-        $entry.camera -notmatch '^[\w-]+ -?\d+(\.\d+)? -?\d+(\.\d+)? \d+(\.\d+)?$' -or
-        $entry.pins.Count -ne 4 -or $entry.radius_m -is [string] -or $entry.radius_m -le 0 -or
-        $entry.radius_m -gt @{house=1;city=8;streaming=15;sunset=1;'wet-night'=1;'low-flyover'=5;water=8}[$id]) { throw "unresolved or invalid route $id (expected $($entry.scenario_sha256), read $($scenario.Sha), $($entry.pins.Count) pins, confirmed=$($m.getters_confirmed))" }
+        $entry.camera -isnot [array] -or $entry.camera.Count -ne 3 -or $entry.headings_deg.Count -ne 4 -or
+        $entry.pins.Count -ne 4 -or ($entry.kind -ne 'on-foot' -and $entry.radius_m -lt 5) -or $entry.radius_m -is [string] -or $entry.radius_m -le 0 -or
+        $entry.radius_m -gt @{house=1;city=8;streaming=15;sunset=1;'wet-night'=1;'low-flyover'=5;water=8}[$id])) { throw "unresolved or invalid route $id (expected $($entry.scenario_sha256), read $($scenario.Sha), $($entry.pins.Count) pins, scene confirmed=$($entry.getters_confirmed), suite confirmed=$($m.getters_confirmed))" }
     [void](ConvertTo-Number $entry.heading_deg 0 360 'heading')
     $r.Boot=[int]$m.boot_presses; $r.Kind=$entry.kind; $r.Entry=$entry
-    $minute=$g.Time[0]*60+$g.Time[1]
-    if ($id -eq 'wet-night') {
-        if ($minute -ne 1380 -or $g.Weather -ne 'RAIN' -or $g.Settle -lt 20) { throw 'wet-night conditions' }
-    } elseif ($g.Weather -ne 'CLEAR' -or ($id -ne 'sunset' -and $minute -ne 720)) { throw "$id conditions" }
-    foreach ($pin in $entry.pins) {
-        if ($pin -isnot [array] -or $pin.Count -ne 3) { throw 'need four xyz pins' }
-        foreach ($v in $pin) { [void](ConvertTo-Number $v -100000 100000 'pin') }
+    if ($null -ne $entry.control_hash -and "$($entry.control_hash)" -cnotmatch '^[1-9][0-9]{0,9}$') { throw 'invalid control hash' }
+    if ($entry.control_hash) { [void](ConvertTo-Number $entry.control_hash 1 4294967295 'control') }
+    if ($entry.kind -in 'drive','boat') {
+        Set-SuiteVehicle $r $entry $g
+        if (!$scout -and !$entry.task -and !$entry.control_hash) { throw 'replay needs confirmed accelerator control hash' }
     }
-    for ($i=0;$i -lt 4;$i++) {
-        for ($j=0;$j -lt $i;$j++) {
-            $gap=Get-SuiteDistance $entry.pins[$i] $entry.pins[$j]
-            if ($r.Kind -eq 'on-foot') {
-                if ($gap -gt 2 -or $entry.radius_m -gt 1) { throw 'stationary drift' }
-            } elseif ($gap -le 2*$entry.radius_m) { throw 'zero or overlapping route' }
+    elseif ($null -ne $entry.task -or $entry.model) { throw 'unexpected vehicle fields' }
+    if (!$scout) {
+        [void](ConvertTo-Number $entry.camera[0] 0 360 'camera yaw')
+        [void](ConvertTo-Number $entry.camera[1] -89 89 'pitch')
+        [void](ConvertTo-Number $entry.camera[2] 1 130 'FOV')
+        foreach ($v in $entry.headings_deg) { [void](ConvertTo-Number $v 0 360 'pin heading') }
+        if ($entry.headings_deg[0] -ne $entry.heading_deg) { throw 'start heading mismatch' }
+        $minute=$g.Time[0]*60+$g.Time[1]
+        if ($entry.minute_of_day -ne $minute) { throw 'clock pin mismatch' }
+        if ($id -eq 'wet-night') {
+            if ($minute -ne 1380 -or $g.Weather -ne 'RAIN' -or $g.Settle -lt 20) { throw 'wet-night conditions' }
+        } elseif ($g.Weather -ne 'CLEAR' -or ($id -ne 'sunset' -and $minute -ne 720)) { throw "$id conditions" }
+        foreach ($pin in $entry.pins) {
+            if ($pin -isnot [array] -or $pin.Count -ne 3) { throw 'need four xyz pins' }
+            foreach ($v in $pin) { [void](ConvertTo-Number $v -100000 100000 'pin') }
         }
-    }
-    if ($r.Kind -eq 'drive') {
-        if ($entry.door.Count -ne 4) { throw 'missing driver door' }
-        foreach ($v in $entry.door) { [void](ConvertTo-Number $v -100000 100000 'door') }
+        for ($i=0;$i -lt 4;$i++) {
+            for ($j=0;$j -lt $i;$j++) {
+                $gap=Get-SuiteDistance $entry.pins[$i] $entry.pins[$j]
+                if ($r.Kind -eq 'on-foot') {
+                    if ($gap -gt 2 -or $entry.radius_m -gt 1) { throw 'stationary drift' }
+                } elseif ($gap -le 2*$entry.radius_m) { throw 'zero or overlapping route' }
+            }
+        }
     }
     foreach ($step in $g.Steps) {
         if ($step.T -ge $g.Seconds) { throw 'pad step at or after end' }
@@ -643,12 +690,9 @@ function Get-SuiteRoute($m,$root,$path,$scenario,$policy) {
         if ($r.Setup.Count -and $at -lt $r.Setup[-1].T) { throw 'setup order' }
         $r.Setup += [pscustomobject]@{T=$at;Text=($s -split ' ',2)[1]}
     }
-    if ($r.Kind -in 'drive','boat') {
-        if (!$r.Setup.Count -or "$($entry.seat)" -ne '-1' -or $entry.model -isnot [string] -or $entry.model -cnotmatch '^0x[0-9A-Fa-f]{16}\z' -or
-            !@($g.Steps | Where-Object { $_.T -eq 0 -and $_.Text -cmatch '^trigger r (.+)$' -and [double]$Matches[1] -gt 0 }).Count) { throw 'driver setup or throttle' }
-    } elseif ($g.Steps.Count) { throw 'no timed pad motion here' }
+    if ($r.Kind -notin 'drive','boat' -and $g.Steps.Count) { throw 'no timed pad motion here' }
     if ([bool]$g.Route -ne ($r.Kind -eq 'flyover')) { throw 'wrong flight slot' }
-    if ($g.Route -and ($g.Route.Points.Count -ne 2 -or (Get-SuiteDistance $g.Route.Points[0] $g.Route.Points[1]) -lt 38*$g.Route.Speed)) { throw 'need straight corridor through release' }
+    if ($g.Route) { Assert-SuiteFlight $g }
     $r
 }
 function Assert-SuiteOptions($policy) {
@@ -685,7 +729,14 @@ function Get-SuiteLua($r,$g) {
         $p=@($r.Entry.door); $p[3]=[double]$p[3]*[Math]::PI/180
         $door='{'+(($p | ForEach-Object { ([double]$_).ToString($Inv) }) -join ',')+'}'
     }
-    $startYaw=([double]$r.Entry.heading_deg).ToString($Inv)
+    $heading=if ($r.Entry) { [double]$r.Entry.heading_deg } else { [double]$g.Teleport[3] }
+    $startYaw=$heading.ToString($Inv)
+    $view=if ($r.Scout) { $heading,-8,60 } else { $r.Entry.camera }
+    $camera='{'+(($view | ForEach-Object { ([double]$_).ToString($Inv) }) -join ',')+'}'
+    $task=if ($r.Entry.task) { '{'+(($r.Entry.task | ForEach-Object { ([double]$_).ToString($Inv) }) -join ',')+'}' } else { 'nil' }
+    $control=if ($r.Entry.control_hash) { [string]$r.Entry.control_hash } else { 'nil' }
+    $WorldLua=$WorldLua.Replace('@VIEW@',$camera).Replace('@SURVEY@',([bool]$r.Survey).ToString().ToLowerInvariant())
+    $WorldLua=$WorldLua.Replace('@TASK@',$task).Replace('@CONTROL@',$control)
     $WorldLua=$WorldLua.Replace('@START_YAW@',$startYaw)
     $setup=if ($r.Setup.Count) { $r.Setup[-1].T.ToString($Inv) } else { '0' }
     $WorldLua=$WorldLua.Replace('@SCOUT@',$r.Scout.ToString().ToLowerInvariant())
@@ -748,25 +799,60 @@ function Assert-SuiteLoad($detail) {
     }
 }
 # Shared with Collect. Require the complete final field even when XYZ survived.
-function Read-SuiteSample($line,$detail) {
-    $xyz='-?[0-9]{1,6}\.[0-9]{3}'
+function Read-SuiteSample($detail) {
+    $xyz='(?:-?[0-9]{1,6}\.[0-9]{3}|\?)'
     $pattern="^ x=(?<x>$xyz) y=(?<y>$xyz) z=(?<z>$xyz)" +
-        ' yaw=(?<yaw>[0-9]{1,3}\.[0-9]{2}|\?) speed=(?<speed>[0-9]{1,4}\.[0-9]{2}|\?)' +
-        ' hour=(?:[0-9]{1,2}|\?) minute=(?:[0-9]{1,2}|\?) actor=(?<actor>ped|vehicle)' +
-        ' driver=(?<driver>0|1|unknown) model=(?<model>0x[0-9A-Fa-f]{16}|unknown)\z'
-    if ($line -cmatch '[^ -~]' -or $detail -cnotmatch $pattern) { throw 'truncated trace' }
+        ' yaw=(?<yaw>-0\.00|[0-9]{1,3}\.[0-9]{2}|\?) speed=(?<speed>[0-9]{1,3}\.[0-9]{2}|1000\.00|\?)' +
+        ' hour=(?<hour>[01]?[0-9]|2[0-3]|\?) minute=(?<minute>[0-5]?[0-9]|\?) actor=(?<actor>ped|vehicle)' +
+        ' driver=(?<driver>0|1|unknown) model=(?<model>0x[0-9A-F]{16}|unknown)\z'
+    if ($detail -cnotmatch $pattern) { throw 'truncated trace' }
+    $values=$Matches
+    if ('?' -in $values.x,$values.y,$values.z) { throw 'missing position' }
+    if ($values.yaw -ne '?' -and [double]$values.yaw -ge 360) { throw 'invalid yaw' }
+    $values
+}
+function Read-SuiteObservation($event,$detail) {
+    $pattern=switch ($event) {
+        view {
+            ' yaw=(?<yaw>\d{1,3}\.\d\d|\?) pitch=(?<pitch>-?\d{1,3}\.\d\d|\?) fov=(?<fov>\d{1,3}\.\d\d|\?) active=(?<active>[01?])' +
+            ' prev=(?<prev>\d{1,10}|\?) next=(?<next>\d{1,10}|\?) want=(?<want>\d{1,10}|\?) frozen=(?<frozen>[01?])' +
+            ' rain=(?<rain>-?\d{1,3}\.\d{3}|\?) wet=(?<wet>-?\d{1,3}\.\d{3}|\?) paused=(?<paused>[01?])'
+        }
+        surface {
+            ' id=(?<id>[a-f0-9]{32}|unknown) interior=(?<interior>\d{1,10}|\?) water=(?<water>[01?]) oncar=(?<oncar>[01?]) boat=(?<boat>[01?]) car=(?<car>[01?]) seat=(?<seat>-?\d{1,2}|\?)' +
+            ' ground=(?<ground>-?\d{1,6}\.\d{3}|\?) snap=(?<snap>[01?]) loaded=(?<loaded>[01?]) rt=(?<rt>-?\d\.\d{3}|\?) done'
+        }
+        probe {
+            if ($detail -like ' placed*') {
+                ' placed(?: (?:x|y|z|req_x|req_y|req_z|xy|dz)=(?:-?\d{1,6}\.\d{3}|\?)){8} hour=(?:\d{1,2}|\?) minute=(?:\d{1,2}|\?) done'
+            } else { ' [A-Z0-9_:]+ sig=\S+ candidate_units=\S+ raw=\S* ok=[01]' }
+        }
+        default { throw 'unknown observation' }
+    }
+    if ($detail -cnotmatch "^$pattern\z") { throw 'truncated trace' }
     $Matches
 }
 function Receive-SuiteEvent($r,$line,$now) {
-    if (!$line.Contains("S93 run=$($r.Nonce) ")) { return }
-    if ($line -cnotmatch "S93 run=$($r.Nonce) seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|probe|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
+    $pos=$line.IndexOf("S93 run=$($r.Nonce) ",[StringComparison]::Ordinal)
+    if ($pos -lt 0) { return }
+    $payload=$line.Substring($pos)
+    $r.Trace.Add("$(Get-Stamp) $payload")
+    if ($payload -cmatch '[^ -~]' -or $payload -cnotmatch "^S93 run=$($r.Nonce) seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|view|surface|probe|skip|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
     $n=[int]$Matches[1]; $tick=[long]$Matches[2]; $event=$Matches[3]; $detail=$Matches[4]
-    $r.Trace.Add("$(Get-Stamp) $($Matches[0])")
-    if ($event -eq 'sample') { [void](Read-SuiteSample $line $detail) }
+    if ($event -eq 'sample') { [void](Read-SuiteSample $detail) }
+    if ($event -in 'view','surface','probe') { [void](Read-SuiteObservation $event $detail) }
     if ($n -ne $r.Seq+1 -or $tick -lt $r.Tick) { throw 'trace loss or duplicate' }
     $r.Seq=$n; $r.Tick=$tick
     if ($event -eq 'sample') { $r.Last=$now; return }
-    if ($event -eq 'probe' -and $r.Scout) { return }
+    if ($event -in 'view','surface') { return }
+    if ($event -eq 'probe' -and $r.Scout) {
+        if ($detail -like ' placed *') { $r.Placed++ }
+        return
+    }
+    if ($event -eq 'skip' -and $r.Survey -and !$r.Stage -and $detail -in ' unstreamed',' unsafe-surface') {
+        $r.Skip=$detail.Trim(); $r.Stage=4
+        return
+    }
     if ($event -ne @('setup','world_done','view_ready','motion_ready','release')[$r.Stage] -or $detail -match 'fallback') { throw "route $event$detail" }
     $r.Stage++
     switch ($event) {
@@ -776,12 +862,17 @@ function Receive-SuiteEvent($r,$line,$now) {
             if ($r.Index -ne $r.Setup.Count) { throw 'incomplete setup' }
             Add-Line "world step confirmed: $($seg.Name) $(Get-WorldText $seg)"
         }
-        view_ready { if ($r.Kind -eq 'flyover' -and $detail -notlike '* created_cam=1 *') { throw 'camera fallback' } }
+        view_ready {
+            if ($detail -notlike '* created_cam=1 *' -or (!$r.Scout -and $detail -ne ' created_cam=1 verified=1')) { throw 'camera fallback or environment unverified' }
+        }
         motion_ready {
             $r.Ready=$now
-            Add-Line "route ready: $($seg.Name) run=$($r.Nonce) receipt_s=$now tick_ms=$tick camera=unknown"
+            Add-Line "route ready: $($seg.Name) run=$($r.Nonce) receipt_s=$now tick_ms=$tick"
         }
-        release { if (!$r.Ended) { throw 'early release' } }
+        release {
+            if (!$r.Ended -and !$r.Skip) { throw 'early release' }
+            if ($r.Probe -and $r.Placed -ne 2) { throw 'missing probe placement' }
+        }
     }
 }
 function Get-SuitePhase($r,$phase,$now,$deadline) {
@@ -808,8 +899,129 @@ function Assert-SuiteQuality($values,$replacement) {
     if ('VICITY_RENDER_AUDIT=1' -notin $values -or 'VICITY_MNK=0' -notin $values -or
         $values -match '^VICITY_RT=off|^VICITY_(XESS_FG|FRAME_GENERATION)=[234]') { throw 'suite controller, render or generation settings' }
 }
+function Complete-SuitePoint($r) {
+    $r.Visits+=@($r.Clone())
+    foreach ($key in 'Start','Ended','StartUtc','EndUtc','PictureUtc','Pictures','Ready','Skip','Source','Last') { $r.Remove($key) }
+    $r.Nonce=[guid]::NewGuid().ToString('N')
+    $r.Seq=$r.Tick=$r.Stage=$r.Placed=0
+}
+function Read-SuiteFrames($trace,$nonce) {
+    $seq=0; $previous=-1; $view=$surface=$null
+    foreach ($line in $trace) {
+        if ($line -cnotmatch "^(\S+Z) S93 run=$nonce seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|surface|view|probe|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
+        $stamp=$Matches[1]; $n=[int]$Matches[2]; $tick=[long]$Matches[3]; $event=$Matches[4]; $detail=$Matches[5]
+        $seq++
+        if ($n -ne $seq -or $tick -lt $previous) { throw 'trace discontinuity' }
+        $previous=$tick
+        if ($event -eq 'view') {
+            if ($view) { throw 'duplicate view' }
+            $view=Read-SuiteObservation view $detail
+            $sampleTick=$tick
+            continue
+        }
+        if ($event -eq 'surface') {
+            if (!$view -or $surface -or $sampleTick -ne $tick) { throw 'unpaired surface' }
+            $surface=Read-SuiteObservation surface $detail
+            continue
+        }
+        if ($event -eq 'probe') { [void](Read-SuiteObservation probe $detail); continue }
+        $fields=$null
+        if ($event -eq 'sample') {
+            $fields=Read-SuiteSample $detail
+            if (!$surface -or $sampleTick -ne $tick) { throw 'missing camera or surface' }
+        } elseif ($view) { throw 'missing sample' }
+        [pscustomobject]@{at=[DateTimeOffset]::Parse($stamp,$Inv);tick=$tick;event=$event;detail=$detail
+            fields=$fields;view=$view;surface=$surface}
+        $view=$surface=$null
+    }
+    if ($view) { throw 'missing sample' }
+}
+function Get-SuitePicture($dir,$visit) {
+    if (!$visit.PictureUtc -or !$visit.EndUtc) { return 'unknown' }
+    if ($visit.Pictures.Count -ne 4) { return 'missing picture request' }
+    $until=[DateTimeOffset]::Parse($visit.EndUtc,$Inv).UtcDateTime
+    $files=Get-ChildItem -LiteralPath "$dir\frames" -Filter 'frame-*.png' -File
+    $names=@()
+    Add-Type -AssemblyName System.Drawing
+    foreach ($stamp in $visit.Pictures) {
+        $from=[DateTimeOffset]::Parse($stamp,$Inv).UtcDateTime
+        $matchesInWindow=@($files | Where-Object {
+            $_.Name -match '^frame-\d+\.png$' -and $_.CreationTimeUtc -ge $from -and
+            $_.CreationTimeUtc -lt $from.AddSeconds(2) -and $_.CreationTimeUtc -lt $until
+        })
+        if ($matchesInWindow.Count -ne 1 -or $matchesInWindow[0].Name -in $names) { return 'missing or ambiguous burst' }
+        $names+=$matchesInWindow[0].Name
+        $img=[Drawing.Bitmap]::FromFile($matchesInWindow[0].FullName)
+        try {
+            # Reject a smooth gradient even with a large top-to-bottom range.
+            $edges=0
+            foreach ($j in 1..24) {
+                $last=$null
+                foreach ($i in 1..40) {
+                    $c=$img.GetPixel([int]($i*$img.Width/41),[int]($j*$img.Height/25))
+                    if ($last -and ([Math]::Abs($last.R-$c.R)+[Math]::Abs($last.G-$c.G)+[Math]::Abs($last.B-$c.B)) -gt 30) { $edges++ }
+                    $last=$c
+                }
+            }
+            if ($edges -lt 12) { return "possible blank/gradient $($names[-1])" }
+        } finally { $img.Dispose() }
+    }
+    "review $($names -join ',')"
+}
+function Save-SuiteCards($suite,$dir) {
+    $visits=@($suite.Visits)+@($suite)
+    for ($i=0;$i -lt $suite.Points.Count;$i++) {
+        $point=$suite.Points[$i]; $visit=$visits[$i]
+        $card=[ordered]@{label=$point.Name;validated=$false;status='diagnostic only';requested=$point.Teleport
+            time=$point.Time;weather=$point.Weather;run=$visit.Nonce;start=$visit.StartUtc;end=$visit.EndUtc
+            pictures=$visit.Pictures;pins=@();issues=@()}
+        try {
+            if (!$visit) { throw 'unvisited' }
+            $lines=@($suite.Trace -like "* S93 run=$($visit.Nonce) *")
+            $card.placement=@($lines -like '*event=probe placed *')
+            $card.readiness=@($lines -match 'event=(world_done|view_ready|motion_ready) ')
+            $card.lastSurface=$lines -like '*event=surface *' | Select-Object -Last 1
+            if ($visit.Skip) { throw $visit.Skip }
+            if (!$visit.EndUtc -or $visit.Stage -ne 5) { throw 'incomplete visit' }
+            $start=[DateTimeOffset]::Parse($visit.StartUtc,$Inv)
+            $end=[DateTimeOffset]::Parse($visit.EndUtc,$Inv)
+            $targets=@($start,$start.AddSeconds(10),$start.AddSeconds(20),$end)
+            $issues=@{}
+            foreach ($frame in (Read-SuiteFrames $lines $visit.Nonce)) {
+                if ($frame.event -ne 'sample' -or $frame.at -lt $start) { continue }
+                $s=$frame.surface; $v=$frame.view; $f=$frame.fields
+                if ($suite.Kind -in 'drive','boat' -and ($f.driver -ne '1' -or $s.seat -ne '-1' -or $f.model -cne $suite.Entry.model)) { $issues.occupancy=1 }
+                if ($s.loaded -ne '1') { $issues.unstreamed=1 }
+                if ($s.interior -ne '0' -or $s.water -ne '0' -or $s.oncar -ne '0') { $issues.exposure=1 }
+                if (!$point.Route -and $suite.Kind -eq 'on-foot' -and ($s.snap -ne '1' -or $s.ground -eq '?' -or
+                    [math]::Abs([double]$f.z-$point.Teleport[2]) -gt 2 -or [math]::Abs([double]$s.ground-$point.Teleport[2]) -gt 3)) { $issues.ground=1 }
+                $desired=if ($suite.Kind -in 'drive','boat') { $f.yaw } else { $point.Teleport[3] }
+                if ($desired -eq '?' -or $v.active -ne '1' -or '?' -in $v.yaw,$v.pitch,$v.fov -or
+                    [math]::Abs(([double]$v.yaw-$desired+900)%360-180) -gt 5 -or
+                    [math]::Abs([double]$v.pitch+8) -gt 5 -or [math]::Abs([double]$v.fov-60) -gt 2) { $issues.camera=1 }
+                if ($v.prev -ne $v.want -or $v.next -ne $v.want -or $v.frozen -ne '1' -or $v.paused -ne '1' -or
+                    $f.hour -ne "$($point.Time[0])" -or $f.minute -ne "$($point.Time[1])" -or
+                    ($point.Weather -eq 'RAIN' -and ($v.rain -eq '?' -or [double]$v.rain -le 0))) { $issues.environment=1 }
+                $offset=($frame.at-$targets[$card.pins.Count]).TotalMilliseconds
+                if ($offset -lt 0) { continue }
+                if ($offset -gt 500) { $issues.late=1 }
+                foreach ($fields in $s,$v,$f) { $fields.Remove(0) }
+                $card.pins+=@([ordered]@{offset_ms=$offset;tick_ms=$frame.tick;sample=$f;view=$v;surface=$s})
+                if ($card.pins.Count -eq 4) { break }
+            }
+            $card.issues+=@($issues.Keys)
+            if ($card.pins.Count -ne 4) { $card.issues+='missing pins' }
+            $card.burst=Get-SuitePicture $dir $visit
+            if ($visit.PictureUtc -and $card.burst -notlike 'review *') { $card.issues+=$card.burst }
+        } catch { $card.issues+="$_" }
+        $card | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath "$dir\s93-$($point.Name).json" -Encoding UTF8
+    }
+}
 function Save-SuiteTrace($suite,$runDir,$why,$rejections) {
     [IO.File]::WriteAllLines("$runDir\s93.log",$suite.Trace.ToArray())
+    if ($suite.Scout) {
+        try { Save-SuiteCards $suite $runDir } catch { $rejections.Add("suite cards failed: $_") }
+    }
     if ($suite.Source) {
         try { Copy-Item -LiteralPath $suite.Source.Log -Destination "$runDir\s93-source.log" }
         catch { $rejections.Add("VISE source archive failed: $_") }
@@ -1920,10 +2132,25 @@ try {
                 }
             }
         }
-        # The picture: before the segment's clock starts, so that its cost is not in the measurement.
+        # Suite pictures are inside a separate, deliberately rejected visual run.
         if ($pictureAt -and $now -ge $pictureAt) {
             $pictureAt = $null
-            try { [IO.File]::WriteAllText((Join-Path $frames 'now'), ''); Add-Line "picture asked at $(Get-Now) s for segment $($seg.Name) (frames\: the frame saved next)" } catch { }
+            try {
+                if ($suite) {
+                    $index=$suite.Pictures.Count
+                    $offset=@(5,10,15,20)[$index]
+                    if ($phase -ne 'segment' -or $now-$segStart -ge $offset+1 -or (Test-Path -LiteralPath "$frames\now")) {
+                        throw 'missed suite picture window or previous request pending'
+                    }
+                    $stamp=Get-Stamp
+                    if (!$index) { $suite.PictureUtc=$stamp }
+                    $suite.Pictures+=@($stamp)
+                    if ($index -lt 3) { $pictureAt=$segStart+$offset+5 }
+                }
+                [IO.File]::WriteAllText((Join-Path $frames 'now'), '')
+                if ($suite) { Add-Line "suite picture $($seg.Name) offset_s=$offset utc=$stamp" }
+                Add-Line "picture asked at $(Get-Now) s for segment $($seg.Name) (frames\: the frame saved next)"
+            } catch { if ($suite) { $rejections.Add("suite picture failed: $_") } }
         }
         if ($proc.HasExited) { $ended = $true; Add-Line "ended by itself at $(Get-Now) s, before the gate's stop"; break }
         # A stall line and no frame line for 30 s after it: the title does not come back. (In the world only: a
@@ -1968,6 +2195,7 @@ try {
                         $suite.Cursors[$f.FullName]=Get-SuiteCursor $f.FullName $f.Length
                     }
                     $lua=Get-SuiteLua $suite $seg
+                    if ($suite.Survey) { [IO.File]::WriteAllText("$runDir\suite-$segIndex.luau",$lua) }
                     [IO.File]::WriteAllText("$runDir\suite.luau",$lua)
                     [IO.File]::WriteAllText($worldScript,$lua)
                     $phase='prepare'; $phaseEnd=$now+2*$WorldTimeout+$seg.Settle
@@ -1987,9 +2215,20 @@ try {
             try {
                 Read-SuiteTrace $suite
                 $now=$clock.Elapsed.TotalSeconds
+                if ($suite.Skip -and $phase -eq 'prepare') {
+                    Add-Line "survey $($seg.Name) $($suite.Skip)"
+                    $phase='drain'; $phaseEnd=$now+10
+                }
                 if ($phase -eq 'drain') {
                     if ($now -gt $phaseEnd) { throw 'release timeout' }
-                    if ($suite.Stage -eq 5 -and $now -ge $suite.Ended+0.5) { $why='the scenario is done'; break }
+                    if ($suite.Stage -eq 5 -and $now -ge $suite.Ended+0.5) {
+                        if ($suite.Survey -and $segIndex+1 -lt $sc.Segments.Count) {
+                            Complete-SuitePoint $suite
+                            $phase='next'
+                            continue
+                        }
+                        $why='the scenario is done'; break
+                    }
                     continue
                 }
                 if ($phase -eq 'prepare') {
@@ -1997,7 +2236,6 @@ try {
                         Send-SuitePad $suite $suite.Setup[$suite.Index].Text
                         $suite.Index++
                     }
-                    if ($suite.Stage -eq 4 -and !$NoPictures) { $pictureAt=$now }
                 }
                 $phase=Get-SuitePhase $suite $phase $now $phaseEnd
                 if ($phase -in 'prepare','guard') { continue }
@@ -2021,6 +2259,10 @@ try {
         if ($phase -eq 'settle' -and $now -ge $phaseEnd) {
             if ($suite) { $now=$clock.Elapsed.TotalSeconds; $suite.Start=$now }
             Add-Line "segment $($seg.Name) starts"
+            if ($suite) {
+                $suite.StartUtc=Get-Stamp
+                if (!$NoPictures) { $suite.Pictures=@(); $pictureAt=$now+5 }
+            }
             $phase = 'segment'; $segStart = $now
             if ($MaxBackgroundCpuPercent) {
                 $cpuStart = $now
@@ -2084,6 +2326,7 @@ try {
                 }
                 $ran.Add([pscustomobject]@{ Name = $seg.Name; From = $segStart; To = $now; Seconds = $seg.Seconds })
                 if ($suite) {
+                    $suite.EndUtc=Get-Stamp
                     $suite.Ended=$now
                     Add-Line "suite stopwatch start=$segStart end=$now"
                     $phase='drain'; $phaseEnd=$now+10
