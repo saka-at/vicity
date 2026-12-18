@@ -2,7 +2,8 @@
 param([string]$Action,[string]$FromTrace,[switch]$ProvenOnly,[switch]$CameraProbe,[string]$Scene,[string]$Points,[string]$Job,[string]$A,[string]$B,[string]$Cache,
     [string]$SeedSha,[string]$SaveSha,[string]$ReporterSha,[string]$Lane='warm',
     [string]$Size='Full7',[int]$Pairs=1,[switch]$Repeat,[switch]$Shot,
-    [string]$Lab,[string]$GateRoot="$env:LOCALAPPDATA\vicity\vicity-gate")
+    [string]$Lab,[string]$GateRoot="$env:LOCALAPPDATA\vicity\vicity-gate",
+    [ValidatePattern('^[a-zA-Z0-9_-]*$')][string]$LabelPrefix='')
 $ErrorActionPreference='Stop'
 $Here=$PSScriptRoot
 $LaneFile="$Here\suite-lane.local.json"
@@ -197,7 +198,8 @@ function Get-Arm($plan,$row,$dest,$batch,$entry) {
     $label=$row.label; $id=$row.id; $side=$row.side
     $arm=@{why=@();dir=$dest;side=$side}
     try {
-        $dirs=@(Get-ChildItem -LiteralPath $GateRoot -Directory -Filter "*-L20-$label" | Where-Object Name -Match "^\d{8}-\d{6}-L20-$label$")
+        $runLabel="$LabelPrefix$label"
+        $dirs=@(Get-ChildItem -LiteralPath $GateRoot -Directory -Filter "*-$runLabel" | Where-Object Name -Match "^\d{8}-\d{6}-$runLabel$")
         if ($dirs.Count -ne 1) { throw "expected one directory, found $($dirs.Count)" }
         $dir=$dirs[0].FullName
         New-Item -ItemType Directory -Path $dest -ErrorAction Stop | Out-Null
@@ -207,7 +209,7 @@ function Get-Arm($plan,$row,$dest,$batch,$entry) {
         foreach ($key in 'lane_sha256','replacement_sha256') {
             if ($build.$key -isnot [string] -or $build.$key -cne $plan.$key) { throw "missing or different build $key" }
         }
-        if ($s.identity.label -cne "L20-$label" -or $s.identity.scenario -cne "s93-v1-$id" -or
+        if ($s.identity.label -cne $runLabel -or $s.identity.scenario -cne "s93-v1-$id" -or
             $build.vicity_sha256 -ne $plan.builds.$side -or $build.input -ne "scenario:$($row.scenario)" -or
             $build.save -ne $plan.config.save -or $build.title_sha256 -notmatch '^[a-f0-9]{64}$' -or
             $build.launcher_sha256 -notmatch '^[a-f0-9]{64}$' -or $s.adapter.name -ne 'AMD Radeon RX 9070 XT') { throw 'run identity mismatch' }
@@ -516,7 +518,7 @@ try {
         exit 0
     }
     if ($Action -ne 'Collect') { throw 'expected Check, Scout, Getters, Plan or Collect' }
-    if (!$Lab) { throw 'supply -Lab for held logs' }
+    if (!$Lab) { throw 'supply -Lab for batch logs' }
     $saved=Get-Content -Raw -LiteralPath "$Job\plan.json" | ConvertFrom-Json
     $plan=New-Matrix $saved.config
     if ($saved.config.name -cne $name -or ($plan | ConvertTo-Json -Depth 10) -cne ($saved | ConvertTo-Json -Depth 10) -or

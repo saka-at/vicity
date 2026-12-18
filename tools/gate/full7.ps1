@@ -11,6 +11,7 @@ $definition="$PSScriptRoot\scenarios\suite-v2\routes.json"
 $manifest=Get-Content -LiteralPath $definition -Raw | ConvertFrom-Json
 $summary=Get-Content -LiteralPath "$Run\summary.json" -Raw | ConvertFrom-Json
 $dry=$summary.identity.scenario -ceq 's93-v2-full7-dry'
+$rejected=!$dry -and $summary.verdict -cne 'PASS'
 $build=$summary.identity.build
 if (($build.suite_sha256 -ne (Get-FileHash -LiteralPath $definition).Hash) -or
     $summary.identity.scenario -cnotin 's93-v2-full7','s93-v2-full7-dry') { throw 'different suite or definition' }
@@ -42,10 +43,14 @@ try {
             $card=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
             if ($card.label -cne $id) { throw 'wrong scene' }
             if ($dry) { $why=@($card.issues) }
+            elseif ($rejected) {
+                $why=@($result.scenes[$i].reasons)
+                if (!($why -like '*rejected launch, not scored*')) { $why+='rejected launch, not scored' }
+            }
             else {
                 $row=$result.scenes[$i]
                 if ($row.id -cne $id) { throw 'wrong scene order' }
-                if ($row.status -ne 'diagnostic only' -or !$row.A) { $why+=@($row.reasons); $why+='excluded' }
+                if ($row.status -cnotin 'diagnostic only','single-launch diagnostic' -or !$row.A) { $why+=@($row.reasons); $why+='excluded' }
                 else { $metric=$row.A }
             }
             if (!$card.frames.Count -or $card.frames[0].name -cnotmatch '^frame-[0-9]+\.png$') { throw 'missing +10 picture' }
@@ -54,7 +59,10 @@ try {
             $image=[Drawing.Image]::FromFile($file)
             try { $graphics.DrawImage($image,[int]$x,[int]$y,800,450) } finally { $image.Dispose() }
         } catch { $why+="$_" }
-        $status=if ($why.Count) { $metric=$null; 'FAILED' } elseif ($dry) { 'dry' } else { 'diagnostic' }
+        $status=if ($why.Count) { $metric=$null; 'FAILED' }
+            elseif ($dry) { 'dry' }
+            elseif ($row.status -ceq 'single-launch diagnostic') { $row.status }
+            else { 'diagnostic' }
         $rows+=[pscustomobject]@{scene=$id;status=$status;
             fps=Format-Full7Number $metric.average_fps
             mean_ms=Format-Full7Number $metric.mean_ms
@@ -65,7 +73,10 @@ try {
         $graphics.DrawString("$id   +10 s   $status",$font,$brush,$x,($y+456))
     }
     $rows | Export-Csv -NoTypeInformation -Encoding UTF8 -LiteralPath "$Out\scenes.csv"
-    $title=if ($dry) { 'Full7   /   unscored rehearsal' } else { 'Full7   /   mean FPS   /   diagnostic only' }
+    $title=if ($dry) { 'Full7   /   unscored rehearsal' }
+        elseif ($rejected) { 'Full7   /   rejected launch, not scored' }
+        elseif ($result.single_launch_only) { 'Full7   /   mean FPS   /   single-launch diagnostics only' }
+        else { 'Full7   /   mean FPS   /   diagnostic only' }
     $graphics.DrawString($title,$font,$brush,860,1560)
     $peak=($rows | ForEach-Object { [double]$_.fps } | Measure-Object -Maximum).Maximum
     for ($i=0;$i -lt 7;$i++) {

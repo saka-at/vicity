@@ -1,5 +1,4 @@
-# Revision 11. Survey seeds from g23-93-r9.md and g23-s93-r9-probe.md
-# (placed req_xyz, AIM, FLAGS). Flight as staged for the same probe.
+# Revision 11. Seeds from the camera survey (placed req_xyz, AIM, FLAGS).
 name s93-v2-full7
 save progress-70
 set Intro=Skip
@@ -66,7 +65,7 @@ time 12 0
 weather CLEAR
 settle 10
 
-# g23-93-r9.md launch 2, suite-v1/low-flyover.scenario at f29f9b6
+# Camera flight from the same survey.
 segment low-flyover 30
 time 12 0
 weather CLEAR

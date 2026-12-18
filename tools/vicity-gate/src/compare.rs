@@ -21,7 +21,7 @@ pub struct Options {
     /// What A and B are meant to differ in: `build` and/or setting names
     /// (comma-separated). Without it, at most one difference is accepted.
     pub intended: Option<String>,
-    /// Compare FAIL runs too (an ERROR run never is).
+    /// Compare FAIL runs too, except rejected Full7 launches. Never compare ERROR.
     pub allow_fail: bool,
     /// Display diagnostic numbers only, without declaring a winner.
     pub force: bool,
@@ -874,6 +874,11 @@ enum Scope<'a> {
     Full7(&'a mut BTreeSet<String>),
 }
 
+fn rejected_full7(summary: &Json) -> bool {
+    summary.at(&["settings", "gate.full7"]).is_some()
+        && summary.get("verdict").and_then(Json::str) != Some("PASS")
+}
+
 fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, mut scope: Scope<'_>) -> Admission {
     let mut refusals = Vec::new();
     let mut stalls = Vec::new();
@@ -917,8 +922,9 @@ fn admission(summaries: &[(String, Selection)], runs: &[Run], o: &Options, mut s
         refusals.push(format!("leaderboard figures: not compared (the runs' frame times: {})",
             sources.into_iter().collect::<Vec<_>>().join(" / ")));
     }
-    for r in runs {
+    for (r, (_, selected)) in runs.iter().zip(summaries) {
         match r.verdict.as_str() {
+            _ if rejected_full7(selected) => refusals.push(format!("{}: rejected launch, not scored", r.file)),
             "PASS" => {}
             "FAIL" if o.allow_fail => {}
             "FAIL" => refusals.push(format!("{} is a FAIL run (--allow-fail compares it)", r.file)),
@@ -1004,18 +1010,8 @@ fn suite_admission(summaries: &[(String, Selection)], scope: Scope<'_>) -> Resul
     if summaries.is_empty() {
         return Err("no readable scene summaries".into());
     }
-    let mut runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
-    let mut options = Options::default();
-    if matches!(scope, Scope::Full7(_)) {
-        // Only rebuilt single-segment projections. diagnostic::load has
-        // verified any FAIL is solely CPU and attributed every busy segment.
-        for run in &mut runs {
-            if let Some(settings) = &mut run.settings {
-                settings.remove("gate.measurement_error");
-            }
-        }
-        options.allow_fail = true;
-    }
+    let runs = summaries.iter().map(|(f, j)| Run::read(f, j)).collect::<Result<Vec<_>, _>>()?;
+    let options = Options::default();
     let Admission { mut refusals, stalls, .. } = admission(summaries, &runs, &options, scope);
     if let [a, b] = runs.as_slice() {
         let diff = setting_differences(a, b, false);
@@ -1120,6 +1116,11 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
     // A Full7 board includes every marker. Never pool a failed scene into
     // a comparison. The suite reader isolates failures and verifies cards.
     for (file, summary) in summaries {
+        if summary.at(&["settings", "gate.full7"]).is_some()
+            && summary.at(&["board", "eligibility"]).and_then(|p| list(p, "stalls")).is_some_and(|s| !s.is_empty())
+        {
+            refusals.push(format!("{file}: Full7 stall, single-launch diagnostics only"));
+        }
         if let Some(failed) = summary.at(&["identity", "build", "full7_failed"]).and_then(Json::str) {
             refusals.push(format!("{file}: failed scenes {failed}, use suite compare"));
         }
@@ -1189,7 +1190,10 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         let mut json = base.with("reasons", refusals.iter().map(|r| Json::from(r.as_str())).collect::<Vec<_>>());
         if o.force {
             let mut diagnostics = Vec::new();
-            for r in &runs {
+            for (r, (_, summary)) in runs.iter().zip(summaries) {
+                if rejected_full7(summary) {
+                    continue;
+                }
                 if let (Some(fps), Some(ms)) = (r.fps, r.ms) {
                     let _ = writeln!(text, "diagnostic {}, {UNSCORED}: median fps {fps:.1}, median frame ms {ms:.1}", r.file);
                     diagnostics.push(Json::obj().with("file", r.file.as_str()).with("scope", UNSCORED)

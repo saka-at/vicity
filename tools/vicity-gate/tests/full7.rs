@@ -170,25 +170,20 @@ impl Pair {
                 gate(306, "build full7_failed=wet-street");
             }
         }
+        if fault == "quality" {
+            gate(306, "setting gate.measurement_error=wrong quality");
+        }
         if fault == "cpu" || fault == "mixed" {
+            // Complete, pinned evidence used to allow unaffected scenes through.
             let samples = scenes
                 .iter()
-                .flat_map(|scene| {
+                .map(|scene| {
                     let id = scene.get("id").unwrap().str().unwrap();
-                    (0..30).map(move |t| {
-                        Json::obj()
-                            .with("Segment", id)
-                            .with("Seconds", 1usize)
-                            .with("From", t as usize)
-                            .with(
-                                "Percent",
-                                if matches!(id, "yard" | "metro") && t < 3 {
-                                    13usize
-                                } else {
-                                    12usize
-                                },
-                            )
-                    })
+                    Json::obj()
+                        .with("Segment", id)
+                        .with("Seconds", 30usize)
+                        .with("From", 0usize)
+                        .with("Percent", if id == "yard" { 13usize } else { 12usize })
                 })
                 .collect();
             let text = Json::Arr(samples).pretty();
@@ -224,7 +219,7 @@ impl Pair {
             } else {
                 3000
             };
-            if fault == "stall" && t == 50 {
+            if (fault == "stall" && t == 50) || (fault == "inside" && t == 35) {
                 continue;
             }
             let mut end = (epoch + t) * 1000;
@@ -235,7 +230,13 @@ impl Pair {
                     cells = cells.replacen("20000", "11000", 1);
                 }
                 ("early", 21) => cells = cells.replacen("20000", "29000", 1),
-                ("stall", 51) => cells = format!("{times} {times}"),
+                ("stall", 51) | ("inside", 36) => cells = format!("{times} {times}"),
+                // Row 21 starts on frame 1002. Keep the neighbour of 1024.
+                ("pictures", 21) => {
+                    let mut frames = vec!["20000"; 50];
+                    frames[22..25].copy_from_slice(&["28000", "22000", "10000"]);
+                    cells = frames.join(" ");
+                }
                 ("pictures", 31) => {
                     cells = cells.replacen("20000 20000 20000", "25000 21000 14000", 1)
                 }
@@ -379,40 +380,75 @@ fn shortfall_is_bounded_by_two_millisecond_edges() {
 }
 
 #[test]
-fn early_row_missing_presents_and_boundary_stall_are_local() {
+fn local_timing_fault_keeps_single_launch_diagnostics_only() {
     for (name, reason) in [
         ("early", "scored row begins before"),
         ("stall", "2000 ms"),
+        ("inside", "2000 ms"),
         ("missing", "incomplete present evidence"),
     ] {
         let lab = Pair::new(name);
-        let (text, j) = lab.cli(COMPARE, 2);
+        let (text, j) = lab.cli(&["suite", "check", "routes.json", "B"], 2);
         assert_eq!(j.get("usable"), Some(&Json::Num(6.)), "{text}");
         assert!(
             text.contains(reason) && text.contains("yard failed, excluded"),
             "{text}"
         );
+        assert_eq!(j.get("single_launch_only"), Some(&Json::Bool(true)));
+        let Json::Arr(rows) = j.get("scenes").unwrap() else {
+            panic!()
+        };
+        for row in &rows[1..] {
+            assert_eq!(
+                row.get("status").unwrap().str(),
+                Some("single-launch diagnostic")
+            );
+            assert!(row.get("A").is_some());
+        }
+        let (_, pair) = lab.cli(COMPARE, 2);
+        assert_no_figures(&pair);
+        assert!(pair.get("repeat").is_none());
         lab.cli(STANDALONE, 2);
     }
 }
 
-#[test]
-fn cpu_only_rechecks_all_scenes_and_rejects_mixed_or_changed_evidence() {
-    let lab = Pair::new("cpu");
-    let (text, j) = lab.cli(COMPARE, 2);
-    assert_eq!(j.get("usable"), Some(&Json::Num(5.)), "{text}");
-    assert!(text.contains("metro failed, excluded: B: CPU"), "{text}");
-    lab.cli(STANDALONE, 2);
-    fs::write(lab.0.join("B/background-cpu.json"), "[]").unwrap();
-    assert_eq!(lab.cli(COMPARE, 2).1.get("usable"), Some(&Json::Num(0.)));
-    assert_eq!(
-        Pair::new("mixed").cli(COMPARE, 2).1.get("usable"),
-        Some(&Json::Num(0.))
-    );
+fn assert_no_figures(j: &Json) {
+    assert_eq!(j.get("usable"), Some(&Json::Num(0.)));
+    let Json::Arr(rows) = j.get("scenes").unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 7);
+    for row in rows {
+        for key in ["A", "B", "delta"] {
+            assert!(row.get(key).is_none());
+        }
+    }
 }
 
 #[test]
-fn picture_max_removes_only_the_two_numbered_frames() {
+fn gate_rejection_never_contributes_to_checks_or_pairs() {
+    for name in ["cpu", "mixed", "quality"] {
+        let lab = Pair::new(name);
+        for args in [
+            &["suite", "check", "routes.json", "B"][..],
+            COMPARE,
+            &["suite", "compare", "routes.json", "B", "A"],
+        ] {
+            let (text, j) = lab.cli(args, 2);
+            assert!(text.contains("rejected launch, not scored"), "{text}");
+            assert_no_figures(&j);
+        }
+        let mut args = STANDALONE.to_vec();
+        args.push("--allow-fail");
+        assert!(lab.cli(&args, 2).0.contains("rejected launch, not scored"));
+        args.push("--force");
+        let (text, _) = lab.cli(&args, 2);
+        assert!(!text.contains("diagnostic B/summary.json"), "{text}");
+    }
+}
+
+#[test]
+fn picture_max_removes_requested_and_automatic_frames_only() {
     let lab = Pair::new("pictures");
     let (text, j) = lab.cli(COMPARE, 2);
     let Json::Arr(rows) = j.get("scenes").unwrap() else {
@@ -420,15 +456,15 @@ fn picture_max_removes_only_the_two_numbered_frames() {
     };
     assert_eq!(
         rows[0].at(&["B", "max_ms"]),
-        Some(&Json::Num(25.)),
+        Some(&Json::Num(28.)),
         "{text}"
     );
     assert_eq!(
         rows[0].at(&["B", "max_ms_excluding_picture_frames"]),
-        Some(&Json::Num(21.))
+        Some(&Json::Num(22.))
     );
     assert_eq!(
         rows[0].at(&["delta", "max_ms_excluding_picture_frames"]),
-        Some(&Json::Num(1.))
+        Some(&Json::Num(2.))
     );
 }

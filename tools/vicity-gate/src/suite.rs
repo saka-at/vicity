@@ -238,7 +238,7 @@ impl Suite {
     pub fn parse(text: &str) -> Result<Self> {
         let spec = parse(text)?;
         if spec.get("schema").and_then(Json::str) == Some("vicity-diagnostic/2") {
-            return diagnostic::definition(spec, text);
+            return diagnostic::definition(spec, sha256::digest(text.as_bytes()));
         }
         expect(&spec, "schema", "vicity-suite/1")?;
         let n = match string(&spec, "suite")? {

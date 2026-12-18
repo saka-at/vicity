@@ -527,7 +527,7 @@ try {
     New-SuiteSurvey "$tmp\points.csv" "$tmp\legacy" $tmp -ProvenOnly
     $legacy=Read-Scenario "$tmp\legacy\survey.scenario"
     $legacyRoute=Get-SuiteRoute $m $src $path $legacy $policy
-    Check ($legacyRoute.ProvenOnly -and $legacyRoute.Survey) 'ProvenOnly held scenario'
+    Check ($legacyRoute.ProvenOnly -and $legacyRoute.Survey) 'ProvenOnly batch scenario'
     if ($Luau) { Test-LuauRoute $legacyRoute $legacy.Segments[0] '' legacy }
     [IO.File]::WriteAllLines("$tmp\auto.csv",@('x,y,z,heading,time,weather,label','0,0,,90,12:00,CLEAR,a','0,0,?,90,12:00,CLEAR,b'))
     New-SuiteSurvey "$tmp\auto.csv" "$tmp\height" $tmp
@@ -762,7 +762,7 @@ try {
     Assert-Terminal $s $runner '' $batch $row $dir
     Reject { Assert-Terminal $s "gate: $dir`nexit 3" '' $batch $row $dir } 'runner'
     Reject { Assert-Terminal $s "PASS`nRESTORE FAILED`ngate: $dir`nexit 3" '' $batch $row $dir } 'restoration'
-    # Held STOP is checked between rows. Even PASS plus a clean lock release
+    # Batch STOP is checked between rows. Even PASS plus a clean lock release
     # cannot admit a batch that was stopped before the next row.
     $stopped=$batch[0..3]+@('t STOP file present: batch ends')+$batch[4..5]
     Reject { Assert-Terminal $s $runner '' $stopped $row $dir } 'batch'
@@ -1052,16 +1052,17 @@ try {
     }
     $GateRoot=$tmp
     Check ((Get-Arm $plan $row $dir $batch $entry).why -match 'found 0') 'missing label'
-    foreach ($time in '123456','123457') { New-Item -ItemType Directory "$tmp\20260101-$time-L20-$($row.label)" | Out-Null }
+    foreach ($time in '123456','123457') { New-Item -ItemType Directory "$tmp\20260101-$time-$($row.label)" | Out-Null }
     Check ((Get-Arm $plan $row $dir $batch $entry).why -match 'found 2') 'duplicate label'
-    # A complete fake held arm, with a bad present just outside the end.
+    # A batch runner may add its own prefix to gate labels.
+    $LabelPrefix='bench-'
     $row=$plan.rows[3]; $label=$row.label
-    $dir="$tmp\20260101-120000-L20-$label"
+    $dir="$tmp\20260101-120000-$LabelPrefix$label"
     $Lab=$tmp
     New-Item -ItemType Directory -Path $dir,"$tmp\logs" | Out-Null
     $s.person_input=$null
     $s.start=$s.segments[0].start
-    $s.identity=@{label="L20-$label";scenario='s93-v1-city';build=@{vicity_sha256=$plan.builds.A;input="scenario:$($row.scenario)"
+    $s.identity=@{label="$LabelPrefix$label";scenario='s93-v1-city';build=@{vicity_sha256=$plan.builds.A;input="scenario:$($row.scenario)"
         lane_sha256=$plan.lane_sha256;replacement_sha256=$plan.replacement_sha256
         save=$cfg.save;title_sha256='1'*64;launcher_sha256='2'*64}}
     $s.adapter=@{name='AMD Radeon RX 9070 XT'}
@@ -1102,7 +1103,7 @@ try {
     $log+='2026-01-01T12:00:30.001Z Present did not plainly succeed'
     $log | Set-Content "$dir\vicity.log"
     $arm=Get-Arm $plan $row "$tmp\archive" $batch $entry
-    Check ($arm.stream -eq 20 -and !$arm.why.Count) "held archive $($arm.why)"
+    Check ($arm.stream -eq 20 -and !$arm.why.Count) "batch archive $($arm.why)"
     foreach ($key in 'lane_sha256','replacement_sha256') {
         foreach ($value in $null,('e'*64)) {
             $s.identity.build[$key]=$value
@@ -1137,7 +1138,7 @@ try {
     Reject { Read-SuiteTrace $reader } '^script log budget exceeded by host: 8 lines$'
     [IO.File]::WriteAllText($logPath,'')
     Reject { Read-SuiteTrace $reader } 'rotated'
-    # Reproduce batch21 fields and run21 defaults/overrides without launching either.
+    # Reproduce batch fields and runner defaults without launching anything.
     $Install="$tmp\bench"
     $savePreset="$Install\saves\presets\progress-70"
     $Foreground=$true; $MaxBackgroundCpuPercent=12; $PlayLines=2; $PlayDraws=1000
@@ -1146,13 +1147,13 @@ try {
     @($csv.Line)+$csv.Context.PostContext | Set-Content "$tmp\r9.csv" -Encoding ascii
     Reject { New-SuiteSurvey "$tmp\r9.csv" "$tmp\survey01" $tmp -CameraProbe -ProvenOnly } 'incompatible'
     New-SuiteSurvey "$tmp\r9.csv" "$tmp\survey01" $tmp -CameraProbe
-    $docs=@(Get-Content -LiteralPath "$Here\README.md" | Where-Object { $_ -match '^(s93r9a-survey|full01-warm-first-1-A-house)\|' } |
+    $docs=@(Get-Content -LiteralPath "$Here\README.md" | Where-Object { $_ -match '^(survey01-example|full01-warm-first-1-A-house)\|' } |
         ForEach-Object { $_.Replace('<LAB>',$tmp).Replace('<ROUTES>',$tmp) })
     Check ($docs.Count -eq 2 -and $docs[1] -ceq $plan.rows[0].line.Replace('job-warm-','full01-warm-')) 'README Plan row matches generated row'
     foreach ($line in ($docs+$plan.rows.line)) {
         $fields=$line.Split('|')
         $Exe=$fields[1]
-        Check ($fields[2] -ceq 'native1440' -and $fields[3] -ceq 'off' -and (Test-Path -LiteralPath $Exe)) 'held row mode and engine'
+        Check ($fields[2] -ceq 'native1440' -and $fields[3] -ceq 'off' -and (Test-Path -LiteralPath $Exe)) 'batch row mode and engine'
         $Set=@{CacheDir=$fields[7];Profile='Ultra';Resolution='1440p'}
         $More=@{VICITY_RENDER_AUDIT='1';VICITY_SUBRENDER_WORKERS='5';VICITY_ANISOTROPY='16';VICITY_THEME_ACCENT='#FF802B'
             VICITY_THEME_BG='#101013';VICITY_SHADER_REPLACE=$fields[5]}
@@ -1162,7 +1163,7 @@ try {
         }
         $sc=Read-Scenario $fields[6]
         $route=Get-SuiteRoute $m $tmp $fields[6] $sc $policy
-        Check ($route.Survey -eq ($fields[0] -eq 's93r9a-survey') -and $route.Survey -eq ($fields[8] -eq 'shot')) 'survey and timed row'
+        Check ($route.Survey -eq ($fields[0] -eq 'survey01-example') -and $route.Survey -eq ($fields[8] -eq 'shot')) 'survey and timed row'
         if ($route.Survey) {
             Check (($route.Points.Name -join ',') -ceq 'yard,wet,yard2,wet-short,metro-negative,wet-long,mixer,water-surface,interior-spawn') 'r9 probe order'
             Check (($route.Points.Settle -join ',') -ceq '30,30,30,20,30,40,10,10,10') 'age experiment'
@@ -1199,7 +1200,7 @@ try {
     [IO.File]::WriteAllText("$($More.VICITY_SHADER_REPLACE)\vignette\a",'changed')
     Reject { Assert-SuiteOptions $policy } 'replacement digest differs'
     [IO.File]::WriteAllText("$($More.VICITY_SHADER_REPLACE)\vignette\a",'')
-    # A lane using just the held defaults, a different preset and no row extras.
+    # A lane using just the runner defaults, a different preset and no row extras.
     $minimal=ConvertFrom-Json -InputObject $example
     $minimal.preset='test-save'
     foreach ($key in 'VICITY_SHADER_OPT','VICITY_ALIAS_SHARE') {
@@ -1213,7 +1214,7 @@ try {
     $savePreset="$Install\saves\presets\test-save.zip"
     $probeRoute=Get-SuiteRoute $m $tmp "$tmp\probe.scenario" $sc $five
     Assert-SuiteOptions $five
-    Check ($probeRoute.Probe -and $five.More.Count -eq 5) 'five held defaults and lane-specific preset'
+    Check ($probeRoute.Probe -and $five.More.Count -eq 5) 'five runner defaults and lane-specific preset'
     Add-Type -AssemblyName System.Drawing
     $shotsDir="$tmp\pictures"
     New-Item -ItemType Directory "$shotsDir\frames" | Out-Null
@@ -1326,34 +1327,6 @@ try {
         & "$Here\full7.ps1" -Run $shotsDir -Out "$tmp\sheet" | Out-Null
         $rows=@(Import-Csv "$tmp\sheet\scenes.csv")
         Check ($rows.Count -eq 7 -and !($rows.status -ne 'dry') -and (Get-Item "$tmp\sheet\full7.png").Length) 'dry sheet and unscored table'
-        # Real PS 5.1 parameter binding, launched without -Reporter.
-        $stage="$tmp\export"
-        New-Item -ItemType Directory "$stage\gate\scenarios\suite-v2" | Out-Null
-        Copy-Item "$v2\routes.json" "$stage\gate\scenarios\suite-v2"
-        Copy-Item "$Here\full7.ps1" "$stage\gate"
-        Add-Type -OutputAssembly "$stage\vicity-gate.exe" -OutputType ConsoleApplication -TypeDefinition @"
-public class Full7Stub {
-    public static int Main(string[] args) {
-        System.IO.File.Copy(System.IO.Path.Combine(args[3],"stub.json"),args[5]);
-        return 2;
-    }
-}
-"@
-        $stubRows=foreach ($fixtureScene in $def.scenes) {
-            @{id=$fixtureScene.id;status='diagnostic only';A=@{average_fps=50.434001;mean_ms=19.8289;p99_ms=22.12;max_ms=25;max_ms_excluding_picture_frames=23.45}}
-        }
-        @{schema='vicity-diagnostic-result/2';validated=$false;definition_sha256=$pins.suite_sha256;scenes=$stubRows} |
-            ConvertTo-Json -Depth 6 | Set-Content "$shotsDir\stub.json"
-        @{identity=@{scenario='s93-v2-full7';build=$pins}} | ConvertTo-Json -Depth 4 | Set-Content "$shotsDir\summary.json"
-        $thread=[Threading.Thread]::CurrentThread
-        $oldCulture=$thread.CurrentCulture
-        try {
-            $thread.CurrentCulture=[cultureinfo]'de-DE'
-            & "$stage\gate\full7.ps1" -Run $shotsDir -Out "$tmp\timed" | Out-Null
-            $row=@(Import-Csv "$tmp\timed\scenes.csv")[0]
-            Check ($row.fps -ceq '50.434' -and $row.mean_ms -ceq '19.829' -and $row.p99_ms -ceq '22.120' -and
-                $row.max_ms -ceq '25.000' -and $row.max_ms_excluding_picture_frames -ceq '23.450') "default reporter and invariant CSV $($row | ConvertTo-Json -Compress)"
-        } finally { $thread.CurrentCulture=$oldCulture }
         $wet=$fullRun.Visits[1]
         for ($i=0;$i -lt $fullRun.Trace.Count;$i++) {
             if ($fullRun.Trace[$i] -like "*run=$($wet.Nonce) *event=view *rain=0.5 *" -and
@@ -1366,6 +1339,56 @@ public class Full7Stub {
         $cut=Get-Content "$shotsDir\s93-wet-street.json" -Raw | ConvertFrom-Json
         Check ($cut.rainCut -and $cut.status -eq 'failed' -and $notes[-1] -eq 'build full7_failed=wet-street') 'mid-window cut excludes only wet street'
     }
+    # Real PS 5.1 parameter binding, launched without -Reporter.
+    $stage="$tmp\export"
+    New-Item -ItemType Directory "$stage\gate\scenarios\suite-v2" | Out-Null
+    Copy-Item "$v2\routes.json" "$stage\gate\scenarios\suite-v2"
+    Copy-Item "$Here\full7.ps1" "$stage\gate"
+    Add-Type -OutputAssembly "$stage\vicity-gate.exe" -OutputType ConsoleApplication -TypeDefinition @"
+public class Full7Stub {
+    public static int Main(string[] args) {
+        System.IO.File.Copy(System.IO.Path.Combine(args[3],"stub.json"),args[5]);
+        return 2;
+    }
+}
+"@
+    $fixtureDir="$stage\run"
+    New-Item -ItemType Directory "$fixtureDir\frames" | Out-Null
+    Copy-Item "$shotsDir\frames\frame-32567.png" "$fixtureDir\frames"
+    $pins=@{suite_sha256=Get-Sha256 "$v2\routes.json"}
+    $stubRows=foreach ($fixtureScene in $def.scenes) {
+        $fixtureId=$fixtureScene.id
+        $file="$fixtureDir\s93-$fixtureId.json"
+        $frame=@{name='frame-32567.png';sha256=Get-Sha256 "$fixtureDir\frames\frame-32567.png"}
+        @{label=$fixtureId;frames=@($frame)} | ConvertTo-Json -Depth 4 | Set-Content $file
+        $pins["card_$fixtureId"]=Get-Sha256 $file
+        @{id=$fixtureId;status='diagnostic only';A=@{average_fps=50.434001;mean_ms=19.8289;p99_ms=22.12;max_ms=25;max_ms_excluding_picture_frames=23.45}}
+    }
+    @{schema='vicity-diagnostic-result/2';validated=$false;definition_sha256=$pins.suite_sha256;scenes=$stubRows} |
+        ConvertTo-Json -Depth 6 | Set-Content "$fixtureDir\stub.json"
+    @{verdict='PASS';identity=@{scenario='s93-v2-full7';build=$pins}} | ConvertTo-Json -Depth 4 | Set-Content "$fixtureDir\summary.json"
+    $thread=[Threading.Thread]::CurrentThread
+    $oldCulture=$thread.CurrentCulture
+    try {
+        $thread.CurrentCulture=[cultureinfo]'de-DE'
+        & "$stage\gate\full7.ps1" -Run $fixtureDir -Out "$tmp\timed" | Out-Null
+        $row=@(Import-Csv "$tmp\timed\scenes.csv")[0]
+        Check ($row.fps -ceq '50.434' -and $row.mean_ms -ceq '19.829' -and $row.p99_ms -ceq '22.120' -and
+            $row.max_ms -ceq '25.000' -and $row.max_ms_excluding_picture_frames -ceq '23.450') "default reporter and invariant CSV $($row | ConvertTo-Json -Compress)"
+    } finally { $thread.CurrentCulture=$oldCulture }
+    foreach ($fixtureRow in $stubRows) { $fixtureRow.status='single-launch diagnostic' }
+    @{schema='vicity-diagnostic-result/2';validated=$false;definition_sha256=$pins.suite_sha256;single_launch_only=$true;scenes=$stubRows} |
+        ConvertTo-Json -Depth 6 | Set-Content "$fixtureDir\stub.json"
+    & "$stage\gate\full7.ps1" -Run $fixtureDir -Out "$tmp\single" | Out-Null
+    $rows=@(Import-Csv "$tmp\single\scenes.csv")
+    Check ($rows.Count -eq 7 -and !($rows.status -cne 'single-launch diagnostic') -and $rows[0].fps -ceq '50.434') 'single-launch label with figures'
+    # Even a stale reporter returning figures cannot populate a rejected export.
+    @{verdict='FAIL';identity=@{scenario='s93-v2-full7';build=$pins}} | ConvertTo-Json -Depth 4 | Set-Content "$fixtureDir\summary.json"
+    & "$stage\gate\full7.ps1" -Run $fixtureDir -Out "$tmp\rejected" | Out-Null
+    Check ($LASTEXITCODE -eq 2) 'rejected export exit'
+    $rows=@(Import-Csv "$tmp\rejected\scenes.csv")
+    Check ($rows.Count -eq 7 -and !($rows.status -cne 'FAILED') -and !($rows.reason -notlike '*rejected launch, not scored*') -and
+        !($rows.fps -ne '') -and !($rows.max_ms -ne '')) 'rejected launch has no exported figures'
     $probeLoop=Invoke-TestLoop probe
     Check ($probeLoop.suite.Stage -eq 5 -and $probeLoop.suite.Placed -eq 2 -and $probeLoop.suite.PictureUtc -and
         $probeLoop.fake.pictureTimes.Count -eq 4 -and !@(0..3 | Where-Object { $probeLoop.fake.pictureTimes[$_] -ne 5.5+5*$_ }).Count) "full scout with probes, placed and picture $($probeLoop.why) $($probeLoop.suite.Placed) $($probeLoop.fake.pictureTimes) $($probeLoop.rejections)"
@@ -1453,3 +1476,5 @@ public class Full7Stub {
         Remove-Item -LiteralPath $tmp -Recurse -Force
     }
 }
+# The unvalidated reporter exits 2 even on success. Return the test result to CI.
+exit 0

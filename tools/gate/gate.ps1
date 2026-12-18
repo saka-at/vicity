@@ -530,7 +530,7 @@ function Read-SuiteLane($path) {
     if ($data.more -isnot [pscustomobject]) { throw 'suite lane more must be an object' }
     $switches=[ordered]@{}
     foreach ($item in $data.more.psobject.Properties) {
-        # Held rows are ASCII tokens. run21 decodes semicolons as commas.
+        # Batch rows are ASCII tokens. The runner decodes semicolons as commas.
         if ($item.Name -cnotmatch '^VICITY_[A-Z0-9_]+$' -or $item.Name -eq 'VICITY_SHADER_REPLACE' -or
             $item.Value -isnot [string] -or $item.Value -cnotmatch '^[!-~]+$' -or $item.Value -match '[;"|]') {
             throw "invalid suite lane switch $($item.Name)"
@@ -766,7 +766,7 @@ function Get-SuiteRoute($m,$root,$path,$scenario,$policy,[switch]$Single,[switch
 function Assert-SuiteOptions($policy) {
     if (!$Reporter -or !$Exe -or !$Foreground -or $MaxBackgroundCpuPercent -ne 12 -or $AllowUnconfirmedWorld -or
         $NoStallStop -or $SkipSeconds -or $ActivityCheck -or $PlayLines -ne 2 -or $PlayDraws -ne 1000 -or
-        ($VerifyRender -and $VerifyRender -ne 'Native1440')) { throw 'suite requires held runner options' }
+        ($VerifyRender -and $VerifyRender -ne 'Native1440')) { throw 'suite requires batch runner options' }
     if ($Install -ne $policy.Install) { throw "suite install differs (expected $($policy.Install), got $Install)" }
     $preset="$Install\saves\presets\$($policy.Preset)"
     if ($savePreset -notin $preset,"$preset.zip") { throw "suite preset differs (expected $preset or zip, got $savePreset)" }
@@ -970,7 +970,7 @@ function Test-SuiteCamera($v,$yaw,$pitch,$fov,$scripted) {
 function Add-SuiteWeather($table,$name,$v) {
     if (!$table[$name]) { $table[$name]=@{values=@{};invalid=$false} }
     $row=$table[$name]
-    # Observed endpoints on AMD in 20261218-142323-L20-s93r8b-survey.
+    # Observed weather endpoints in the AMD camera survey.
     # These are read-back IDs, not the JOAAT values used in the request.
     $expected=@{CLEAR='3476688673';RAIN='794157758'}
     if (!$expected.ContainsKey($name) -or $expected[$name] -cne $v.prev) { $row.invalid=$true }
@@ -1263,8 +1263,8 @@ function Test-Full7Sample($scene,$frame,$issues,$seconds) {
     }
 }
 function Test-Full7Duration([double]$Milliseconds) {
-    # Two unix_ms edges at 1 ms each, much less than a 100 ms script
-    # sample. Retain the existing five-sample exclusive upper bound.
+    # The timer is monotonic. Each wall-clock marker can be off by
+    # about 1 ms. Retain the five-sample exclusive upper bound.
     $Milliseconds -ge 29998 -and $Milliseconds -lt 30500
 }
 function Save-SuiteCards($suite,$dir) {

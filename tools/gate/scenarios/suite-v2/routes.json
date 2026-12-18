@@ -15,7 +15,7 @@
   "checkpoints_ms": [10000, 20000],
   "scenario_sha256": "a8e956e0367eafb488757b3f71ae74af720c8cbbb01ee07faf49e4fd2a40045b",
   "dry_sha256": "8808e07c9c931c08c1a781ee7b8b7ae358e00b4d6f97965171b5ec7a77f69f70",
-  "source": "g23-s93-r9-probe.md, AIM and PINS (camera XYZ, yaw, pitch, FOV), FLAGS and WORLD by visit. Flight pins are rendered XYZ at +10 and +20.",
+  "source": "Camera survey: AIM and PINS (camera XYZ, yaw, pitch, FOV), FLAGS and WORLD by visit. Flight pins are rendered XYZ at +10 and +20.",
   "scenes": [
     {"id":"yard", "visit":"yard", "camera":[-1118,791,6.412,90,-8,60], "interior":0, "water":0, "oncar":0},
     {"id":"wet-street", "visit":"wet-short", "camera":[-1108,820,5.823,180,-8,60], "interior":0, "water":0, "oncar":0},

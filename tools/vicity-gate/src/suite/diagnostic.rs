@@ -14,12 +14,12 @@ const IDS: [&str; 7] = [
 
 const R10: &str = "bf430b724b283558d51522e1d63d42e49201af43b27d4a6addc04b78555840ca";
 
-pub(super) fn definition(spec: Json, text: &str) -> Result<Suite> {
+pub(super) fn definition(spec: Json, digest: String) -> Result<Suite> {
     expect(&spec, "suite", "full7-v2")?;
     // Read the original r10 definition for offline replay only. Never
     // relabel a historical run with the new definition or observer.
     if count(&spec, "revision")? == 10 {
-        if sha256::digest(text.as_bytes()) != R10 {
+        if digest != R10 {
             return Err("unknown r10 definition".into());
         }
     } else {
@@ -57,66 +57,8 @@ pub(super) fn definition(spec: Json, text: &str) -> Result<Suite> {
         spec,
         scenes: Vec::new(),
         validated: false,
-        definition_sha256: sha256::digest(text.as_bytes()),
+        definition_sha256: digest,
     })
-}
-
-// The gate reports the first sustained burst. Recheck ALL samples before
-// localizing a CPU-only rejection, including any later bursts or lost counters.
-fn cpu_faults(dir: &Path, run: &report::Summary, legacy: bool) -> Result<BTreeSet<String>> {
-    let mut faults = BTreeSet::new();
-    if run.verdict == report::Verdict::Pass {
-        return Ok(faults);
-    }
-    let Some(error) = run.gate.settings.get("gate.measurement_error") else {
-        return Err("log does not confirm PASS".into());
-    };
-    if run.verdict != report::Verdict::Fail
-        || run.reasons != [format!("measurement rejected by gate checks ({error})")]
-        || !error.starts_with("CPU outside the game exceeded 12% for 3 s in ")
-    {
-        return Err(format!("gate rejection: {}", run.reasons.join(", ")));
-    }
-    let text = read_lossy(dir, "background-cpu.json")?;
-    if !legacy && run.gate.build.get("cpu_sha256") != Some(&sha256::digest(text.as_bytes())) {
-        return Err("missing or changed CPU evidence".into());
-    }
-    let Json::Arr(samples) = parse(&text)? else {
-        return Err("missing CPU samples".into());
-    };
-    let mut iter = samples.iter().peekable();
-    let mut first = None;
-    for id in IDS {
-        let mut elapsed = 0_f64;
-        let mut busy = 0.;
-        while let Some(sample) = iter.next_if(|s| s.get("Segment").and_then(Json::str) == Some(id))
-        {
-            let percent = number(sample, "Percent")?;
-            let seconds = number(sample, "Seconds")?;
-            if (number(sample, "From")? - elapsed).abs() > 0.000001
-                || seconds <= 0.
-                || percent > 100.
-            {
-                return Err("invalid CPU evidence".into());
-            }
-            elapsed += seconds;
-            busy = if percent > 12. { busy + seconds } else { 0. };
-            if busy >= 3. {
-                first.get_or_insert(id);
-                faults.insert(id.to_owned());
-            }
-        }
-        if elapsed < 30. {
-            return Err(format!("incomplete CPU samples for {id}"));
-        }
-    }
-    if iter.next().is_some()
-        || first
-            .is_none_or(|id| *error != format!("CPU outside the game exceeded 12% for 3 s in {id}"))
-    {
-        return Err("CPU rejection disagrees with samples".into());
-    }
-    Ok(faults)
 }
 
 struct Arm<'a> {
@@ -124,7 +66,7 @@ struct Arm<'a> {
     dir: &'a Path,
     summary: compare::Selection,
     run: report::Summary,
-    cpu: BTreeSet<String>,
+    single_launch: bool,
     used: BTreeSet<String>,
 }
 
@@ -209,13 +151,20 @@ fn load<'a>(suite: &Suite, side: &'static str, dir: &'a Path) -> Result<Arm<'a>>
     let thresholds = field(&summary, "thresholds")?;
     expect(thresholds, "min_draws", run.thresholds.min_draws)?;
     expect(thresholds, "skip_s", run.thresholds.skip_s)?;
-    let cpu = cpu_faults(dir, &run, legacy)?;
+    if run.verdict != report::Verdict::Pass {
+        return Err(format!(
+            "rejected launch, not scored: {}",
+            run.reasons.join(", ")
+        ));
+    }
     expect(&summary, "verdict", run.verdict.name())?;
     // Projection must never hide a broken shared clock, ordering, log,
     // Present result or CSV. Only problems generated inside the segment
     // loop can be retried locally. Unknown future problems fail closed.
     let proof = field(field(&summary, "board")?, "eligibility")?;
-    for problem in array(proof, "problems")? {
+    let problems = array(proof, "problems")?;
+    let single_launch = !problems.is_empty() || !array(proof, "stalls")?.is_empty();
+    for problem in problems {
         match problem.str().ok_or("invalid eligibility problem")? {
             "gap or overlap"
             | "scored row begins before its segment"
@@ -236,7 +185,7 @@ fn load<'a>(suite: &Suite, side: &'static str, dir: &'a Path) -> Result<Arm<'a>>
         dir,
         summary,
         run,
-        cpu,
+        single_launch,
         used: BTreeSet::new(),
     })
 }
@@ -261,6 +210,24 @@ fn checkpoint(span: &Json, us: i64, target: i64) -> Result<()> {
     Ok(())
 }
 
+fn check_card_status(card: &Json, definition: &str, duration_us: i64) -> Result<()> {
+    let issues = array(card, "issues")?;
+    if definition == R10
+        && (29_998_000..30_000_000).contains(&duration_us)
+        && issues == [Json::from("duration")]
+    {
+        return expect(card, "status", "failed");
+    }
+    if !issues.is_empty() {
+        return Err(issues
+            .iter()
+            .map(|s| s.str().unwrap_or("unknown property"))
+            .collect::<Vec<_>>()
+            .join(", "));
+    }
+    expect(card, "status", "diagnostic only")
+}
+
 fn measure(
     dir: &Path,
     summary: &Json,
@@ -281,7 +248,7 @@ fn measure(
     )?;
     let span = spans.get(i).ok_or("missing span")?;
     expect(span, "name", id)?;
-    // One ms per perf edge, far below one 100 ms observer tick.
+    // The gate stamps each marker on a wall clock with about a 1 ms step.
     // The independently rounded span can differ by one more ms.
     if !(29_998_000..30_500_000).contains(&(end_us - start_us))
         || !(29997..=30500).contains(&count(span, "duration_ms")?)
@@ -299,29 +266,7 @@ fn measure(
     expect(&card, "label", id)?;
     expect(&card, "definition_sha256", string(build, "suite_sha256")?)?;
     expect(&card, "validated", false)?;
-    let issues = array(&card, "issues")?;
-    let legacy_duration = issues == [Json::from("duration")]
-        && summary
-            .at(&["identity", "build", "suite_sha256"])
-            .and_then(Json::str)
-            == Some(R10)
-        && end_us - start_us < 30_000_000;
-    if !issues.is_empty() && !legacy_duration {
-        return Err(issues
-            .iter()
-            .map(|s| s.str().unwrap_or("unknown property"))
-            .collect::<Vec<_>>()
-            .join(", "));
-    }
-    expect(
-        &card,
-        "status",
-        if legacy_duration {
-            "failed"
-        } else {
-            "diagnostic only"
-        },
-    )?;
+    check_card_status(&card, string(build, "suite_sha256")?, end_us - start_us)?;
     if count(span, "scored_us")? < 27_000_000 {
         return Err("less than 27 s kept".into());
     }
@@ -373,7 +318,8 @@ fn measure(
         + 2;
     let mut other = 0_f64;
     for (frame, ms) in (offset..).zip(rows.iter().flat_map(|r| &r.presents)) {
-        if !pictures.remove(&frame) {
+        // capture::wanted also saves every power-of-two frame.
+        if !pictures.remove(&frame) && !frame.is_power_of_two() {
             other = other.max(*ms);
         }
     }
@@ -436,6 +382,14 @@ pub(super) fn evaluate(suite: &Suite, a: &Path, b: Option<&Path>) -> compare::Ou
             Err(e) => errors.push(format!("{side}: {e}")),
         }
     }
+    // Check launch scope before identifying a repeat or computing any pair.
+    let single_launch = runs.iter().any(|arm| arm.single_launch);
+    if single_launch {
+        text.push_str("single-launch diagnostics only, excluded from pairs and spreads\n");
+        if b.is_some() {
+            errors.push("single-launch diagnostics only, use suite check".into());
+        }
+    }
     if errors.is_empty() {
         if let [a, b] = runs.as_slice() {
             let (x, y) = (&a.run, &b.run);
@@ -472,9 +426,6 @@ pub(super) fn evaluate(suite: &Suite, a: &Path, b: Option<&Path>) -> compare::Ou
                     Ok(selection) => projections.push((side.to_owned(), selection)),
                     Err(e) => why.push(e),
                 }
-                if arm.cpu.contains(id) {
-                    why.push(format!("{side}: CPU outside the game exceeded 12% for 3 s"));
-                }
                 match measure(arm.dir, &arm.summary, &arm.run, i, &mut arm.used) {
                     Ok(m) => metrics.push(m),
                     Err(e) => why.push(format!("{side}: {e}")),
@@ -499,7 +450,12 @@ pub(super) fn evaluate(suite: &Suite, a: &Path, b: Option<&Path>) -> compare::Ou
         }
         if why.is_empty() {
             usable += 1;
-            entry = entry.with("status", "diagnostic only");
+            let status = if single_launch {
+                "single-launch diagnostic"
+            } else {
+                "diagnostic only"
+            };
+            entry = entry.with("status", status);
             for (side, (m, other)) in ["A", "B"].into_iter().zip(&metrics) {
                 entry = entry.with(side, figures(m, 1000. / m.0[0], *other));
                 let _ = writeln!(
@@ -527,6 +483,7 @@ pub(super) fn evaluate(suite: &Suite, a: &Path, b: Option<&Path>) -> compare::Ou
     }
     let _ = writeln!(text, "{usable}/7 usable diagnostics, no winner");
     let json = json
+        .with("single_launch_only", single_launch)
         .with("usable", usable)
         .with("notes", strings(notes))
         .with("scenes", scenes);
@@ -534,5 +491,36 @@ pub(super) fn evaluate(suite: &Suite, a: &Path, b: Option<&Path>) -> compare::Ou
         refused: true,
         text,
         json,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_requires_the_archived_digest_and_only_reconsiders_short_duration() {
+        // Model the archived schema at the digest boundary without shipping
+        // the private source attribution from the original definition.
+        let current = include_str!("../../../gate/scenarios/suite-v2/routes.json");
+        let mut spec = parse(current).unwrap();
+        let Json::Obj(fields) = &mut spec else {
+            unreachable!()
+        };
+        fields.retain(|(key, _)| key != "unscored_before" && key != "revision");
+        let spec = spec.with("revision", 10usize);
+        let other = sha256::digest(current.as_bytes());
+        assert!(Suite::parse(&spec.pretty()).is_err());
+        let archived = definition(spec, R10.to_owned()).unwrap();
+        let card = Json::obj()
+            .with("status", "failed")
+            .with("issues", vec![Json::from("duration")]);
+        let digest = &archived.definition_sha256;
+        assert!(check_card_status(&card, digest, 29_999_074).is_ok());
+        assert!(check_card_status(&card, digest, 29_997_999).is_err());
+        assert!(check_card_status(&card, digest, 30_000_000).is_err());
+        assert!(check_card_status(&card, &other, 29_999_074).is_err());
+        let mixed = parse(r#"{"status":"failed","issues":["duration","weather"]}"#).unwrap();
+        assert!(check_card_status(&mixed, digest, 29_999_074).is_err());
     }
 }

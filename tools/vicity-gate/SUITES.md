@@ -5,12 +5,15 @@
 **Diagnostic only, validated=false, tested 0 of 7.** Six fixed camera
 scenes and one camera flight. No real drives and no boat.
 
-In the first r10 same-build series (one RX 9070 XT, one day, four usable
-launches), median FPS was 46.7 for metro, 35.8 for mixer, 47.2 underwater,
+Six timed launches started with the same r10 build on one RX 9070 XT
+on one day. Two were set aside, one for frames up to 1.25 s and one
+for a gate rejection due to outside CPU. In the remaining four launches,
+median FPS was 46.7 for metro, 35.8 for mixer, 47.2 underwater,
 45.6 indoors and 36.9 for low-flyover. Across these five scenes the FPS
 range was 0.3-1.9% of each median and p99 range was about 0.95-3.7%.
-No drift was observed. Wet-street failed weather and yard had a duration
-rejection. This example does not predict r11 or another PC.
+Wet-street lost rain in all six. One yard window originally failed
+duration. The extra wet visit makes metro the third rain request
+instead of the second, so r11 metro is not comparable to r10 metro.
 
 Use the [r11 definition](../gate/scenarios/suite-v2/routes.json) with
 the matching [gate scenario](../gate/scenarios/suite-v2/full7.scenario).
@@ -44,14 +47,16 @@ ordinary comparison admission and reconstruction from the log and CSV.
 It checks each gate-pinned card and both PNG digests. The gate checks
 the sampled properties and picture association. Checkpoint receipt times
 must land inside kept intervals with the same half-open boundary rule as
-v1. Require 29,998 <= marker duration < 30,500 ms (1 ms per perf
-edge short, less than five 100 ms sample intervals late), at least
+v1. Require 29,998 <= marker duration < 30,500 ms. The gate times 30 s
+on a monotonic clock. Each wall-clock marker can be off by about 1 ms,
+which accounts for the 2 ms allowance. Require at least
 27 s of exact presents and no excluded rows. Never count an early row.
 
 Keep both picture requests at +10 and +20 s. Their frames can add
 about 3-5 ms apiece and set a calm scene's `max_ms`. The companion
-`max_ms_excluding_picture_frames` omits exactly the two numbered PNG
-frames. Frame N maps to zero-based interval N-2 in the complete
+`max_ms_excluding_picture_frames` omits both requested frames and every
+automatic picture at a power-of-two frame number. Frame N maps to
+zero-based interval N-2 in the complete
 process-order presents_us stream (the first present starts the clock).
 All other figures include capture. Neither maximum establishes a winner.
 
@@ -59,13 +64,15 @@ Read the reasons on each failed scene. No figures for either side of
 that pair. The strict row proof is rebuilt per segment with all original
 perf rows and shared clocks. Bad properties, guard timing, checkpoint
 or picture faults, interval mismatch, incomplete presents, early rows
-and stalls over 1,500 ms are local. A CPU-only gate FAIL can yield other
-scenes after complete CPU replay. Every segment above 12% continuously
-for 3 s fails. Other gate failures, bad provenance, missing segments,
-broken clocks, incomplete logs and failed Present results block all seven.
-Standalone compare retains whole-run admission. The original r10 definition
-is readable for replay with its own hashes, including duration-only card
-reassessment and its original unhashed CPU file. Never mix revisions.
+and stalls over 1,500 ms withhold the affected scene. A stall or row
+evidence fault marks the other windows as single-launch diagnostics
+(`single_launch_only=true`). Keep them out of spreads and pairs.
+A gate rejection excludes all seven, including for outside CPU over 12%
+for three continuous seconds. Bad provenance, missing segments, broken
+clocks, incomplete logs and failed Present results also block all seven.
+Standalone compare retains whole-run admission. Use the original r10
+definition for replay. Only a duration-only card within the new tolerance
+can be reconsidered. Never mix revisions or substitute a new definition.
 See the [gate notes](../gate/README.md#full7-v2-issue-93-step-a-revision-11).
 
 This AMD-only diagnostic trusts the producer and has no independent

@@ -118,32 +118,34 @@ no real drives and no boat. Step B needs
 recorded input or verified vehicle tasks. No second straight, rainy path
 has been scouted end to end. No result here qualifies a merge.
 
-In the first r10 same-build series (one RX 9070 XT, one day, four usable
-launches), median FPS was 46.7 for metro, 35.8 for mixer, 47.2 underwater,
+Six timed launches started with the same r10 build on one RX 9070 XT
+on one day. Two were set aside, one for frames up to 1.25 s and one
+for a gate rejection due to outside CPU. In the remaining four launches,
+median FPS was 46.7 for metro, 35.8 for mixer, 47.2 underwater,
 45.6 indoors and 36.9 for low-flyover. Across these five scenes the FPS
 range was 0.3-1.9% of each median and p99 range was about 0.95-3.7%.
-No drift was observed. Wet-street failed weather and yard had a duration
-rejection. This example does not predict r11 or another PC.
+Wet-street lost rain in all six. One yard window originally failed
+duration. The extra wet visit makes metro the third rain request
+instead of the second, so r11 metro is not comparable to r10 metro.
 
-The local AMD report `g23-s93-r9-probe.md` records each seed (placed
-req_xyz), heading and camera (AIM, TRIAL, WINDOW, PINS), clock and weather
-(FLAGS, WORLD, A6), and pictures (A7). The flight endpoints and speed
-are the r9 launch 2 scenario in `g23-93-r9.md` (low-flyover at f29f9b6).
+The camera survey recorded the placement seeds, headings, lens poses,
+clock, weather and pictures below. The flight uses the surveyed endpoints
+and speed in [the scenario](scenarios/suite-v2/full7.scenario).
 All use CREATE_CAMERA_WITH_PARAMS, pitch -8, roll 0 and FOV 60 degrees.
 
 | Segment | r9 visit and teleport seed XYZ | Time, weather, settle | Rendered XYZ and yaw | Workload and r9 evidence |
 |---|---|---|---|---|
-| yard | yard / yard2, -1118 791 6 | 12:00 CLEAR 30 s | -1118 791 6.412, 90 | Exterior shadows and ground detail. A4/A5 repeated framing. |
-| wet-street | wet-short, -1108 820 6 | 23:00 RAIN 20 s | -1108 820 5.823, 180 | Wet pavement and lamps. B1 positive 0.451 to 0.608. |
-| metro | metro-negative, -488 1252 6.5 | 23:00 RAIN 30 s | -487.923 1251.923 6.358, 90 | Worksite geometry and night lighting. B2 exterior, loaded, 0.368 to 0.407 rain. |
-| mixer | mixer, -1102.213 789.837 5.5 | 12:00 CLEAR 10 s | -1102.213 789.837 8.824, 180 | Dense street and foreground truck. B4 on-vehicle throughout. |
-| underwater | water-surface, 0 790 7 | 12:00 CLEAR 10 s | 1.041 790 -1.841, 270 | Submerged view with fish. B4 in water, swimmer bobs independently. |
-| interior | interior-spawn, 2004.827 1593.852 25.718 | 12:00 CLEAR 10 s | 2004.827 1593.852 27.218, 25.49 | Room lighting, art and windows. B3 loaded interior 126465. |
+| yard | yard / yard2, -1118 791 6 | 12:00 CLEAR 30 s | -1118 791 6.412, 90 | Exterior shadows and ground detail. Repeated framing. |
+| wet-street | wet-short, -1108 820 6 | 23:00 RAIN 20 s | -1108 820 5.823, 180 | Wet pavement and lamps. Positive 0.451 to 0.608. |
+| metro | metro-negative, -488 1252 6.5 | 23:00 RAIN 30 s | -487.923 1251.923 6.358, 90 | Worksite geometry and night lighting. Exterior, loaded, 0.368 to 0.407 rain. |
+| mixer | mixer, -1102.213 789.837 5.5 | 12:00 CLEAR 10 s | -1102.213 789.837 8.824, 180 | Dense street and foreground truck. On-vehicle throughout. |
+| underwater | water-surface, 0 790 7 | 12:00 CLEAR 10 s | 1.041 790 -1.841, 270 | Submerged view with fish. In water, swimmer bobs independently. |
+| interior | interior-spawn, 2004.827 1593.852 25.718 | 12:00 CLEAR 10 s | 2004.827 1593.852 27.218, 25.49 | Room lighting, art and windows. Loaded interior 126465. |
 | low-flyover | flight, -1100 700 48 toward -1100 900 48 | 12:00 CLEAR 10 s | -1100 Y 49.5, 0 | Moving geometry and streaming. Flight PASS at 4 m/s, Y 713.859 / 753.555 / 793.550 / 834.290 at start / +10 / +20 / end. |
 
 Use the private lane described below with the staged reporter. Check
 `suite.ps1 Check -Scene full7`. Pass `scenarios/suite-v2/full7.scenario`
-directly through the held runner, native1440, generation off, **shot**
+directly through the batch runner, native1440, generation off, **shot**
 (clean capture, overlay off). A copy with just the name changed to
 `s93-v2-full7-dry` is the unscored rehearsal, intentionally FAIL/2.
 Both use native 2560x1440 input and output, Ultra, RT on, uncapped,
@@ -168,8 +170,9 @@ repeats only. No claims of continuous observation between samples.
 
 Keep both picture requests at +10 and +20 s. Their frames can add
 about 3-5 ms apiece and set a calm scene's `max_ms`. The companion
-`max_ms_excluding_picture_frames` omits exactly the two numbered PNG
-frames. Frame N maps to zero-based interval N-2 in the complete
+`max_ms_excluding_picture_frames` omits both requested frames and every
+automatic picture at a power-of-two frame number. Frame N maps to
+zero-based interval N-2 in the complete
 process-order presents_us stream (the first present starts the clock).
 All other figures include capture. Neither maximum establishes a winner.
 
@@ -188,17 +191,20 @@ Require four timely sample pins, gaps and lateness at most 500 ms,
 and two distinct unambiguous nonblank pictures under the r9 rule below.
 The gate saves one hashed card per scene after shutdown. Scene issues
 stay local. Trace loss, failed teardown and other run-wide failures
-still stop admission. Check the held runner and restoration separately.
+still stop admission. Check the batch runner and restoration separately.
 The normal whole-run board includes **all** markers, even on a failed
 card. Use [suite check and suite compare](../vicity-gate/SUITES.md)
 for the eligible per-scene numbers. Run `full7.ps1 -Run <run> -Out <new-folder>`
 offline to export the +10 s contact sheet with FPS bars and scenes.csv.
 A FAILED row has blank figures. Read its reason and check.json before
-using the other scenes. Dry rows are always unscored. The 30 s marker
-window allows 2 ms shortfall (1 ms per perf edge) and less than 500 ms
-overrun. No early perf row is allowed. A stale receipt, late guard,
-scene stall, bad checkpoint or CPU burst excludes that scene in a
-complete run. A missing release or unsafe shared evidence stops the run.
+using the other scenes. Dry rows are always unscored. The gate times
+30 s on a monotonic clock. Each wall-clock marker can be off by about
+1 ms, so the accepted window allows 2 ms shortfall and less than 500 ms
+overrun. No early perf row is allowed. A stale receipt, late guard or
+bad checkpoint excludes that scene. A stall or row evidence fault leaves
+the other scenes as single-launch diagnostics only. Never include these
+in a pair or spread. A missing release, unsafe shared evidence or any
+gate rejection, including outside CPU, excludes the entire launch.
 Outside CPU still means over 12% for three continuous seconds. During
 a burst the first hot sample starts process tracking. Subsequent hot
 samples include the top five accessible process deltas in background-cpu.json.
@@ -212,7 +218,7 @@ including the dive prompt in r9. The exporter keeps the entire frame.
 **Diagnostic only / validated=false / tested 0 of N.** This is the RX 9070 XT
 lab workflow. No scoring, proof generation or route approval. The shipped
 drafts deliberately fail Plan. Use a private staged copy, one designated
-operator, the initialized independent progress-70 bench, and only the held
+operator, the initialized independent progress-70 bench, and only the designated
 batch runner after the lab's normal preflight, ownership smoke and STOP checks.
 Keep the gate folder beside its matching prebuilt vicity-gate.exe. Use unique
 job and row names with simple absolute paths without spaces. Keep every failure.
@@ -291,22 +297,22 @@ before Collect.
 
 Launch 1 uses the nine visits below in one process. Verify the staged
 manifest and the coordinator's private lane before creating the job.
-The stage ships without that file. Accept the coordinator's copy at
-`gate\suite-lane.local.json` only with SHA-256
-`257265A8B1EAFE32688A6AF77802409C6F7E545F521B9AEA6D046802088A3EAD`. Use the matching staged
+The stage ships without that file. Check the SHA-256 of
+`gate\suite-lane.local.json` against the digest supplied separately
+by the operator. Use the matching staged
 reporter. Generate the survey offline with the Scout command below.
-Replace the paths and lane switches in this held shot row with the
+Replace the paths and lane switches in this capture row with the
 approved reference, exact lane, disposable seed and new job path.
 
 ~~~text
-s93r9a-survey|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_SHADER_OPT=1011967,VICITY_ALIAS_SHARE=0|<LAB>\A\shader-replace|<LAB>\survey01\survey.scenario|<LAB>\seeded|shot
+survey01-example|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_SHADER_OPT=1011967,VICITY_ALIAS_SHARE=0|<LAB>\A\shader-replace|<LAB>\survey01\survey.scenario|<LAB>\seeded|shot
 ~~~
 
-Use fresh batch names and row labels every time. The held runner skips
+Use fresh batch names and row labels every time. A batch runner may skip
 an existing row log and can still exit zero. Require a matching
 `done <label> exit=...` in the new batch log and inspect the row verdict.
 
-Pass the following to held\batch21.ps1 for this and all subsequent jobs.
+Pass the following to the batch runner for this and all subsequent jobs.
 
 ```powershell
 -RunnerArgs "-Gate <STAGE>\gate\gate.ps1 -Reporter <STAGE>\vicity-gate.exe"
@@ -352,7 +358,7 @@ controls, flight decision and evidence location. Put per-sample data after it.
   pins against pictures and exterior yard controls. Leave approvals unset.
 
 **Launch 2** only after Gate A. Copy low-flyover.scenario changing only
-name to s93-scout-flight. One held shot row with the same checks for one
+name to s93-scout-flight. One capture row with the same checks for one
 visit and four pictures. Require noon CLEAR, yaw 0, pitch -8, FOV 60,
 x=-1100 and z=48 within 1 m, northward y increments of 40 +/-2 m per
 10 s and visible clearance. Record loaded state. Stop after this row.
@@ -463,7 +469,7 @@ Use simple absolute paths inside the existing workspace selected by `-Lab`
 (default current directory). Supply a regular CSV and a new job folder with
 an existing parent. Traversal, links, wildcards and device names are refused.
 Scout writes only `survey01\survey.scenario`. Use that path in field seven
-of the held shot row above. One process visits the points in order, one script
+of the capture row above. One process visits the points in order, one script
 reload per point after release, 3 s guard and a 30 s segment each.
 CameraProbe requires the extra settle column (10 to 120 seconds, at least
 30 on the first point and its repeats). For rain beyond 30 seconds it
@@ -493,7 +499,7 @@ Even `ok` is a surface screen only. Inspect the camera, issues and every
 burst. Keep unvisited cards. Never use a survey for timing.
 
 For the r4 placement path use `Scout -ProvenOnly` with explicit heights.
-The generated name `s93-scout-proven-survey` selects it under the held
+The generated name `s93-scout-proven-survey` selects it under the batch
 runner. For a single placement use `s93-scout-proven` or for the two-place
 probe use `s93-scout-proven-probe`. The gate also accepts `-ProvenOnly`
 on placement scouts. This uses the r4 sample, `d` and `camera=unknown`
@@ -501,7 +507,7 @@ records, without camera changes, extra getters, ground retries or tasks.
 It cannot select a flight, vehicle replay or timed route.
 
 For a single location or a flight, copy its scenario, change only `name` to
-`s93-scout-<local-id>` and use the same held runner. Use the checked-in
+`s93-scout-<local-id>` and use the same batch runner. Use the checked-in
 low-flyover corridor to record the first moving pins. Each scout produces
 `s93-<segment>.json` in the run folder with the nonce, requests, receipt
 times, issues and four sampled pins when available. Inspect the complete
@@ -637,7 +643,7 @@ $job = "$lab\full01"
 & "$gate\suite.ps1" Plan -Job $job -Size Full7 -Lane warm -Pairs 1 `
   -A "$lab\A\vicity-engine.exe" -B "$lab\B\vicity-engine.exe" -Cache "$lab\seeded" `
   -SeedSha $seedSha -SaveSha $saveSha -ReporterSha $reporterSha
-# Only the designated lab thread runs held\batch21.ps1 with the printed
+# Only the designated lab thread runs the batch runner with the printed
 # -JobFile and -RunnerArgs. Wait for shutdown and restoration.
 & "$gate\suite.ps1" Collect -Job $job -Lab $lab
 ```
@@ -651,9 +657,11 @@ full01-warm-first-1-A-house|<LAB>\A\vicity-engine.exe|native1440|off|VICITY_REND
 Use -Repeat with identical hashes for A/A. Plan writes plan.json and
 full01.txt in the new job directory. Each row is a fresh first visit.
 Use independent job directories for different lanes. Collect expects one
-completed held batch per plan. Supply -Lab for the folder containing logs.
-Use -GateRoot for an offline copy with matching runner paths. It preserves
-run files and held logs under `<job>\<lane>\first\<pair>\<side>\<id>` and
+completed batch per plan. Supply -Lab for the folder containing logs.
+If the runner prepends a label prefix, pass it to Collect with -LabelPrefix
+(including the separator). The default is empty. Use -GateRoot for an
+offline copy with matching runner paths. Collect preserves
+run files and batch logs under `<job>\<lane>\first\<pair>\<side>\<id>` and
 raw compare text/JSON beside the side directories as
 `<id>.diagnostic-only.txt` and `<id>.diagnostic-only.json`. Keep originals.
 Collect once to a fresh archive. Results in results.jsonl give each pair's
