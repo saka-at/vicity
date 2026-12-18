@@ -110,7 +110,7 @@ There are two parts:
 The engine is not changed: the driver reads the layer's log as it grows and plays the pad through
 `VICITY_INPUT_LIVE`, so a build of upstream's can be measured the same way.
 
-## Full7 v2, issue 93 Step A, revision 11
+## Full7 v2, issue 93 Step A, revision 13
 
 **AMD RX 9070 XT, diagnostic only, validated=false.** One process on the
 progress-70 bench. Six fixed cameras and one camera flight. There are
@@ -126,7 +126,7 @@ median FPS was 46.7 for metro, 35.8 for mixer, 47.2 underwater,
 range was 0.3-1.9% of each median and p99 range was about 0.95-3.7%.
 Wet-street lost rain in all six. One yard window originally failed
 duration. The extra wet visit makes metro the third rain request
-instead of the second, so r11 metro is not comparable to r10 metro.
+instead of the second. Keep metro results from different orders separate.
 
 The camera survey recorded the placement seeds, headings, lens poses,
 clock, weather and pictures below. The flight uses the surveyed endpoints
@@ -155,9 +155,33 @@ include capture overhead. Use the same cache path and starting bytes.
 After yard, visit wet-street once **unscored** through normal release.
 The gate then repeats it with a fresh nonce and scores the second visit.
 Expect eight releases, seven marker pairs and fourteen requested pictures.
-The first rain request cut out near weather age 44.6 s in r10, inside
-the roughly 26-56 s window. The cause is unknown. Inspect the warm-up
-in s93.log and both scored rain cards. Never force rain.
+In ten launches on one AMD card, rain fell to zero 43-50 s after the
+first rain request. Some readings briefly rose above zero again for
+up to 3.8 seconds. Sustained rain returned around 62-63 s in seven
+launches at the next location and around 86 s in one repeat at the same
+location. The other two surveys left the location before recovery.
+The cause is unknown. A fixed 60 s warm-up left six dry samples at the
+start of the next wet-street window in one rehearsal.
+
+Wait up to 120 s from the first request for ten seconds of positive
+readings, then a zero, then ten more seconds of positive readings.
+This skips startup zeros and short flickers. Never force rain. After
+normal release, wet-street and then metro each require a fresh ten
+seconds of rain while meeting the minimum settle in the table.
+Allow up to 60 s from each new request to meet both conditions. A zero,
+unknown reading or sample gap over 500 ms resets the positive run.
+Check again after the three-second guard. A timeout or failed guard
+marks that scene unscored for weather before its marker. Keep its
+marker pair and captures for diagnosis so later scenes can still run.
+Metro needs evidence of recovery in the process even if wet-street
+failed. Every sample in a scored rain window must still be positive.
+
+Inspect `s93.log` and `rainTrace` on both rain cards. The wet-street
+card also records the warm-up. Each transition has its receipt UTC,
+local weather age and estimated milliseconds since the first request.
+The gate estimates request UTC from the first view receipt minus its
+weather age. Marker times use that first request as zero. These estimates
+include log delivery error. The wait uses sampled script time.
 
 The guard follows motion readiness by 3 s. Each 30 s window retains
 the r9 observer at 10 Hz of script time. Four records per sample,

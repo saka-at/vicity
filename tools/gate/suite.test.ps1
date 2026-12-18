@@ -201,7 +201,7 @@ function Invoke-TestLoop($case) {
 # Optional stock Luau CLI with a synthetic, by-value VISE host.
 function Test-LuauRoute($route,$segment,$fault='',$mode='throw',$variant='') {
     $stub=@'
-local tickFn
+local tickFn,step
 local count,peak,dropped,aligns = 0,0,0,0
 local function hostLog(line)
     count+=1
@@ -218,6 +218,11 @@ local stage = "game"
 local function invoke(name,sig,a,b,c,d,e,f,g,hf,i,j)
     local n=name:match("::(.+)")
     if "@FULL7@"=="True" then
+        if n=="GET_RAIN_LEVEL" then
+            if "@FAIL@"=="gap" then
+                if step<3 or (step>=432 and step<865 and (step<520 or step>=535)) then return 0 end
+            elseif "@FAIL@"=="dry" or ("@FAIL@"=="lateRain" and step<265) then return 0 end
+        end
         if n=="PLACE_ENTITY_ON_GROUND_PROPERLY" then x,y,z=@SNAP@ return true end
         if n=="GET_PREV_WEATHER_TYPE_HASH_NAME" or n=="GET_NEXT_WEATHER_TYPE_HASH_NAME" then return if w==10 then 794157758 else 3476688673 end
         if n=="GET_INTERIOR_FROM_ENTITY" then return @INTERIOR@ end
@@ -324,7 +329,7 @@ local vise={native={call=invoke,resolve=resolve,handle_valid=function(a) return 
     } else {
         $stub=$stub.Replace('@SNAP@','0,0,0').Replace('@INTERIOR@','0').Replace('@WATER@','0').Replace('@ONCAR@','0')
     }
-    $loop='for i=1,1200 do count=0 tickFn(0.1) end'
+    $loop='for i=1,1250 do step=i count=0 tickFn(0.1) end'
     $code=$stub+[Environment]::NewLine+(Get-SuiteLua $route $segment)+[Environment]::NewLine+$loop+
         ' print("budget",peak,dropped,aligns)'
 
@@ -387,7 +392,15 @@ local vise={native={call=invoke,resolve=resolve,handle_valid=function(a) return 
             $tick=[int]($line -replace '^.*tick_ms=(\d+).*','$1')
             $stamp.AddMilliseconds($tick-$ready-3000).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ',$Inv)
         }
-        foreach ($line in ($output -match '^S93 ')) { Receive-SuiteEvent $route $line 1 }
+        $startChecked=$false
+        foreach ($line in ($output -match '^S93 ')) {
+            Receive-SuiteEvent $route $line 1
+            if ($segment.Weather -eq 'RAIN' -and !$route.Priming -and !$startChecked -and
+                $route.Tick -ge $ready+3000) {
+                Start-Full7RainWindow $route $segment.Name
+                $startChecked=$true
+            }
+        }
         return
     }
     foreach ($line in $output) { Receive-SuiteEvent $route $line 1 }
@@ -1287,6 +1300,50 @@ try {
     $delayed.StartUtc='started'; $delayed.Nonce='test'; $delayed.Seq=0
     Receive-SuiteEvent $delayed 'S93 run=test seq=1 tick_ms=1 event=release' 7
     Check ($delayed.EarlyRelease -and $delayed.Stage -eq 5) 'retain early release after a Full7 start'
+    # Startup zeros and short positive flickers cannot satisfy the wait.
+    $rainState=@{Full7=$def}
+    $rainOrigin=[DateTimeOffset]::Parse('2026-01-01T00:00:00Z')
+    function Send-Rain($age,$level) {
+        Update-Full7Rain $rainState @{rain=$level;age=$age} $rainOrigin.AddMilliseconds($age).ToString('o')
+    }
+    Send-Rain 0 0
+    foreach ($ms in 1..110) { Send-Rain ($ms*100) 0.4 }
+    Check (!$rainState.RainRecovered) 'initial rise is not recovery'
+    Send-Rain 11100 0
+    foreach ($ms in 112..128) { Send-Rain ($ms*100) 0.25 }
+    Send-Rain 12900 0
+    foreach ($ms in 130..220) { Send-Rain ($ms*100) 0.26 }
+    Send-Rain 22100 '?'
+    Send-Rain 22200 0.3
+    Send-Rain 23000 0.3
+    foreach ($ms in 231..329) { Send-Rain ($ms*100) 0.3 }
+    Check (!$rainState.RainRecovered -and $rainState.Rain.positive_ms -eq 9900) 'unknown and missing readings reset continuity'
+    Send-Rain 33000 0.3
+    Check ($rainState.RainRecovered -and $rainState.Rain.transitions.Count -eq 5) 'ten seconds and all edges'
+    $rainState.RainReady=$true
+    Send-Rain 33100 0
+    Start-Full7RainWindow $rainState metro
+    Check $rainState.RainFailed 'drop in guard prevents scoring'
+    Check (($def.scenes.id -join ',') -ceq 'yard,wet-street,metro,mixer,underwater,interior,low-flyover' -and
+        ($fullRun.Points.Weather -join ',') -ceq 'CLEAR,RAIN,RAIN,CLEAR,CLEAR,CLEAR,CLEAR') 'unchanged order and weather'
+    # Rehearsal sign changes, with regular samples between edges. The second
+    # nonce starts 59.949 s later. Do not join positive runs across reloads.
+    $rainState=@{Full7=$def}
+    Send-Rain 30 0
+    foreach ($n in 0..427) { Send-Rain (192+100*$n) 0.45 }
+    Send-Rain 43085 0
+    Send-Rain 58993 0
+    $rainState.Remove('Rain')
+    $rainOrigin=$rainOrigin.AddMilliseconds(59949)
+    Send-Rain 92 0.27
+    Send-Rain 182 0
+    Send-Rain 26288 0
+    foreach ($n in 0..99) { Send-Rain (26384+100*$n) 0.26 }
+    Check (!$rainState.RainRecovered) 'rehearsal still waiting after 9.9 s'
+    Send-Rain 36384 0.36
+    Check ($rainState.RainRecovered -and $rainState.Rain.positive_ms -eq 10000 -and
+        $rainState.Rain.offset+$rainState.Rain.age -eq 96333 -and
+        $rainState.Rain.transitions[-1].since_first_ms -eq 86333) 'rehearsal rain qualifies at 96.333 s'
     $loop=Invoke-TestLoop full7
     Check ($loop.why -eq 'the scenario is done' -and $loop.ran.Count -eq 7 -and
         $loop.suite.Visits.Count -eq 6 -and !$loop.rejections.Count) "seven windows in one launch $($loop.why)"
@@ -1295,12 +1352,34 @@ try {
         $loop.notes.IndexOf($warm[1]) -lt $loop.notes.IndexOf('segment wet-street starts') -and
         $warm[1] -notlike "*$($loop.suite.Visits[1].Nonce)*" -and
         (Test-Path "$tmp\full7\suite-rain-warmup.luau")) 'separate released rain visit before wet markers'
+    $veto=$loop.notes.IndexOf('unscored wet-street failed weather during rain settle')
+    Check ($loop.suite.Visits[1].RainFailed -and $veto -ge 0 -and
+        $veto -lt $loop.notes.IndexOf('segment wet-street starts') -and
+        !$loop.suite.Visits[3].RainFailed) 'unsettled rain veto before markers, continue to clear scenes'
     Check ($loop.fake.pictureTimes.Count -eq 14 -and !@(0..13 | Where-Object {
         [Math]::Abs($loop.fake.pictureTimes[$_]-(10.5+10*($_%2))) -gt 0.001
     }).Count) "two captures per visit $($loop.fake.pictureTimes)"
     Check ($loop.notes[-1] -eq "build full7_failed=$($def.scenes.id -join ',')") 'mock missing property evidence'
     if ($Luau) {
         for ($i=0;$i -lt 7;$i++) {
+            if ($i -eq 1) {
+                $wetPoint=$fullRun.Points[1]
+                $stamp=$start.AddSeconds(80)
+                $timeoutRun=Get-SuiteRoute $def $v2 $path $full $policy
+                $timeoutRun.Priming=$true
+                Test-LuauRoute $timeoutRun $wetPoint
+                Complete-SuitePoint $timeoutRun
+                Check (!$timeoutRun.WarmRain.ready -and $timeoutRun.WarmRain.end_ms -ge 120000) 'no gap times out and releases'
+                $fullRun.Priming=$true
+                Test-LuauRoute $fullRun $wetPoint '' gap
+                Complete-SuitePoint $fullRun
+                Check ($fullRun.WarmRain.ready -and $fullRun.WarmRain.end_ms -ge 96399 -and
+                    $fullRun.WarmRain.end_ms -lt 96700) 'wait through dry gap and flicker before release'
+                $timeoutRun=$fullRun.Clone()
+                $timeoutRun.Trace=New-Object Collections.Generic.List[string]
+                Test-LuauRoute $timeoutRun $wetPoint '' dry
+                Check ($timeoutRun.RainFailed -and $timeoutRun.Stage -eq 5 -and $timeoutRun.Tick -ge 96000) 'dry settle reaches limit and releases'
+            }
             $stamp=$start.AddSeconds(100*($i+1))
             $fullRun.StartUtc=$stamp.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ',$Inv)
             $fullRun.EndUtc=$stamp.AddSeconds(30).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ',$Inv)
@@ -1313,7 +1392,10 @@ try {
             $seg=$fullRun.Points[$i]
             $lua=Get-SuiteLua $fullRun $seg
             Check ($lua.Contains('local CAMERA_PROBE, CAMERA_DELAY = false, 0') -and !$lua.Contains('@FULL7_CAMERA@')) 'fixed camera'
-            Test-LuauRoute $fullRun $seg
+            if ($i -eq 1) {
+                Test-LuauRoute $fullRun $seg '' lateRain
+                Check ($fullRun.PositiveBefore -ge 12900 -and $fullRun.Tick -gt 72000) 'fresh positive run delays wet readiness'
+            } else { Test-LuauRoute $fullRun $seg }
             if ($i -lt 6) { Complete-SuitePoint $fullRun }
         }
         Save-SuiteCards $fullRun $shotsDir
@@ -1321,6 +1403,14 @@ try {
         foreach ($point in $fullRun.Points) {
             $card=Get-Content "$shotsDir\s93-$($point.Name).json" -Raw | ConvertFrom-Json
             Check (!$card.issues.Count -and $card.frames.Count -eq 2 -and $card.pins.Count -eq 4) "Full7 $($point.Name) $($card.issues)"
+            if ($point.Weather -eq 'RAIN') {
+                Check ($card.rainTrace.settled -and $card.rainTrace.positive_before_ms -ge 10000 -and
+                    $card.rainTrace.start_ms -gt 96000 -and
+                    $card.rainTrace.end_ms-$card.rainTrace.start_ms -eq 30000) 'record process ages and positive lead'
+            }
+            if ($point.Name -eq 'wet-street') {
+                Check ($card.rainTrace.warmup.transitions.Count -eq 5 -and $card.rainTrace.transitions.Count -eq 2) 'preserve all warm and scored transitions'
+            }
             $pins["card_$($point.Name)"]=Get-Sha256 "$shotsDir\s93-$($point.Name).json"
         }
         @{identity=@{scenario='s93-v2-full7-dry';build=$pins}} | ConvertTo-Json -Depth 4 | Set-Content "$shotsDir\summary.json"
@@ -1328,6 +1418,11 @@ try {
         $rows=@(Import-Csv "$tmp\sheet\scenes.csv")
         Check ($rows.Count -eq 7 -and !($rows.status -ne 'dry') -and (Get-Item "$tmp\sheet\full7.png").Length) 'dry sheet and unscored table'
         $wet=$fullRun.Visits[1]
+        $wet.RainFailed=$timeoutRun.RainFailed
+        Save-SuiteCards $fullRun $shotsDir
+        $failed=Get-Content "$shotsDir\s93-wet-street.json" -Raw | ConvertFrom-Json
+        Check (($failed.issues -join ',') -eq 'weather' -and $notes[-1] -eq 'build full7_failed=wet-street') 'timeout withholds only that scene'
+        $wet.RainFailed=$false
         for ($i=0;$i -lt $fullRun.Trace.Count;$i++) {
             if ($fullRun.Trace[$i] -like "*run=$($wet.Nonce) *event=view *rain=0.5 *" -and
                 [DateTimeOffset]::Parse($fullRun.Trace[$i].Split(' ')[0]) -gt $start.AddSeconds(215)) {

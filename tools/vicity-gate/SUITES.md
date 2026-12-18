@@ -13,9 +13,9 @@ median FPS was 46.7 for metro, 35.8 for mixer, 47.2 underwater,
 range was 0.3-1.9% of each median and p99 range was about 0.95-3.7%.
 Wet-street lost rain in all six. One yard window originally failed
 duration. The extra wet visit makes metro the third rain request
-instead of the second, so r11 metro is not comparable to r10 metro.
+instead of the second. Keep metro results from different orders separate.
 
-Use the [r11 definition](../gate/scenarios/suite-v2/routes.json) with
+Use the [revision 13 definition](../gate/scenarios/suite-v2/routes.json) with
 the matching [gate scenario](../gate/scenarios/suite-v2/full7.scenario).
 Each argument is one intact seven-segment run directory. Keep the original
 summary, log, perf.csv, background-cpu.json, cards and frames.
@@ -23,9 +23,17 @@ Run the gate definition check with the private lane, then rehearse once
 with the scenario name changed to s93-v2-full7-dry. Inspect all pictures
 and releases before the timed runs with the original name. Use the same
 native 1440p Ultra RT lane, generation off, captures on, overlay off.
-An extra unscored wet-street visit takes the first rain request. Its
-observed cutoff near 44.6 s remains unexplained. Require positive rain
-throughout each scored rain window. From the staged tools run
+In a small set of launches the first rain request lost rain after
+43-50 s. The dry spell varied in length and included brief flickers.
+The cause is unknown. An unscored wet-street visit waits up to 120 s
+for ten seconds of positive readings, a zero and ten seconds of rain
+again. Wet-street and metro each need a fresh ten seconds of rain
+within 60 s of their own request and positive rain throughout the
+scored window. A timeout withholds the scene for weather. Check
+`rainTrace` for transitions, the positive lead and both marker times
+relative to the first request. Rain is never forced.
+
+From the staged tools run
 
 ```text
 vicity-gate suite check routes.json RUN_A --json check.json
@@ -73,7 +81,7 @@ clocks, incomplete logs and failed Present results also block all seven.
 Standalone compare retains whole-run admission. Use the original r10
 definition for replay. Only a duration-only card within the new tolerance
 can be reconsidered. Never mix revisions or substitute a new definition.
-See the [gate notes](../gate/README.md#full7-v2-issue-93-step-a-revision-11).
+See the [gate notes](../gate/README.md#full7-v2-issue-93-step-a-revision-13).
 
 This AMD-only diagnostic trusts the producer and has no independent
 clock correlation, input acknowledgements, mode-change coverage,

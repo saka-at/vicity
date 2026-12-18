@@ -1,7 +1,10 @@
 {
   "schema": "vicity-diagnostic/2",
   "suite": "full7-v2",
-  "revision": 11,
+  "revision": 13,
+  "rain_stable_ms": 10000,
+  "rain_warmup_limit_ms": 120000,
+  "rain_settle_limit_ms": 60000,
   "unscored_before": "wet-street",
   "validated": false,
   "render_policy": "native",

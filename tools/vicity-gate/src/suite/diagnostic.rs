@@ -23,7 +23,12 @@ pub(super) fn definition(spec: Json, digest: String) -> Result<Suite> {
             return Err("unknown r10 definition".into());
         }
     } else {
-        expect(&spec, "revision", 11usize)?;
+        if count(&spec, "revision")? != 11 {
+            expect(&spec, "revision", 13usize)?;
+            expect(&spec, "rain_stable_ms", 10000usize)?;
+            expect(&spec, "rain_warmup_limit_ms", 120000usize)?;
+            expect(&spec, "rain_settle_limit_ms", 60000usize)?;
+        }
         expect(&spec, "unscored_before", "wet-street")?;
     }
     expect(&spec, "validated", false)?;
@@ -499,6 +504,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rain_wait_is_part_of_the_definition() {
+        let current = include_str!("../../../gate/scenarios/suite-v2/routes.json");
+        assert!(Suite::parse(current).is_ok());
+        for value in ["10000", "120000", "60000"] {
+            assert!(Suite::parse(&current.replacen(value, "1", 1)).is_err());
+        }
+    }
+
+    #[test]
     fn replay_requires_the_archived_digest_and_only_reconsiders_short_duration() {
         // Model the archived schema at the digest boundary without shipping
         // the private source attribution from the original definition.
@@ -507,7 +521,9 @@ mod tests {
         let Json::Obj(fields) = &mut spec else {
             unreachable!()
         };
-        fields.retain(|(key, _)| key != "unscored_before" && key != "revision");
+        fields.retain(|(key, _)| {
+            !key.starts_with("rain_") && key != "unscored_before" && key != "revision"
+        });
         let spec = spec.with("revision", 10usize);
         let other = sha256::digest(current.as_bytes());
         assert!(Suite::parse(&spec.pretty()).is_err());

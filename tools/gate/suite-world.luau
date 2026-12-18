@@ -23,6 +23,8 @@ local anchor, cameraStarted, cameraMatches, lastFrozen
 local attempt, trial, trialAt = "game", 0, 0
 local pausedByUs, weatherByUs = false, false
 local weatherAt, observed, weatherDrift
+local warmRain, rainStableMs, rainLimitMs = @RAIN_WAIT@
+local positiveAt, lastRainAt, established, gap, rainReady
 local discover = SCOUT and not PROVEN and KIND == "on-foot"
 local loading, held = false, false
 local U = "unknown"
@@ -320,6 +322,19 @@ local function observe(actor,model,x,y,z,yaw,paused)
     local frozen = read("MISC::_GET_WEATHER_TYPE_FROZEN","->b","bool")
     lastFrozen = frozen
     local rain = read("MISC::GET_RAIN_LEVEL","->f32","level")
+    if rainLimitMs then
+        local ms = math.floor((t-weatherAt)*1000)
+        if lastRainAt and ms-lastRainAt > 500 then positiveAt = nil end
+        lastRainAt = ms
+        if type(rain) == "number" and rain > 0 and rain <= 100 then
+            positiveAt = positiveAt or ms
+        else
+            if established and rain == 0 then gap = true end
+            positiveAt = nil
+        end
+        rainReady = positiveAt and ms-positiveAt >= rainStableMs
+        established = established or rainReady
+    end
     local wet = read("MISC::_GET_RAIN_PUDDLE_LEVEL","->f32","level")
     local inside = read("INTERIOR::GET_INTERIOR_FROM_ENTITY","h->i32","id",ped)
     local water = read("ENTITY::IS_ENTITY_IN_WATER","h->b","bool",ped)
@@ -546,7 +561,9 @@ local function tick()
         if phase == "settle" and cam then pose(0)
         elseif phase == "lead" or phase == "live" then pose(t-moving) end
     end
-    if phase == "live" and age >= 36 then
+    -- The warm-up has no scored interval. Finish through the normal release path.
+    local done = if warmRain then sample and ((gap and rainReady) or lastRainAt >= rainLimitMs) else age >= 36
+    if phase == "live" and done then
         assert(not PROBE or (dest ~= TP and not metroSince and not metroPlaced),"missing metro placement")
         if PROVEN then emit("probe","unsupported:VEHICLE::GET_PED_IN_VEHICLE_SEAT no occupied vehicle") end
         transition("over")
@@ -653,6 +670,7 @@ local function tick()
         if not SCOUT and age >= SETTLE+5 and stable < 5 then
             latestView = false
         elseif stable < 5 or age < SETTLE then return end
+        if rainLimitMs and not warmRain and not rainReady and lastRainAt < rainLimitMs then return end
         emit("world_done","max_load_ms="..tostring(maxLoadMs))
         if PROVEN then emit("view_ready","created_cam=unknown camera=unknown")
         else

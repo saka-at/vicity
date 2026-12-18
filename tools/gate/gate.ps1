@@ -622,7 +622,8 @@ function Set-Full7Route($r,$m,$root,$path,$scenario) {
     $hash=if ($dry) { $m.dry_sha256 } else { $m.scenario_sha256 }
     if ($scenario.Name -cnotin 's93-v2-full7','s93-v2-full7-dry' -or
         (!$dry -and [IO.Path]::GetFullPath($path) -ne "$root\full7.scenario") -or $scenario.Sha -cne $hash -or
-        $m.schema -cne 'vicity-diagnostic/2' -or $m.suite -cne 'full7-v2' -or $m.revision -ne 11 -or
+        $m.schema -cne 'vicity-diagnostic/2' -or $m.suite -cne 'full7-v2' -or $m.revision -ne 13 -or
+        $m.rain_stable_ms -ne 10000 -or $m.rain_warmup_limit_ms -ne 120000 -or $m.rain_settle_limit_ms -ne 60000 -or
         $m.unscored_before -cne 'wet-street' -or
         $m.validated -isnot [bool] -or $m.validated -or $m.guard_ms -ne 3000 -or $m.duration_ms -ne 30000 -or
         ($m.checkpoints_ms -join ',') -cne '10000,20000' -or $m.render_policy -cne 'native' -or
@@ -798,7 +799,12 @@ function Get-SuiteLua($r,$g) {
         $pin=($r.Full7.scenes | Where-Object id -CEQ $g.Name).camera
         $anchor='{'+(($pin[0..2] | ForEach-Object { ([double]$_).ToString($Inv) }) -join ',')+'}'
     }
-    $WorldLua=$WorldLua.Replace('@FULL7_CAMERA@',$anchor)
+    $wait='false, nil, nil'
+    if ($r.Full7 -and $g.Weather -eq 'RAIN') {
+        $limit=if ($r.Priming) { $r.Full7.rain_warmup_limit_ms } else { $r.Full7.rain_settle_limit_ms }
+        $wait="$(([bool]$r.Priming).ToString().ToLowerInvariant()), $([int]$r.Full7.rain_stable_ms), $([int]$limit)"
+    }
+    $WorldLua=$WorldLua.Replace('@RAIN_WAIT@',$wait).Replace('@FULL7_CAMERA@',$anchor)
     $trials=$r.CameraProbe -and ($g.Teleport -join ',') -eq ($r.Points[0].Teleport -join ',')
     $WorldLua=$WorldLua.Replace('@CAMERA_PROBE@',$trials.ToString().ToLowerInvariant())
     # Keep the long rain lead at 30 s of camera time, shifting its start
@@ -1022,6 +1028,45 @@ function Get-SuiteRainReading($frame) {
         actor=@($f.x,$f.y,$f.z,$f.yaw);camera=@($c.x,$c.y,$c.z,$v.yaw,$v.pitch,$c.roll,$v.fov)
         rendering=$v.active;game=$c.game;idle=$c.idle;attempt=$c.attempt}
 }
+# Script weather ages measure continuity within one VM. Receipt UTC minus the
+# first age estimates each request time across VM reloads, for reporting only.
+function Update-Full7Rain($r,$v,$stamp) {
+    $age=[long]$v.age
+    if (!$r.Rain) {
+        $request=[DateTimeOffset]::Parse($stamp,$Inv).AddMilliseconds(-$age)
+        if (!$r.FirstRain) { $r.FirstRain=$request }
+        $r.Rain=@{offset=[long]($request-$r.FirstRain).TotalMilliseconds
+            transitions=New-Object Collections.Generic.List[object]}
+    }
+    $state=$r.Rain
+    $sign=if ($v.rain -ne '?' -and [double]$v.rain -eq 0) { 'zero' }
+          elseif (Test-SuiteRain $v RAIN) { 'positive' } else { 'unknown' }
+    if ($sign -ne 'unknown' -and $r.LastRainSign -and $r.LastRainSign -ne $sign) {
+        $state.transitions.Add([ordered]@{to=$sign;age_ms=$age;since_first_ms=$state.offset+$age;utc=$stamp})
+    }
+    if ($sign -ne 'unknown') { $r.LastRainSign=$sign }
+    if ($sign -ne 'positive' -or $age-$state.age -gt 500) { $state.since=$null }
+    $state.age=$age
+    $state.positive_ms=0
+    if ($sign -eq 'positive') {
+        if ($null -eq $state.since) { $state.since=$age }
+        $state.positive_ms=$age-$state.since
+        if ($state.positive_ms -ge $r.Full7.rain_stable_ms) {
+            $r.EstablishedRain=$true
+            if ($r.RainCutSeen) { $r.RainRecovered=$true }
+        }
+    } elseif ($sign -eq 'zero' -and $r.EstablishedRain) {
+        $r.RainCutSeen=$true
+    }
+}
+function Start-Full7RainWindow($r,$name) {
+    # Preserve the seven marker pairs for the reporter. Veto a failed slot
+    # before its marker, even if every later sample happens to be positive.
+    $r.PositiveBefore=$r.Rain.positive_ms
+    $r.RainFailed=(!$r.RainRecovered -or ($name -eq 'wet-street' -and !$r.WarmRain.ready) -or
+        !$r.RainReady -or $r.Stale -or $r.PositiveBefore -lt $r.Full7.rain_stable_ms)
+    if ($r.RainFailed) { Add-Line "unscored $name failed weather during rain settle" }
+}
 function Receive-SuiteEvent($r,$line,$now) {
     if ($line -match 'vicity_gate\.luau: vise\.log dropped (\d+) lines?\b') {
         throw "script log budget exceeded by host: $($Matches[1]) lines"
@@ -1029,7 +1074,8 @@ function Receive-SuiteEvent($r,$line,$now) {
     $pos=$line.IndexOf("S93 run=$($r.Nonce) ",[StringComparison]::Ordinal)
     if ($pos -lt 0) { return }
     $payload=$line.Substring($pos)
-    $r.Trace.Add("$(Get-Stamp) $payload")
+    $stamp=Get-Stamp
+    $r.Trace.Add("$stamp $payload")
     if ($payload.Length -gt 256 -or $payload -cmatch '[^ -~]' -or $payload -cnotmatch "^S93 run=$($r.Nonce) seq=([0-9]{1,9}) tick_ms=([0-9]{1,9}) event=(sample|camera|view|surface|probe|skip|setup|world_done|view_ready|motion_ready|release|failure)( .*)?$") { throw 'truncated trace' }
     $n=[int]$Matches[1]; $tick=[long]$Matches[2]; $event=$Matches[3]; $detail=$Matches[4]
     if ($event -eq 'sample') { [void](Read-SuiteSample $detail -Scout:([bool]$r.Scout) -ProvenOnly:([bool]$r.ProvenOnly)) }
@@ -1039,6 +1085,9 @@ function Receive-SuiteEvent($r,$line,$now) {
     if ($n -ne $r.Seq+1 -or $tick -lt $r.Tick) { throw 'trace loss or duplicate' }
     $r.Seq=$n; $r.Tick=$tick
     if ($event -eq 'sample') { $r.Last=$now; return }
+    if ($event -eq 'view' -and $r.Full7 -and $obs.weather -eq 'RAIN') {
+        Update-Full7Rain $r $obs $stamp
+    }
     if ($event -in 'camera','view','surface') { return }
     if ($event -eq 'probe') {
         if (!$r.Scout -and (!$obs.missing -or (Test-SuiteRequiredProbe $obs.missing))) { throw "route probe$detail" }
@@ -1058,6 +1107,10 @@ function Receive-SuiteEvent($r,$line,$now) {
             if ($r.Priming) {
                 Assert-SuiteLoad $detail
                 break
+            }
+            if ($r.Rain) {
+                $r.RainReady=($r.Rain.age -le $r.Full7.rain_settle_limit_ms -and
+                    $r.Rain.positive_ms -ge $r.Full7.rain_stable_ms)
             }
             if ($r.Scout -and $r.Unstreamed -and $detail -match '^ max_load_ms=\d+\z') {
                 Add-Line "world step not confirmed: $($seg.Name): unstreamed"
@@ -1128,13 +1181,17 @@ function Complete-SuitePoint($r) {
             @($trace -match ' event=probe attempt=params released=\d+ exists=0$').Count -ne 1) {
             throw 'unconfirmed rain warm-up or cleanup'
         }
+        $r.WarmRain=[ordered]@{run=$r.Nonce;end_ms=$r.Rain.age;positive_ms=$r.Rain.positive_ms
+            transitions=$r.Rain.transitions.ToArray()
+            ready=($r.RainRecovered -and $r.Rain.age -le $r.Full7.rain_warmup_limit_ms -and
+                $r.Rain.positive_ms -ge $r.Full7.rain_stable_ms)}
         Add-Line "unscored rain warm-up released run=$($r.Nonce)"
         Add-Line 'build rain_warmup=wet-street'
         $r.Primed=$true
         $r.Priming=$false
     } else { $r.Visits+=@($r.Clone()) }
     $r.Remove('PictureError')
-    foreach ($key in 'Start','Ended','StartUtc','EndUtc','PictureUtc','Pictures','Ready','Skip','Unstreamed','Source','Last','Stale','LateStart','EarlyRelease') { $r.Remove($key) }
+    foreach ($key in 'Rain','RainReady','RainFailed','PositiveBefore','Start','Ended','StartUtc','EndUtc','PictureUtc','Pictures','Ready','Skip','Unstreamed','Source','Last','Stale','LateStart','EarlyRelease') { $r.Remove($key) }
     $r.Nonce=[guid]::NewGuid().ToString('N')
     $r.Seq=$r.Tick=$r.Stage=$r.Placed=0
 }
@@ -1301,6 +1358,15 @@ function Save-SuiteCards($suite,$dir) {
             $targets=@($start,$start.AddSeconds(10),$start.AddSeconds(20),$end)
             $issues=@{}
             if ($suite.Full7) {
+                if ($point.Weather -eq 'RAIN') {
+                    if ($visit.RainFailed -ne $false) { $issues.weather=1 }
+                    $card.rainTrace=[ordered]@{first_request_utc=$visit.FirstRain.UtcDateTime.ToString('o')
+                        start_ms=[long]($start-$visit.FirstRain).TotalMilliseconds
+                        end_ms=[long]($end-$visit.FirstRain).TotalMilliseconds
+                        positive_before_ms=$visit.PositiveBefore;settled=(!$visit.RainFailed)
+                        transitions=$visit.Rain.transitions.ToArray()}
+                    if ($point.Name -eq 'wet-street') { $card.rainTrace.warmup=$visit.WarmRain }
+                }
                 if ($visit.Unstreamed) { $issues.unstreamed=1 }
                 if ($visit.EarlyRelease) { $issues['early release']=1 }
                 if ($visit.Stale) { $issues['stale trace']=1 }
@@ -2664,6 +2730,9 @@ try {
                     [IO.File]::WriteAllText("$runDir\suite.luau",$lua)
                     [IO.File]::WriteAllText($worldScript,$lua)
                     $phase='prepare'; $phaseEnd=$now+2*$WorldTimeout+$seg.Settle
+                    if ($suite.Full7 -and $seg.Weather -eq 'RAIN' -and !$suite.Priming) {
+                        $phaseEnd=$now+2*$WorldTimeout+$suite.Full7.rain_settle_limit_ms/1000
+                    }
                 } catch { $why="$_"; $rejections.Add($why); break }
             } elseif (Test-World $seg) {
                 if (Test-Path -LiteralPath (Join-Path $Bin 'vise_core.dll')) {
@@ -2684,7 +2753,7 @@ try {
                     if ($suite.Skip) { throw 'skipped rain warm-up' }
                     # No scored markers, CPU samples or picture requests.
                     $suite.Ended=$now
-                    $phase='drain'; $phaseEnd=$now+36+10
+                    $phase='drain'; $phaseEnd=$now+$suite.Full7.rain_warmup_limit_ms/1000+10
                 }
                 if ($suite.Skip -and $phase -eq 'prepare') {
                     Add-Line "survey $($seg.Name) $($suite.Skip)"
@@ -2729,6 +2798,7 @@ try {
             }
         }
         if ($phase -eq 'settle' -and $now -ge $phaseEnd) {
+            if ($suite.Full7 -and $seg.Weather -eq 'RAIN') { Start-Full7RainWindow $suite $seg.Name }
             if ($suite) { $now=$clock.Elapsed.TotalSeconds; $suite.Start=$now }
             $marker=Get-Stamp
             Add-Line "segment $($seg.Name) starts" $marker
