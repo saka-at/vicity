@@ -2,7 +2,7 @@
 //! LINE and the guest fence lock, use raw QPC. The writer never calls into
 //! the engine. See #114.
 //!
-//! Format 6 is lossless at wait threshold zero. Fold us is metadata only.
+//! Format 7 is lossless at wait threshold zero. Fold us is metadata only.
 //! Every ring sequence number survives: raw points and zone transitions
 //! (seq opens the zone), span pairs (compute opens, seq closes), and opens
 //! at stop. Wait groups may be delayed but preserve every stage and seq.
@@ -19,11 +19,11 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering:
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::*;
 
-const CAPACITY: usize = 1 << 18;
-const MAX_ROWS: u64 = 1 << 24;
+const CAPACITY: usize = 1 << 20;
+const MAX_ROWS: u64 = 1 << 26;
 const WHY: u8 = crate::host::WHY_FENCE as u8;
 /// Anchor `why`: the CSV format the reader must understand.
-const FORMAT: u8 = 6;
+const FORMAT: u8 = 7;
 const UNKNOWN: i8 = -1;
 /// Writer-made rows: a zone segment, span or wait still open at the stop.
 const OPEN: i8 = -3;
@@ -119,6 +119,7 @@ pub(crate) enum Kind {
     Stats,
     Clock,
     ThreadEnd,
+    Window,
 }
 
 /// Every span kind, to turn a SpanBegin's `why` back into its kind.
@@ -132,7 +133,7 @@ impl Kind {
 
     /// Rows that belong to no thread's count (markers and writer rows).
     fn counted(self) -> bool {
-        !matches!(self, Kind::Anchor | Kind::Loss | Kind::End | Kind::WaitOpen | Kind::Stats | Kind::Clock | Kind::ThreadEnd)
+        !matches!(self, Kind::Anchor | Kind::Loss | Kind::End | Kind::WaitOpen | Kind::Stats | Kind::Clock | Kind::Window | Kind::ThreadEnd)
     }
 }
 
@@ -298,12 +299,90 @@ impl<const N: usize> Ring<N> {
     }
 }
 
+// During boot retain ONLY current state, no history, no ring traffic.
+// An entry represents an actual observed opening (or the latest place).
+// Replay those still live at the cut as a labelled prefix. Never backdate
+// a missing begin or claim a wait stage that was not observed.
+const DEPTH: usize = 64;
+struct Context {
+    tid: AtomicU32,
+    busy: AtomicBool,
+    state: UnsafeCell<([Event; DEPTH], usize)>,
+}
+
+// SAFETY: access only via visit, which never waits, even on reentry.
+unsafe impl Sync for Context {}
+
+impl Context {
+    fn visit(&self, f: impl FnOnce(&mut [Event; DEPTH], &mut usize) -> bool) -> bool {
+        if self.busy.swap(true, Acquire) {
+            return false;
+        }
+        // SAFETY: unique successful claimant until release, references
+        // cannot escape. A panic leaves this slot permanently unavailable.
+        let (items, len) = unsafe { &mut *self.state.get() };
+        let ok = f(items, len);
+        self.busy.store(false, Release);
+        ok
+    }
+
+    fn update(&self, e: Event) -> bool {
+        use Kind::*;
+        self.visit(|items, len| {
+            let (opens, removes): (bool, fn(Kind) -> bool) = match e.kind {
+                Zone => (true, |k| k == Zone),
+                SpanBegin | LockAsk | LockTaken | CardBegin | LandBegin |
+                Entry | PresentWait | BeforePresent | EventRegister | ValueWait => (true, |_| false),
+                SubmissionWait | Settle if e.why != WHY => (true, |_| false),
+                LockFree => (false, |k| matches!(k, LockAsk | LockTaken)),
+                CardEnd | CardFailed => (false, |k| k == CardBegin),
+                LandEnd => (false, |k| k == LandBegin),
+                Wake | Failed => (false, |k| matches!(k, Entry | PresentWait)),
+                BeforeReady | BeforeTimeout => (false, |k| k == BeforePresent),
+                EventReady | EventArmed => (false, |k| k == EventRegister),
+                ValueWoke | ValueFailed => (false, |k| k == ValueWait),
+                SubmittedLock if e.why != WHY => (false, |k| k == SubmissionWait),
+                Settled if e.why != WHY => (false, |k| k == Settle),
+                k if k.span() => (false, |k| k == SpanBegin),
+                _ => return true,
+            };
+            for _ in 0..if e.kind == LockFree { 2 } else { 1 } {
+                let found = items[..*len].iter().rposition(|b| removes(b.kind) && match b.kind {
+                    SpanBegin => b.why == e.kind as u8 && b.qpc == e.fence,
+                    LockAsk | LockTaken => b.target == e.target,
+                    CardBegin => b.queue == e.queue && b.target == e.target,
+                    _ => true,
+                });
+                if let Some(i) = found {
+                    items.copy_within(i + 1..*len, i);
+                    *len -= 1;
+                }
+            }
+            if opens {
+                if *len == DEPTH {
+                    return false;
+                }
+                items[*len] = e;
+                *len += 1;
+            }
+            true
+        })
+    }
+}
+
 /// One capture: the ring, admission and the writer. The engine has one
 /// ([`REC`]); tests make their own to drive the real admission and stop.
 struct Recorder<const N: usize, W: Write> {
     ring: Ring<N>,
     on: AtomicBool,
     lifecycle: Mutex<Lifecycle>,
+    contexts: OnceLock<Box<[Context]>>,
+    warming: AtomicU32,
+    trigger: AtomicU64,
+    covered: AtomicU64,
+    presenter: AtomicU32,
+    cost: AtomicU64,
+    calls: AtomicU32,
     /// QPC read just before admission closed (stop or row cap): an end not
     /// recorded happened after it.
     closed: AtomicU64,
@@ -320,6 +399,9 @@ impl<const N: usize, W: Write> Recorder<N, W> {
     const fn empty() -> Self {
         Self {
             ring: Ring::empty(), on: AtomicBool::new(false), lifecycle: Mutex::new(Lifecycle::Idle),
+            contexts: OnceLock::new(), warming: AtomicU32::new(0),
+            trigger: AtomicU64::new(0), covered: AtomicU64::new(0), presenter: AtomicU32::new(0),
+            cost: AtomicU64::new(0), calls: AtomicU32::new(0),
             closed: AtomicU64::new(0), present: AtomicU32::new(0), active: AtomicU32::new(0),
             output: Mutex::new(None),
         }
@@ -330,6 +412,46 @@ impl<const N: usize, W: Write> Recorder<N, W> {
         let rec = Self::empty();
         rec.ring.prepare();
         rec
+    }
+
+    fn prepare_contexts(&self) {
+        let slots = (0..512).map(|_| Context {
+            tid: AtomicU32::new(0), busy: AtomicBool::new(false),
+            state: UnsafeCell::new(([Event::default(); DEPTH], 0)),
+        }).collect::<Box<[_]>>();
+        assert!(self.contexts.set(slots).is_ok());
+    }
+
+    fn remember(&self, event: Event) {
+        let slots = self.contexts.get().unwrap();
+        let base = event.tid as usize >> 2;
+        for i in 0..slots.len() {
+            let slot = &slots[(base + i) % slots.len()];
+            let mut id = slot.tid.load(Relaxed);
+            if id == 0 {
+                id = slot.tid.compare_exchange(0, event.tid, Relaxed, Relaxed).err().unwrap_or(event.tid);
+            }
+            if id == event.tid {
+                if slot.update(event) {
+                    return;
+                }
+                break;
+            }
+        }
+        self.ring.dropped.fetch_add(1, Relaxed);
+    }
+
+    // Same independently rounded counts as the gate's INFO line. The
+    // second consecutive qualifying line starts play. Use the first to
+    // leave a meter bracket before play, including the ten second warmup.
+    fn qualify(&self, draws: f64, dropped: f64) {
+        if draws.round_ties_even() - dropped.round_ties_even() >= 1000.0
+            && self.trigger.compare_exchange(0, now(), SeqCst, SeqCst).is_ok()
+        {
+            // SAFETY: query only. Called by the meter thread.
+            self.presenter.store(unsafe { GetCurrentThreadId() }, Relaxed);
+            self.covered.store(now(), SeqCst);
+        }
     }
 
     // Only the final timer arm and enable are serialized with stop.
@@ -357,6 +479,13 @@ impl<const N: usize, W: Write> Recorder<N, W> {
 }
 
 static REC: Recorder<CAPACITY, std::fs::File> = Recorder::empty();
+#[inline]
+pub(crate) fn frame_line(draws: f64, dropped: f64) {
+    if on() {
+        REC.qualify(draws, dropped);
+    }
+}
+
 static TIMER: AtomicIsize = AtomicIsize::new(0);
 static ONE_QUEUE: AtomicBool = AtomicBool::new(false);
 
@@ -374,19 +503,50 @@ fn now() -> u64 {
 // Returns the event's time stamp, 0 if it was not admitted.
 #[inline(always)]
 fn record<const N: usize, W: Write>(rec: &Recorder<N, W>, make: impl FnOnce() -> Event) -> u64 {
+    if !rec.on.load(Relaxed) {
+        return 0;
+    }
+    enabled_record(rec, make)
+}
+
+// Keep the payload and cost instrumentation off the disabled path.
+#[inline(never)]
+fn enabled_record<const N: usize, W: Write>(rec: &Recorder<N, W>, make: impl FnOnce() -> Event) -> u64 {
     let mut at = 0;
-    if rec.on.load(Relaxed) {
-        rec.active.fetch_add(1, SeqCst);
-        #[cfg(test)]
-        rec.ring.gates.pause(BEFORE_RECHECK);
-        if rec.on.load(SeqCst) {
-            let qpc = now();
-            let mut event = make();
-            event.qpc = qpc;
-            // SAFETY: plain query, does not initialize Rust thread state.
-            event.tid = unsafe { GetCurrentThreadId() };
+    let began = now();
+    rec.active.fetch_add(1, SeqCst);
+    #[cfg(test)]
+    rec.ring.gates.pause(BEFORE_RECHECK);
+    if rec.on.load(SeqCst) {
+        // No per-thread runtime or lazy initialization on a producer.
+        // SAFETY: query only.
+        let tid = unsafe { GetCurrentThreadId() };
+        let mut warming = false;
+        if rec.trigger.load(SeqCst) == 0 && rec.contexts.get().is_some() {
+            rec.warming.fetch_add(1, SeqCst);
+            warming = rec.trigger.load(SeqCst) == 0;
+            if !warming {
+                rec.warming.fetch_sub(1, SeqCst);
+            }
+        }
+        let qpc = if warming { began } else { now() };
+        let mut event = make();
+        event.qpc = qpc;
+        event.tid = tid;
+        if warming {
+            rec.remember(event);
+            rec.warming.fetch_sub(1, SeqCst);
+            at = qpc; // span token, even before the cut
+        } else {
+            let presenter = rec.presenter.load(Relaxed) == tid;
             if event.kind == Kind::Present {
                 rec.present.store(event.present, Relaxed);
+                // Split this call at the meter timestamp. Counts use
+                // the opening meter and exclude the closing one.
+                if presenter {
+                    event.target = rec.cost.swap(0, Relaxed) + qpc.saturating_sub(began);
+                    event.lists = rec.calls.swap(0, Relaxed);
+                }
             } else {
                 event.present = rec.present.load(Relaxed);
             }
@@ -395,9 +555,14 @@ fn record<const N: usize, W: Write>(rec: &Recorder<N, W>, make: impl FnOnce() ->
             if rec.ring.push(event) {
                 at = qpc;
             }
+            if presenter {
+                rec.calls.fetch_add(1, Relaxed);
+                let from = if event.kind == Kind::Present { qpc } else { began };
+                rec.cost.fetch_add(now().saturating_sub(from), Relaxed);
+            }
         }
-        rec.active.fetch_sub(1, Release);
     }
+    rec.active.fetch_sub(1, Release);
     at
 }
 
@@ -442,9 +607,13 @@ impl Span {
     /// [`Span::end`] with the columns computed only if the span is recorded.
     #[inline]
     pub(crate) fn end_with(mut self, columns: impl FnOnce() -> (u64, u64, u32)) {
-        if self.start != 0 {
-            let (target, aux, count) = columns();
-            self.publish(target, aux, count);
+        let start = std::mem::take(&mut self.start);
+        if start != 0 {
+            let kind = self.kind;
+            emit(|| {
+                let (target, graphics, lists) = columns();
+                Event { kind, queue: UNKNOWN, fence: start, target, graphics, lists, ..Event::default() }
+            });
         }
     }
 
@@ -739,6 +908,17 @@ struct Thread {
     open_zone: Option<(u8, u64)>,
 }
 
+// GetThreadTimes returns kernel + user CPU in 100 ns units. Take
+// differences on the same thread for each drain (pool threads can vary).
+fn thread_cpu() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: pseudo-handle for this thread and four writable FILETIMEs.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut start, &mut end, &mut kernel, &mut user) };
+    let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    (ok != 0).then(|| ticks(kernel) + ticks(user))
+}
+
 struct Writer<W: Write> {
     out: Counted<BufWriter<Timed<W>>>,
     /// One row, formatted before it is written in one piece.
@@ -769,6 +949,11 @@ struct Writer<W: Write> {
     drains: u64,
     drain_max: u64,
     drain_total: u64,
+    // Window: qpc is guaranteed coverage start, fence is just before
+    // switching. target counts carried inputs preceding ring seq zero.
+    // graphics/done: drain CPU total/max, compute: failed measurements.
+    window: Event,
+    initialized: bool,
     high_water: u64,
     /// Backlog samples taken (drain entry, every 4096 events, drain exit).
     samples: u64,
@@ -793,7 +978,8 @@ impl<W: Write> Writer<W> {
             deferred: VecDeque::new(), discarded: 0,
             skipped: 0, capped: false, anomalies: 0, zones: BTreeMap::new(), spans: BTreeMap::new(),
             threads: BTreeMap::new(), exact_spans: 0, drains: 0, drain_max: 0, drain_total: 0, high_water: 0, samples: 0,
-            end_crc: 0, clock,
+            end_crc: 0, clock, initialized: false,
+            window: Event { kind: Kind::Window, queue: UNKNOWN, qpc, fence: qpc, ..Event::default() },
         };
         writer.out.write_all(HEADER.as_bytes())?;
         // One clock pair before enabling producers. Anchor is outside ring
@@ -803,6 +989,41 @@ impl<W: Write> Writer<W> {
         }, true)?;
         writer.out.flush()?;
         Ok(writer)
+    }
+
+    // A cut never waits on the presenting thread. Once the trigger has
+    // been published and all pre-cut visitors left, their table is frozen.
+    // Replay only live state in per-thread order. The logical sequence is
+    // this prefix followed by every reservation, with no gaps or aliases.
+    fn initialize<const N: usize>(&mut self, rec: &Recorder<N, W>) -> io::Result<bool> {
+        if self.initialized || rec.contexts.get().is_none() {
+            return Ok(true);
+        }
+        let covered = rec.covered.load(SeqCst);
+        if covered == 0 || rec.warming.load(SeqCst) != 0 {
+            return Ok(false);
+        }
+        self.window.qpc = covered;
+        self.window.fence = rec.trigger.load(SeqCst);
+        self.window.lists = rec.presenter.load(Relaxed);
+        for slot in rec.contexts.get().unwrap().iter() {
+            let mut result = Ok(());
+            if !slot.visit(|items, len| {
+                for &e in &items[..*len] {
+                    if let Err(error) = self.event(self.window.target, e) {
+                        result = Err(error);
+                        break;
+                    }
+                    self.window.target += 1;
+                }
+                true
+            }) {
+                rec.ring.dropped.fetch_add(1, Relaxed);
+            }
+            result?;
+        }
+        self.initialized = true;
+        Ok(true)
     }
 
     /// An ordinary row: `n` ring events consumed. Past the cap it is not
@@ -828,6 +1049,9 @@ impl<W: Write> Writer<W> {
         self.format(seq, n, &e);
         self.out.write_all(&self.line)?;
         self.rows += 1;
+        if !summary && self.rows == MAX_ROWS {
+            self.capped = true;
+        }
         Ok(())
     }
 
@@ -902,6 +1126,7 @@ impl<W: Write> Writer<W> {
                 self.threads.entry(tid).or_default().open_spans += 1;
             }
         }
+        self.put(u64::MAX, 0, self.window, true)?;
         let bytes = self.out.bytes;
         let (io_longest, io_total) = self.io();
         self.put(u64::MAX, 0, Event {
@@ -924,7 +1149,7 @@ impl<W: Write> Writer<W> {
                 lists: t.open_waits, why, fence, qpc: stop, ..Event::default()
             }, true)?;
         }
-        let (head, tail) = (ring.head.load(Acquire), ring.tail.load(Acquire));
+        let (head, tail) = (self.window.target + ring.head.load(Acquire), self.window.target + ring.tail.load(Acquire));
         // Clean = 31: no producer left inside record, every reservation
         // drained, no loss, below the row cap, no span anomaly.
         let flags = u32::from(quiet) | u32::from(head == tail) << 1 | u32::from(self.dropped == 0) << 2
@@ -1061,6 +1286,7 @@ impl<W: Write> Writer<W> {
 
     fn drain<const N: usize>(&mut self, ring: &Ring<N>) -> io::Result<()> {
         let began = now();
+        let cpu = thread_cpu();
         self.sample(ring);
         for i in 0..N {
             if i % 4096 == 4095 {
@@ -1068,6 +1294,7 @@ impl<W: Write> Writer<W> {
             }
             let Some((seq, e)) = ring.pop() else { break };
             // Check after acquiring each slot, before a possible stale join.
+            let seq = self.window.target + seq;
             self.check_loss(ring, seq)?;
             self.event(seq, e)?;
             let held = self.buffered + self.issuing.len() + self.deferred.len();
@@ -1076,9 +1303,15 @@ impl<W: Write> Writer<W> {
             }
         }
         self.sample(ring);
-        self.check_loss(ring, ring.tail.load(Relaxed))?;
+        self.check_loss(ring, self.window.target + ring.tail.load(Relaxed))?;
         self.out.flush()?;
         let done = now();
+        if let Some(delta) = cpu.zip(thread_cpu()).and_then(|(a, b)| b.checked_sub(a)) {
+            self.window.graphics += delta;
+            self.window.completed = self.window.completed.max(delta);
+        } else {
+            self.window.compute += 1;
+        }
         self.drains += 1;
         self.drain_max = self.drain_max.max(done - began);
         self.drain_total += done - began;
@@ -1113,8 +1346,13 @@ impl<W: Write> Writer<W> {
 fn tick<const N: usize, W: Write>(rec: &Recorder<N, W>) -> bool {
     let Ok(mut output) = rec.output.try_lock() else { return false };
     let Some(writer) = output.as_mut() else { return false };
-    let result = writer.drain(&rec.ring);
-    if result.is_ok() && !writer.capped {
+    let result = writer.initialize(rec).and_then(|ready| {
+        if ready { writer.drain(&rec.ring) } else { Ok(()) }
+    });
+    // Normal close is the gate's orderly shutdown after phone2. Bound
+    // admission even if that close never comes.
+    let expired = writer.initialized && now().saturating_sub(writer.window.qpc) >= 90 * writer.hz;
+    if result.is_ok() && !writer.capped && !expired {
         return false;
     }
     // At the cap the writer stays for End; after an I/O error nothing can be written.
@@ -1192,9 +1430,17 @@ fn finish<const N: usize, W: Write>(rec: &Recorder<N, W>, quiet_tries: u32, busy
     };
     let mut writer = output.take()?;
     let closed = rec.closed.load(SeqCst);
-    match writer.drain(&rec.ring).and_then(|()| writer.end(&rec.ring, stop, closed, quiet)) {
+    match writer.initialize(rec).and_then(|ready| {
+        if !ready {
+            // No qualifying line or a stuck pre-arm producer. Fail closed.
+            writer.anomalies += 1;
+        }
+        writer.drain(&rec.ring)?;
+        writer.end(&rec.ring, stop, closed, quiet)
+    }) {
         Ok(()) => {
-            writer.report(quiet, rec.ring.head.load(Acquire), rec.ring.tail.load(Acquire));
+            let prefix = writer.window.target;
+            writer.report(quiet, prefix + rec.ring.head.load(Acquire), prefix + rec.ring.tail.load(Acquire));
             Some(*writer)
         }
         Err(error) => {
@@ -1224,9 +1470,13 @@ pub(crate) fn start() {
         return;
     }
     let ms = std::env::var("VICITY_PHONE_TAIL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let min_us = std::env::var("VICITY_PHONE_TAIL_FOLD_US").ok().and_then(|s| s.parse().ok()).unwrap_or(50);
+    let min_us = std::env::var("VICITY_PHONE_TAIL_FOLD_US").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     if std::env::var_os("VICITY_PHONE_TAIL_CPU").is_some_and(|s| s == "1") {
-        tracing::warn!("phone tail r6: VICITY_PHONE_TAIL_CPU is gone (thread cycles were unvalidated); wall time only");
+        tracing::warn!("phone tail r7: VICITY_PHONE_TAIL_CPU is gone (thread cycles were unvalidated); wall time only");
+    }
+    if ms != 0 {
+        tracing::warn!("phone tail disabled: wait filtering unsupported");
+        return;
     }
     let mut hz = 0;
     // SAFETY: writable frequency and a zeroed callback environment with
@@ -1253,12 +1503,13 @@ pub(crate) fn start() {
             return;
         };
         REC.ring.prepare();
+        REC.prepare_contexts();
         *REC.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(writer));
         ONE_QUEUE.store(std::env::var_os("VICITY_ONE_QUEUE").is_some_and(|v| v == "1"), Relaxed);
         if !REC.arm(|| {
             TIMER.store(timer, SeqCst);
-            let due = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: (-1_000_000_i32) as u32, dwHighDateTime: u32::MAX };
-            SetThreadpoolTimer(timer, &due, 100, 0);
+            let due = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: (-200_000_i32) as u32, dwHighDateTime: u32::MAX };
+            SetThreadpoolTimer(timer, &due, 20, 0);
         }) {
             CloseThreadpoolTimer(timer);
         }
@@ -1299,7 +1550,7 @@ mod tests {
                 "ThreadEnd" => {
                     ends.insert(r[4].clone(), (r[10].parse().unwrap(), r[9].parse().unwrap()));
                 }
-                "Anchor" | "Loss" | "End" | "WaitOpen" | "Stats" | "Clock" => {}
+                "Anchor" | "Loss" | "End" | "WaitOpen" | "Stats" | "Clock" | "Window" => {}
                 _ => {
                     let t = per.entry(r[4].clone()).or_default();
                     t.0 += 1;
@@ -1448,7 +1699,7 @@ mod tests {
         let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
         assert_eq!(csv.lines().count(), 2);
         assert!((before..=now()).contains(&row[1].parse().unwrap()));
-        assert_eq!((row[2], row[3], row[6], row[14], row[16], row[17]), ("1000", "Anchor", "6", "7", "0", "0"));
+        assert_eq!((row[2], row[3], row[6], row[14], row[16], row[17]), ("1000", "Anchor", "7", "7", "0", "0"));
         assert!(row[9].parse::<u64>().unwrap() > 1_600_000_000_000);
     }
 
@@ -1902,6 +2153,76 @@ mod tests {
     }
 
     #[test]
+    fn only_live_state_crosses_the_world_line() {
+        let rec = Recorder::<64, Vec<u8>>::new();
+        let mut hz = 0;
+        // SAFETY: writable frequency.
+        unsafe { QueryPerformanceFrequency(&mut hz) };
+        let writer = Writer::new(Vec::new(), hz as u64, 0, 0).unwrap();
+        *rec.output.lock().unwrap() = Some(Box::new(writer));
+        rec.prepare_contexts();
+        assert!(rec.arm(|| {}));
+        let quit = record(&rec, || begin_at(0, Kind::TitleSleep, 0));
+        record(&rec, || end_at(0, Kind::TitleSleep, quit, 0));
+        let start = record(&rec, || begin_at(0, Kind::PsoMake, 0));
+        record(&rec, || lock_at(Kind::LockAsk, 0, 0, LOCK_SUBMIT));
+        record(&rec, || lock_at(Kind::LockTaken, 0, 0, LOCK_SUBMIT));
+        rec.qualify(1001.4, 1.6);
+        assert_eq!(rec.covered.load(Relaxed), 0);
+        assert!(!tick(&rec));
+        assert_eq!(rec.ring.head.load(Relaxed), 0);
+        rec.qualify(1001.5, 2.4);
+        let at = rec.covered.load(Relaxed);
+        assert!(at >= start);
+        rec.qualify(2000.0, 0.0);
+        assert_eq!(at, rec.covered.load(Relaxed));
+        record(&rec, || lock_at(Kind::LockFree, 0, 0, LOCK_SUBMIT));
+        record(&rec, || end_at(0, Kind::PsoMake, start, 0));
+        for present in 1..=2 {
+            record(&rec, || Event { kind: Kind::Present, present, queue: UNKNOWN, ..Event::default() });
+        }
+        assert!(!tick(&rec));
+        let w = finish(&rec, 5, 5, || {}).unwrap();
+        assert_eq!((w.window.target, w.window.qpc, w.window.compute), (3, at, 0));
+        assert_eq!(w.window.graphics.max(w.window.completed), w.window.graphics);
+        let file = csv(w);
+        assert_eq!(check(&file), (7, 7, 31));
+        assert!(!file.contains(",TitleSleep,"));
+        let data = rows(&file);
+        let span = data.iter().find(|r| r[3] == "PsoMake").unwrap();
+        assert_eq!(span[8], start.to_string());
+        assert_eq!(data.iter().find(|r| r[3] == "Present").unwrap()[13], "2");
+        let path = std::env::temp_dir().join(format!("window-{}-{}.csv", std::process::id(), now()));
+        std::fs::write(&path, file).unwrap();
+        let status = std::process::Command::new("python").args(["-I", "-B", "../../tools/phonetail7.py", "--stats"])
+            .arg(&path).status().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn no_world_line_cannot_finish_clean() {
+        let rec = armed::<8>();
+        rec.prepare_contexts();
+        record(&rec, || sample(1));
+        assert_eq!(check(&csv(finish(&rec, 5, 5, || {}).unwrap())), (0, 0, 15));
+    }
+
+    #[test]
+    fn warm_state_exhaustion_counts_as_loss() {
+        let rec = armed::<8>();
+        rec.prepare_contexts();
+        for _ in 0..=DEPTH {
+            record(&rec, || begin_at(0, Kind::Ecl, 0));
+        }
+        assert_eq!(rec.ring.dropped.load(Relaxed), 1);
+        rec.qualify(1000.0, 0.0);
+        let w = finish(&rec, 5, 5, || {}).unwrap();
+        assert_eq!(w.dropped, 1);
+        assert_eq!(rows(&csv(w)).last().unwrap()[13], "27");
+    }
+
+    #[test]
     fn the_row_cap_closes_admission_and_end_says_so() {
         let rec = armed::<16>();
         rec.output.lock().unwrap().as_mut().unwrap().rows = MAX_ROWS - 1;
@@ -1937,7 +2258,7 @@ mod tests {
     // widths, with no disk traffic by default. Optional full-size offline input.
     #[test]
     fn exact_volume() {
-        let path = std::env::var_os("VICITY_PHONETAIL6_VOLUME");
+        let path = std::env::var_os("VICITY_PHONETAIL7_VOLUME");
         let frames = if path.is_some() { 5400 } else { 120 };
         let out: Box<dyn Write> = match path {
             Some(p) => Box::new(std::fs::File::create(p).unwrap()),
@@ -1950,7 +2271,9 @@ mod tests {
         let mut w = Writer::with_anchor(out, 10_000_000, 0, 50, start, unix,
             Some((stop, unix + (stop - start) / 10000))).unwrap();
         let tid = 12344;
-        let meter = |qpc, frame| Event { kind: Kind::Present, tid, qpc, present: frame, queue: UNKNOWN, ..Event::default() };
+        w.window.lists = tid;
+        let meter = |qpc, frame| Event { kind: Kind::Present, tid, qpc, present: frame, queue: UNKNOWN,
+            lists: if frame == 1 { 0 } else { 45 * 29 + 4 }, ..Event::default() };
         assert!(ring.push(meter(start, 1)));
         for f in 0..frames {
             let at = start + f * 185185;
@@ -1983,10 +2306,22 @@ mod tests {
             w.drain(&ring).unwrap();
         }
         w.end(&ring, stop, stop - 1, true).unwrap();
-        assert_eq!(w.rows, frames * 1263 + 6);
+        assert_eq!(w.rows, frames * 1263 + 7);
         assert!(!w.capped);
         println!("volume: {frames} frames {} rows {} bytes, {:.2} rows {:.2} bytes/frame",
             w.rows, w.out.bytes, w.rows as f64 / frames as f64, w.out.bytes as f64 / frames as f64);
+    }
+
+    // Supply meter telemetry for synthetic event streams that bypass record().
+    fn meter_counts(events: &mut [Event], presenter: u32) {
+        let mut calls = 0;
+        for e in events.iter_mut().filter(|e| e.tid == presenter) {
+            if e.kind == Kind::Present {
+                e.lists = calls;
+                calls = 0;
+            }
+            calls += 1;
+        }
     }
 
     // Fixed historical counterexamples followed by pseudo-random multi-thread
@@ -1994,7 +2329,7 @@ mod tests {
     #[test]
     fn fold_invariant_through_reader() {
         use Kind::*;
-        let dir = std::env::temp_dir().join(format!("phonetail6-{}-{}", std::process::id(), now()));
+        let dir = std::env::temp_dir().join(format!("phonetail7-{}-{}", std::process::id(), now()));
         std::fs::create_dir(&dir).unwrap();
         let mut seed = 0x6acd_5112_u32;
         let mut random = |bound| {
@@ -2089,8 +2424,10 @@ mod tests {
             for e in &mut ev {
                 if e.kind == Present { frame = e.present; } else { e.present = frame; }
             }
+            meter_counts(&mut ev, 100);
             for fold in [0, 50, 500] {
                 let mut w = writer(fold);
+                w.window.lists = 100;
                 let ring = Ring::<256>::new();
                 for chunk in ev.chunks(1 + random(250) as usize) {
                     feed(&ring, &mut w, chunk);
@@ -2099,7 +2436,7 @@ mod tests {
                 std::fs::write(dir.join(format!("{case}-{fold}.csv")), w.into_inner()).unwrap();
             }
         }
-        let status = std::process::Command::new("python").args(["-I", "-B", "../../tools/test_phonetail6.py", "--property"])
+        let status = std::process::Command::new("python").args(["-I", "-B", "../../tools/test_phonetail7.py", "--property"])
             .arg(&dir).status().unwrap();
         for case in 0..12 {
             for fold in [0, 50, 500] {
@@ -2110,7 +2447,7 @@ mod tests {
         assert!(status.success());
     }
 
-    /// Save a small synthetic capture with VICITY_PHONETAIL6_FIXTURE=<path>.
+    /// Save a small synthetic capture with VICITY_PHONETAIL7_FIXTURE=<path>.
     #[test]
     fn writer_fixture_for_the_reader() {
         const T: u32 = 100;
@@ -2176,11 +2513,13 @@ mod tests {
         }
         let ring = Ring::<64>::new();
         let mut w = writer(50);
+        meter_counts(&mut ev, T);
+        w.window.lists = T;
         feed(&ring, &mut w, &ev);
         w.end(&ring, 190000, 189000, true).unwrap();
         let csv = csv(w);
         assert_eq!(check(&csv).2, 31);
-        if let Some(path) = std::env::var_os("VICITY_PHONETAIL6_FIXTURE") {
+        if let Some(path) = std::env::var_os("VICITY_PHONETAIL7_FIXTURE") {
             std::fs::write(path, &csv).unwrap();
         }
     }
