@@ -1030,8 +1030,9 @@ async fn mods_list(handle: AppHandle) -> Reply<mods::Listing> {
         if mods_free(&app).is_ok() {
             mods::adopt(&d).map_err(err)?;
         }
+        let bytes = transaction::backups(&root, false).map_err(err)?;
         let mut list = mods::list(&d);
-        list.bytes = transaction::backups(&root, false).map_err(err)?;
+        list.bytes = bytes;
         Ok(list)
     })
     .await
@@ -2440,6 +2441,8 @@ fn main() {
             // A small screen at a high display scale: the window inside its work area, Play above the taskbar.
             if let Some(w) = app.get_webview_window("main") {
                 winfit::apply(&w);
+                #[cfg(not(test))]
+                let _ = addons::DIALOG_PARENT.set(w);
             }
             Ok(())
         })

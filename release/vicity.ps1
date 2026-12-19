@@ -1140,7 +1140,14 @@ function Test-ViseLink($base, $name) {
 # Only called on files extracted from a checksum-verified download.
 function Install-ViseSource($source, $tag) {
     $index = @{}
-    $trusted = Get-ViseHashes
+    $trusted = Get-ViseHashes $true
+    $previous = @{}
+    $record = Join-Path $Root '.vicity-vise-source.json'
+    if (Test-Path -LiteralPath $record) {
+        foreach ($entry in (Get-Content -LiteralPath $record -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties) { $previous[$entry.Name] = $entry.Value }
+    }
+    $folder = "cache-$([guid]::NewGuid())"
+    $saved = @{}
     [IO.File]::WriteAllText((Join-Path $source 'version.txt'), $tag)
     foreach ($file in Get-ChildItem -LiteralPath $source -File -Recurse -Force) {
         $key = $file.FullName.Substring($source.Length + 1).Replace('\','/')
@@ -1156,14 +1163,22 @@ function Install-ViseSource($source, $tag) {
         [IO.Directory]::CreateDirectory((Split-Path $dest)) | Out-Null
         $old = Get-Sha256 $dest
         if ($old -eq $index[$key]) { continue }
-        if ($old -and $trusted.ContainsKey($key) -and $trusted[$key] -notcontains $old) {
-            Move-ViseFile $dest "cache-$([guid]::NewGuid())" $key
+        if ($old -and $previous[$key] -ne $old -and $trusted[$key] -notcontains $old) {
+            Move-ViseFile $dest $folder $key
+            $saved[$key] = $old
         }
         Write-ViseFile $dest (Join-Path $source $key)
     }
     foreach ($key in $index.Keys) {
         if ($key -ne 'version.txt' -and (Get-Sha256 (Join-Path $ViseDir $key)) -ne $index[$key]) { throw "Incomplete cache: $key" }
     }
+    $marker = Join-Path $ViseDir 'version.txt'
+    $old = Get-Sha256 $marker
+    if ($old -and $old -ne $index['version.txt'] -and $old -ne $previous['version.txt']) {
+        Move-ViseFile $marker $folder 'version.txt'
+        $saved['version.txt'] = $old
+    }
+    if ($saved.Count) { Save-ViseRecord ".vicity-recovered/$folder/.vicity-cache.json" $saved }
     Save-ViseRecord '.vicity-vise-source.json' $index
     Write-ViseFile (Join-Path $ViseDir 'version.txt') (Join-Path $source 'version.txt')
 }
@@ -1207,6 +1222,7 @@ function Update-Vise($release = 'latest') {
         $h = @{ 'User-Agent' = 'vicity-launcher' }
         $r = Invoke-RestMethod "https://api.github.com/repos/$ViseRepo/releases/$release" -Headers $h -TimeoutSec 15
         $have = "$(Get-Content -LiteralPath (Join-Path $ViseDir 'version.txt') -Raw -ErrorAction SilentlyContinue)".Trim()
+        if ($release -eq 'latest') { $script:viseLatestTag = $r.tag_name }
         if ($have -eq $r.tag_name -and (Test-ViseCache)) { return }
         $zipA = @($r.assets | Where-Object { $_.name -like 'VISE-Runner-Bundle-*-windows-x64.zip' }) | Select-Object -First 1
         $sumA = @($r.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' }) | Select-Object -First 1
@@ -1245,7 +1261,7 @@ function Get-Vise {
     } catch { $false }
     finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
 }
-function Get-ViseHashes {
+function Get-ViseHashes($cacheOnly = $false) {
     # Windows Runner archives, matching the launcher's vise-hashes.json.
     $known = @{
         'xinput1_4.dll' = @(
@@ -1341,6 +1357,7 @@ function Get-ViseHashes {
         )
     }
     foreach ($record in '.vicity-vise.json', '.vicity-vise-source.json') {
+        if ($cacheOnly -and $record -eq '.vicity-vise.json') { continue }
         $path = Join-Path $Root $record
         if (Test-Path -LiteralPath $path) {
             try {
@@ -1356,7 +1373,7 @@ function Get-ViseHashes {
 function Set-Vise($on) {
     if ($ViseDir -and (Test-Path -LiteralPath $ViseDir) -and !(Test-ViseCache)) {
         $have = "$(Get-Content -LiteralPath (Join-Path $ViseDir 'version.txt') -Raw -ErrorAction SilentlyContinue)".Trim()
-        if ($have -cmatch '^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$') { Update-Vise "tags/$have" }
+        if (!$script:viseNamedChecked -and $have -cmatch '^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$') { $script:viseNamedChecked = $true; Update-Vise "tags/$have" }
         if (!(Test-ViseCache)) { Update-Vise }
     }
     $known = Get-ViseHashes
@@ -1377,18 +1394,27 @@ function Set-Vise($on) {
     }
     if ($unknown.Count) {
         $names = $unknown.Keys -join ', '
-        if ($on) {
-            Show-Msg ((Vise-Text 'vise.foreign' 'Unrecognized files left unchanged in bin. They may still load') + " - $names") 'OK' 'Warning' | Out-Null
-            return $true
-        }
+        if ($on -and $blocked.Count) { return $true }
         $risk = Vise-Text 'vise.risk' 'These files will load and may cause conflicts or crashes in multiplayer. Move them to .vicity-recovered?'
         $move = Vise-Text 'vise.move' 'Move aside'
+        if ($on) {
+            $risk = Vise-Text 'vise.replace_hint' 'VISE cannot be updated. Replace these files? The originals will be saved in .vicity-recovered.'
+            $move = Vise-Text 'vise.replace' 'Replace with the current version'
+        }
         $start = Vise-Text 'vise.anyway' 'Start anyway'
         if ($NoGui -and $env:VICITY_GATE_SETTINGS) { throw "$risk $names" }
-        $signature = ($unknown.Keys | Sort-Object | ForEach-Object { "$_=$($unknown[$_])" }) -join ';'
+        $signature = "$on/" + ($unknown.Keys | Sort-Object | ForEach-Object { "$_=$($unknown[$_])" }) -join ';'
         $choice = if ($viseSession -and $viseSession.approved -eq $signature) { 'No' } else { Show-Msg "$risk`n$names`n`nYes - $move`nNo - $start" 'YesNoCancel' 'Warning' }
         if ($viseSession -and $choice -eq 'No') { $viseSession.approved = $signature }
+        if ($on -and $choice -eq 'No') { return $true }
         if ($choice -eq 'Yes') {
+            if ($on) {
+                Update-Vise
+                if (!(Test-ViseCache) -or !$script:viseLatestTag -or $script:viseLatestTag -ne [IO.File]::ReadAllText((Join-Path $ViseDir 'version.txt')).Trim()) {
+                    Show-Msg (Vise-Text 'vise.replace_failed' 'No verified update is available. The files are unchanged.') 'OK' 'Warning' | Out-Null
+                    return $true
+                }
+            }
             $folder = ".vicity-recovered/vise-$([guid]::NewGuid())"
             foreach ($name in $unknown.Keys) {
                 $live = Join-Path $Bin $name
@@ -1403,7 +1429,7 @@ function Set-Vise($on) {
     if ($on -and $blocked.Count) { return $true }
     # Keep the current live hashes across replacement of the source index.
     Save-ViseRecord '.vicity-vise.json' $managed
-    if ($on -and (Get-Vise) -and (Test-ViseCache)) {
+    if ($on -and (($unknown.Count -gt 0) -or (Get-Vise)) -and (Test-ViseCache)) {
         $index = @{}
         $path = Join-Path $Root '.vicity-vise-source.json'
         if (Test-Path -LiteralPath $path) {
@@ -1848,7 +1874,7 @@ function Initialize-Vise($on) {
         $lock = [IO.File]::Open((Join-Path $Root '.vicity-install.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
         if (Test-Path -LiteralPath (Join-Path $Root '.vicity-pending')) { throw 'Pending recovery' }
         $ready = Set-Vise $on
-        if ($on -and !$ready) { Show-Msg (Vise-Text 'start.vise_failed' 'The mod menu is unavailable. The game will start without it.') | Out-Null }
+        if ($on -and !$ready) { Show-Msg (Vise-Text 'start.vise_failed' 'The mod menu is unavailable, so the game will start without it.') | Out-Null }
         return $true
     } catch {
         $msg = if ($_.Exception.Message -eq 'Cancelled') { Vise-Text 'vise.cancelled' 'Launch cancelled.' }
@@ -7016,6 +7042,39 @@ $i18n[$LangKo]['vise.incomplete'] = [regex]::Unescape('VISE\ub97c \uc5c5\ub370\u
 $i18n[$LangTr]['vise.incomplete'] = [regex]::Unescape('VISE g\u00fcncellenemedi. Y\u00fckl\u00fc s\u00fcr\u00fcm kullan\u0131lacak.')
 $i18n[$LangZhS]['vise.incomplete'] = [regex]::Unescape('\u65e0\u6cd5\u66f4\u65b0 VISE\u3002\u5c06\u4f7f\u7528\u5df2\u5b89\u88c5\u7684\u7248\u672c\u3002')
 $i18n[$LangZhT]['vise.incomplete'] = [regex]::Unescape('\u7121\u6cd5\u66f4\u65b0 VISE\u3002\u5c07\u4f7f\u7528\u5df2\u5b89\u88dd\u7684\u7248\u672c\u3002')
+$i18n['English']['vise.replace'] = [regex]::Unescape('Replace with the current version')
+$i18n['English']['vise.replace_hint'] = [regex]::Unescape('VISE cannot update these files. Replace them and save the originals in .vicity-recovered?')
+$i18n['English']['vise.replace_failed'] = [regex]::Unescape('No verified update is available. The files are unchanged.')
+$i18n[$LangDe]['vise.replace'] = [regex]::Unescape('Durch aktuelle Version ersetzen')
+$i18n[$LangDe]['vise.replace_hint'] = [regex]::Unescape('VISE kann diese Dateien nicht aktualisieren. Ersetzen und die Originale in .vicity-recovered sichern?')
+$i18n[$LangDe]['vise.replace_failed'] = [regex]::Unescape('Kein gepr\u00fcftes Update verf\u00fcgbar. Die Dateien bleiben unver\u00e4ndert.')
+$i18n[$LangEs]['vise.replace'] = [regex]::Unescape('Reemplazar por la versi\u00f3n actual')
+$i18n[$LangEs]['vise.replace_hint'] = [regex]::Unescape('VISE no puede actualizar estos archivos. \u00bfReemplazarlos y guardar los originales en .vicity-recovered?')
+$i18n[$LangEs]['vise.replace_failed'] = [regex]::Unescape('No hay actualizaci\u00f3n verificada. Los archivos no han cambiado.')
+$i18n[$LangFr]['vise.replace'] = [regex]::Unescape('Remplacer par la version actuelle')
+$i18n[$LangFr]['vise.replace_hint'] = [regex]::Unescape('VISE ne peut pas mettre \u00e0 jour ces fichiers. Les remplacer et sauvegarder les originaux dans .vicity-recovered ?')
+$i18n[$LangFr]['vise.replace_failed'] = [regex]::Unescape('Aucune mise \u00e0 jour v\u00e9rifi\u00e9e disponible. Fichiers inchang\u00e9s.')
+$i18n[$LangPt]['vise.replace'] = [regex]::Unescape('Substituir pela vers\u00e3o atual')
+$i18n[$LangPt]['vise.replace_hint'] = [regex]::Unescape('O VISE n\u00e3o pode atualizar estes arquivos. Substituir e salvar os originais em .vicity-recovered?')
+$i18n[$LangPt]['vise.replace_failed'] = [regex]::Unescape('N\u00e3o h\u00e1 atualiza\u00e7\u00e3o verificada dispon\u00edvel. Os arquivos n\u00e3o foram alterados.')
+$i18n[$LangRu]['vise.replace'] = [regex]::Unescape('\u0417\u0430\u043c\u0435\u043d\u0438\u0442\u044c \u0442\u0435\u043a\u0443\u0449\u0435\u0439 \u0432\u0435\u0440\u0441\u0438\u0435\u0439')
+$i18n[$LangRu]['vise.replace_hint'] = [regex]::Unescape('VISE \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u043e\u0431\u043d\u043e\u0432\u0438\u0442\u044c \u044d\u0442\u0438 \u0444\u0430\u0439\u043b\u044b. \u0417\u0430\u043c\u0435\u043d\u0438\u0442\u044c \u0438\u0445 \u0438 \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u044b \u0432 .vicity-recovered?')
+$i18n[$LangRu]['vise.replace_failed'] = [regex]::Unescape('\u041d\u0435\u0442 \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u043d\u043e\u0433\u043e \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f. \u0424\u0430\u0439\u043b\u044b \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u044b.')
+$i18n[$LangTr]['vise.replace'] = [regex]::Unescape('G\u00fcncel s\u00fcr\u00fcmle de\u011fi\u015ftir')
+$i18n[$LangTr]['vise.replace_hint'] = [regex]::Unescape('VISE bu dosyalar\u0131 g\u00fcncelleyemiyor. De\u011fi\u015ftirip as\u0131llar\u0131n\u0131 .vicity-recovered i\u00e7ine kaydetmek ister misiniz?')
+$i18n[$LangTr]['vise.replace_failed'] = [regex]::Unescape('Do\u011frulanm\u0131\u015f g\u00fcncelleme yok. Dosyalar de\u011fi\u015fmedi.')
+$i18n[$LangJa]['vise.replace'] = [regex]::Unescape('\u73fe\u884c\u7248\u306b\u7f6e\u304d\u63db\u3048\u308b')
+$i18n[$LangJa]['vise.replace_hint'] = [regex]::Unescape('VISE \u306f\u3053\u308c\u3089\u306e\u30d5\u30a1\u30a4\u30eb\u3092\u66f4\u65b0\u3067\u304d\u307e\u305b\u3093\u3002\u7f6e\u304d\u63db\u3048\u3066\u5143\u306e\u30d5\u30a1\u30a4\u30eb\u3092 .vicity-recovered \u306b\u4fdd\u5b58\u3057\u307e\u3059\u304b\uff1f')
+$i18n[$LangJa]['vise.replace_failed'] = [regex]::Unescape('\u78ba\u8a8d\u6e08\u307f\u306e\u66f4\u65b0\u304c\u3042\u308a\u307e\u305b\u3093\u3002\u30d5\u30a1\u30a4\u30eb\u306f\u5909\u66f4\u3055\u308c\u3066\u3044\u307e\u305b\u3093\u3002')
+$i18n[$LangKo]['vise.replace'] = [regex]::Unescape('\ud604\uc7ac \ubc84\uc804\uc73c\ub85c \uad50\uccb4')
+$i18n[$LangKo]['vise.replace_hint'] = [regex]::Unescape('VISE\uac00 \uc774 \ud30c\uc77c\uc744 \uc5c5\ub370\uc774\ud2b8\ud560 \uc218 \uc5c6\uc2b5\ub2c8\ub2e4. \uad50\uccb4\ud558\uace0 \uc6d0\ubcf8\uc744 .vicity-recovered\uc5d0 \uc800\uc7a5\ud560\uae4c\uc694?')
+$i18n[$LangKo]['vise.replace_failed'] = [regex]::Unescape('\uac80\uc99d\ub41c \uc5c5\ub370\uc774\ud2b8\uac00 \uc5c6\uc2b5\ub2c8\ub2e4. \ud30c\uc77c\uc744 \ubcc0\uacbd\ud558\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4.')
+$i18n[$LangZhS]['vise.replace'] = [regex]::Unescape('\u66ff\u6362\u4e3a\u5f53\u524d\u7248\u672c')
+$i18n[$LangZhS]['vise.replace_hint'] = [regex]::Unescape('VISE \u65e0\u6cd5\u66f4\u65b0\u8fd9\u4e9b\u6587\u4ef6\u3002\u8981\u66ff\u6362\u5e76\u5c06\u539f\u6587\u4ef6\u4fdd\u5b58\u5230 .vicity-recovered \u5417\uff1f')
+$i18n[$LangZhS]['vise.replace_failed'] = [regex]::Unescape('\u6ca1\u6709\u53ef\u7528\u7684\u5df2\u9a8c\u8bc1\u66f4\u65b0\u3002\u6587\u4ef6\u672a\u66f4\u6539\u3002')
+$i18n[$LangZhT]['vise.replace'] = [regex]::Unescape('\u66ff\u63db\u70ba\u76ee\u524d\u7248\u672c')
+$i18n[$LangZhT]['vise.replace_hint'] = [regex]::Unescape('VISE \u7121\u6cd5\u66f4\u65b0\u9019\u4e9b\u6a94\u6848\u3002\u8981\u66ff\u63db\u4e26\u5c07\u539f\u59cb\u6a94\u6848\u5132\u5b58\u5230 .vicity-recovered \u55ce\uff1f')
+$i18n[$LangZhT]['vise.replace_failed'] = [regex]::Unescape('\u6c92\u6709\u53ef\u7528\u7684\u5df2\u9a57\u8b49\u66f4\u65b0\u3002\u6a94\u6848\u672a\u8b8a\u66f4\u3002')
 function T($key) {
     $lang = ([string]$s.Language -replace '\s*\([^)]+\)$', '')
     $d = $script:i18n[$lang]

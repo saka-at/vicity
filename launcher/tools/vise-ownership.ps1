@@ -18,6 +18,7 @@ foreach ($key in 'xinput1_4.dll','vise_core.dll','vise-bundle.json','plugins/vis
     if (Compare-Object $index.$key $table[$key]) { throw "Classic hash list differs for $key" }
 }
 function Update-Vise($release) {
+    if ($release -like "tags/*") { $script:namedCalls++ }
     $script:requested = $release
     if ($script:fixture) { Install-ViseSource $script:fixture $release.Substring(5) }
 }
@@ -104,11 +105,15 @@ try {
     }
     foreach ($name in $table.Keys) { [IO.File]::WriteAllText((Join-Path $source $name), 'newer') }
     $cached = Join-Path $ViseDir 'vise_core.dll'
+    [IO.File]::WriteAllText((Join-Path $source 'vise.ini'), 'new defaults')
+    [IO.File]::WriteAllText((Join-Path $ViseDir 'vise.ini'), 'old defaults')
     [IO.File]::WriteAllText($cached, 'custom')
     if (Test-ViseCache) { throw 'Partial cache accepted' }
     Install-ViseSource $source 'later'
     if (!(Test-ViseCache)) { throw 'Incomplete repair' }
     if (!(Get-ChildItem (Join-Path $Root '.vicity-recovered') -Recurse -File | Where-Object { [IO.File]::ReadAllText($_.FullName) -eq 'custom' -and $_.FullName -like '*cache-*' })) { throw 'Lost cache edit' }
+    $manifest = @(Get-ChildItem (Join-Path $Root '.vicity-recovered') -Filter '.vicity-cache.json' -Recurse -Force)
+    if (!($manifest | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).'vise.ini' })) { throw 'Cache defaults missing from recovery' }
     # Unrecorded install made by the old launcher. Use only a local fixture as the release.
     Set-Vise $true | Out-Null
     [IO.File]::Delete($record)
@@ -127,7 +132,22 @@ try {
     Set-Vise $true | Out-Null
     if (!(Test-Path $core) -or [IO.File]::ReadAllText($data) -ne 'newer') { throw 'JSON blocked repair' }
     Set-Vise $false | Out-Null
+    [IO.File]::WriteAllText($core, 'orphan')
+    Set-Vise $true | Out-Null
+    if ($script:notice -notlike '*Replace with the current version*' -or [IO.File]::ReadAllText($core) -ne 'orphan') { throw 'No replacement choice' }
+    $script:answer = 'Yes'
+    Set-Vise $true | Out-Null
+    if ([IO.File]::ReadAllText($core) -ne 'orphan') { throw 'Replaced without a verified current release' }
+    $script:viseLatestTag = 'v9.1.0'
+    Set-Vise $true | Out-Null
+    if ([IO.File]::ReadAllText($core) -ne 'newer') { throw 'Replacement failed' }
+    if (!(Get-ChildItem (Join-Path $Root '.vicity-recovered') -Filter 'vise_core.dll' -Recurse | Where-Object { [IO.File]::ReadAllText($_.FullName) -eq 'orphan' })) { throw 'Original not kept' }
+    Set-Vise $false | Out-Null
     [IO.File]::Delete($cached)
+    $script:viseNamedChecked = $false
+    $script:namedCalls = 0
+    foreach ($attempt in 1..3) { Set-Vise $false | Out-Null }
+    if ($script:namedCalls -ne 1) { throw 'Named release requested repeatedly' }
     if ((Set-Vise $true) -or (Test-Path $proxy)) { throw 'Partial installation' }
     [IO.File]::Delete((Join-Path $source 'plugins/vise-vfs.asi'))
     try { Install-ViseSource $source 'broken'; throw 'Invalid release accepted' }
