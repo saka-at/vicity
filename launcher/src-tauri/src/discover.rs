@@ -112,7 +112,7 @@ fn places(d: &Dirs, loader: &str) -> Vec<(PathBuf, String, bool)> {
         "native" => {
             let on: Vec<(PathBuf, String)> = Place::ALL
                 .iter()
-                .filter_map(|&p| Some((d.dir(p)?, p.label().to_owned())))
+                .filter_map(|&p| Some((d.dir(p)?, d.label(p))))
                 .collect();
             let off = on.iter().map(|(dir, label)| {
                 (
@@ -328,8 +328,20 @@ mod tests {
             queue_links(include_str!("../../src/compat.json")).len(),
             queue.len()
         );
+        // None ship yet: a record must name the game build, the loader revision and the platform, which no test so
+        // far has (src/modstatus.ts `testedWith` refuses one that does not).
+        assert!(raw["tested"].as_array().unwrap().is_empty());
         for r in raw["tested"].as_array().unwrap() {
-            for f in ["id", "version", "vicity", "loader", "date"] {
+            for f in [
+                "id",
+                "version",
+                "vicity",
+                "game",
+                "loader",
+                "loaderRev",
+                "platform",
+                "date",
+            ] {
                 assert!(r[f].as_str().is_some_and(|s| !s.is_empty()), "{r}: {f}");
             }
             assert!(
@@ -511,6 +523,36 @@ mod tests {
         drop(lock);
         // A card that is found does not say "error" to the page.
         assert!(serde_json::to_value(&fp).unwrap().get("error").is_none());
+    }
+
+    /// The per-user folder still at its old name (`jaxe\mods`): the card names the folder read, not `vicity\mods`.
+    #[test]
+    fn a_copy_in_the_old_user_folder_names_that_folder() {
+        let t = TempDir::new("discover-old-user").unwrap();
+        let user = t.join("local").join("jaxe").join("mods");
+        let d = Dirs {
+            root: t.join("install"),
+            user: Some(user.clone()),
+        };
+        fs::create_dir_all(user.join(mods::DISABLED)).unwrap();
+        fs::write(user.join("fp_drivecam.dll"), b"x").unwrap();
+        let read = || {
+            installed_with(&d, |p| {
+                (p.display().to_string(), String::new(), String::new())
+            })
+        };
+        let fp = read()["fp-drivecam"].clone();
+        assert!(fp.found && fp.enabled, "{fp:?}");
+        assert_eq!(fp.folder, "%LOCALAPPDATA%\\jaxe\\mods");
+        assert!(!t.join("local").join("vicity").exists());
+        fs::rename(
+            user.join("fp_drivecam.dll"),
+            user.join(mods::DISABLED).join("fp_drivecam.dll"),
+        )
+        .unwrap();
+        let fp = read()["fp-drivecam"].clone();
+        assert!(fp.found && !fp.enabled, "{fp:?}");
+        assert_eq!(fp.folder, "%LOCALAPPDATA%\\jaxe\\mods\\disabled");
     }
 
     #[test]

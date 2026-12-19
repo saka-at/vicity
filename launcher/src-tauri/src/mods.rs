@@ -202,6 +202,23 @@ impl Dirs {
         }
     }
 
+    /// How the page names the folder `dir(p)` really is. The per-user folder can still be the old
+    /// `%LOCALAPPDATA%\jaxe\mods` (the rename's rule keeps it when it cannot be moved, or when both are there and the
+    /// new one is not ours): then that is the folder named, never one that may not exist.
+    pub fn label(&self, p: Place) -> String {
+        let old = p == Place::User
+            && self.user.as_deref().is_some_and(|u| {
+                u.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(crate::renamed::OLD_DATA_DIR))
+            });
+        if old {
+            format!("%LOCALAPPDATA%\\{}\\mods", crate::renamed::OLD_DATA_DIR)
+        } else {
+            p.label().to_owned()
+        }
+    }
+
     /// The folder the engine loads `p`'s mods from.
     pub fn dir(&self, p: Place) -> Option<PathBuf> {
         match p {
@@ -501,7 +518,7 @@ pub fn list(d: &Dirs) -> Listing {
         let Some(dir) = d.dir(p) else { continue };
         folders.push(Folder {
             place: p.id().into(),
-            label: p.label().into(),
+            label: d.label(p),
             path: dir.display().to_string(),
         });
         let managed = managed_in(d, p);
@@ -518,7 +535,7 @@ pub fn list(d: &Dirs) -> Listing {
                 let lc = name.to_ascii_lowercase();
                 let shadowed = if enabled {
                     match first.get(&lc) {
-                        Some(o) => Some(tr!("mods.shadowed", name = name, folder = o.label())),
+                        Some(o) => Some(tr!("mods.shadowed", name = name, folder = d.label(*o))),
                         None => {
                             first.insert(lc.clone(), p);
                             None
@@ -530,9 +547,9 @@ pub fn list(d: &Dirs) -> Listing {
                 mods.push(Mod {
                     place: p.id().into(),
                     folder: if enabled {
-                        p.label().into()
+                        d.label(p)
                     } else {
-                        format!("{}\\{DISABLED}", p.label())
+                        format!("{}\\{DISABLED}", d.label(p))
                     },
                     enabled,
                     size: meta.as_ref().map_or(0, |m| m.len()),
@@ -1223,6 +1240,47 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    /// The per-user folder kept at its old name (`%LOCALAPPDATA%\jaxe\mods`, by the rename's rule) is named as that
+    /// folder, in the folder list, on each mod, on and off, and in "shadowed by": never `vicity\mods`, which may not
+    /// exist.
+    #[test]
+    fn the_old_user_folder_is_named_as_it_is() {
+        let t = crate::fetch::TempDir::new("mods-old-user").unwrap();
+        let user = t.join("local").join("jaxe").join("mods");
+        let d = Dirs {
+            root: t.join("install"),
+            user: Some(user.clone()),
+        };
+        fs::create_dir_all(user.join(DISABLED)).unwrap();
+        fs::create_dir_all(d.root.join("bin").join("mods")).unwrap();
+        fs::write(user.join("cam.asi"), b"x").unwrap();
+        fs::write(user.join(DISABLED).join("off.asi"), b"x").unwrap();
+        // The same name earlier in the engine's order: the user copy is the shadowed one.
+        fs::write(d.root.join("bin").join("mods").join("cam.asi"), b"x").unwrap();
+        fs::write(user.join("own.asi"), b"x").unwrap();
+        assert!(!t.join("local").join("vicity").exists());
+        let old = "%LOCALAPPDATA%\\jaxe\\mods";
+        assert_eq!(d.label(Place::User), old);
+        let got = list(&d);
+        let folder = got.folders.iter().find(|f| f.place == "user").unwrap();
+        assert_eq!(folder.label, old);
+        let by = |n: &str| got.mods.iter().find(|m| m.name == n).unwrap();
+        assert_eq!(by("own.asi").folder, old);
+        assert_eq!(by("off.asi").folder, format!("{old}\\{DISABLED}"));
+        // The later copy is the user one; its note names the earlier folder.
+        let cams: Vec<_> = got.mods.iter().filter(|m| m.name == "cam.asi").collect();
+        assert_eq!(cams.len(), 2);
+        assert!(cams.iter().any(|m| m.folder == old && m.shadowed.is_some()));
+        // The renamed folder, and any other install folder, keep their names.
+        let new = Dirs {
+            root: t.join("install"),
+            user: Some(t.join("local").join("vicity").join("mods")),
+        };
+        assert_eq!(new.label(Place::User), "%LOCALAPPDATA%\\vicity\\mods");
+        assert_eq!(d.label(Place::Bin), "bin\\mods");
+        assert_eq!(d.label(Place::Install), "mods");
+    }
 
     #[test]
     fn legacy_adoption() {

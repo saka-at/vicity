@@ -18,6 +18,8 @@ import { displayPlan, outputModes, outputPatch } from "./display";
 import { logo } from "./logo";
 import guides from "./guides.json";
 import catalog from "./discover.json";
+import compatData from "./compat.json";
+import { Inventory, installKey, installState, refreshState, testKey, testedWith, testVersion, upstreamOf, type Compat, type Installed, type Releases, type TestEnv } from "./modstatus";
 import { DEFAULTS, PAGES, PROFILES, STAR, choiceLists, findSetting, helpOf, labelOf, unstar, type Ctx, type Setting } from "./schema";
 import { escape as esc, languageCode, setLanguage, t, th, tn } from "./i18n";
 
@@ -206,7 +208,9 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     update_kept: demoState === "kept" ? { from: "2026.12.09.2", to: "2026.12.09.3", state: "started" } : null,
     update_page: null, update_install: null, update_go_back: null,
     setup_checks: demoChecks(), setup_open: null, setup_fix: t("pcsetup.fix.done", { file: "pagefile-before-20261210-101500.txt" }),
-    mods_versions: Object.fromEntries(catalog.map((mod) => [mod.id, mod.version])),
+    mods_versions: { answered: true, checked: Math.floor(Date.now() / 1000), versions: Object.fromEntries(catalog.slice(0, 7).map((mod) => [mod.id, mod.version])) },
+    mods_installed: Object.fromEntries(catalog.map((mod, i) => [mod.id, i % 3 ? { found: false, folder: "", enabled: false, version: "" }
+      : { found: true, folder: mod.loader === "native" ? "mods" : `bin\\${mod.loader}`, enabled: true, version: mod.loader === "scripts" ? "" : mod.version.replace(/^v/, "") }])),
     mods_list: demoState === "nomods" ? { mods: [], folders: demoMods().folders } : demoMods(), mods_set: null, mods_remove: [], mods_inspect: demoAdd, mods_add: [], mods_forget: null,
     verify_quick: demoCheck(), verify_full: demoCheck(), verify_stop: null, verify_ack: null,
     slots_list: [{ num: 1, saved: "2026-12-09T21:40:12", profile: "High" }, null, { num: 3, saved: "2026-11-30T18:02:55", profile: "Auto" }, null],
@@ -2483,6 +2487,8 @@ const modKey = (m: Mod) => `${m.place}:${m.enabled ? 1 : 0}:${m.name}`;
 /** Reads the mods folders again. */
 async function loadMods() {
   if (!boot.rootOk) return;
+  // Discover reads the install again too (on its next draw): what it showed may have changed.
+  inventory.invalidate();
   const gen = ++modsGen;
   let next: ModList | null = null;
   let err = "";
@@ -2525,8 +2531,14 @@ function modRow(m: Mod): string {
 let discover = false;
 let modQuery = "";
 let modKind = "all";
-let versions: Record<string, string> = {};
-let releases: "updating" | "unavailable" | "current" | "" = "";
+/** The last refresh of the release tags (null: not asked yet). */
+let releaseData: Releases | null = null;
+let releasesBusy = false;
+/** Each card's copy in the install, read again after every change to the mods (see `Inventory`). */
+const inventory = new Inventory();
+const compat = compatData as Compat;
+/** What a test record must match. The page knows no game build or loader revision yet: no record matches. */
+const testEnv = (): TestEnv => ({ vicity: boot.version ?? "", game: "", loaderRev: "", platform: "windows" });
 const categories = ["all", "native", "plugins", "scripts"] as const;
 function categoryName(kind: string) {
   switch (kind) {
@@ -2538,38 +2550,106 @@ function categoryName(kind: string) {
 }
 
 async function checkReleases() {
-  if (releases === "updating") return;
-  releases = "updating";
+  if (releasesBusy) return;
+  releasesBusy = true;
+  // A refresh reads the install again as well.
+  inventory.invalidate();
   render();
   try {
-    versions = await call<Record<string, string>>("mods_versions");
+    releaseData = await call<Releases>("mods_versions");
   } catch {
-    versions = {};
+    releaseData = { answered: false, checked: Math.floor(Date.now() / 1000), versions: {} };
   }
-  releases = Object.keys(versions).length ? "current" : "unavailable";
+  releasesBusy = false;
   if (page === "mods" && discover) render();
+}
+
+/** Reads where each card's file is in the install, unless a read since the last change is done or running. */
+async function readInstalled() {
+  if (!boot.rootOk || !inventory.needsRead()) return;
+  const kept = await inventory.read(() => call<Record<string, Installed>>("mods_installed"));
+  if (kept && page === "mods" && discover) render();
+  // A read dropped as stale: the next draw starts the newer one if none runs.
+  if (!kept && page === "mods" && discover && inventory.needsRead()) render();
+}
+
+const timeText = (secs: number) => new Date(secs * 1000).toLocaleTimeString(dateLocale(), { hour: "2-digit", minute: "2-digit" });
+
+/** A card's four facts: bundled, upstream (with where and when), installed, tested here. */
+function cardStatus(item: (typeof catalog)[number]): string {
+  const up = upstreamOf(item.id, releaseData, compat);
+  const inst = inventory.data?.[item.id];
+  const failed = inventory.failed;
+  const state = installState(inst, up);
+  const upText = !up ? t("ui.discover.unknown")
+    : up.source === "portwatch" ? t("ui.discover.up_portwatch", { version: up.version, time: timeText(up.checked) })
+      : t("ui.discover.up_noted", { version: up.version, date: up.noted });
+  const where = inst?.folder ?? "";
+  // Not read yet, the read failed, or a folder could not be read: nothing is said of the installed copy, nor of a
+  // test of it (never "Not found").
+  const args = { version: inst?.version ?? "", folder: where, error: inst?.error ?? "" };
+  const instText = t(installKey(state, failed), args);
+  const rec = testedWith(item.id, testVersion(inst, up), testEnv(), item.loader, compat.tested);
+  const testText = t(testKey(state, failed, rec), rec ? { vicity: rec.vicity, date: rec.date, version: rec.version } : args);
+  const fact = (k: string, v: string) => `<div><dt>${esc(k)}</dt><dd title="${esc(v)}">${esc(v)}</dd></div>`;
+  return `<dl class="mod-facts">${fact(t("ui.discover.bundled"), item.version)}${fact(t("ui.discover.upstream"), upText)}${fact(t("ui.discover.installed"), instText)}${fact(t("ui.discover.tested"), testText)}</dl>`;
+}
+
+/** Candidates waiting for a test: links and what to check. Nothing here is installed or turned on. */
+function queueSection(): string {
+  const policy = (p: string) => p === "opt-in" ? t("ui.compat.policy.opt_in") : p === "manual" ? t("ui.compat.policy.manual") : t("ui.compat.policy.guide");
+  const check = (c: string) => {
+    switch (c) {
+      case "build": return t("ui.compat.check.build");
+      case "settings": return t("ui.compat.check.settings");
+      case "visual": return t("ui.compat.check.visual");
+      case "vise09": return t("ui.compat.check.vise09");
+      case "input": return t("ui.compat.check.input");
+      case "loader_asi": return t("ui.compat.check.loader_asi");
+      case "conflict_fp": return t("ui.compat.check.conflict_fp");
+      case "config": return t("ui.compat.check.config");
+      case "audio": return t("ui.compat.check.audio");
+      case "no_installer": return t("ui.compat.check.no_installer");
+      default: return t("ui.compat.check.backup_saves");
+    }
+  };
+  const rows = compat.queue.map((q) => {
+    const rec = testedWith(q.id, q.version, testEnv(), q.loader, compat.tested);
+    return `<article><div class="mod-kind">${esc(policy(q.policy))}<span>${esc(rec ? (rec.result === "works" ? t("ui.discover.tested_works", { vicity: rec.vicity, date: rec.date, version: rec.version }) : t("ui.discover.tested_fails", { vicity: rec.vicity, date: rec.date, version: rec.version })) : t("ui.discover.not_tested"))}</span></div>
+      <h3>${esc(q.name)}</h3><div class="mod-by">${esc(q.repo.split("/")[0])} <span>${esc(q.version)}</span></div>
+      <ul class="mod-checks">${q.checks.map((c) => `<li>${esc(check(c))}</li>`).join("")}</ul>
+      <button class="btn sm" data-setup-link="queue:${esc(q.id)}">${esc(t("ui.discover.source"))}${ICON_OPEN}</button></article>`;
+  }).join("");
+  return `<div class="mod-queue"><h2>${esc(t("ui.compat.title"))}</h2><p class="desc">${esc(t("ui.compat.desc", { date: compat.noted }))}</p>
+    <div class="mod-grid">${rows}</div></div>`;
 }
 
 function discoverPage(): string {
   const vise = findSetting("ModMenu");
-  const present = new Set(modList?.mods.map((item) => item.name.toLowerCase()));
+  if (inventory.needsRead()) void readInstalled();
   const items = catalog.map((item, index) => {
     const native = item.loader === "native";
     const loader = native ? categoryName(item.loader) : `VISE · ${categoryName(item.loader)}`;
     const extra = item.requires ? t("ui.discover.needs", { loader: item.requires }) : "";
-    const match = native && present.has(item.file.toLowerCase());
+    const match = !!inventory.data?.[item.id]?.found;
     return `<article data-catalog="${index}">
       <div class="mod-kind">${esc(loader)}${match ? `<span>${esc(t("ui.discover.match"))}</span>` : ""}</div>
       <h3>${esc(item.name)}</h3>
-      <div class="mod-by">${esc(item.repo.split("/")[0])} <span title="${esc(t("ui.discover.latest"))}">${esc(versions[item.id] ?? item.version)}</span></div>
+      <div class="mod-by">${esc(item.repo.split("/")[0])}</div>
       <div class="mod-file">${esc(item.file)}${extra ? ` · ${esc(extra)}` : ""}</div>
+      ${cardStatus(item)}
       <button class="btn sm" data-setup-link="mod:${esc(item.id)}">${esc(t("ui.discover.source"))}${ICON_OPEN}</button>
     </article>`;
   }).join("");
   const controls = categories.map((kind) =>
     `<button data-kind="${kind}" aria-pressed="${kind === modKind}">${esc(categoryName(kind))}</button>`).join("");
-  const status = releases === "current" ? t("ui.discover.current") : releases === "updating"
-    ? t("ui.discover.updating") : releases === "unavailable" ? t("ui.discover.unavailable") : "";
+  const answered = releaseData ? Object.keys(releaseData.versions).length : 0;
+  const status = releasesBusy ? t("ui.discover.updating") : {
+    none: t("ui.discover.not_checked"),
+    offline: t("ui.discover.unavailable"),
+    partial: t("ui.discover.partial", { n: answered, total: catalog.length, time: timeText(releaseData?.checked ?? 0) }),
+    full: t("ui.discover.current_at", { time: timeText(releaseData?.checked ?? 0) }),
+  }[refreshState(releaseData, catalog.length)];
   return `<section class="card catalog reveal" data-k="catalog" style="--i:1">
     <div class="ch"><p class="desc">${esc(t("ui.discover.description"))}</p>
       <button class="btn sm" data-setup-link="portwatch">${esc(t("ui.discover.portwatch"))}${ICON_OPEN}</button></div>
@@ -2585,15 +2665,18 @@ function discoverPage(): string {
         <div>${["scripts", "plugins"].map(folder => `<button class="btn sm" data-open="${folder}">${ICON_OPEN}${esc(t("ui.discover.open", { folder: "bin\\" + folder }))}</button>`).join("")}</div></div>
     </div>
     ${vise ? `<div class="rows" data-vise-toggle>${row(vise)}</div>` : ""}
-    <div class="mod-releases"><button class="btn sm" data-refresh-tags ${releases === "updating" ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.discover.refresh"))}</button>
+    <div class="mod-releases"><button class="btn sm" data-refresh-tags ${releasesBusy ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.discover.refresh"))}</button>
       <span role="status">${esc(status)}</span></div>
     <div class="mod-grid">${items}</div><p class="mod-empty" hidden>${esc(t("ui.discover.empty"))}</p>
+    ${queueSection()}
   </section>`;
 }
 
 function bindCatalog(host: HTMLElement) {
   host.querySelectorAll<HTMLButtonElement>("[data-library]").forEach(b => b.onclick = () => {
     discover = b.dataset.library === "discover";
+    // Each visit of Discover reads the install again.
+    if (discover) inventory.invalidate();
     render();
   });
   const root = host.querySelector<HTMLElement>(".catalog");
@@ -2682,6 +2765,9 @@ async function modsDo<T>(say: string, f: () => Promise<T>): Promise<T> {
     return await f();
   } finally {
     modsWork = "";
+    // Added, removed, turned on or off: Discover's read of the install is stale (loadMods also says so, unless the
+    // install is not usable).
+    inventory.invalidate();
     await loadMods();
     render();
   }

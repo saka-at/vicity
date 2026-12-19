@@ -116,9 +116,13 @@ test("Mods shows the configured budget and reserves recovery for pending changes
 
 test("Mods refreshes recovery after a failed listing", async () => {
   const boot = { rootOk: true, recoveryPending: false };
-  await handler("loadMods", {boot, demo: false, modsGen: 0, page: "home", call: async cmd => {
+  // Every read of the mods folders also makes Discover read the install again (#143).
+  let invalidated = 0;
+  const inventory = { invalidate: () => invalidated++ };
+  await handler("loadMods", {boot, demo: false, modsGen: 0, page: "home", inventory, call: async cmd => {
     if (cmd === "mods_list") throw Error("interrupted");
     return true;
   }})();
   assert.equal(boot.recoveryPending, true);
+  assert.equal(invalidated, 1);
 });

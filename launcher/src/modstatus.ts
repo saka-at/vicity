@@ -7,7 +7,12 @@ export interface Releases { answered: boolean; checked: number; versions: Record
 /** A card's copy in the install. `error` (left out when none): `folder` exists but could not be read before the file
  *  was found, so which copy the loader takes is unknown; `found` is false then, yet it is never "not found". */
 export interface Installed { found: boolean; folder: string; enabled: boolean; version: string; error?: string }
-export interface TestRecord { id: string; version: string; vicity: string; loader: string; result: "works" | "fails"; date: string }
+/** A test with ViCity. It names everything a result depends on: the mod's version, the ViCity build, the game build,
+ *  the loader and its revision, and the platform. A record that leaves any of them out matches nothing. */
+export interface TestRecord { id: string; version: string; vicity: string; game: string; loader: string; loaderRev: string; platform: string; result: "works" | "fails"; date: string }
+/** What the page runs with. A field it cannot know is "" and then no record matches. The page knows no game build
+ *  or loader revision today, so no record can match yet; compat.json ships none. */
+export interface TestEnv { vicity: string; game: string; loaderRev: string; platform: string }
 export interface QueueItem { id: string; name: string; repo: string; version: string; loader: string; policy: string; checks: string[] }
 export interface Compat { noted: string; upstream: Record<string, string>; tested: TestRecord[]; queue: QueueItem[] }
 
@@ -69,10 +74,13 @@ export function testKey(state: InstallState, readFailed: boolean, rec: TestRecor
   return rec.result === "works" ? "ui.discover.tested_works" : "ui.discover.tested_fails";
 }
 
-/** The test record for exactly this mod version, ViCity build and loader; none means not tested. */
-export function testedWith(id: string, modVersion: string, vicity: string, loader: string, records: TestRecord[]): TestRecord | null {
-  if (!modVersion || !vicity) return null;
-  return records.find((r) => r.id === id && sameVersion(r.version, modVersion) && r.vicity === vicity && r.loader === loader) ?? null;
+/** The test record for exactly this mod version, ViCity build, game build, loader, loader revision and platform;
+ *  none means not tested. A record or a page that leaves any of them empty matches nothing. */
+export function testedWith(id: string, modVersion: string, env: TestEnv, loader: string, records: TestRecord[]): TestRecord | null {
+  const same = (a: unknown, b: string) => typeof a === "string" && !!a.trim() && !!b.trim() && a === b;
+  if (!modVersion || !loader) return null;
+  return records.find((r) => r.id === id && sameVersion(r.version, modVersion) && same(r.vicity, env.vicity) && same(r.game, env.game)
+    && same(r.loader, loader) && same(r.loaderRev, env.loaderRev) && same(r.platform, env.platform)) ?? null;
 }
 
 /** The last refresh: never asked, no answer, an answer naming only some cards, or all of them. */
@@ -81,4 +89,42 @@ export function refreshState(r: Releases | null, cards: number): RefreshState {
   if (!r) return "none";
   if (!r.answered) return "offline";
   return Object.keys(r.versions).length < cards ? "partial" : "full";
+}
+
+/** The install's mods as Discover last read them. Every change to the mods, a new visit of the tab and Check releases
+ *  call `invalidate`, so a read from before a change is never shown after it. Each read belongs to the generation it
+ *  started in: a read that ends after a newer `invalidate` (an older, slower scan) is dropped, and a newer read
+ *  decides. A failed read leaves `data` empty with `failed` set, which the page shows as unknown, never "Not found". */
+export class Inventory {
+  /** null: not read since the last change (the page says it is looking). */
+  data: Record<string, Installed> | null = null;
+  failed = false;
+  private gen = 0;
+  /** The generation whose read is running, or -1. */
+  private busy = -1;
+
+  invalidate(): void {
+    this.gen++;
+    this.data = null;
+    this.failed = false;
+  }
+
+  /** No read of the current generation yet and none running. */
+  needsRead(): boolean {
+    return this.data === null && this.busy !== this.gen;
+  }
+
+  /** Reads with `read` unless a read of this generation already runs; whether this read's result was kept. */
+  async read(read: () => Promise<Record<string, Installed>>): Promise<boolean> {
+    if (this.busy === this.gen) return false;
+    const mine = this.gen;
+    this.busy = mine;
+    let got: Record<string, Installed> | null = null;
+    try { got = await read(); } catch { got = null; }
+    if (this.busy === mine) this.busy = -1;
+    if (mine !== this.gen) return false;
+    this.data = got ?? {};
+    this.failed = got === null;
+    return true;
+  }
 }
