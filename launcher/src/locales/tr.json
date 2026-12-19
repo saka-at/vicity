@@ -1557,6 +1557,7 @@
   "update.damaged_file": "Zip hasarlı ({file}): {error}",
   "update.too_big": "Zip açıldığında 16 GB'tan fazla tutuyor.",
   "update.not_release": "Paket bu derlemenin bir sürümü değil (içinde vicity.ps1 yok).",
+  "update.backup_copy_failed": "Önceki sürüme dönmek için {file} yedeklenemedi ({error}).",
   "update.journal_not_written": "Güncellemenin günlük kaydı yazılamadı: {error}",
   "update.name_not_allowed": "Pakette izin verilmeyen bir ad var: {name}",
   "update.link_in_install": "Kurulumda {path} konumunda bir bağlantı (junction) var; güncelleme bağlantıların yerini almaz.",

@@ -590,6 +590,10 @@ pub struct Journal {
 }
 
 impl Journal {
+    fn proven_version(&self) -> &str {
+        self.prior.as_deref().unwrap_or(self).from.as_str()
+    }
+
     fn previous(&self, root: &Path) -> PathBuf {
         if !self.numbered && self.prior.is_none() {
             work(root).join("previous")
@@ -907,7 +911,8 @@ fn rollback(root: &Path) -> R<()> {
     if !failed.is_empty() {
         return Err(tr!("update.not_put_back", files = failed.join("; ")));
     }
-    clean_obsolete(root, &j)?;
+    // A locked, superseded generation cannot undo a completed restore.
+    let _ = clean_obsolete(root, &j);
     remove_previous(&prev)?;
     if let Some(prior) = j.prior {
         write_journal(root, &prior)?;
@@ -968,11 +973,36 @@ fn recover_metadata(root: &Path) -> R<()> {
     }
 }
 
+fn copy_original(source: &Path, dest: &Path) -> io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut original = fs::File::open(source)?;
+    let permissions = original.metadata()?.permissions();
+    // A cut after setting the attribute may leave a read-only partial backup.
+    #[cfg(windows)]
+    if let Ok(meta) = dest.symlink_metadata()
+        && meta.is_file()
+        && meta.permissions().readonly()
+    {
+        let mut writable = meta.permissions();
+        // Windows only. This clears a DOS attribute, never Unix mode bits.
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        fs::set_permissions(dest, writable)?;
+    }
+    let mut copy = fs::File::create(dest)?;
+    io::copy(&mut original, &mut copy)?;
+    // Keep the writable handle through the flush, even for read-only originals.
+    copy.set_permissions(permissions)?;
+    copy.sync_all()
+}
+
 /// Compose two undo plans. The earliest change to each path determines
 /// its original contents. Keep the older backup intact and copy only files
 /// first touched by this update. Until the journal switches atomically the
 /// temporary backup can still undo just the interrupted installation.
-fn retain_proven(root: &Path, mut current: Journal) -> io::Result<Journal> {
+fn retain_proven(root: &Path, mut current: Journal) -> R<Journal> {
     let temporary = current.previous(root);
     let Some(mut base) = current.prior.take() else {
         return Ok(current);
@@ -987,24 +1017,8 @@ fn retain_proven(root: &Path, mut current: Journal) -> io::Result<Journal> {
         .collect();
     for rel in current.replaced.iter().chain(&current.retired) {
         if seen.insert(rel.to_lowercase()) {
-            let dest = proven.join(rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            // CopyFile preserves DOS read-only. A previous launcher may
-            // also have left such a copy here before failing to flush it.
-            let mut original = fs::File::open(temporary.join(rel))?;
-            #[cfg(windows)]
-            if let Ok(meta) = dest.symlink_metadata() && meta.is_file() && meta.permissions().readonly() {
-                let mut permissions = meta.permissions();
-                // Windows only. This clears a DOS attribute, never Unix mode bits.
-                #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
-                fs::set_permissions(&dest, permissions)?;
-            }
-            let mut copy = fs::File::create(&dest)?;
-            io::copy(&mut original, &mut copy)?;
-            copy.sync_all()?;
+            copy_original(&temporary.join(rel), &proven.join(rel))
+                .map_err(|e| tr!("update.backup_copy_failed", file = rel, error = e))?;
             base.replaced.push(rel.clone());
         }
     }
@@ -1035,13 +1049,14 @@ fn retain_proven(root: &Path, mut current: Journal) -> io::Result<Journal> {
 // Merge while the installer still owns both locks. A boot after a cut
 // retries the same operation before acknowledging the launcher.
 fn finish_handoff(root: &Path, j: Journal, started: bool) -> R<()> {
-    let mut j = retain_proven(root, j)
-        .map_err(|e| tr!("update.journal_not_written", error = e))?;
-    if started {
-        j.state = "started".into();
-    }
+    let mut j = retain_proven(root, j)?;
+    // The prior generation's acknowledgement does not cover this child.
+    j.state = if started { "started" } else { "waiting" }.into();
     write_journal(root, &j)?;
-    clean_obsolete(root, &j)
+    // The parent can still be running from the temporary backup. The
+    // durable journal lists it for the next boot after the parent exits.
+    let _ = clean_obsolete(root, &j);
+    Ok(())
 }
 
 /// Launcher boot acknowledges the handoff only. The engine is still on trial.
@@ -1101,8 +1116,8 @@ pub fn tidy(root: &Path) {
     if recover_metadata(root).is_err() {
         return;
     }
-    // Finish interrupted transactions only. A complete installation
-    // stays in place even if its launcher never acknowledged the handoff.
+    // Resume an interrupted Go Back to finish the player's own request.
+    // Undo an incomplete install, but never restore on a failed launch.
     if read_journal(root).is_some_and(|j| matches!(j.state.as_str(), "installing" | "rolling-back"))
     {
         let _ = rollback(root);
@@ -1301,7 +1316,7 @@ pub fn kept_version(root: &Path) -> Option<Kept> {
     read_journal(root)
         .filter(|j| j.state != "committed")
         .map(|j| Kept {
-            from: j.prior.map_or(j.from, |base| base.from),
+            from: j.proven_version().to_owned(),
             to: j.to,
             state: j.state,
         })

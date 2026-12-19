@@ -1637,6 +1637,7 @@
   "update.damaged_file": "Zip-архив повреждён ({file}): {error}",
   "update.too_big": "Zip-архив распаковывается более чем в 16 ГБ.",
   "update.not_release": "Пакет — не релиз этой сборки (в нём нет vicity.ps1).",
+  "update.backup_copy_failed": "Не удалось сохранить копию {file} для возврата к предыдущей версии ({error}).",
   "update.journal_not_written": "Не удалось записать журнал обновления: {error}",
   "update.name_not_allowed": "В пакете недопустимое имя: {name}",
   "update.link_in_install": "В установке есть ссылка (junction) в {path}; обновление не заменяет ссылки.",

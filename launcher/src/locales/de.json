@@ -1557,6 +1557,7 @@
   "update.damaged_file": "Die zip ist beschädigt ({file}): {error}",
   "update.too_big": "Die zip entpackt sich auf mehr als 16 GB.",
   "update.not_release": "Das Paket ist kein Release dieses Builds (keine vicity.ps1 darin).",
+  "update.backup_copy_failed": "Die Sicherung von {file} für die Rückkehr zur vorherigen Version ist fehlgeschlagen ({error}).",
   "update.journal_not_written": "Das Journal des Updates konnte nicht geschrieben werden: {error}",
   "update.name_not_allowed": "Das Paket enthält einen unzulässigen Namen: {name}",
   "update.link_in_install": "Die Installation hat einen Link (Junction) bei {path}; das Update ersetzt keine Links.",

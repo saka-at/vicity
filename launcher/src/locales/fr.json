@@ -1557,6 +1557,7 @@
   "update.damaged_file": "Le zip est endommagé ({file}) : {error}",
   "update.too_big": "Le zip décompressé dépasse 16 Go.",
   "update.not_release": "Le paquet n'est pas une version de ce build (il ne contient pas vicity.ps1).",
+  "update.backup_copy_failed": "Impossible de sauvegarder {file} pour revenir à la version précédente ({error}).",
   "update.journal_not_written": "Le journal de la mise à jour n'a pas pu être écrit : {error}",
   "update.name_not_allowed": "Le paquet contient un nom non autorisé : {name}",
   "update.link_in_install": "L'installation contient un lien (jonction) à {path} ; la mise à jour ne remplace pas les liens.",

@@ -1557,6 +1557,7 @@
   "update.damaged_file": "O zip está danificado ({file}): {error}",
   "update.too_big": "O zip descompactado passa de 16 GB.",
   "update.not_release": "O pacote não é uma versão desta build (não há vicity.ps1 nele).",
+  "update.backup_copy_failed": "Não foi possível fazer uma cópia de {file} para voltar à versão anterior ({error}).",
   "update.journal_not_written": "Não foi possível gravar o registro da atualização: {error}",
   "update.name_not_allowed": "O pacote tem um nome não permitido: {name}",
   "update.link_in_install": "A instalação tem um link (junction) em {path}; a atualização não substitui links.",
