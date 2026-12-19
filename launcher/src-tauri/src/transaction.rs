@@ -74,7 +74,11 @@ fn linked(m: &fs::Metadata) -> bool {
     }
 }
 pub fn checked(root: &Path, rel: &Path) -> io::Result<PathBuf> {
-    let mut p = root.to_owned();
+    let mut p = if rel.starts_with(".vicity-recovered") {
+        root.canonicalize()?
+    } else {
+        root.to_owned()
+    };
     for c in rel.components() {
         let std::path::Component::Normal(n) = c else {
             return Err(io::Error::other(tr!("transaction.unsafe_package_path")));
@@ -177,6 +181,12 @@ pub fn execute(
     group: &str,
     mut step: impl FnMut() -> io::Result<()>,
 ) -> io::Result<PathBuf> {
+    for (path, _, data) in &changes {
+        checked(root, path)?;
+        if let Some(Source::Move(from, _)) = data {
+            checked(root, from)?;
+        }
+    }
     let committed = unique(root);
     let tmp = committed.with_extension("stage");
     fs::create_dir(&tmp)?;
@@ -299,13 +309,17 @@ fn undo(root: &Path, mut step: impl FnMut() -> io::Result<()>) -> io::Result<()>
     let mut error = None;
     for (i, e) in entries.iter().enumerate().rev() {
         let mut undo = || -> io::Result<()> {
-            let p = checked(root, &e.path)?;
             let backup = dir.join(format!("old{i}"));
             let slot = if let Some(from) = &e.moved_from {
                 checked(root, from)?
             } else {
                 dir.join(format!("new{i}"))
             };
+            // Older launchers could publish a journal before checking the destination.
+            if !backup.try_exists()? && (slot.try_exists()? || e.new.is_empty()) {
+                return Ok(());
+            }
+            let p = checked(root, &e.path)?;
             // Forced restore moves the replacement to edited{i}, not new{i}.
             // A crash between restoring old{i} and closing the journal leaves
             // both numbered slots absent but the original bytes already live.
@@ -382,7 +396,14 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
     let mut used = 0;
     let cap = budget();
     for dir in dirs.into_iter().rev() {
+        let staging = dir.extension().is_some_and(|x| x == "stage");
         let journal = dir.join("undo.json");
+        if staging && !journal.try_exists()? {
+            if dir.is_dir() && fs::read_dir(&dir)?.next().is_none() {
+                fs::remove_dir(dir)?;
+            }
+            continue;
+        }
         let Some(entries) = fs::read(&journal)
             .ok()
             .and_then(|v| serde_json::from_slice::<Vec<Entry>>(&v).ok())
@@ -399,6 +420,16 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
             }
             for (kind, h) in [("old", &e.old), ("new", &e.new)] {
                 let p = dir.join(format!("{kind}{i}"));
+                if staging
+                    && kind == "new"
+                    && !h.is_empty()
+                    && e.moved_from.is_none()
+                    && fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && !linked(&m))
+                {
+                    // A private copy may be incomplete. No live bytes have moved yet.
+                    fs::remove_file(p)?;
+                    continue;
+                }
                 if !h.is_empty() && p.try_exists()? {
                     bytes += fs::symlink_metadata(&p)?.len();
                     slots.push((p, Some(h), &e.path));
@@ -408,12 +439,7 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
         let count = counts
             .entry(entries.first().map(|e| e.group.clone()).unwrap_or_default())
             .or_insert(0);
-        if dir.extension().is_some_and(|x| x == "stage")
-            || clear
-            || *count >= 3
-            || used + bytes > cap
-            || bytes == 0
-        {
+        if staging || clear || *count >= 3 || used + bytes > cap || bytes == 0 {
             for (p, h, original) in slots {
                 if h.is_some() && hash(&p).as_ref().ok() == h {
                     fs::remove_file(p)?;
@@ -678,6 +704,79 @@ mod tests {
             .unwrap(),
             b"edited"
         );
+    }
+    #[test]
+    fn receipts_do_not_expire_binary_backups() {
+        let t = crate::fetch::TempDir::new("receipts").unwrap();
+        write(&t.join("binary"), b"old").unwrap();
+        let dir = execute(
+            &t.0,
+            vec![("binary".into(), digest(b"old"), None)],
+            "vise",
+            || Ok(()),
+        )
+        .unwrap();
+        for n in 0..6 {
+            apply(
+                &t.0,
+                vec![(
+                    "receipt".into(),
+                    hash(&t.join("receipt")).unwrap(),
+                    Some(vec![n]),
+                )],
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::read(dir.join("old0")).unwrap(), b"old");
+    }
+    #[test]
+    fn r5_stage_and_path() {
+        let t = crate::fetch::TempDir::new("stage").unwrap();
+        let root = &t.0;
+        let empty = t.join(".vicity-backup-1.stage");
+        fs::create_dir(&empty).unwrap();
+        let _ = run(
+            root,
+            vec![("a".into(), String::new(), Some(vec![1, 2]))],
+            || Err(io::Error::other("stop")),
+        );
+        let stage = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("new0").exists())
+            .unwrap();
+        fs::write(stage.join("new0"), [1]).unwrap();
+        backups(root, false).unwrap();
+        assert!(!empty.exists());
+        // Replay an old journal whose destination exceeded the Windows limit.
+        let pending = root.join(PENDING);
+        fs::create_dir(&pending).unwrap();
+        let entry = Entry {
+            path: "x".repeat(270).into(),
+            old: String::new(),
+            new: digest(b"x"),
+            moved_from: None,
+            group: "test".into(),
+        };
+        write(
+            &pending.join("undo.json"),
+            &serde_json::to_vec(&[entry]).unwrap(),
+        )
+        .unwrap();
+        write(&pending.join("new0"), b"x").unwrap();
+        drop(lock(root).unwrap());
+        assert!(!pending.exists());
+        assert!(!t.join(".vicity-recovered").exists());
+        assert!(
+            apply(
+                root,
+                vec![("a".repeat(270).into(), String::new(), Some(vec![1]))]
+            )
+            .is_err()
+        );
+        drop(lock(root).unwrap());
+        assert!(!t.join(PENDING).exists());
     }
     #[test]
     fn retention() {

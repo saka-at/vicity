@@ -686,6 +686,9 @@ pub fn guarded(title_id: &str) -> Vec<String> {
     let mut v: Vec<String> = [
         "vicity.ini",
         "profiles.json",
+        ".vicity-vise.json",
+        ".vicity-vise-source.json",
+        ".vicity-last-addons.txt",
         "bin",
         "mods",
         "vise",
@@ -1236,6 +1239,7 @@ pub struct Report {
 
 /// What a run needs.
 pub struct Ctx<'a> {
+    pub selections: Option<&'a std::collections::BTreeMap<String, String>>,
     pub root: &'a Path,
     pub hw: &'a Hardware,
     /// The settings file's lock (`App::io`).
@@ -1249,6 +1253,7 @@ pub struct Ctx<'a> {
 /// swapped in for the story's slots as the Benchmark does). Nothing is changed for good: everything a start
 /// changes, the save among it, is put back before this returns (see [`Guard`]).
 pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) -> R<Report> {
+    let _prompts = crate::addons::prompt_session();
     if !(1..=MAX_TARGET).contains(&target) {
         return Err(tr!("tune.bad_target", target = target, max = MAX_TARGET));
     }
@@ -1266,6 +1271,7 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
         // None: a value changed in the game's F10 menu is not taken into the settings during a run.
         detail_choices: &choices,
         io: cx.io,
+        selections: cx.selections,
     };
     let saved = start::saved_settings(&inp)?;
     let game_dir = PathBuf::from(saved.get("GameDir"));
@@ -2611,6 +2617,9 @@ mod tests {
             "vicity.ini",
             "bin",
             "mods",
+            ".vicity-vise.json",
+            ".vicity-vise-source.json",
+            ".vicity-last-addons.txt",
             "data\\7952987A\\saves",
             "data\\7952987A\\settings.ini",
         ] {

@@ -37,6 +37,7 @@ pub struct Started {
 
 /// What the start reads besides the install.
 pub struct Input<'a> {
+    pub selections: Option<&'a BTreeMap<String, String>>,
     pub root: &'a Path,
     pub hw: &'a Hardware,
     /// The Detail page's choices per `D_` key (a value changed in the game's
@@ -561,7 +562,16 @@ pub fn start(inp: &Input, say: &dyn Fn(&str)) -> R<(Started, Child)> {
 
 /// [`start`], with the settings changed for this start (see [`Opts`]).
 pub fn start_with(inp: &Input, say: &dyn Fn(&str), opts: &Opts) -> R<(Started, Child)> {
-    start_observed(inp, say, opts, None)
+    start_observed(inp, say, opts, None, inp.selections)
+}
+
+fn verify_selection(s: &Settings, expected: &BTreeMap<String, String>) -> R<()> {
+    for k in ["Mods", "ModMenu", "Multiplayer"] {
+        if expected.get(k).map(String::as_str) != Some(s.get(k)) {
+            return Err(tr!("start.k_differs_from_your_selection", k = k));
+        }
+    }
+    Ok(())
 }
 
 pub fn start_observed(
@@ -569,6 +579,7 @@ pub fn start_observed(
     say: &dyn Fn(&str),
     opts: &Opts,
     report: Option<&dyn Fn(crate::fetch::Progress)>,
+    selections: Option<&BTreeMap<String, String>>,
 ) -> R<(Started, Child)> {
     let root = inp.root;
     let hw = inp.hw;
@@ -578,6 +589,9 @@ pub fn start_observed(
     let mut warnings: Vec<String> = Vec::new();
     let exe = engine_exe(&d, &mut warnings)?;
     let mut s = saved_settings(inp)?;
+    if let Some(expected) = selections {
+        verify_selection(&s, expected)?;
+    }
     if let Some(f) = opts.adjust {
         f(&mut s);
     }
@@ -593,12 +607,9 @@ pub fn start_observed(
     let vise_on = on("ModMenu") && !on("Multiplayer");
     if vise_on {
         say(&tr!("start.vise"));
-        if !addons::set_vise(&d, true) {
-            warnings.push(tr!("start.vise_failed"));
-        }
-    } else {
-        addons::set_vise(&d, false);
     }
+    let prepared = addons::prepare(&d, s.get("Mods"), on("ModMenu"), on("Multiplayer"))?;
+    warnings.extend(prepared.warnings.iter().cloned());
     if on("Multiplayer") && s.get("Mods").eq_ignore_ascii_case("Off") {
         warnings.push(tr!("start.sixm_needs_mods"));
     } else if on("Multiplayer") {
@@ -750,6 +761,7 @@ pub fn start_observed(
         .stderr(err);
     #[cfg(windows)]
     cmd.creation_flags(game::CREATE_NO_WINDOW);
+    addons::check_prepared(&d, &prepared)?;
     let child = cmd
         .spawn()
         .map_err(|e| tr!("start.spawn_failed", error = e))?;
@@ -847,6 +859,26 @@ mod tests {
 
     fn tmp(tag: &str) -> crate::fetch::TempDir {
         crate::fetch::TempDir::new(tag).unwrap()
+    }
+
+    #[test]
+    fn late_save_blocks_play_until_disk_matches() {
+        let t = crate::fetch::TempDir::new("late").unwrap();
+        let p = t.join("vicity.ini");
+        let picks = BTreeMap::from([
+            ("Mods".into(), "Off".into()),
+            ("ModMenu".into(), "Off".into()),
+            ("Multiplayer".into(), "On".into()),
+        ]);
+        let check = || {
+            verify_selection(
+                &Settings::from_entries(&settings::load(&p).unwrap()),
+                &picks,
+            )
+        };
+        assert!(check().is_err());
+        settings::save(&p, &picks).unwrap();
+        check().unwrap();
     }
 
     #[test]
