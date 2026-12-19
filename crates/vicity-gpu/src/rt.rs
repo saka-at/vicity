@@ -117,6 +117,7 @@ use crate::sparse::{Class, Span, Sparse};
 mod race;
 #[cfg(feature = "diagnostics")]
 pub(crate) use race::{at_fault as race_at_fault, at_hang as race_at_hang, mark as race_mark};
+mod prebuild_cache;
 mod stream;
 
 /// The pool's size, `VICITY_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -168,6 +169,7 @@ const NONE: u32 = u32::MAX;
 /// the empty top level and the counters' buffer.
 struct Ready {
     device: ID3D12Device5,
+    prebuild: Option<prebuild_cache::Cache>,
     decode: Pass,
     positions: Pass,
     /// The empty top level (built and run before anything could bind it).
@@ -294,6 +296,7 @@ fn make_ready() -> Option<Ready> {
     let empty = make_empty(host, &device)?;
     Some(Ready {
         device,
+        prebuild: prebuild_cache::Cache::configured(host),
         decode,
         positions,
         empty,
@@ -2740,9 +2743,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         }
         {
             let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-            let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
-            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+            job.info = ready.sizes(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
         }
         for (p, &orig) in job.positions.iter().zip(sp.iter()).rev() {
             job.geometries[p.0].Anonymous.Triangles.VertexBuffer.StartAddress = orig;
@@ -3000,10 +3001,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = ready.sizes(h.top, h.flags, h.count, &geometries, instances);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -4151,6 +4149,17 @@ fn say_summary(when: &str) {
     // Lines of their own (the gate reads the line above by its fields): the repeat rehydrates
     // left standing and the probe's totals, each where its switch is on.
     stream::summary(when);
+    if let Some(ready) = made() {
+        ready.reuse_summary();
+    }
+}
+
+impl Ready {
+    fn reuse_summary(&self) {
+        if let Some(cache) = &self.prebuild {
+            cache.summary();
+        }
+    }
 }
 
 /// Microseconds between two of [`summary`]'s lines.
@@ -5476,6 +5485,7 @@ pub(crate) fn report(frames: f64) {
         );
         return;
     };
+    ready.reuse_summary();
     let (alive, bytes, tops) = map().as_ref().map_or((0, 0, 0), |m| {
         (m.len(), m.values().map(|s| s.size).sum::<u64>(), m.values().filter(|s| s.top).count())
     });
