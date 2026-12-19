@@ -6288,6 +6288,15 @@ mod handle_publish_tests {
         let handles: Vec<u64> = (0..HANDLES).map(|_| fresh_handle()).collect();
         let slots: Vec<u64> = (0..HANDLES).map(|_| fresh_slot()).collect();
         let shape = handle_shape(&KEY_H, 0).unwrap();
+        // Each slot is given in turn to a texture of another format at a
+        // handle of its own (sent long ago) and to its handle's view: a
+        // slot that showed another texture is made at once ([`hold`]).
+        let others: Vec<u64> = (0..HANDLES).map(|_| fresh_handle()).collect();
+        let (sx, x) = texture(&KEY_X);
+        x.set_sent(1);
+        for &o in &others {
+            handle_shows(o, KEY_X, 0, sx.clone(), x.clone());
+        }
         // The ops queue (`crate::mips` `OPS`): an exchange queues its show
         // under it, as it calls `handle_shows`.
         let ops: Arc<Mutex<Vec<(u64, Arc<Hosted>)>>> = Arc::default();
@@ -6346,6 +6355,7 @@ mod handle_publish_tests {
             scope.spawn(|| {
                 while !stop.load(Relaxed) {
                     for (i, &slot) in slots.iter().enumerate() {
+                        let _ = make(slot, 2, &view(&KEY_X, others[i]));
                         let m = make(slot, 1, &view(&KEY_H, handles[i]));
                         never_unsent(&m);
                         made.fetch_add(1, Relaxed);
@@ -6355,9 +6365,10 @@ mod handle_publish_tests {
             });
         });
         assert!(made.load(Relaxed) > 0);
-        for (&slot, &h) in slots.iter().zip(&handles) {
+        for ((&slot, &h), &o) in slots.iter().zip(&handles).zip(&others) {
             not_shown(slot);
             handle_released(h);
+            handle_released(o);
         }
     }
 }
