@@ -132,6 +132,7 @@ impl App {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Boot {
+    recovery_pending: bool,
     restored: bool,
     last_addons: String,
     root: String,
@@ -202,6 +203,10 @@ fn boot_of(app: &App) -> Boot {
         .get("GameDir")
         .and_then(|d| game::read_title(Path::new(d)));
     Boot {
+        recovery_pending: !root_ok
+            && app
+                .install()
+                .is_ok_and(|dir| dir.join(".vicity-pending").exists()),
         restored,
         last_addons: if root_ok {
             addons::last(&root)
@@ -969,13 +974,15 @@ async fn mods_versions() -> Reply<HashMap<String, String>> {
 }
 
 #[tauri::command]
-fn pending_files(app: State<'_, App>) -> Reply<transaction::Review> {
-    transaction::review(app.install()?).map_err(err)
+async fn pending_files(handle: AppHandle) -> Reply<transaction::Review> {
+    with_mods(handle, |_, d| transaction::review(&d.root).map_err(err)).await
 }
 #[tauri::command]
-fn resolve_files(app: State<'_, App>, shown: transaction::Review, restore: bool) -> Reply<()> {
-    mods_free(&app)?;
-    transaction::resolve(app.install()?, shown, restore)
+async fn resolve_files(handle: AppHandle, shown: transaction::Review, restore: bool) -> Reply<()> {
+    with_mods(handle, move |_, d| {
+        transaction::resolve(&d.root, shown, restore)
+    })
+    .await
 }
 #[tauri::command]
 async fn clean_backups(handle: AppHandle) -> Reply<()> {
