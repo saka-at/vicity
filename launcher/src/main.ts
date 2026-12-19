@@ -2448,7 +2448,7 @@ interface Mod {
   managed: string | null; shadowed: string | null;
 }
 interface ModFolder { place: string; label: string; path: string }
-interface ModList { mods: Mod[]; folders: ModFolder[] }
+interface ModList { bytes?: number; mods: Mod[]; folders: ModFolder[] }
 interface AddItem { name: string; folder: boolean; size: number; files: number; isMod: boolean; sha256: string; version: string; product: string }
 interface AddPlan { paths: string[]; token: string; source: string; items: AddItem[]; conflictsOn: string[]; conflictsOff: string[] }
 
@@ -2619,7 +2619,7 @@ function modsPage(): string {
       <button data-library="installed" aria-pressed="${!discover}">${esc(t("ui.mods.installed"))}</button>
       <button data-library="discover" aria-pressed="${discover}">${esc(t("ui.discover.title"))}</button>
     </div>` : ""}</section>`;
-  if (!boot.rootOk) return `${head}<section class="card reveal" style="--i:1"><div class="ch"><div><h2>${esc(t("ui.mods.no_install"))}</h2><p class="desc">${esc(boot.rootProblem ?? "")}</p></div></div></section>`;
+  if (!boot.rootOk) return `${head}<section class="card reveal" style="--i:1"><div class="ch"><div><button class="btn" data-mods="recover">${esc(t("txn.conflict"))}</button><h2>${esc(t("ui.mods.no_install"))}</h2><p class="desc">${esc(boot.rootProblem ?? "")}</p></div></div></section>`;
   if (discover) return head + discoverPage();
   const s = findSetting("Mods");
   const lock = modsLocked();
@@ -2639,12 +2639,13 @@ function modsPage(): string {
     <div class="snote first mline">${master}</div>
     <div class="btns">
       <button class="btn acc" data-mods="add" ${lock || modsWork ? "disabled" : ""}>${ICON_PLUS}${esc(t("ui.mods.add"))}</button>
+      <button class="btn" data-mods="clean" ${lock || modsWork || !modList?.bytes ? "disabled" : ""}>${esc(t("txn.clean"))} · ${size(modList?.bytes ?? 0)}</button>
       <button class="btn" data-open="mods">${ICON_OPEN}${esc(t("ui.mods.open_folder"))}</button>
       <span class="snote">${note || esc(t("ui.mods.drop_hint"))}</span>
     </div>
   </section>`;
   const list = !modList
-    ? `<p class="desc">${esc(modsErr || t("ui.mods.reading"))}</p>`
+    ? `<p class="desc">${esc(modsErr || t("ui.mods.reading"))}</p>${modsErr ? `<button class="btn" data-mods="recover">${esc(t("txn.conflict"))}</button>` : ""}`
     : all.length
       ? `<div class="mods">${all.map(modRow).join("")}</div>`
       : `<p class="desc">${th("ui.mods.empty", { add: `<b>${esc(t("ui.mods.add"))}</b>` })}</p>`;
@@ -2758,7 +2759,14 @@ async function modAdd(path: string) {
 }
 
 async function modsAct(a: string) {
+  if (a === "recover") return resolvePending().catch(e => toast(String(e), true));
   if (a === "reload") return loadMods();
+  if (a === "clean" && !modsLocked() && !modsWork) {
+    if (await ask(t("txn.clean") + "?", { title: "ViCity", kind: "warning" })) {
+      await modsDo(t("txn.clean"), () => call("clean_backups")).catch(e => toast(String(e), true));
+    }
+    return;
+  }
   if (a !== "add" || modsWork || modsLocked()) return;
   const path = demo
     ? "C:\\Users\\you\\Downloads\\FasterCars-1.2.zip" // i18n-ignore
@@ -4576,6 +4584,22 @@ async function changeLanguage(name: string) {
   if (page === "mods") loadMods();
 }
 
+async function resolvePending() {
+  const shown = await call<Record<string,string>>("pending_files");
+  const paths = Object.keys(shown);
+  if (!paths.length) return;
+  const action = await modal({
+    icon: ICON_MOD, title: t("txn.conflict"),
+    body: `<p>${esc(t("txn.overwrite"))}</p><ul class="changes">${paths.map(p => `<li>${esc(p)}</li>`).join("")}</ul>`,
+    buttons: [{ id: "cancel", label: t("ui.dlg.cancel") }, { id: "keep", label: t("txn.keep") }, { id: "restore", label: t("txn.restore") }],
+  });
+  if (action !== "keep" && action !== "restore") return;
+  await call("resolve_files", { shown, restore: action === "restore" });
+  boot = await call<Boot>("boot");
+  for (const [k,v] of Object.entries(boot.settings)) if (!(k in pending)) values[k] = v;
+  render();
+}
+
 async function start() {
   boot = await call<Boot>("boot");
   for (const [k, v] of Object.entries(boot.settings)) values[k] = v;
@@ -4593,6 +4617,7 @@ async function start() {
   await benchSync(true);
   document.documentElement.classList.add("still");
   render();
+  if (!demo && !boot.rootOk) void resolvePending().catch(e => toast(String(e), true));
   if (boot.restored) toast(t("transaction.e_restored_previous_version", { e: "" }).trim());
   if (want === "detail") scrollSection("world");
   requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove("still")));

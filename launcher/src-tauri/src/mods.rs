@@ -355,6 +355,90 @@ fn companions(d: &Dirs, p: Place, on: bool, name: &str, packages: &Packages) -> 
         .unwrap_or_default()
 }
 
+fn legacy_companions(dir: &Path, name: &str, managed: &HashSet<String>) -> Vec<String> {
+    let mods = mod_files(dir);
+    let stem = |m: &str| {
+        Path::new(m)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let me = name.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for e in entries(dir) {
+        let el = e.to_ascii_lowercase();
+        if el == DISABLED
+            || managed.contains(&el)
+            || mods.iter().any(|m| m.eq_ignore_ascii_case(&e))
+        {
+            continue;
+        }
+        let fits = |s: &str| !s.is_empty() && (el == s || el.starts_with(&format!("{s}.")));
+        let best = mods
+            .iter()
+            .map(|m| stem(m))
+            .filter(|s| fits(s))
+            .map(|s| s.len())
+            .max();
+        let Some(best) = best else { continue };
+        let owners: Vec<&String> = mods
+            .iter()
+            .filter(|m| stem(m).len() == best && fits(&stem(m)))
+            .collect();
+        if owners.len() == 1 && owners[0].to_ascii_lowercase() == me {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Prior launcher versions installed into root/mods only. Adopt once on first listing,
+/// before showing the files the user will confirm. Never claim a changed receipt entry.
+pub fn adopt(d: &Dirs) -> io::Result<()> {
+    let path = d.root.join(RECEIPT);
+    let old = tx::hash(&path)?;
+    let mut packages = receipts(&d.root)?;
+    let managed = managed_names(&d.root);
+    let mut changed = false;
+    for on in [true, false] {
+        let dir = tx::checked(&d.root, &Path::new("mods").join(prefix(on)))?;
+        for name in mod_files(&dir) {
+            let id = format!("{}{name}", prefix(on));
+            if managed.contains(&name.to_ascii_lowercase())
+                || packages
+                    .values()
+                    .any(|f| f.keys().any(|n| n.eq_ignore_ascii_case(&id)))
+                || packages.contains_key(&name)
+            {
+                continue;
+            }
+            let mut files = Files::new();
+            files.insert(id.clone(), live(&d.root, &id)?);
+            for n in legacy_companions(&dir, &name, &managed) {
+                let p = tx::checked(&dir, Path::new(&n))?;
+                let rel = format!("{}{n}", prefix(on));
+                if p.is_dir() {
+                    for (child, h) in tree(&p)? {
+                        files.insert(format!("{rel}/{child}"), h);
+                    }
+                } else {
+                    files.insert(rel, tx::hash(&p)?);
+                }
+            }
+            files.retain(|n, _| !packages.values().any(|f| f.contains_key(n)));
+            packages.insert(name, files);
+            changed = true;
+        }
+    }
+    if changed {
+        tx::apply(
+            &d.root,
+            vec![(RECEIPT.into(), old, Some(serde_json::to_vec(&packages)?))],
+        )?;
+    }
+    Ok(())
+}
+
 // ---------- the list ----------
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -394,6 +478,7 @@ pub struct Folder {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
+    pub bytes: u64,
     pub mods: Vec<Mod>,
     pub folders: Vec<Folder>,
 }
@@ -463,7 +548,11 @@ pub fn list(d: &Dirs) -> Listing {
             }
         }
     }
-    Listing { mods, folders }
+    Listing {
+        mods,
+        folders,
+        bytes: 0,
+    }
 }
 
 // ---------- turning on and off, removing ----------
@@ -597,22 +686,31 @@ fn manage(
                         n = n
                     )));
                 }
-                let data = fs::read(from.join(n))?;
-                if tx::digest(&data) != h {
-                    return Err(io::Error::other(tr!(
-                        "mods.files_changed_review_the_package_again"
-                    )));
-                }
-                changes.push((Path::new("mods").join(&dst), String::new(), Some(data)));
+                changes.push((
+                    Path::new("mods").join(&dst),
+                    String::new(),
+                    Some(tx::Source::Move(Path::new("mods").join(&src), h.clone())),
+                ));
                 moved.insert(dst, h.clone());
             }
-            changes.push((Path::new("mods").join(src), h, None));
+            if trash.is_some() {
+                changes.push((Path::new("mods").join(src), h, None));
+            }
         }
         if trash.is_none() {
-            r.insert(id, moved);
+            r.insert(id.clone(), moved);
         }
-        changes.push((RECEIPT.into(), old, Some(serde_json::to_vec(&r)?)));
-        let backup = tx::apply(root, changes)?;
+        changes.push((
+            RECEIPT.into(),
+            old,
+            Some(tx::Source::Bytes(serde_json::to_vec(&r)?)),
+        ));
+        let backup = tx::execute(
+            root,
+            changes,
+            if trash.is_some() { "remove" } else { "toggle" },
+            || Ok(()),
+        )?;
         if let Some(bin) = trash {
             let mut paths = vec![];
             for (i, n) in names.iter().enumerate() {
@@ -629,6 +727,7 @@ fn manage(
                 ))
             })?;
         }
+        let _ = tx::backups(root, false);
         Ok(names)
     })()
     .map_err(|e| e.to_string())
@@ -928,21 +1027,19 @@ fn commit_with(
             } else {
                 files.insert(path, h.clone());
             }
-            let data = fs::read(st.root.join(n))?;
-            if tx::digest(&data) != *h {
-                return Err(io::Error::other(tr!(
-                    "mods.files_changed_review_the_package_again"
-                )));
-            }
-            changes.push((dest, expected, Some(data)));
+            changes.push((
+                dest,
+                expected,
+                Some(tx::Source::Copy(st.root.join(n), h.clone())),
+            ));
         }
-        packages.insert(id, files);
+        packages.insert(id.clone(), files);
         changes.push((
             RECEIPT.into(),
             st.before[""].clone(),
-            Some(serde_json::to_vec(&packages)?),
+            Some(tx::Source::Bytes(serde_json::to_vec(&packages)?)),
         ));
-        tx::run(root, changes, step)?;
+        tx::execute(root, changes, &id, step)?;
         Ok(st.plan.paths.clone())
     })()
     .map_err(|e| e.to_string())
@@ -1124,6 +1221,27 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn legacy_adoption() {
+        let t = crate::fetch::TempDir::new("legacy-mod").unwrap();
+        let d = Dirs {
+            root: t.0.clone(),
+            user: None,
+        };
+        let m = d.root.join("mods");
+        fs::create_dir_all(m.join("Foo")).unwrap();
+        for n in ["Foo.asi", "Foo.ini", "Foo/data"] {
+            fs::write(m.join(n), n).unwrap();
+        }
+        adopt(&d).unwrap();
+        let shown = list(&d).mods[0].companions.clone();
+        assert_eq!(shown.len(), 2);
+        set_enabled(&d, Place::Install, "Foo.asi", false, &shown).unwrap();
+        assert!(m.join("disabled/Foo/data").is_file());
+        remove(&d, Place::Install, "Foo.asi", false, &shown, &|_| Ok(())).unwrap();
+        assert!(!m.join("disabled/Foo.ini").exists());
+    }
 
     #[test]
     fn discovery_opens_bundled_guides_only() {
