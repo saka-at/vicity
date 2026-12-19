@@ -9,11 +9,15 @@
 //! - the pure part: the steps, reading a run's log ([`measure`]), and what to
 //!   keep and recommend ([`decide`], [`recommend`]); unit tests feed it made-up
 //!   log lines in the engine's format;
-//! - [`Guard`]: a copy of everything a start can change (the settings, the
-//!   game's settings file, the saves, `bin\`, the mods, the add-ons' folders),
-//!   taken before the first run and put back after the last one, also after a
-//!   Stop, a crash of the game or of the launcher (the copy and its journal
-//!   stay in `data\vicity-tune` until they are put back: [`recover`]);
+//! - [`Guard`]: a copy of everything a start can change in the install (the
+//!   settings, `bin\`, the mods, the add-ons' folders), taken before the first
+//!   run and put back after the last one, also after a Stop, a crash of the
+//!   game or of the launcher (the copy and its journal stay in
+//!   `data\vicity-tune` until they are put back: [`recover`]);
+//! - [`RunData`]: the runs' own data folder (a copy of the player's saves,
+//!   storage and game settings in `data\vicity-tune\run-<stamp>`), so that no
+//!   run writes the install's `data\<title id>`; what the runs saved there is
+//!   kept as a backup afterwards, never put back over or dropped;
 //! - [`run`]: the runs themselves.
 //!
 //! Unlike the classic launcher, nothing is applied at the end: the result
@@ -676,14 +680,14 @@ pub fn work_dir(root: &Path) -> PathBuf {
     root.join("data").join("vicity-tune")
 }
 
-/// Everything a start can change, under the install: the settings, the game's settings file and what the launcher
-/// last wrote into it, the saves and the game's storage, `bin\` (the engine's folder: the mod menu, OptiScaler,
-/// DLSS and XeSS are put there, an update of the engine takes its place), the mods folder, the add-ons' own
-/// folders and the game's temporary drive. Not guarded: the logs (each run writes its own, kept), the shader cache
-/// (it only gains the shaders a run compiles) and the game folder (nothing writes there). A link (a junction or a
-/// symbolic link) inside a guarded folder is left as it is, and what it points to is not copied.
-pub fn guarded(title_id: &str) -> Vec<String> {
-    let mut v: Vec<String> = [
+/// Everything a start can change in the install, under it: the settings, `bin\` (the engine's folder: the mod menu,
+/// OptiScaler, DLSS and XeSS are put there, an update of the engine takes its place), the mods folder and the
+/// add-ons' own folders. Not guarded: the logs (each run writes its own, kept), the shader cache (it only gains the
+/// shaders a run compiles), the game folder (nothing writes there) and the game's data folder `data\<title id>`
+/// (the runs play in their own, [`RunData`]: the saves are never put back over what is there). A link (a junction
+/// or a symbolic link) inside a guarded folder is left as it is, and what it points to is not copied.
+pub fn guarded() -> Vec<String> {
+    [
         "vicity.ini",
         "profiles.json",
         "bin",
@@ -696,19 +700,26 @@ pub fn guarded(title_id: &str) -> Vec<String> {
     ]
     .iter()
     .map(|s| (*s).to_owned())
-    .collect();
-    if !title_id.is_empty() {
-        for p in [
-            "settings.ini",
-            "launcher-wrote.ini",
-            "saves",
-            "storage",
-            "temp",
-        ] {
-            v.push(format!("data\\{title_id}\\{p}"));
-        }
-    }
-    v
+    .collect()
+}
+
+/// What a Tune of an earlier version also guarded in the game's data folder, `data\<title id>\<name>`: a journal
+/// may still list them, with their copy in `backup\data\<title id>`. The saves and the storage among them are
+/// never put back ([`keep_old_copies`]); the others are, as then.
+const OLD_TITLE_PLACES: [&str; 5] = [
+    "settings.ini",
+    "launcher-wrote.ini",
+    "saves",
+    "storage",
+    "temp",
+];
+
+/// An entry of an earlier version's journal that is the saves or the storage of a title (`data\<id>\saves`).
+fn is_old_save_place(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('\\').collect();
+    parts.len() == 3
+        && parts[0].eq_ignore_ascii_case("data")
+        && (parts[2].eq_ignore_ascii_case("saves") || parts[2].eq_ignore_ascii_case("storage"))
 }
 
 fn rel_path(rel: &str) -> PathBuf {
@@ -998,12 +1009,13 @@ impl Guard {
         if !bk.is_dir() {
             return None;
         }
-        let mut rels = guarded("");
+        let mut rels = guarded();
+        // An earlier version's copy: the title's folder names the title.
         if let Ok(rd) = fs::read_dir(bk.join("data")) {
             for e in rd.flatten() {
                 if e.path().is_dir() {
                     let tid = e.file_name().to_string_lossy().into_owned();
-                    rels.extend(guarded(&tid).into_iter().skip(guarded("").len()));
+                    rels.extend(OLD_TITLE_PLACES.iter().map(|p| format!("data\\{tid}\\{p}")));
                 }
             }
         }
@@ -1034,6 +1046,12 @@ impl Guard {
         // A copy that is gone cannot be put back by trying again: told, and the journal goes all the same.
         let mut lost = Vec::new();
         for e in &self.journal.entries {
+            // An earlier version's copy of the saves or the storage is never put back over them (the runs' saves
+            // would be lost, and anything an import or a restore put there since): it was kept as a backup instead
+            // ([`keep_old_copies`]).
+            if is_old_save_place(&e.rel) {
+                continue;
+            }
             let cur = self.root.join(rel_path(&e.rel));
             let b = bk.join(rel_path(&e.rel));
             match e.kind {
@@ -1086,7 +1104,10 @@ impl Guard {
             // The lock is held by the caller: the folder is cleared before another launcher can take it.
             let dir = self.dir();
             let _ = fs::remove_file(dir.join("journal.json"));
-            let _ = fs::remove_dir_all(dir.join("backup"));
+            // Never while it holds a copy of saves (an earlier version's, not kept yet): left for the next recovery.
+            if !has_old_copies(&self.root) {
+                let _ = fs::remove_dir_all(dir.join("backup"));
+            }
             // Only once empty: a held lock keeps it (the caller lets go, then removes it).
             let _ = fs::remove_dir(&dir);
         }
@@ -1160,30 +1181,35 @@ fn recover_if(root: &Path, game_runs: fn() -> bool) -> Option<Vec<String>> {
         return None;
     }
     let held = lock(root).ok()?;
-    let r = recover_held(root, game_runs);
+    let r = recover_held(root, game_runs, None);
     drop(held);
     let _ = let_go(root);
     r
 }
 
-/// [`recover`], the lock held.
-pub(crate) fn recover_held(root: &Path, game_runs: fn() -> bool) -> Option<Vec<String>> {
+/// [`recover`], the lock held (and the saves' lock of the title `saves_held`, if one is). The runs' data folders
+/// left behind are kept ([`keep_run`]), an earlier version's copy of the saves made a backup ([`keep_old_copies`]),
+/// then the rest is put back.
+pub(crate) fn recover_held(
+    root: &Path,
+    game_runs: fn() -> bool,
+    saves_held: Option<&str>,
+) -> Option<Vec<String>> {
     let dir = work_dir(root);
-    if !dir.join("journal.json").exists() {
+    let journal = dir.join("journal.json").exists();
+    let runs = run_dirs(root);
+    if !journal && runs.is_empty() && !has_old_copies(root) {
         // The copy was being made when the launcher stopped (the journal comes last): nothing was changed yet.
         let _ = fs::remove_dir_all(dir.join("backup"));
         let _ = fs::remove_file(dir.join("journal.tmp"));
         return None;
     }
-    let Some(g) = Guard::load(root).or_else(|| Guard::rebuild(root)) else {
-        // Neither the journal nor the copy: nothing to put back with.
-        let _ = fs::remove_file(dir.join("journal.json"));
-        return Some(vec![tr!(
-            "tune.copy_lost",
-            path = dir.join("backup").display()
-        )]);
+    let g = if journal {
+        Guard::load(root).or_else(|| Guard::rebuild(root))
+    } else {
+        None
     };
-    if let Some(pid) = g.journal.game_pid
+    if let Some(pid) = g.as_ref().and_then(|g| g.journal.game_pid)
         && game::game_pids().contains(&pid)
     {
         game::end_pid(pid);
@@ -1192,7 +1218,413 @@ pub(crate) fn recover_held(root: &Path, game_runs: fn() -> bool) -> Option<Vec<S
         // A game started meanwhile (the classic launcher): its files are not put back under it.
         return Some(vec![tr!("tune.game_running")]);
     }
-    Some(g.restore())
+    let mut out = Vec::new();
+    for r in &runs {
+        out.extend(keep_run(root, r, saves_held));
+    }
+    let (notices, problems) = keep_old_copies(root, saves_held);
+    out.extend(problems);
+    if journal {
+        match g {
+            Some(g) => out.extend(g.restore()),
+            None => {
+                // Neither the journal nor the copy: nothing to put back with.
+                let _ = fs::remove_file(dir.join("journal.json"));
+                out.push(tr!("tune.copy_lost", path = dir.join("backup").display()));
+            }
+        }
+    } else {
+        // A copy cut short changed nothing; one holding a copy of saves stays until that is kept.
+        if !has_old_copies(root) {
+            let _ = fs::remove_dir_all(dir.join("backup"));
+        }
+        let _ = fs::remove_file(dir.join("journal.tmp"));
+    }
+    out.extend(notices);
+    Some(out)
+}
+
+// ---------- the runs' own data folder ----------
+
+/// A run data folder's name starts so (`run-<yyyyMMdd-HHmmss>`).
+const RUN_PREFIX: &str = "run-";
+/// What the launcher put in a run data folder, written last when it is made.
+const RUN_RECORD: &str = "vicity-run.json";
+
+/// Every file of the saves and storage the launcher put in a run data folder (size and SHA-256): a copy no run
+/// wrote in is told by it from one a run changed.
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+struct RunRecord {
+    title: String,
+    saves: std::collections::BTreeMap<String, (u64, String)>,
+    storage: std::collections::BTreeMap<String, (u64, String)>,
+}
+
+/// The data folder of Tune's or the Benchmark's runs, `data\vicity-tune\run-<stamp>` (made new, never one there
+/// before): the game's data root for the runs (`VICITY_DATA_DIR`, [`start::Opts::data`]), so that no run writes
+/// the install's `data\<title id>`. It holds `<title id>\` with a copy of the player's saves (or a save preset
+/// in place of the story's slots), the storage, the game's settings file and what the launcher last wrote into it,
+/// and an empty `temp`. Made and kept with the title's saves' lock held.
+pub struct RunData {
+    root: PathBuf,
+    dir: PathBuf,
+    title: String,
+}
+
+impl RunData {
+    /// A new run data folder for the title, with the save preset `preset` (a zip) when given, else Play's bundled
+    /// save when the player has none.
+    pub(crate) fn make(root: &Path, title_id: &str, preset: Option<&Path>) -> R<RunData> {
+        let base = work_dir(root);
+        let made = (|| -> io::Result<PathBuf> {
+            fs::create_dir_all(&base)?;
+            let stamp = start::stamp();
+            for n in 0..1000 {
+                let name = if n == 0 {
+                    format!("{RUN_PREFIX}{stamp}")
+                } else {
+                    format!("{RUN_PREFIX}{stamp}-{n}")
+                };
+                let d = base.join(name);
+                // Exclusively: a folder that is there already is never taken.
+                match fs::create_dir(&d) {
+                    Ok(()) => return Ok(d),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::ErrorKind::AlreadyExists.into())
+        })();
+        let dir = made.map_err(|e| tr!("tune.run_data_failed", error = e))?;
+        let rd = RunData {
+            root: root.to_path_buf(),
+            dir,
+            title: title_id.to_owned(),
+        };
+        if let Err(e) = rd.fill(preset) {
+            // Only copies, made a moment ago: no run has played in it.
+            let _ = remove_no_follow(&rd.dir);
+            return Err(tr!("tune.run_data_failed", error = e));
+        }
+        Ok(rd)
+    }
+
+    fn fill(&self, preset: Option<&Path>) -> R<()> {
+        let at = |p: &Path, e: io::Error| format!("{}: {e}", p.display());
+        let live = self.root.join("data").join(&self.title);
+        let t = self.dir.join(&self.title);
+        fs::create_dir(&t).map_err(|e| at(&t, e))?;
+        for n in ["saves", "storage"] {
+            let src = live.join(n);
+            if is_link(&src) && fs::metadata(&src).is_err() {
+                // A link to a drive that is not there: the runs would play without the player's save.
+                return Err(tr!("tune.link_missing", path = src.display()));
+            }
+            if fs::metadata(&src).is_ok_and(|m| m.is_dir()) {
+                copy_dir(&src, &t.join(n)).map_err(|e| at(&src, e))?;
+            }
+        }
+        fs::create_dir_all(t.join("saves")).map_err(|e| at(&t, e))?;
+        for n in ["settings.ini", "launcher-wrote.ini"] {
+            let src = live.join(n);
+            if src.is_file() {
+                copy_file(&src, &t.join(n)).map_err(|e| at(&src, e))?;
+            }
+        }
+        fs::create_dir(t.join("temp")).map_err(|e| at(&t, e))?;
+        match preset {
+            Some(zip) => crate::bench::install_preset(&self.dir, &self.title, zip)?,
+            None => start::bundled_into(&self.root, &self.dir, &self.title)?,
+        }
+        let rec = RunRecord {
+            title: self.title.clone(),
+            saves: crate::saves::listing(&t.join("saves")).map_err(|e| at(&t, e))?,
+            storage: crate::saves::listing(&t.join("storage")).map_err(|e| at(&t, e))?,
+        };
+        let file = self.dir.join(RUN_RECORD);
+        (|| -> io::Result<()> {
+            use std::io::Write as _;
+            let mut f = fs::File::create(&file)?;
+            f.write_all(&serde_json::to_vec_pretty(&rec).map_err(io::Error::other)?)?;
+            f.sync_all()
+        })()
+        .map_err(|e| at(&file, e))
+    }
+
+    /// The game's data root for the runs.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// After the runs (their games gone): what they saved kept, the rest removed ([`keep_run`]). The problems.
+    pub(crate) fn keep(self) -> Vec<String> {
+        keep_run(&self.root, &self.dir, Some(&self.title))
+    }
+}
+
+/// The run data folders in `data\vicity-tune` (real folders only: a link there is left alone).
+fn run_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(work_dir(root))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(RUN_PREFIX))
+        .map(|e| e.path())
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !is_reparse(&m)))
+        .collect();
+    v.sort();
+    v
+}
+
+/// A junction, a symbolic link, a mount point or any other reparse point (FILE_ATTRIBUTE_REPARSE_POINT).
+fn is_reparse(m: &fs::Metadata) -> bool {
+    if m.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// A real folder (no reparse point).
+fn real_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !is_reparse(&m))
+}
+
+/// Removes `p` and everything in it, a file at a time, never through a reparse point: a junction or a link (at
+/// `p` or anywhere in it) is removed itself, and what it leads to is never looked into or touched. A missing `p`
+/// is fine.
+pub(crate) fn remove_no_follow(p: &Path) -> io::Result<()> {
+    let m = match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    if is_reparse(&m) {
+        return fs::remove_dir(p).or_else(|_| fs::remove_file(p));
+    }
+    if m.is_dir() {
+        for e in fs::read_dir(p)? {
+            remove_no_follow(&e?.path())?;
+        }
+        return fs::remove_dir(p);
+    }
+    if m.permissions().readonly() {
+        let mut perm = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = fs::set_permissions(p, perm);
+    }
+    fs::remove_file(p)
+}
+
+/// The run's logs (the crash log, the stalls the engine wrote into its data root) into `logs\<run folder>`, kept as
+/// a run's logs always are. Nothing is read through a reparse point.
+fn keep_logs(root: &Path, run: &Path, problems: &mut Vec<String>) {
+    fn go(base: &Path, d: &Path, to: &Path, problems: &mut Vec<String>) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_reparse(&m) {
+                continue;
+            }
+            if m.is_dir() {
+                go(base, &p, to, problems);
+            } else if is_log(&p)
+                && let Ok(rel) = p.strip_prefix(base)
+            {
+                let dest = to.join(rel);
+                let moved = dest
+                    .parent()
+                    .map_or(Ok(()), fs::create_dir_all)
+                    .and_then(|()| fs::rename(&p, &dest));
+                if let Err(x) = moved {
+                    problems.push(format!("{}: {x}", p.display()));
+                }
+            }
+        }
+    }
+    let name = run.file_name().unwrap_or_default();
+    go(run, run, &root.join("logs").join(name), problems);
+}
+
+/// Runs `f` with the title's saves' lock (taken here unless `held` names the title: the caller holds it).
+fn with_saves_lock<T>(
+    root: &Path,
+    title_id: &str,
+    held: Option<&str>,
+    f: impl FnOnce() -> T,
+) -> Result<T, String> {
+    if held.is_some_and(|h| h.eq_ignore_ascii_case(title_id)) {
+        return Ok(f());
+    }
+    let _lock = crate::saves::lock(root, title_id)?;
+    Ok(f())
+}
+
+/// A run data folder after its runs (or found by the recovery): the saves and the storage are moved (renamed: the
+/// folder is the launcher's own) into a new rolling backup of the title, `data\<title id>\auto-backups\save-<stamp>`,
+/// with its manifest, so that what the game wrote is kept and its pruning can later prove each file. A copy no run
+/// wrote in (every file as the launcher's record of it lists it) is the launcher's alone, and goes. Then the rest
+/// (the copies of the game's settings, its temporary drive) goes, its logs kept ([`keep_logs`]), never through a
+/// junction or a link ([`remove_no_follow`]). Anything that cannot be kept leaves the whole folder as it is, for the
+/// next recovery. The problems.
+fn keep_run(root: &Path, run: &Path, saves_held: Option<&str>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let record: Option<RunRecord> = fs::read(run.join(RUN_RECORD))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let titles: Vec<PathBuf> = fs::read_dir(run)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| real_dir(p))
+        .collect();
+    for t in titles {
+        let id = t
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let saves = t.join("saves");
+        let storage = t.join("storage");
+        if fs::symlink_metadata(&saves).is_err() && fs::symlink_metadata(&storage).is_err() {
+            continue;
+        }
+        let unchanged = record.as_ref().is_some_and(|r| {
+            r.title.eq_ignore_ascii_case(&id)
+                && crate::saves::listing(&saves).is_ok_and(|l| l == r.saves)
+                && crate::saves::listing(&storage).is_ok_and(|l| l == r.storage)
+        });
+        if unchanged {
+            // Every file one the launcher copied there, its hash as the record has it: no run saved in it.
+            for p in [&saves, &storage] {
+                if let Err(e) = remove_no_follow(p) {
+                    problems.push(format!("{}: {e}", p.display()));
+                }
+            }
+            continue;
+        }
+        let kept = with_saves_lock(root, &id, saves_held, || {
+            crate::saves::keep_moved(
+                &root.join("data").join(&id),
+                "auto-backups",
+                &saves,
+                &storage,
+                crate::saves::NOTE_RUN,
+            )
+        });
+        match kept {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => problems.push(format!("{}: {e}", t.display())),
+            Err(e) => problems.push(e),
+        }
+        if real_dir(&saves) || real_dir(&storage) {
+            problems.push(tr!("tune.run_saves_left", path = t.display()));
+        }
+    }
+    if !problems.is_empty() {
+        return problems;
+    }
+    keep_logs(root, run, &mut problems);
+    if problems.is_empty()
+        && let Err(e) = remove_no_follow(run)
+    {
+        problems.push(format!("{}: {e}", run.display()));
+    }
+    problems
+}
+
+/// Whether an earlier version's copy (`backup\data\<title id>\saves` or `storage`) is still there.
+fn has_old_copies(root: &Path) -> bool {
+    old_copy_titles(root)
+        .iter()
+        .any(|t| real_dir(&t.join("saves")) || real_dir(&t.join("storage")))
+}
+
+fn old_copy_titles(root: &Path) -> Vec<PathBuf> {
+    fs::read_dir(work_dir(root).join("backup").join("data"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| real_dir(p))
+        .collect()
+}
+
+/// Whether a folder holds nothing but folders (no file, no link).
+fn only_folders(p: &Path) -> bool {
+    match fs::symlink_metadata(p) {
+        Err(_) => true,
+        Ok(m) if m.is_dir() && !is_reparse(&m) => {
+            fs::read_dir(p).is_ok_and(|rd| rd.flatten().all(|e| only_folders(&e.path())))
+        }
+        Ok(_) => false,
+    }
+}
+
+/// Removes empty folders only (never a file or a link: one left in makes it fail).
+fn remove_empty(p: &Path) -> io::Result<()> {
+    if !real_dir(p) {
+        return Ok(());
+    }
+    for e in fs::read_dir(p)? {
+        remove_empty(&e?.path())?;
+    }
+    fs::remove_dir(p)
+}
+
+/// An earlier version's Tune copied the saves and the storage to put them back: they are not put back (what the
+/// runs saved, an import or a restore made since would be lost). The copy is made a backup of the title by renames,
+/// `data\<title id>\backups\<stamp>` with its manifest and the note "Before Tune (kept)", which the player can
+/// restore from Saves. (The notices for the player, the problems.)
+fn keep_old_copies(root: &Path, saves_held: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut notices = Vec::new();
+    let mut problems = Vec::new();
+    for t in old_copy_titles(root) {
+        let id = t
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let saves = t.join("saves");
+        let storage = t.join("storage");
+        if !real_dir(&saves) && !real_dir(&storage) {
+            continue;
+        }
+        if only_folders(&saves) && only_folders(&storage) {
+            // Not one file in it: nothing to keep.
+            for p in [&saves, &storage] {
+                if let Err(e) = remove_empty(p) {
+                    problems.push(format!("{}: {e}", p.display()));
+                }
+            }
+            continue;
+        }
+        let kept = with_saves_lock(root, &id, saves_held, || {
+            crate::saves::keep_moved(
+                &root.join("data").join(&id),
+                "backups",
+                &saves,
+                &storage,
+                crate::saves::NOTE_TUNE_KEPT,
+            )
+        });
+        match kept {
+            Ok(Ok(Some(b))) => notices.push(tr!("tune.saves_kept", id = b)),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => problems.push(format!("{}: {e}", t.display())),
+            Err(e) => problems.push(e),
+        }
+    }
+    (notices, problems)
 }
 
 // ---------- the runs ----------
@@ -1246,8 +1678,9 @@ pub struct Ctx<'a> {
 }
 
 /// Runs Tune for `target` fps, on the player's own save or on the save preset `save` (`saves\presets\<save>.zip`,
-/// swapped in for the story's slots as the Benchmark does). Nothing is changed for good: everything a start
-/// changes, the save among it, is put back before this returns (see [`Guard`]).
+/// swapped in for the story's slots as the Benchmark does), both in the runs' own data folder ([`RunData`]: the
+/// player's saves are never written, and what the runs saved is kept as a backup). Nothing else is changed for
+/// good: everything a start changes in the install is put back before this returns (see [`Guard`]).
 pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) -> R<Report> {
     if !(1..=MAX_TARGET).contains(&target) {
         return Err(tr!("tune.bad_target", target = target, max = MAX_TARGET));
@@ -1308,7 +1741,7 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
             return Err(e);
         }
     };
-    if let Some(p) = recover_held(root, game::running)
+    if let Some(p) = recover_held(root, game::running, Some(&title.title_id))
         && !p.is_empty()
     {
         return Err(tr!("tune.not_all_put_back", problems = p.join("\n")));
@@ -1324,15 +1757,15 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
             runs: runs.to_vec(),
         });
     };
-    // A change of the saves cut short is finished or undone first: the guard copies the saves and puts that copy
-    // back afterwards (a half-done change would come back with it).
+    // A change of the saves cut short is finished or undone first: the runs play on a copy of the saves, which would
+    // hold the half-done change.
     if let Err(e) = crate::saves::recover_under(&saves_held, root, &title.title_id) {
         drop(held);
         let _ = let_go(root);
         return Err(e);
     }
     say("copying", 0, 0, &runs);
-    let mut guard = match Guard::take(root, &guarded(&title.title_id)) {
+    let mut guard = match Guard::take(root, &guarded()) {
         Ok(g) => g,
         Err(e) => {
             drop(held);
@@ -1350,14 +1783,19 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
         let why = format!("{}: {e}", script.display());
         failed = Some((why.clone(), why));
     }
-    // The preset's story in place of the player's, under the guard: put back with the rest.
-    if failed.is_none()
-        && let Some((_, zip)) = &preset
-    {
-        let (res, english) =
-            crate::i18n::with_english(|| crate::bench::install_preset(root, &title.title_id, zip));
-        if let Err(e) = res {
-            failed = Some((english.of(&e), e));
+    // The runs' own data folder: a copy of the player's saves (the preset's story in place of theirs), kept after.
+    let mut run_data: Option<RunData> = None;
+    if failed.is_none() {
+        let (res, english) = crate::i18n::with_english(|| {
+            RunData::make(
+                root,
+                &title.title_id,
+                preset.as_ref().map(|p| p.1.as_path()),
+            )
+        });
+        match res {
+            Ok(rd) => run_data = Some(rd),
+            Err(e) => failed = Some((english.of(&e), e)),
         }
     }
     for (i, st) in STEPS.iter().enumerate() {
@@ -1382,6 +1820,7 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
             adjust: Some(&adjust),
             tune: true,
             saves: Some(&saves_held),
+            data: run_data.as_ref().map(RunData::dir),
         };
         // The report file is read by the developers: its line in English, the window's in the player's language.
         let (res, english) = crate::i18n::with_english(|| start::start_with(&inp, &|_| {}, &opts));
@@ -1482,12 +1921,14 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
     }
     job.end_all();
     drop(job);
-    let restore_problems = if game::running() {
+    // What the runs wrote is kept (never put back over or dropped), whether or not a game runs now: theirs are gone.
+    let mut restore_problems = run_data.map(RunData::keep).unwrap_or_default();
+    restore_problems.extend(if game::running() {
         // A game started meanwhile (another window, the classic launcher): its files are not put back under it.
         vec![tr!("tune.game_running")]
     } else {
         guard.restore()
-    };
+    });
     stopped |= cx.stop.load(Ordering::SeqCst);
     let outcome = final_outcome(
         target,
@@ -2199,6 +2640,10 @@ mod tests {
         );
         write(&root.join("mods").join("sixm_host.dll"), "host");
         write(&root.join("ultrawide").join("uw-options.ini"), "res_x = 1");
+    }
+
+    /// What an earlier version's runs did to the game's data folder (they played in it).
+    fn mess_up_data(root: &Path) {
         write(
             &root.join("data").join("ABC").join("settings.ini"),
             "lod_scale = 0.5\r\n",
@@ -2208,31 +2653,28 @@ mod tests {
             "lod_scale=0.5\r\n",
         );
         write(
-            &root
-                .join("data")
-                .join("ABC")
-                .join("saves")
-                .join("0009")
-                .join("SARC0001~a")
-                .join("s.bin"),
-            "autosaved over",
+            &root.join(SLOT).join("SARC0001~x").join("v9").join("0"),
+            "the run saved",
         );
-        write(
-            &root
-                .join("data")
-                .join("ABC")
-                .join("saves")
-                .join("0009")
-                .join("SARC0002~b")
-                .join("s.bin"),
-            "new",
-        );
-        fs::remove_dir_all(root.join("data").join("ABC").join("saves").join("empty")).unwrap();
         write(
             &root.join("data").join("ABC").join("storage").join("x.bin"),
             "storage",
         );
     }
+
+    /// An earlier version's guarded places: the game's data folder too.
+    fn old_guarded(title_id: &str) -> Vec<String> {
+        let mut v = guarded();
+        v.extend(
+            OLD_TITLE_PLACES
+                .iter()
+                .map(|p| format!("data\\{title_id}\\{p}")),
+        );
+        v
+    }
+
+    /// The live saves' container in the tests' install.
+    const SLOT: &str = "data\\ABC\\saves\\0009";
 
     #[test]
     fn everything_is_put_back() {
@@ -2250,7 +2692,7 @@ mod tests {
                 .unwrap();
         }
         let before = snapshot(&root);
-        let mut g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let mut g = Guard::take(&root, &guarded()).unwrap();
         assert!(work_dir(&root).join("journal.json").is_file());
         let input = t.0.join("in.txt");
         write(&input, INPUT_SCRIPT);
@@ -2286,7 +2728,7 @@ mod tests {
         let root = t.0.join("install");
         install(&root);
         let before = snapshot(&root);
-        let mut g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let mut g = Guard::take(&root, &guarded()).unwrap();
         g.note(None, None);
         mess_up(&root);
         // The launcher stops here (closed, crashed): the guard is lost, the journal stays.
@@ -2319,9 +2761,9 @@ mod tests {
         let t = tmp("tune-lock");
         let root = t.0.join("install");
         install(&root);
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let g = Guard::take(&root, &guarded()).unwrap();
         let held = lock(&root).unwrap();
-        assert!(Guard::take(&root, &guarded("ABC")).is_err());
+        assert!(Guard::take(&root, &guarded()).is_err());
         #[cfg(windows)]
         {
             assert!(running_elsewhere(&root));
@@ -2339,7 +2781,7 @@ mod tests {
         let root = t.0.join("install");
         install(&root);
         let before = snapshot(&root);
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let g = Guard::take(&root, &guarded()).unwrap();
         write(&root.join("bin").join("winmm.dll"), "optiscaler");
         // Held open without sharing, as a game still running holds a file.
         #[cfg(windows)]
@@ -2383,7 +2825,7 @@ mod tests {
         let root = t.0.join("install");
         install(&root);
         assert!(!pending(&root));
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let g = Guard::take(&root, &guarded()).unwrap();
         assert!(pending(&root));
         assert!(g.restore().is_empty());
         assert!(!pending(&root));
@@ -2394,36 +2836,19 @@ mod tests {
         let t = tmp("tune-missing");
         let root = t.0.join("install");
         install(&root);
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
-        write(
-            &root.join("data").join("ABC").join("saves").join("new.bin"),
-            "played meanwhile",
-        );
+        let g = Guard::take(&root, &guarded()).unwrap();
+        write(&root.join("bin").join("new.dll"), "made meanwhile");
         write(
             &root.join("vicity.ini"),
             "FrameRate=Uncapped
 ",
         );
-        // The copy of the saves is gone (another launcher put it back and removed it, or it was deleted by hand).
-        fs::remove_dir_all(
-            work_dir(&root)
-                .join("backup")
-                .join("data")
-                .join("ABC")
-                .join("saves"),
-        )
-        .unwrap();
+        // The copy of bin\ is gone (another launcher put it back and removed it, or it was deleted by hand).
+        fs::remove_dir_all(work_dir(&root).join("backup").join("bin")).unwrap();
         let problems = g.restore();
         assert_eq!(problems.len(), 1, "{problems:?}");
-        let saves = root.join("data").join("ABC").join("saves");
-        assert!(saves.join("new.bin").is_file());
-        assert!(
-            saves
-                .join("0009")
-                .join("SARC0001~a")
-                .join("s.bin")
-                .is_file()
-        );
+        assert!(root.join("bin").join("new.dll").is_file());
+        assert!(root.join("bin").join("vicity-engine.exe").is_file());
         // The rest was put back; a copy that is gone cannot be tried again, so nothing waits for it.
         assert!(
             fs::read_to_string(root.join("vicity.ini"))
@@ -2438,7 +2863,7 @@ mod tests {
         let t = tmp("tune-nothing");
         let root = t.0.join("install");
         install(&root);
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let g = Guard::take(&root, &guarded()).unwrap();
         drop(g);
         fs::write(work_dir(&root).join("journal.json"), "{").unwrap();
         fs::remove_dir_all(work_dir(&root).join("backup")).unwrap();
@@ -2450,12 +2875,13 @@ mod tests {
     }
 
     #[test]
-    fn a_rebuilt_journal_finds_the_title_with_nothing_of_it_there_before() {
+    fn a_rebuilt_old_journal_puts_back_the_settings_and_never_the_saves() {
         let t = tmp("tune-rebuild-new");
         let root = t.0.join("install");
         install(&root);
         fs::remove_dir_all(root.join("data")).unwrap();
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
+        // An earlier version's copy, its title's folder in it with nothing of the title there before.
+        let g = Guard::take(&root, &old_guarded("ABC")).unwrap();
         write(
             &root.join("data").join("ABC").join("settings.ini"),
             "made by the run",
@@ -2468,7 +2894,12 @@ mod tests {
         fs::write(work_dir(&root).join("journal.json"), "").unwrap();
         assert_eq!(recover_if(&root, no_game), Some(Vec::new()));
         assert!(!root.join("data").join("ABC").join("settings.ini").exists());
-        assert!(!root.join("data").join("ABC").join("saves").exists());
+        // The saves are never put back (here: taken away): what is there stays.
+        assert_eq!(
+            fs::read_to_string(root.join("data").join("ABC").join("saves").join("s.bin")).unwrap(),
+            "x"
+        );
+        assert!(!work_dir(&root).exists());
     }
 
     #[cfg(windows)]
@@ -2490,7 +2921,7 @@ mod tests {
             .success();
         assert!(ok);
         fs::remove_dir(&gone).unwrap();
-        assert!(Guard::take(&root, &guarded("ABC")).is_err());
+        assert!(Guard::take(&root, &guarded()).is_err());
         assert!(is_link(&link));
         assert!(!pending(&root));
         fs::remove_dir(&link).unwrap();
@@ -2502,7 +2933,7 @@ mod tests {
         let root = t.0.join("install");
         install(&root);
         let mut before = snapshot(&root);
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let g = Guard::take(&root, &guarded()).unwrap();
         mess_up(&root);
         drop(g);
         // A power cut left it empty.
@@ -2520,7 +2951,7 @@ mod tests {
         let t = tmp("tune-gamerunning");
         let root = t.0.join("install");
         install(&root);
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let g = Guard::take(&root, &guarded()).unwrap();
         mess_up(&root);
         drop(g);
         let problems = recover_if(&root, || true).unwrap();
@@ -2540,7 +2971,7 @@ mod tests {
         let t = tmp("tune-newdirs");
         let root = t.0.join("install");
         install(&root);
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let g = Guard::take(&root, &guarded()).unwrap();
         write(
             &root.join("bin").join("logs").join("run.log"),
             "a run's log",
@@ -2575,7 +3006,7 @@ mod tests {
             .status
             .success();
         assert!(ok);
-        let g = Guard::take(&root, &guarded("ABC")).unwrap();
+        let g = Guard::take(&root, &guarded()).unwrap();
         // Not copied: the copy has no MyMod.
         assert!(
             !work_dir(&root)
@@ -2624,17 +3055,448 @@ mod tests {
 
     #[test]
     fn guarded_places() {
-        let g = guarded("7952987A");
-        for want in [
-            "vicity.ini",
-            "bin",
-            "mods",
-            "data\\7952987A\\saves",
-            "data\\7952987A\\settings.ini",
-        ] {
+        let g = guarded();
+        for want in ["vicity.ini", "bin", "mods", "vise"] {
             assert!(g.iter().any(|x| x == want), "{want}");
         }
         assert!(!g.iter().any(|x| x.contains("logs") || x.contains("cache")));
-        assert!(!guarded("").iter().any(|x| x.starts_with("data")));
+        // The game's data folder is never put back: the runs play in their own.
+        assert!(!g.iter().any(|x| x.starts_with("data")));
+        assert!(is_old_save_place("data\\7952987A\\saves"));
+        assert!(is_old_save_place("data\\7952987A\\Storage"));
+        assert!(!is_old_save_place("data\\7952987A\\settings.ini"));
+        assert!(!is_old_save_place("saves"));
+    }
+
+    // ---- the runs' own data folder ----
+
+    /// Every file under `dir`, with its bytes (nothing else is compared).
+    fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn go(base: &Path, d: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for e in fs::read_dir(d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    go(base, &p, out);
+                } else {
+                    let rel = p.strip_prefix(base).unwrap().display().to_string();
+                    out.insert(rel, fs::read(&p).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        go(dir, dir, &mut out);
+        out
+    }
+
+    fn sha(p: &Path) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(fs::read(p).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The backups in `data\ABC\<folder>`.
+    fn backups(root: &Path, folder: &str) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(root.join("data").join("ABC").join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The backup's manifest lists exactly its files (the note and itself left out), each with its SHA-256.
+    fn manifest_matches(b: &Path) -> Vec<String> {
+        let m: serde_json::Value =
+            serde_json::from_slice(&fs::read(b.join("vicity-manifest.json")).unwrap()).unwrap();
+        assert_eq!(m["layout"], "backup");
+        let mut listed = Vec::new();
+        for f in m["files"].as_array().unwrap() {
+            let path = f["path"].as_str().unwrap().to_owned();
+            let p = b.join(rel_path(&path.replace('/', "\\")));
+            assert_eq!(f["sha256"].as_str().unwrap(), sha(&p), "{path}");
+            assert_eq!(f["size"].as_u64().unwrap(), fs::metadata(&p).unwrap().len());
+            listed.push(path);
+        }
+        let mut there: Vec<String> = files(b)
+            .into_keys()
+            .map(|k| k.replace('\\', "/"))
+            .filter(|k| k != "vicity-manifest.json" && k != "vicity-backup.txt")
+            .collect();
+        there.sort();
+        listed.sort();
+        assert_eq!(listed, there);
+        listed
+    }
+
+    /// What the game does in a run's data folder: a new version of a slot, a new file in its storage, its crash log.
+    fn play_in(data: &Path) {
+        let t = data.join("ABC");
+        write(
+            &t.join("saves")
+                .join("0009")
+                .join("SARC0001~x")
+                .join("v9")
+                .join("0"),
+            "the run saved",
+        );
+        write(&t.join("storage").join("new.bin"), "the run's storage");
+        write(&t.join("crashes.log"), "a crash");
+        write(&t.join("temp").join("t.bin"), "temporary");
+    }
+
+    /// Something an import puts into the live saves while the runs play.
+    fn import_into_live(root: &Path) {
+        write(
+            &root.join(SLOT).join("SARC0002~imp").join("v1").join("0"),
+            "imported",
+        );
+    }
+
+    fn with_storage(root: &Path) {
+        write(
+            &root
+                .join("data")
+                .join("ABC")
+                .join("storage")
+                .join("mine.bin"),
+            "my storage",
+        );
+    }
+
+    #[test]
+    fn a_session_keeps_what_its_runs_saved_and_never_writes_the_live_saves() {
+        let t = tmp("tune-rundata");
+        let root = t.0.join("install");
+        install(&root);
+        with_storage(&root);
+        let live = root.join("data").join("ABC");
+        let saves_lock = crate::saves::lock(&root, "ABC").unwrap();
+        let rd = RunData::make(&root, "ABC", None).unwrap();
+        let data = rd.dir().to_path_buf();
+        assert!(data.starts_with(work_dir(&root)));
+        assert!(
+            data.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(RUN_PREFIX)
+        );
+        // The copy the runs play on.
+        assert_eq!(
+            files(&data.join("ABC").join("saves")),
+            files(&live.join("saves"))
+        );
+        assert_eq!(
+            files(&data.join("ABC").join("storage")),
+            files(&live.join("storage"))
+        );
+        assert_eq!(
+            fs::read(data.join("ABC").join("settings.ini")).unwrap(),
+            fs::read(live.join("settings.ini")).unwrap()
+        );
+        assert!(!data.join("ABC").join("launcher-wrote.ini").exists());
+        assert_eq!(
+            fs::read_dir(data.join("ABC").join("temp")).unwrap().count(),
+            0
+        );
+        // A second one is another folder.
+        let other = RunData::make(&root, "ABC", None).unwrap();
+        assert_ne!(other.dir(), rd.dir());
+        assert!(other.keep().is_empty());
+
+        play_in(&data);
+        import_into_live(&root);
+        let live_before = files(&live.join("saves"));
+        let storage_before = files(&live.join("storage"));
+        let problems = rd.keep();
+        assert!(problems.is_empty(), "{problems:?}");
+        drop(saves_lock);
+        // The live saves and storage as they were, the import among them.
+        assert_eq!(files(&live.join("saves")), live_before);
+        assert_eq!(files(&live.join("storage")), storage_before);
+        assert!(live_before.keys().any(|k| k.contains("SARC0002~imp")));
+        // What the run saved is a rolling backup with its manifest.
+        let b = backups(&root, "auto-backups");
+        assert_eq!(b.len(), 1, "{b:?}");
+        let id = b[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(id.starts_with("save-"));
+        let listed = manifest_matches(&b[0]);
+        assert!(
+            listed.contains(&"0009/SARC0001~x/v9/0".to_owned()),
+            "{listed:?}"
+        );
+        assert!(listed.contains(&"0009/SARC0001~a/s.bin".to_owned()));
+        assert!(listed.contains(&"storage/new.bin".to_owned()));
+        assert!(listed.contains(&"storage/mine.bin".to_owned()));
+        assert_eq!(
+            fs::read_to_string(b[0].join("vicity-backup.txt")).unwrap(),
+            crate::saves::NOTE_RUN
+        );
+        // The Saves page lists it.
+        assert!(
+            crate::saves::list(&root, "ABC")
+                .backups
+                .iter()
+                .any(|x| x.id == id)
+        );
+        // The rest of the run's folder went; its log is kept.
+        assert!(!data.exists());
+        assert_eq!(
+            fs::read_to_string(
+                root.join("logs")
+                    .join(data.file_name().unwrap())
+                    .join("ABC")
+                    .join("crashes.log")
+            )
+            .unwrap(),
+            "a crash"
+        );
+    }
+
+    #[test]
+    fn a_run_copy_nothing_wrote_in_goes_as_its_record_proves() {
+        let t = tmp("tune-rundata-same");
+        let root = t.0.join("install");
+        install(&root);
+        with_storage(&root);
+        let before = snapshot(&root);
+        let rd = RunData::make(&root, "ABC", None).unwrap();
+        let data = rd.dir().to_path_buf();
+        // The game's settings and its temporary drive are not saves.
+        write(
+            &data.join("ABC").join("settings.ini"),
+            "lod_scale = 0.5\r\n",
+        );
+        write(&data.join("ABC").join("temp").join("t.bin"), "temporary");
+        assert!(rd.keep().is_empty());
+        assert!(backups(&root, "auto-backups").is_empty());
+        assert!(!data.exists());
+        assert_eq!(snapshot(&root), before);
+    }
+
+    #[test]
+    fn a_session_cut_short_keeps_its_saves_and_an_import_made_meanwhile() {
+        let t = tmp("tune-rundata-crash");
+        let root = t.0.join("install");
+        install(&root);
+        let live = root.join("data").join("ABC");
+        let mut g = Guard::take(&root, &guarded()).unwrap();
+        g.note(None, None);
+        let rd = RunData::make(&root, "ABC", None).unwrap();
+        let data = rd.dir().to_path_buf();
+        mess_up(&root);
+        play_in(&data);
+        import_into_live(&root);
+        let live_before = files(&live);
+        // The launcher stops here (closed, crashed).
+        drop(g);
+        drop(rd);
+        assert!(pending(&root));
+        let problems = recover_if(&root, no_game).expect("there was something to do");
+        assert!(problems.is_empty(), "{problems:?}");
+        // The import is there, nothing of the live data folder changed but the new backup beside it.
+        let mut live_after = files(&live);
+        live_after.retain(|k, _| !k.starts_with("auto-backups"));
+        assert_eq!(live_after, live_before);
+        let b = backups(&root, "auto-backups");
+        assert_eq!(b.len(), 1);
+        assert!(manifest_matches(&b[0]).contains(&"0009/SARC0001~x/v9/0".to_owned()));
+        assert_eq!(
+            fs::read_to_string(b[0].join("0009").join("SARC0001~x").join("v9").join("0")).unwrap(),
+            "the run saved"
+        );
+        // The install's own files were put back.
+        assert!(
+            fs::read_to_string(root.join("vicity.ini"))
+                .unwrap()
+                .contains("FrameRate=60")
+        );
+        assert!(!pending(&root));
+        assert!(!work_dir(&root).exists());
+        assert!(recover_if(&root, no_game).is_none());
+    }
+
+    #[test]
+    fn a_save_preset_goes_into_the_run_copy_only() {
+        let t = tmp("tune-rundata-preset");
+        let root = t.0.join("install");
+        install(&root);
+        let live = root.join("data").join("ABC");
+        let before = files(&live);
+        let zip = t.0.join("preset.zip");
+        {
+            use std::io::Write as _;
+            let mut z = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+            z.start_file(
+                "saves/SARC0003~p/v1/0",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            z.write_all(b"preset story").unwrap();
+            z.finish().unwrap();
+        }
+        let rd = RunData::make(&root, "ABC", Some(&zip)).unwrap();
+        let slot = crate::bench::slot_in(rd.dir(), "ABC");
+        assert_eq!(
+            fs::read_to_string(slot.join("SARC0003~p").join("v1").join("0")).unwrap(),
+            "preset story"
+        );
+        assert_eq!(files(&live), before);
+        // No run played on it: the copy is the launcher's own, as its record proves, and goes.
+        let data = rd.dir().to_path_buf();
+        assert!(rd.keep().is_empty());
+        assert!(!data.exists());
+        assert_eq!(files(&live), before);
+        assert!(backups(&root, "auto-backups").is_empty());
+    }
+
+    #[test]
+    fn an_older_journals_copy_of_the_saves_becomes_a_backup() {
+        let t = tmp("tune-oldjournal");
+        let root = t.0.join("install");
+        install(&root);
+        with_storage(&root);
+        let live = root.join("data").join("ABC");
+        let original_save = fs::read(root.join(SLOT).join("SARC0001~a").join("s.bin")).unwrap();
+        let original_settings = fs::read(live.join("settings.ini")).unwrap();
+        // An earlier version's Tune: it copied the game's data folder too, and its runs played in it.
+        let g = Guard::take(&root, &old_guarded("ABC")).unwrap();
+        assert!(
+            work_dir(&root)
+                .join("backup")
+                .join("data")
+                .join("ABC")
+                .join("saves")
+                .is_dir()
+        );
+        mess_up(&root);
+        mess_up_data(&root);
+        import_into_live(&root);
+        let saves_before = files(&live.join("saves"));
+        let storage_before = files(&live.join("storage"));
+        drop(g);
+        let problems = recover_if(&root, no_game).expect("there was something to put back");
+        // One notice: the copy is kept as a backup, the saves keep what the runs wrote.
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(files(&live.join("saves")), saves_before);
+        assert_eq!(files(&live.join("storage")), storage_before);
+        // The game's settings are put back as before.
+        assert_eq!(
+            fs::read(live.join("settings.ini")).unwrap(),
+            original_settings
+        );
+        assert!(!live.join("launcher-wrote.ini").exists());
+        let b = backups(&root, "backups");
+        assert_eq!(b.len(), 1, "{b:?}");
+        let id = b[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(problems[0].contains(&id), "{problems:?}");
+        assert_eq!(
+            fs::read_to_string(b[0].join("vicity-backup.txt")).unwrap(),
+            "Before Tune (kept)"
+        );
+        let listed = manifest_matches(&b[0]);
+        assert!(
+            listed.contains(&"0009/SARC0001~a/s.bin".to_owned()),
+            "{listed:?}"
+        );
+        assert!(listed.contains(&"storage/mine.bin".to_owned()));
+        assert!(!listed.iter().any(|l| l.contains("SARC0001~x")));
+        assert_eq!(
+            fs::read(b[0].join("0009").join("SARC0001~a").join("s.bin")).unwrap(),
+            original_save
+        );
+        assert!(!pending(&root));
+        assert!(!work_dir(&root).exists());
+    }
+
+    #[test]
+    fn an_older_copy_cut_short_is_kept_and_never_removed_whole() {
+        let t = tmp("tune-oldpartial");
+        let root = t.0.join("install");
+        install(&root);
+        // An earlier version's copy being made when the launcher stopped: no journal yet, the saves in it.
+        let bk_saves = work_dir(&root)
+            .join("backup")
+            .join("data")
+            .join("ABC")
+            .join("saves");
+        write(
+            &bk_saves.join("0009").join("SARC0001~a").join("s.bin"),
+            "my save",
+        );
+        let live_before = files(&root.join("data").join("ABC").join("saves"));
+        let problems = recover_if(&root, no_game).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let b = backups(&root, "backups");
+        assert_eq!(b.len(), 1);
+        manifest_matches(&b[0]);
+        assert_eq!(
+            files(&root.join("data").join("ABC").join("saves")),
+            live_before
+        );
+        assert!(!work_dir(&root).exists());
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, to: &Path) {
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_a_run_folder_is_never_followed() {
+        let t = tmp("tune-rundata-junction");
+        let root = t.0.join("install");
+        install(&root);
+        let outside = t.0.join("outside");
+        write(&outside.join("sentinel.txt"), "keep me");
+        write(&outside.join("deep").join("x.log"), "not the run's log");
+        // After the runs.
+        let rd = RunData::make(&root, "ABC", None).unwrap();
+        let data = rd.dir().to_path_buf();
+        junction(&data.join("ABC").join("temp").join("link"), &outside);
+        junction(&data.join("top-link"), &outside);
+        assert!(rd.keep().is_empty());
+        assert!(!data.exists());
+        // At a recovery, a link inside the saves too.
+        let rd = RunData::make(&root, "ABC", None).unwrap();
+        let data = rd.dir().to_path_buf();
+        junction(&data.join("ABC").join("temp").join("link"), &outside);
+        junction(&data.join("ABC").join("saves").join("link"), &outside);
+        drop(rd);
+        let problems = recover_if(&root, no_game).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            fs::read_to_string(outside.join("sentinel.txt")).unwrap(),
+            "keep me"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("deep").join("x.log")).unwrap(),
+            "not the run's log"
+        );
+        // The saves holding the link were kept (as they are: a link is never read through, so no manifest).
+        let b = backups(&root, "auto-backups");
+        assert_eq!(b.len(), 1);
+        assert!(is_link(&b[0].join("link")));
+        assert!(!b[0].join("vicity-manifest.json").exists());
+        fs::remove_dir(b[0].join("link")).unwrap();
+        // The remover alone: the link goes, never what it leads to.
+        let d = t.0.join("d");
+        fs::create_dir_all(&d).unwrap();
+        junction(&d.join("j"), &outside);
+        remove_no_follow(&d).unwrap();
+        assert!(!d.exists());
+        assert!(outside.join("sentinel.txt").is_file());
     }
 }

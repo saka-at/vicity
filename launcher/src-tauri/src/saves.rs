@@ -48,6 +48,10 @@ const NOTE_PRESET: &str = "Before loading a preset"; // i18n-ignore
 const NOTE_BUNDLED: &str = "Before the bundled save was put in place"; // i18n-ignore
 const NOTE_UNDONE: &str = "Set aside when an interrupted change was undone"; // i18n-ignore
 const NOTE_LEFTOVER: &str = "Copy of what an earlier launcher left"; // i18n-ignore
+/// What Tune's or the Benchmark's runs played on and wrote (their own data folder, kept: see `tune::RunData`).
+pub(crate) const NOTE_RUN: &str = "Played in Tune or the Benchmark"; // i18n-ignore
+/// The copy of the saves an earlier Tune took to put back, kept instead (the saves keep what its runs wrote).
+pub(crate) const NOTE_TUNE_KEPT: &str = "Before Tune (kept)"; // i18n-ignore
 
 /// A backup's note as the window shows it.
 fn note_shown(note: &str) -> String {
@@ -57,6 +61,8 @@ fn note_shown(note: &str) -> String {
         NOTE_PRESET => tr!("saves.note.preset"),
         NOTE_BUNDLED => tr!("saves.note.bundled"),
         NOTE_UNDONE => tr!("saves.note.undone"),
+        NOTE_RUN => tr!("saves.note.tune_run"),
+        NOTE_TUNE_KEPT => tr!("saves.note.tune_kept"),
         _ => match note.strip_prefix(NOTE_LEFTOVER) {
             Some(rest) => format!("{} {}", tr!("saves.note.leftover"), rest.trim()),
             None => note.to_owned(),
@@ -1797,6 +1803,77 @@ pub fn recover_title(root: &Path, title_id: &str) -> R<()> {
 pub(crate) fn ready_for_play(_lock: &Lock, root: &Path, title_id: &str) -> R<()> {
     finish_changes(root, title_id)?;
     leftovers_block(root, title_id)
+}
+
+// ---------- the launcher's own copies of the saves, kept as backups ----------
+
+/// Every file under `dir` (`/`-separated, with its size and SHA-256), as a backup's manifest lists them. A missing
+/// folder has none; a link in it is an error.
+pub(crate) fn listing(dir: &Path) -> io::Result<Files> {
+    files_of(dir, &[])
+}
+
+/// A folder of the launcher's own holding saves and the game's storage (Tune's runs, an earlier Tune's copy), made
+/// a backup of the title's folder `dir` by renames (nothing there is replaced: each goes to a new name): `saves`
+/// at its top, `storage` in `storage`, the note, and the list. `folder` is "auto-backups" (the id
+/// `save-<stamp>`) or "backups" (`<stamp>`). Nothing is copied or deleted, and nothing of the title's own saves is
+/// touched. Its id; None when neither folder is there.
+pub(crate) fn keep_moved(
+    dir: &Path,
+    folder: &str,
+    saves: &Path,
+    storage: &Path,
+    note: &str,
+) -> io::Result<Option<String>> {
+    let is_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !is_reparse(&m));
+    let (s, st) = (is_dir(saves), is_dir(storage));
+    if !s && !st {
+        return Ok(None);
+    }
+    if s && let Some(n) = reserved_in(saves) {
+        return Err(io::Error::other(tr!("saves.reserved_name", name = n)));
+    }
+    if is_link(dir) {
+        return Err(link_at(dir));
+    }
+    mkdirs(dir, Path::new(folder))?;
+    let base = dir.join(folder);
+    let prefix = if folder == "auto-backups" {
+        "save-"
+    } else {
+        ""
+    };
+    let mut id = crate::start::stamp();
+    while there(&base.join(format!("{prefix}{id}")))
+        || there(&base.join(format!("{prefix}{id}.vicity-part")))
+    {
+        id = next_second(&id);
+    }
+    let name = format!("{prefix}{id}");
+    let to = base.join(&name);
+    if s {
+        place(saves, &to)?;
+    } else {
+        mkdir_new(&to)?;
+    }
+    if st {
+        place(storage, &to.join("storage"))?;
+    }
+    if !note.is_empty() {
+        step()?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to.join(NOTE))?;
+        f.write_all(note.as_bytes())?;
+        f.sync_all()?;
+    }
+    // (A link in it is kept as it is, the link itself: nothing is read through it, so it gets no list, and the
+    // launcher never deletes it.)
+    if link_under(&to)?.is_none() {
+        seal(&to)?;
+    }
+    Ok(Some(name))
 }
 
 // ---------- what earlier launchers left ----------

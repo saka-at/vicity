@@ -197,8 +197,12 @@ pub fn shown_settings(s: &Settings, sc: &scenario::Scenario) -> Vec<(String, Str
 
 /// The title's save slot under the install (`gate.ps1`'s `$slot`).
 fn slot(root: &Path, title_id: &str) -> PathBuf {
-    root.join("data")
-        .join(title_id)
+    slot_in(&root.join("data"), title_id)
+}
+
+/// The title's save slot under a data folder (the install's `data`, or a run's own).
+pub(crate) fn slot_in(data: &Path, title_id: &str) -> PathBuf {
+    data.join(title_id)
         .join("saves")
         .join("0009000000000001")
         .join(format!(
@@ -271,9 +275,14 @@ fn link_below(d: &Path) -> Option<PathBuf> {
 /// takes, so the Benchmark and Tune do not touch a save that has one: the player's slots there would be replaced
 /// without a copy to put back, and a link inside a story slot would be deleted with the slot and never made again.
 pub fn save_link(root: &Path, title_id: &str) -> Option<PathBuf> {
-    let sl = slot(root, title_id);
-    // `saves` itself (and the folders above it) may be links: the guard takes and puts back the folder it reaches.
-    let saves = root.join("data").join(title_id).join("saves");
+    save_link_in(&root.join("data"), title_id)
+}
+
+/// [`save_link`] under a data folder (the install's `data`, or a run's own).
+fn save_link_in(data: &Path, title_id: &str) -> Option<PathBuf> {
+    let sl = slot_in(data, title_id);
+    // `saves` itself (and the folders above it) may be links: the copy for the runs reads the folder it reaches.
+    let saves = data.join(title_id).join("saves");
     let is_link = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     let on_the_way = sl
         .ancestors()
@@ -317,13 +326,14 @@ fn all_dirs(d: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The preset's story slots in place of the save's (`gate.ps1`'s `Install-Save`): the player's profile stays. Only
-/// under the guard: the saves folder is put back after the run.
-pub fn install_preset(root: &Path, title_id: &str, zip: &Path) -> R<()> {
-    if let Some(l) = save_link(root, title_id) {
+/// The preset's story slots in place of the save's (`gate.ps1`'s `Install-Save`) under the data folder `data`: the
+/// player's profile stays. Only into the runs' own data folder (a copy the launcher made there, see
+/// `tune::RunData`), never the install's.
+pub fn install_preset(data: &Path, title_id: &str, zip: &Path) -> R<()> {
+    if let Some(l) = save_link_in(data, title_id) {
         return Err(tr!("bench.save_link", path = l.display()));
     }
-    let sl = slot(root, title_id);
+    let sl = slot_in(data, title_id);
     let t = crate::fetch::TempDir::new("bench-save")?;
     crate::fetch::unzip_capped(
         zip,
@@ -489,6 +499,7 @@ fn run_once(
     zip: &Path,
     guard: &mut Guard,
     job: &tune::Job,
+    data: &Path,
     live: &Path,
     recorded: &Path,
     say: &dyn Fn(&'static str, u64),
@@ -503,7 +514,6 @@ fn run_once(
         ));
     }
     say("preparing", 0);
-    install_preset(root, &title.title_id, zip).map_err(fail)?;
     fs::write(live, "").map_err(|e| fail(format!("{}: {e}", live.display())))?;
     let _ = fs::remove_file(recorded);
     let nominal = sc.nominal();
@@ -541,7 +551,7 @@ fn run_once(
         format!("build input=scenario:{}", sha256_text(&sc.hashed_text())),
     );
     add(&mut lines, format!("build save=preset:{}", sha256(zip)));
-    let crash_log = root.join("data").join(&title.title_id).join("crashes.log");
+    let crash_log = data.join(&title.title_id).join("crashes.log");
     let crash_from = fs::metadata(&crash_log).map_or(0, |m| m.len());
     add(&mut lines, "setting gate.window=foreground".into());
     add(&mut lines, "setting gate.pictures=off".into());
@@ -553,6 +563,7 @@ fn run_once(
         adjust: Some(&adjust),
         tune: true,
         saves: Some(saves),
+        data: Some(data),
     };
     // The report file is read by the developers: its line in English, the window's in the player's language.
     let (res, english) = crate::i18n::with_english(|| start::start_with(inp, &|_| {}, &opts));
@@ -1951,7 +1962,7 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
             return Err(e);
         }
     };
-    if let Some(p) = tune::recover_held(root, game::running)
+    if let Some(p) = tune::recover_held(root, game::running, Some(&title.title_id))
         && !p.is_empty()
     {
         drop(held);
@@ -1983,7 +1994,7 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
         return Err(e);
     }
     say(Pass::Standard, 0, 1, "copying", 0);
-    let mut guard = match Guard::take(root, &tune::guarded(&title.title_id)) {
+    let mut guard = match Guard::take(root, &tune::guarded()) {
         Ok(g) => g,
         Err(e) => {
             drop(held);
@@ -2000,6 +2011,8 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
     let mut out: Vec<PassReport> = Vec::new();
     let mut stopped = false;
     let mut engine = String::new();
+    // Each run's own data folder (the preset's save in a copy of the player's), kept after the last game is gone.
+    let mut run_data: Vec<tune::RunData> = Vec::new();
     'passes: for (index, &pass) in passes.iter().enumerate() {
         let mut attempt = 0;
         // A second run of the pass under way: the first stays in the report until the second has ended.
@@ -2018,20 +2031,32 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
                     say(pass, index, attempt, phase, secs);
                 }
             };
-            let r = run_once(
-                cx,
-                &inp,
-                pass,
-                &sc,
-                &title,
-                &zip,
-                &mut guard,
-                &job,
-                &live,
-                &recorded,
-                &say_run,
-                &saves_held,
-            );
+            say_run("preparing", 0);
+            let (made, english) = crate::i18n::with_english(|| {
+                tune::RunData::make(root, &title.title_id, Some(&zip))
+            });
+            let r = match made {
+                Ok(rd) => {
+                    let dir = rd.dir().to_path_buf();
+                    run_data.push(rd);
+                    run_once(
+                        cx,
+                        &inp,
+                        pass,
+                        &sc,
+                        &title,
+                        &zip,
+                        &mut guard,
+                        &job,
+                        &dir,
+                        &live,
+                        &recorded,
+                        &say_run,
+                        &saves_held,
+                    )
+                }
+                Err(e) => Err((english.of(&e), e)),
+            };
             let mut rep = PassReport {
                 pass,
                 comparable: false,
@@ -2131,11 +2156,14 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
     }
     job.end_all();
     drop(job);
-    let restore_problems = if game::running() {
+    // What the runs wrote is kept (never put back over or dropped), whether or not a game runs now: theirs are gone.
+    let mut restore_problems: Vec<String> =
+        run_data.into_iter().flat_map(tune::RunData::keep).collect();
+    restore_problems.extend(if game::running() {
         vec![tr!("bench.game_running")]
     } else {
         guard.restore()
-    };
+    });
     drop(held);
     let _ = tune::let_go(root);
     let _ = fs::remove_file(&live);
@@ -2333,7 +2361,7 @@ mod tests {
                 ("saves/Player~preset/0", "the preset's profile"),
             ],
         );
-        install_preset(&root, "7952987A", &zip).unwrap();
+        install_preset(&root.join("data"), "7952987A", &zip).unwrap();
         let mut names = dir_names(&sl);
         names.sort();
         assert_eq!(
@@ -2351,7 +2379,7 @@ mod tests {
         // A zip without story slots changes nothing.
         let empty = t.join("empty.zip");
         zip_of(&empty, &[("readme.txt", "x")]);
-        assert!(install_preset(&root, "7952987A", &empty).is_err());
+        assert!(install_preset(&root.join("data"), "7952987A", &empty).is_err());
         assert!(sl.join("SARC0000~new").is_dir());
         // No profile: refused before anything.
         assert!(!has_profile(&t.join("other"), "7952987A"));
@@ -2716,7 +2744,7 @@ mod tests {
         assert_eq!(save_link(&root, "7952987A"), Some(saves.join(top)));
         let zip = t.join("chapter-3-car-service.zip");
         zip_of(&zip, &[("saves/SARC0000~new/v1/0", "preset story")]);
-        assert!(install_preset(&root, "7952987A", &zip).is_err());
+        assert!(install_preset(&root.join("data"), "7952987A", &zip).is_err());
         assert_eq!(
             fs::read_to_string(away.join(&below).join("SARC0000~mine").join("0")).unwrap(),
             "my story"
@@ -2727,7 +2755,7 @@ mod tests {
         fs::create_dir_all(deep.parent().unwrap()).unwrap();
         junction(&deep, &away);
         assert_eq!(save_link(&root, "7952987A"), Some(deep.clone()));
-        assert!(install_preset(&root, "7952987A", &zip).is_err());
+        assert!(install_preset(&root.join("data"), "7952987A", &zip).is_err());
         assert!(deep.join(&below).is_dir());
         fs::remove_dir(&deep).unwrap();
         // One inside another folder of the slot is not touched by the preset, and is no reason to refuse.
