@@ -2424,7 +2424,10 @@ fn waits_report(frames: f64) {
 pub(crate) fn peek_ready(view: &View) -> Option<bool> {
     let View::Placed(false, resource, desc) = view else { return None };
     let key = crate::resource::placed_desc_key(resource);
-    with_registry(|r| r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| e.hosted.ready()))
+    with_registry(|r| {
+        let at = address(desc);
+        r.entries.get(&at).or_else(|| first_waiting(r, at, true)).filter(|e| e.key == key).map(|e| e.hosted.ready())
+    })
 }
 
 /// The host texture and view description for a record of the registry's
@@ -2433,8 +2436,22 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
 /// and clamped to the levels it holds. Else why not (counted): no entry, one
 /// of another description, no memory (address 0, not counted here), a mip
 /// handle with no texture yet.
+///
+/// Views a list owns (`crate::descriptor::host` `make`: staged views, a
+/// list's single slots) are made as the list is recorded, before the
+/// submission that runs it takes the queued ops (its lists are recorded
+/// before `Host::submit` is called with them, and their steps run there
+/// before the drain): a mip handle's first texture that no drain has sent
+/// is found too, as main finds it as the entry from its exchange on, since
+/// its copies go ahead of every list recorded after the exchange (review
+/// r4 of #83b, S1). Title slots, which lists already sent read, are made
+/// by [`hold`].
 pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
-    with_registry(|r| find(r, view)).take()
+    let found = with_registry(|r| find(r, view, true));
+    if found.waiting {
+        add(FIRST_LIST_VIEWS, 1);
+    }
+    found.take()
 }
 
 /// What the registry has for a record ([`find`]): the texture and the view
@@ -2446,11 +2463,14 @@ pub(crate) struct Found {
     miss: Option<usize>,
     /// The view's first level is not the entry's.
     clamped: bool,
+    /// Found a mip handle's first texture waiting for its drain, with no
+    /// entry ([`first_waiting`]).
+    waiting: bool,
 }
 
 impl Found {
     fn none(miss: Miss, count: Option<usize>) -> Found {
-        Found { texture: Err(miss), miss: count, clamped: false }
+        Found { texture: Err(miss), miss: count, clamped: false, waiting: false }
     }
 
     /// The texture and the view words, counted.
@@ -2465,15 +2485,19 @@ impl Found {
     }
 }
 
-/// [`lookup`], in the registry as it stands under its lock.
-fn find(r: &Registry, view: &View) -> Found {
+/// [`lookup`], in the registry as it stands under its lock: the entry, or
+/// with none a mip handle's first texture waiting for its drain
+/// ([`first_waiting`]; one no drain has sent only if `unsent`).
+fn find(r: &Registry, view: &View, unsent: bool) -> Found {
     let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other, None) };
     let address = address(desc);
     if address == 0 {
         return Found::none(Miss::NoMemory, None);
     }
     let key = crate::resource::placed_desc_key(resource);
-    let e = match r.entries.get(&address) {
+    let entry = r.entries.get(&address);
+    let waiting = entry.is_none();
+    let e = match entry.or_else(|| first_waiting(r, address, unsent)) {
         Some(e) if e.key == key => e,
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
@@ -2481,7 +2505,7 @@ fn find(r: &Registry, view: &View) -> Found {
     };
     let clamped = e.first != crate::resource::first_mip(desc);
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
-        return Found { texture: Err(Miss::Other), miss: None, clamped };
+        return Found { texture: Err(Miss::Other), miss: None, clamped, waiting: false };
     };
     let held = shown_from(
         e.shape.held,
@@ -2491,9 +2515,22 @@ fn find(r: &Registry, view: &View) -> Found {
     // (A view of no texture is left as it was where the texture holds all
     // its levels.)
     if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && e.shape.held > 0 {
-        return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
+        return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped, waiting: false };
     }
-    Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
+    Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped, waiting }
+}
+
+/// A mip handle's first texture exchanged while it has no entry, waiting
+/// for the drain that sends it ([`handle_shows`]): the first of those
+/// waiting, which main has as the entry from its exchange on (the later
+/// ones wait behind it there too, review r4 of #83b, S2); one no drain has
+/// sent only if `unsent` (a texture shared with another handle and sent
+/// for it is ready before this handle's own drain).
+fn first_waiting(r: &Registry, address: u64, unsent: bool) -> Option<&Entry> {
+    if r.waiting.is_empty() {
+        return None;
+    }
+    r.waiting.get(&address)?.first().filter(|e| unsent || e.hosted.ready())
 }
 
 /// Moves a texture view's levels (description words) to a host texture
@@ -2840,15 +2877,18 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// this.)
 ///
 /// A mip handle's first texture that no drain has sent ([`handle_shows`]:
-/// no entry, it waits) is judged here as the entry it is from its exchange
-/// on main, and the slot is never made of it before that drain: what main
-/// holds is held the same way; what main makes at once (the slot showed
-/// another texture, or a record copied in) is held on what it shows until
-/// the drain that sends the texture ([`Held`]'s `at_drain`, [`due`]), which
-/// makes it ahead of its submission's lists, after the copies: the texture
-/// is shown from that submission, as on main (where lists of earlier ones
-/// read it unfilled), and the slot never reads null for it (review r3 of
-/// #83b, N2).
+/// no entry, it waits; the first of those waiting) is judged here as the
+/// entry it is from its exchange on main, and a title slot is never made of
+/// it before that drain: what main holds is held the same way; what main
+/// makes at once (the slot showed another texture, or a record copied in)
+/// is held on what it shows until the drain that sends the texture
+/// ([`Held`]'s `at_drain`, [`due`]), which makes it ahead of its
+/// submission's lists, after the copies: the texture is shown from that
+/// submission, as on main (where lists of earlier ones read it unfilled),
+/// and the slot never reads null for it (review r3 of #83b, N2). One sent
+/// already (shared with another handle and sent for it) is made as an
+/// entry's (review r4, S2). Views made for lists are not title slots: they
+/// find the waiting texture as main does ([`lookup`], review r4, S1).
 ///
 /// The slot is made of the texture judged here ([`Hold::Make`]'s
 /// [`Found`]), read under the same lock: a mip handle's texture is
@@ -2886,7 +2926,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
-        let texture = find(r, view);
+        let texture = find(r, view, false);
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
@@ -2894,13 +2934,21 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let entry = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone());
+        // The entry, or a first texture waiting that a drain sent already
+        // (shared with another handle, sent for it: [`first_waiting`]).
+        let entry = r
+            .entries
+            .get(&address)
+            .or_else(|| first_waiting(r, address, false))
+            .filter(|e| e.key == new_key)
+            .map(|e| e.hosted.clone());
         // A mip handle's first texture, which no drain has sent: no entry
         // yet, it waits ([`handle_shows`]). Judged as the entry it is from
-        // its exchange on main (review r3 of #83b, N2), and never made now.
+        // its exchange on main (review r3 of #83b, N2; the first of those
+        // waiting, as there, review r4 S2), and never made now.
         let first = match (&entry, &texture.texture) {
             (None, Err(Miss::Creation)) => {
-                r.waiting.get(&address).and_then(|w| w.last()).filter(|e| e.key == new_key).map(|e| e.hosted.clone())
+                first_waiting(r, address, true).filter(|e| e.key == new_key).map(|e| e.hosted.clone())
             }
             _ => None,
         };
@@ -2983,24 +3031,19 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // shows the texture from that drain's submission, as on main; the
         // others are held as main holds them (rows 2 and 3 of the r3
         // review's table).
-        // The hold is noted under the registry's lock: the drain that sends
-        // the texture makes it the entry under the lock, and asks the held
-        // slots due after ([`handle_sent`], [`due`]), so it finds this one
-        // if the judgement found the texture waiting.
         let at_drain = waits && !keep;
-        let begun = if waits {
+        if waits {
             add(FIRST_HELD + class, 1);
-            Some(hold_noted(&mut self::held(), handle, key, new.clone(), class, at_drain))
-        } else {
-            if !keep {
-                r.show(handle, view, &texture);
-            }
-            None
-        };
-        (texture, Ok((new, class, early, keep || waits, at_drain, begun, diag)))
+            // (Noted null for another handle before: held for this one now,
+            // review r4's first nit.)
+            r.unborn_forget(handle);
+        } else if !keep {
+            r.show(handle, view, &texture);
+        }
+        (texture, Ok((new, class, early, keep || waits, at_drain, diag)))
     });
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
-    let (new, class, early, keep, at_drain, begun, diag) = match found {
+    let (new, class, early, keep, at_drain, diag) = match found {
         Ok(found) => found,
         Err(released) => {
             // No texture to show: the making reads null (and counts why),
@@ -3020,10 +3063,20 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         }
     };
     if keep {
-        let begun = match begun {
-            Some(begun) => begun,
-            None => hold_noted(held.get_or_insert_with(self::held), handle, key, new, class, at_drain),
-        };
+        let guard = held.get_or_insert_with(self::held);
+        let begun = hold_noted(guard, handle, key, new.clone(), class, at_drain);
+        // Held until the drain that sends the texture, noted after the
+        // registry's lock (not under it, review r4's third nit): the drain
+        // sets it sent, makes it the entry, then asks the held slots due
+        // under this lock ([`due`]). Sent by now, that drain may have asked
+        // before this hold was there: judged again here, as it would be.
+        if at_drain && new.ready() {
+            if let Some(h) = guard.get_mut(&handle) {
+                h.due = true;
+            }
+            drop(held);
+            return hold(handle, key, view, for_draw);
+        }
         // (Held until its drain: counted as the slot is made then.)
         if begun && !at_drain {
             exposed(class, early);
@@ -3516,15 +3569,19 @@ pub(crate) fn handle_released(handle: u64) {
 /// submission in its drain among them.
 ///
 /// A handle's first texture waits too while no drain has sent it (#83b):
-/// a slot made of it before (a live slot the title gave a view of the
+/// a title slot made of it before (a live slot the title gave a view of the
 /// handle over another texture's, made at once by [`hold`]) would be read
-/// by lists ahead of its copies. Until its drain a making finds no texture
-/// at the handle ([`Miss::Creation`]); [`hold`] judges it on the waiting
-/// texture and holds the slot on what it shows: until that drain, which
-/// makes it, where main made it at once; as main holds it otherwise (review
-/// r3 of #83b, N2). A slot made of a view of the handle before any texture
-/// was exchanged reads null, noted ([`Registry::unborn`]) so that the drain
-/// that sends the first makes the slot again.
+/// by lists already sent, ahead of its copies. Until its drain a title
+/// slot's making finds no texture at the handle ([`Miss::Creation`]);
+/// [`hold`] judges it on the first waiting texture and holds the slot on
+/// what it shows: until that drain, which makes it, where main made it at
+/// once; as main holds it otherwise (review r3 of #83b, N2). Views made for
+/// lists (staged views, a list's single slots, [`lookup`]) find the first
+/// waiting texture, as main finds its entry: those lists are recorded after
+/// the exchange and run after the drain that sends it (review r4, S1). A
+/// slot made of a view of the handle before any texture was exchanged reads
+/// null, noted ([`Registry::unborn`]) so that the drain that sends the
+/// first makes the slot again.
 ///
 /// A texture already sent (a kept one drained before) replaces the entry
 /// at once, and those waiting before it are passed over. A staged view of
@@ -3548,9 +3605,14 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             chain: Default::default(),
         };
         if waits {
-            r.waiting.entry(handle).or_default().push(entry);
+            let waiting = r.waiting.entry(handle).or_default();
+            waiting.push(entry);
             add(HANDLE_WAITED, 1);
-            return false;
+            // The handle's first texture (no entry, none waiting before
+            // it): the one views made for lists find from here on
+            // ([`lookup`]), as main's entry from its exchange; a staged
+            // view made before is made again.
+            return waiting.len() == 1 && !r.entries.contains_key(&handle);
         }
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
@@ -5104,6 +5166,10 @@ mod at {
     pub(super) const FIRST_HELD: usize = 97;
     pub(super) const FIRST_AT_DRAIN: usize = 103;
     pub(super) const FIRST_AT_DRAIN_RUNNING: usize = 104;
+    /// Views made for lists (`super::lookup`) that found a handle's first
+    /// texture waiting for its drain, as main finds its entry (review r4
+    /// of #83b, S1).
+    pub(super) const FIRST_LIST_VIEWS: usize = 105;
     /// Two each, as the video ones (of them only the title's objects): a
     /// lock's write of a texture the host writes or wrote, uploaded into its
     /// own host copy ([`super::lock_written`]).
@@ -5319,7 +5385,8 @@ pub(crate) fn report(frames: f64) {
          {handles_waiting}; makings of a volume's view judged the same texture at another residency {:.2}; makings \
          of a handle's view while its first texture waited, held on what the slot showed, by what it showed \
          (same/nothing/copied/another/in place/moved): {}; of those held until that drain, made by it {:.2}, of them \
-         with a submission before it still running {:.2}",
+         with a submission before it still running {:.2}; views made for lists that found a handle's first texture \
+         waiting {:.2}",
         per(HANDLE_WAITED),
         per(HANDLE_SENT),
         per(HANDLE_PASSED),
@@ -5328,6 +5395,7 @@ pub(crate) fn report(frames: f64) {
         by(FIRST_HELD, SHOWED),
         per(FIRST_AT_DRAIN),
         per(FIRST_AT_DRAIN_RUNNING),
+        per(FIRST_LIST_VIEWS),
     );
     tracing::debug!(
         "  texture events per frame, slots showing a texture whose memory the title released (the console's slot \
@@ -6881,5 +6949,214 @@ mod handle_publish_tests {
             handle_released(h);
             handle_released(o);
         }
+    }
+
+    /// Review r4, S1. A view made for a list (a staged view, a list's
+    /// single slot: `crate::descriptor::host` `make` -> [`lookup`]) between
+    /// a handle's first exchange and its drain finds the texture, as main
+    /// finds it as the entry from its exchange: the list is recorded after
+    /// the exchange and runs after the drain that sends it. (r4: no
+    /// texture, the first appearance one submission late.)
+    #[test]
+    fn r4_s1_a_list_view_finds_the_waiting_first_texture() {
+        let hh = fresh_handle();
+        assert!(matches!(lookup(&view(&KEY_H, hh)), Err(Miss::Creation)));
+        let (sh, h) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, sh, h.clone());
+        let between = lookup(&view(&KEY_H, hh));
+        assert!(
+            matches!(&between, Ok((t, _)) if Arc::ptr_eq(t, &h)),
+            "a list recorded between the exchange and the drain binds no texture where main binds it"
+        );
+        h.set_sent(1);
+        handle_sent(hh, &h);
+        assert!(matches!(lookup(&view(&KEY_H, hh)), Ok((t, _)) if Arc::ptr_eq(&t, &h)));
+        handle_released(hh);
+    }
+
+    /// Review r4, S1. With two waiting, a list view finds the first, as
+    /// main's entry; the second once a drain sends it, as on main.
+    #[test]
+    fn r4_s1_a_list_view_finds_the_first_of_two_waiting() {
+        let hh = fresh_handle();
+        let (s1, t1) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, s1, t1.clone());
+        let (s2, t2) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, s2, t2.clone());
+        assert!(matches!(lookup(&view(&KEY_H, hh)), Ok((t, _)) if Arc::ptr_eq(&t, &t1)));
+        t1.set_sent(1);
+        handle_sent(hh, &t1);
+        assert!(matches!(lookup(&view(&KEY_H, hh)), Ok((t, _)) if Arc::ptr_eq(&t, &t1)));
+        t2.set_sent(2);
+        handle_sent(hh, &t2);
+        assert!(matches!(lookup(&view(&KEY_H, hh)), Ok((t, _)) if Arc::ptr_eq(&t, &t2)));
+        handle_released(hh);
+    }
+
+    /// Review r4, S2 (its probe P1). Two exchanges of a handle wait; the
+    /// drain sends the first only. Main: the first is the entry from its
+    /// exchange, a slot of another texture is made of it at once and read
+    /// filled from that drain's submission. The slot is made of it by that
+    /// drain. (r4: held for the second, made one drain later.)
+    #[test]
+    fn r4_s2_two_waiting_the_drain_of_the_first_makes_the_slot() {
+        let (hx, hh, slot) = (fresh_handle(), fresh_handle(), fresh_slot());
+        let (sx, x) = texture(&KEY_X);
+        x.set_sent(1);
+        handle_shows(hx, KEY_X, 0, sx, x.clone());
+        assert!(matches!(make(slot, 1, &view(&KEY_X, hx)), Made::Shows(_)));
+        let (s1, t1) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, s1, t1.clone());
+        let (s2, t2) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, s2, t2.clone());
+        let made = make(slot, 2, &view(&KEY_H, hh));
+        never_unsent(&made);
+        assert!(matches!(made, Made::Kept));
+        t1.set_sent(2);
+        handle_sent(hh, &t1);
+        assert!(drain_makes(hh, slot), "the drain that sends the first does not make the slot");
+        assert!(
+            matches!(make(slot, 2, &view(&KEY_H, hh)), Made::Shows(t) if Arc::ptr_eq(&t, &t1)),
+            "the handle's texture shown one drain later than on main"
+        );
+        // The next drain sends the second: the slot, showing the first in
+        // place, is held on it until the second's copy runs first, as main
+        // holds it (none has finished, in a test); never null.
+        t2.set_sent(3);
+        handle_sent(hh, &t2);
+        assert!(drain_makes(hh, slot));
+        let made = make(slot, 2, &view(&KEY_H, hh));
+        assert!(matches!(&made, Made::Kept) || matches!(&made, Made::Shows(t) if Arc::ptr_eq(t, &t2)));
+        slot_freed(slot);
+        handle_released(hh);
+        handle_released(hx);
+    }
+
+    /// Review r4, S2 (P1b). The same with a slot that showed nothing, held
+    /// as main holds it: judged on the first, flipped at its drain once its
+    /// copy runs first. (r4: judged on the second, held past that drain.)
+    #[test]
+    fn r4_s2_two_waiting_a_slot_that_showed_nothing_flips_at_the_first() {
+        let (hh, slot) = (fresh_handle(), fresh_slot());
+        let (s1, t1) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, s1, t1.clone());
+        let (s2, t2) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, s2, t2.clone());
+        let made = make(slot, 1, &view(&KEY_H, hh));
+        never_unsent(&made);
+        assert!(matches!(made, Made::Kept));
+        t1.set_sent(1);
+        handle_sent(hh, &t1);
+        assert!(drain_makes(hh, slot), "the drain that sends the first does not make the slot");
+        assert!(
+            matches!(make(slot, 1, &view(&KEY_H, hh)), Made::Shows(t) if Arc::ptr_eq(&t, &t1)),
+            "held past the drain main flips it at"
+        );
+        not_shown(slot);
+        handle_released(hh);
+    }
+
+    /// Review r4, S2 (P3). One texture exchanged for two handles; the drain
+    /// sends it for the first. Main: the texture is the second's entry from
+    /// its exchange, a slot of another texture written with the second's
+    /// view is made of it at once and read filled from that drain. The
+    /// slot is made of it by that drain. (r4: held until the second's own
+    /// drain, one later.)
+    #[test]
+    fn r4_s2_a_texture_shared_by_two_handles_shows_from_its_first_drain() {
+        let (hx, ha, hb, slot) = (fresh_handle(), fresh_handle(), fresh_handle(), fresh_slot());
+        let (sx, x) = texture(&KEY_X);
+        x.set_sent(1);
+        handle_shows(hx, KEY_X, 0, sx, x.clone());
+        assert!(matches!(make(slot, 1, &view(&KEY_X, hx)), Made::Shows(_)));
+        let (s, t) = texture(&KEY_H);
+        handle_shows(ha, KEY_H, 0, s.clone(), t.clone());
+        handle_shows(hb, KEY_H, 0, s, t.clone());
+        let made = make(slot, 2, &view(&KEY_H, hb));
+        never_unsent(&made);
+        assert!(matches!(made, Made::Kept));
+        t.set_sent(2);
+        handle_sent(ha, &t);
+        assert!(drain_makes(hb, slot), "the drain that sends the texture does not make the slot");
+        assert!(
+            matches!(make(slot, 2, &view(&KEY_H, hb)), Made::Shows(u) if Arc::ptr_eq(&u, &t)),
+            "shown one drain later than on main"
+        );
+        // The second handle's own op, the next drain: the same texture.
+        handle_sent(hb, &t);
+        let _ = drain_makes(hb, slot);
+        assert!(matches!(make(slot, 2, &view(&KEY_H, hb)), Made::Shows(u) if Arc::ptr_eq(&u, &t)));
+        assert!(!held().contains_key(&slot), "a hold left behind");
+        not_shown(slot);
+        handle_released(ha);
+        handle_released(hb);
+        handle_released(hx);
+    }
+
+    /// Review r4, first nit. A slot noted null for a handle and then held
+    /// for another handle's waiting first texture is the other's: the first
+    /// handle's drain does not make it (which would make it from the other
+    /// record ahead of that texture's drain).
+    #[test]
+    fn r4_nit1_a_noted_slot_held_for_another_handle_loses_its_note() {
+        let (h1, h2, slot) = (fresh_handle(), fresh_handle(), fresh_slot());
+        assert!(matches!(make(slot, 1, &view(&KEY_H, h1)), Made::Null));
+        let (s2, t2) = texture(&KEY_H);
+        handle_shows(h2, KEY_H, 0, s2, t2.clone());
+        let made = make(slot, 2, &view(&KEY_H, h2));
+        never_unsent(&made);
+        assert!(matches!(made, Made::Kept));
+        let (s1, t1) = texture(&KEY_H);
+        handle_shows(h1, KEY_H, 0, s1, t1.clone());
+        t1.set_sent(1);
+        handle_sent(h1, &t1);
+        assert!(!slots_showing(h1).contains(&slot), "the first handle's drain makes a slot held for another");
+        // The other's drain makes it, of its texture.
+        t2.set_sent(1);
+        handle_sent(h2, &t2);
+        assert!(drain_makes(h2, slot));
+        assert!(matches!(make(slot, 2, &view(&KEY_H, h2)), Made::Shows(t) if Arc::ptr_eq(&t, &t2)));
+        not_shown(slot);
+        handle_released(h1);
+        handle_released(h2);
+    }
+
+    /// Review r4, third nit. A making held until a first texture's drain
+    /// never waits for the held slots' lock under the registry's: with that
+    /// lock taken elsewhere, the registry stays free. (Run alone, so that no
+    /// other test's hold is there and the making goes past the quick look at
+    /// the held slots before the registry: there r4 waited under the lock.)
+    #[test]
+    fn r4_nit3_a_hold_is_noted_outside_the_registry_lock() {
+        use std::sync::TryLockError;
+        use std::time::{Duration, Instant};
+        let (hx, hh, slot) = (fresh_handle(), fresh_handle(), fresh_slot());
+        let (sx, x) = texture(&KEY_X);
+        x.set_sent(1);
+        handle_shows(hx, KEY_X, 0, sx, x.clone());
+        assert!(matches!(make(slot, 1, &view(&KEY_X, hx)), Made::Shows(_)));
+        let (sh, h) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, sh, h.clone());
+        let guard = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let making = std::thread::spawn(move || matches!(make(slot, 2, &view(&KEY_H, hh)), Made::Kept));
+        std::thread::sleep(Duration::from_millis(300));
+        let mut free = false;
+        let until = Instant::now() + Duration::from_secs(3);
+        while !free && Instant::now() < until {
+            free = match REGISTRY.try_lock() {
+                Ok(_) | Err(TryLockError::Poisoned(_)) => true,
+                Err(TryLockError::WouldBlock) => false,
+            };
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(guard);
+        assert!(making.join().unwrap(), "not held on the other texture");
+        h.set_sent(2);
+        handle_sent(hh, &h);
+        let _ = drain_makes(hh, slot);
+        not_shown(slot);
+        handle_released(hh);
+        handle_released(hx);
+        assert!(free, "the registry stayed locked while the making waited for the held slots' lock");
     }
 }

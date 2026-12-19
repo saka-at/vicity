@@ -3806,7 +3806,10 @@ fn add(i: usize, n: u64) {
     let _ = (i, n, &FRAME);
 }
 
-/// The drain made `n` slots showing a handle again (`Host::texture_send`).
+/// The drain listed `n` slots showing a handle to be made again
+/// (`Host::texture_send`): counted as listed; a slot whose record names
+/// another view is left to that record's making
+/// (`crate::descriptor::RECORDS`' `REMADE_LEFT`).
 pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
 }
@@ -3828,7 +3831,7 @@ pub(crate) fn line(frames: f64) {
                  their own, {:.2} blocks of the heap's, {:.3} ms having it, {:.3} ms giving regions back); detiled \
                  {:.2} MB (reads with no upload memory {:.2}, slices not detiled {:.2}); card copies {:.1} \
                  subresources, {:.2} MB; views of handles {:.1}, through device 0x230 {:.2}; textures exchanged \
-                 {:.2}, slots made again {:.1}; resource objects asked for at a handle {:.2}; retries of changes \
+                 {:.2}, slots listed to be made again by drains {:.1}; resource objects asked for at a handle {:.2}; retries of changes \
                  {:.2}, given up {:.2}, textures made before their change was shown {:.2}, changes cancelled by a \
                  newer one {:.2}, given up over the kept bytes' cap {:.2}, upload memory refused by \
                  VICITY_MIP_FAULT {:.2}; now {live} handles, {buffers} buffers waiting for bytes",

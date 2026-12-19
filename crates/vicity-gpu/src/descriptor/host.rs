@@ -1854,6 +1854,8 @@ impl HostHeap {
             // the drain listed the slot, and its own making makes it (a live
             // buffer view a draw made is not made null; review r3 of #83b, R2).
             if again && by == By::Drain && !event {
+                #[cfg(feature = "diagnostics")]
+                super::RECORDS[super::REMADE_LEFT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(view);
             }
             let mut making = None;
