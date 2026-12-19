@@ -1165,11 +1165,15 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
 
     let mut text = String::new();
     let comparable = refusals.is_empty();
-    let refused = !comparable || o.force;
+    // A clean Full7 pair can show the ordinary numbers, but its diagnostic
+    // status must reach the CLI even when the runs match.
+    let full7 = summaries.iter().any(|(_, s)| s.at(&["settings", "gate.full7"]).is_some());
+    let skip_comparison = !comparable || o.force;
+    let refused = skip_comparison || full7;
     if o.force {
         notes.push("warning (--force): diagnostic only, no winner".into());
     }
-    if refused {
+    if skip_comparison {
         if !comparable {
             let _ = writeln!(text, "REFUSED: these runs are not comparable");
         }
@@ -1186,7 +1190,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         .with("comparable", comparable)
         .with("warnings", notes.iter().map(|n| Json::from(n.as_str())).collect::<Vec<_>>())
         .with("notes", stalls.into_iter().map(Json::from).collect::<Vec<_>>());
-    if refused {
+    if skip_comparison {
         let mut json = base.with("reasons", refusals.iter().map(|r| Json::from(r.as_str())).collect::<Vec<_>>());
         if o.force {
             let mut diagnostics = Vec::new();
@@ -1297,7 +1301,7 @@ pub fn compare(summaries: &[(String, Selection)], o: &Options) -> Result<Outcome
         format!("the default {MIN_PAIRS} (the summaries carry no suite or scenario minimum; a route that needs more, the phone 6 + 6, is given with --min-pairs)")
     };
     let mut block = undecidable(&runs, !diff.is_empty(), min, &min_from, o.zone, o.allow_multi_day);
-    if summaries.iter().any(|(_, s)| s.at(&["settings", "gate.full7"]).is_some()) {
+    if full7 {
         block.push("unvalidated Full7 diagnostic, use suite compare for individual scenes".into());
     }
     let mut board = Vec::new();

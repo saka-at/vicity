@@ -298,8 +298,14 @@ fn full7_aa_and_standalone_are_diagnostic_only() {
     };
     assert_eq!(rows[0].at(&["B", "mean_ms"]), Some(&Json::Num(20.)));
     assert_eq!(rows[6].at(&["delta", "p99_ms"]), Some(&Json::Num(0.)));
-    let (text, _) = lab.cli(STANDALONE, 0);
+    let (text, j) = lab.cli(STANDALONE, 2);
     assert!(text.contains("unvalidated Full7"), "{text}");
+    assert_eq!(j.get("comparable"), Some(&Json::Bool(true)));
+    assert_eq!(j.get("refused"), Some(&Json::Bool(true)));
+    assert_eq!(j.at(&["verdict", "winner"]), Some(&Json::Null));
+    let reason = j.at(&["verdict", "reason"]).and_then(Json::str).unwrap();
+    assert!(reason.contains("unvalidated Full7"), "{reason}");
+    assert!(j.get("interior").is_some());
     fs::write(lab.0.join("B/frames/frame-1502.png"), "changed").unwrap();
     let (text, j) = lab.cli(COMPARE, 2);
     assert_eq!(j.get("usable"), Some(&Json::Num(6.)), "{text}");
