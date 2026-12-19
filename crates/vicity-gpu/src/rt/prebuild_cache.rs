@@ -10,7 +10,7 @@ type Sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO;
 const SLOTS: usize = 4096;
 const MAX_GEOMETRIES: usize = 64;
 
-#[derive(Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, Eq, Hash, PartialEq)]
 struct Triangles {
     flags: i32,
     transform: bool,
@@ -45,22 +45,43 @@ impl Triangles {
 }
 
 #[derive(Debug, Eq, Hash, PartialEq)]
-enum Descs {
+enum Descs<'a> {
     Instances(bool),
     One(Triangles),
-    Array(Box<[Triangles]>),
+    Array(std::borrow::Cow<'a, [Triangles]>),
 }
 
 #[derive(Debug, Eq, Hash, PartialEq)]
-struct Key {
+struct Key<'a> {
     flags: i32,
     count: u32,
-    descs: Descs,
+    descs: Descs<'a>,
 }
 
-impl Key {
+impl<'a> Key<'a> {
+    fn owned(self) -> Key<'static> {
+        let descs = match self.descs {
+            Descs::Array(a) => Descs::Array(std::borrow::Cow::Owned(a.into_owned())),
+            Descs::One(t) => Descs::One(t),
+            Descs::Instances(i) => Descs::Instances(i),
+        };
+        Key { flags: self.flags, count: self.count, descs }
+    }
+
+    fn bytes(&self) -> usize {
+        match &self.descs {
+            Descs::Array(a) => a.len() * size_of::<Triangles>(),
+            _ => 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn new(inputs: &Inputs, geometries: &[Geometry]) -> Option<Key<'static>> {
+        Key::borrowed(inputs, geometries, &mut [Triangles::default(); MAX_GEOMETRIES]).map(Key::owned)
+    }
+
     // Only host_inputs' ARRAY layout. Unknown layouts/types bypass the cache.
-    fn new(inputs: &Inputs, geometries: &[Geometry]) -> Option<Self> {
+    fn borrowed(inputs: &Inputs, geometries: &[Geometry], temp: &'a mut [Triangles; MAX_GEOMETRIES]) -> Option<Self> {
         if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY {
             return None;
         }
@@ -75,7 +96,12 @@ impl Key {
             {
                 match geometries {
                     [one] => Descs::One(Triangles::new(one)?),
-                    many => Descs::Array(many.iter().map(Triangles::new).collect::<Option<_>>()?),
+                    many => {
+                        for (out, g) in temp.iter_mut().zip(many) {
+                            *out = Triangles::new(g)?;
+                        }
+                        Descs::Array(std::borrow::Cow::Borrowed(&temp[..many.len()]))
+                    }
                 }
             }
             _ => return None,
@@ -92,13 +118,14 @@ impl Key {
 
 // One per Ready, hence per device. Direct mapped, full equality on every hit.
 // Never hold a slot across a driver call (duplicate concurrent misses are OK).
-type Slot = Mutex<Option<(Key, Sizes)>>;
+type Slot = Mutex<Option<(Key<'static>, Sizes)>>;
 pub(super) struct Cache {
     slots: Box<[Slot]>,
     verify: bool,
     hits: AtomicU64,
     misses: AtomicU64,
     mismatches: AtomicU64,
+    bytes: AtomicU64,
 }
 
 impl Cache {
@@ -118,10 +145,11 @@ impl Cache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             mismatches: AtomicU64::new(0),
+            bytes: AtomicU64::new((SLOTS * size_of::<Slot>()) as u64),
         }
     }
 
-    fn query(&self, key: Option<Key>, live: impl FnOnce() -> bool, driver: impl FnOnce() -> Sizes) -> Sizes {
+    fn query(&self, key: Option<Key<'_>>, live: impl FnOnce() -> bool, driver: impl FnOnce() -> Sizes) -> Sizes {
         if let Some(key) = key.filter(|_| live()) {
             let slot = &self.slots[key.slot()];
             let cached = slot.lock().unwrap_or_else(|e| e.into_inner())
@@ -132,15 +160,22 @@ impl Cache {
                     return sizes;
                 }
                 let actual = driver();
-                if actual != sizes && self.mismatches.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::error!(?sizes, ?actual, "host ray tracing: prebuild cache mismatch");
+                if actual != sizes {
+                    let count = self.mismatches.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count <= 8 || count % 256 == 0 {
+                        tracing::error!(count, ?sizes, ?actual, "host ray tracing: prebuild cache mismatch");
+                    }
                 }
                 return actual;
             }
             self.misses.fetch_add(1, Ordering::Relaxed);
             let sizes = driver();
             if sizes.ResultDataMaxSizeInBytes != 0 {
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, sizes));
+                let key = key.owned();
+                let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let old = entry.as_ref().map_or(0, |(k, _)| k.bytes());
+                self.bytes.fetch_add((key.bytes() as u64).wrapping_sub(old as u64), Ordering::Relaxed);
+                *entry = Some((key, sizes));
             }
             return sizes;
         }
@@ -160,7 +195,9 @@ impl Ready {
         };
         let Some(cache) = &self.prebuild else { return driver() };
         // SAFETY: query this Ready's live COM object. Removal is terminal.
-        cache.query(Key::new(&inputs, geometries), || unsafe { self.device.GetDeviceRemovedReason().is_ok() }, driver)
+        let mut temp = [Triangles::default(); MAX_GEOMETRIES];
+        let key = Key::borrowed(&inputs, geometries, &mut temp);
+        cache.query(key, || unsafe { self.device.GetDeviceRemovedReason().is_ok() }, driver)
     }
 }
 
@@ -169,6 +206,7 @@ impl Cache {
         let hits = self.hits.load(Ordering::Relaxed);
         tracing::info!(
             verify = self.verify,
+            cache_bytes = self.bytes.load(Ordering::Relaxed),
             hits,
             misses = self.misses.load(Ordering::Relaxed),
             queries_avoided = if self.verify { 0 } else { hits },
@@ -182,7 +220,7 @@ impl Cache {
 mod tests {
     use super::*;
 
-    fn bottom(gs: &[Geometry]) -> Option<Key> {
+    fn bottom(gs: &[Geometry]) -> Option<Key<'static>> {
         Key::new(&host_inputs(false, 0, 0, gs, 0), gs)
     }
 
@@ -239,6 +277,22 @@ mod tests {
         assert!(bottom(&[procedural]).is_none());
         assert!(bottom(&[Geometry::default(); MAX_GEOMETRIES + 1]).is_none());
         assert!(SLOTS * (size_of::<Slot>() + MAX_GEOMETRIES * size_of::<Triangles>()) <= 12 << 20);
+    }
+
+    #[test]
+    fn multi_hit_borrows_and_finished_flags_pass_through() {
+        let gs = [Geometry::default(); 2];
+        let cache = Cache::new(false);
+        for flags in [4, 8, 9] {
+            let inputs = host_inputs(false, flags, 2, &gs, 0);
+            assert_eq!(inputs.Flags.0 as u32, flags);
+            let mut temp = [Triangles::default(); MAX_GEOMETRIES];
+            let key = Key::borrowed(&inputs, &gs, &mut temp).unwrap();
+            assert!(matches!(key.descs, Descs::Array(std::borrow::Cow::Borrowed(_))));
+            cache.query(Some(key), || true, || Sizes { ResultDataMaxSizeInBytes: 1, ..Default::default() });
+            cache.query(Key::borrowed(&inputs, &gs, &mut temp), || true, || panic!());
+        }
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 3);
     }
 
     #[test]

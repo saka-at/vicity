@@ -2200,6 +2200,7 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    sizing_flags: u32,
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
     /// (a prebuilt structure, in a [`Slab`]).
     block: Option<ID3D12Resource>,
@@ -2244,6 +2245,7 @@ impl Job {
             instances: None,
             array: None,
             info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+            sizing_flags: 0,
             block: None,
             span: None,
             scratch: None,
@@ -2756,7 +2758,8 @@ fn size_job(ready: &Ready, job: &mut Job) {
         }
         {
             let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-            job.info = ready.sizes(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
+            job.sizing_flags = host_build_flags(job.top, job.flags & !0x20);
+            job.info = ready.sizes(job.top, job.sizing_flags, job.count, &job.geometries, instances);
         }
         for (p, &orig) in job.positions.iter().zip(sp.iter()).rev() {
             job.geometries[p.0].Anonymous.Triangles.VertexBuffer.StartAddress = orig;
@@ -2954,8 +2957,7 @@ fn top_fast_build(flags: u32) -> u32 {
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
-/// for a bottom level. The prebuild and the build make theirs here, so both use the flags of
-/// [`fast_trace`].
+/// for a bottom level. Callers pass effective flags. Never apply policy here.
 fn host_inputs(
     top: bool,
     flags: u32,
@@ -2969,7 +2971,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(host_build_flags(top, flags) as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -3014,7 +3016,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let info = ready.sizes(h.top, h.flags, h.count, &geometries, instances);
+        let info = ready.sizes(h.top, host_build_flags(h.top, h.flags), h.count, &geometries, instances);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3649,7 +3651,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            // Full builds (including fallback) use the exact query flags.
+            // A refit still uses main's update policy until #87 lands.
+            let effective = if flags & 0x20 == 0 { job.sizing_flags } else { host_build_flags(job.top, flags) };
+            let inputs = host_inputs(job.top, effective, job.count, &job.geometries, instance_descs);
+            debug_assert_eq!(inputs.Flags.0 as u32, host_build_flags(job.top, flags));
             let info = job.info;
             let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
