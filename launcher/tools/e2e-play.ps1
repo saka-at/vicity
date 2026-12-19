@@ -15,6 +15,8 @@ Copy-Item (Join-Path $repo 'release\vicity.ps1') $root
 Copy-Item (Join-Path $repo 'release\version.txt') $root -ErrorAction SilentlyContinue
 if (-not (Test-Path (Join-Path $root 'version.txt'))) { Set-Content (Join-Path $root 'version.txt') '2026.12.09.2' }
 Copy-Item $Stub (Join-Path $root 'bin\vicity-engine.exe')
+# The classic launcher leaves the saves to vicity.exe beside it (--saves-play: the rolling backup, the bundled save).
+Copy-Item $Vicity (Join-Path $root 'vicity.exe')
 if ($Install) {
     Copy-Item (Join-Path $Install 'optiscaler') $root -Recurse
     New-Item -ItemType Directory -Force (Join-Path $root 'saves') | Out-Null
@@ -46,7 +48,7 @@ function Reset-Run {
 function Get-Tree($dir) {
     if (-not (Test-Path $dir)) { return @() }
     $full = (Resolve-Path $dir).Path
-    @(Get-ChildItem $dir -Recurse -File | Where-Object { $_.FullName -notmatch 'auto-backups|save-backup-' -and $_.Name -notin 'settings.ini', 'launcher-wrote.ini' } |
+    @(Get-ChildItem $dir -Recurse -File | Where-Object { $_.FullName -notmatch 'auto-backups|save-backup-|\\backups\\' -and $_.Name -notin 'settings.ini', 'launcher-wrote.ini' } |
         ForEach-Object { "file $($_.FullName.Substring($full.Length)) $($_.Length)" })
 }
 function Read-Run {
