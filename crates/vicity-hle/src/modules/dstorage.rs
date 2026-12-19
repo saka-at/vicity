@@ -357,8 +357,8 @@ struct File {
     /// reopen it. Reads that find `readers` empty go through `file`, one at
     /// a time as before.
     no_readers: AtomicBool,
-    /// What the decoded-result store knows it by (`None`: its size and
-    /// time could not be read; nothing of it is stored).
+    /// What the decoded-result store knows it by (`None`: its handle ID
+    /// was unavailable; nothing of it is stored).
     id: Option<store::FileId>,
     /// One of the title's BVH packs, with [`bvh_probe`] on.
     bvh4: bool,
@@ -1472,19 +1472,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    // Read once, including on hits. A failed read cannot fall back to stale data.
+    let raw = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let wanted = stats::timed(Phase::Store, || store::wanted(request, file_id(request), &raw));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
+    if let Some(stored) = &stored && !store::check() {
         let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
-        }
         let n = bytes.len().min(size);
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1494,11 +1487,17 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source(request, bc, raw)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let result = unpack(request, bc, tables, &source, out);
+            if let (Some(wanted), Some(stored)) = (&wanted, &stored) {
+                // In compare mode only a successful fresh decode is authoritative.
+                wanted.checked(request, stored.bytes(), result.ok().map(|n| &out[..n]));
+                return result;
+            }
+            let n = result?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1599,8 +1598,7 @@ impl Deref for SourceBuf {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBuf, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+fn unpacked_source(request: &Request, bc: u8, source: SourceBuf) -> Result<SourceBuf, HRESULT> {
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = ScratchBuf::take(&SCRATCH_B, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
@@ -1908,6 +1906,28 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+    #[test]
+    fn unidentified_pack_reads_the_source_and_propagates_short_reads() {
+        let (path, _) = bytes_file("unidentified");
+        std::fs::write(&path, [3u8; 128]).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), false, None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let mut req = read_of(file, 0, 128);
+        req.options = 1 << 1;
+        req.destination_size = 8;
+        let mut out = [0u8; 8];
+        req.destination = out.as_mut_ptr().cast();
+        assert!(file_id(&req).is_none());
+        let source = read_source(&req).unwrap();
+        assert_eq!(&*source, &[3; 128]);
+        assert!(store::wanted(&req, file_id(&req), &source).is_none());
+        drop(source);
+        req.offset = 1;
+        assert!(matches!(execute(&req, None), Err(END_OF_FILE)));
+        release::<File>(file.cast());
+        std::fs::remove_file(path).unwrap();
     }
 
     fn kept_readers(file: *mut c_void) -> usize {
