@@ -1,9 +1,9 @@
 //! The decoded-result store: the bytes a BCPack request with a file source
-//! decoded to, kept across runs so that the same request again is a read
-//! of the store and a copy, with no inflate and no BCPack decode.
+//! decoded to, kept across runs so that the same request again is a source check
+//! and a store read, with no inflate and no BCPack decode.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
-//! opened it (its path, size and modification time), the source offset and
+//! opened it (handle identity, virtual path and range digest), the source offset and
 //! size, the size between the zlib and BCPack stages (with zlib), the
 //! options' decoding bits and the destination size. A request from a
 //! memory source is never served, and a decode that failed is never
@@ -31,7 +31,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
@@ -49,7 +49,7 @@ pub(crate) fn check() -> bool {
 /// The files' first bytes, from before the rename to ViCity: kept, so a player's store stays readable.
 const MAGIC: &[u8; 16] = b"jaxe dstorage\0\0\0";
 /// The layout of the two files.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// Magic and identity.
 const HEADER: u64 = 48;
 const KEY: usize = 48;
@@ -484,28 +484,40 @@ fn write(store: &Store, mut files: Files) {
     }
 }
 
-/// A file the title opened, as the store tells it apart: its path as the
-/// title gave it (lower case), its size and its modification time.
+/// A virtual name can map to different packs. Re-query the volume and
+/// 128-bit file ID on every open. Unsupported filesystems bypass the store.
 pub(crate) struct FileId {
     path: Box<str>,
-    path_hash: u64,
-    size: u64,
-    time: u64,
+    volume: u64,
+    id: [u8; 16],
 }
 
 impl FileId {
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
-        let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+        };
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: the live file handle and writable buffer match FileIdInfo.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(), FileIdInfo, (&raw mut info).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if ok == 0 || info.FileId.Identifier == [0; 16] {
+            return None;
+        }
         Some(FileId {
-            path_hash: fnv(path.as_bytes()),
-            path,
-            size: meta.file_size(),
-            time: meta.last_write_time(),
+            path: path.to_lowercase().into(),
+            volume: info.VolumeSerialNumber,
+            id: info.FileId.Identifier,
         })
     }
 }
 
+#[cfg(test)]
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
@@ -524,14 +536,19 @@ impl Hash for Key {
 }
 
 impl Key {
-    fn of(file: &FileId, request: &Request) -> Key {
+    fn of(file: &FileId, request: &Request, source: &[u8]) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
         let intermediate = if decoding & ZLIB != 0 { request.intermediate_size } else { 0 };
-        let words = [file.path_hash, file.size, file.time, request.offset];
-        for (i, w) in words.iter().enumerate() {
-            key[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
-        }
+        // A file ID can survive an in-place edit or be recycled. Bind the
+        // key to exactly the compressed bytes the decoder will consume.
+        let mut hash = blake3::Hasher::new();
+        hash.update(&file.volume.to_le_bytes());
+        hash.update(&file.id);
+        hash.update(file.path.as_bytes());
+        hash.update(source);
+        key[..24].copy_from_slice(&hash.finalize().as_bytes()[..24]);
+        key[24..32].copy_from_slice(&request.offset.to_le_bytes());
         let small = [request.source_size, intermediate, request.destination_size, decoding as u32];
         for (i, w) in small.iter().enumerate() {
             key[32 + i * 4..36 + i * 4].copy_from_slice(&w.to_le_bytes());
@@ -550,7 +567,7 @@ pub(crate) struct Wanted<'a> {
 /// zlib) from a file the store can tell apart, while the store is open.
 /// zlib alone is not stored: its inflate is a small part of the requests'
 /// time, and a hit would read more bytes than the source it saves.
-pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
+pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>, source: &[u8]) -> Option<Wanted<'a>> {
     if request.options & BCPACK == 0 {
         return None;
     }
@@ -567,7 +584,7 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
         return None;
     };
     Some(Wanted {
-        key: Key::of(file, request),
+        key: Key::of(file, request, source),
         file,
     })
 }
@@ -864,10 +881,9 @@ mod tests {
     fn fake_file(path: &str) -> FileId {
         let lower: Box<str> = path.to_lowercase().into();
         FileId {
-            path_hash: fnv(lower.as_bytes()),
             path: lower,
-            size: 123_456,
-            time: 789_012,
+            volume: 1,
+            id: [2; 16],
         }
     }
 
@@ -884,7 +900,7 @@ mod tests {
             tag: 0,
             name: std::ptr::null(),
         };
-        Key::of(file, &req)
+        Key::of(file, &req, &[])
     }
 
     fn make_entry(file: &FileId, offset: u64, payload: Vec<u8>) -> Entry {
@@ -894,6 +910,70 @@ mod tests {
             key,
             path: file.path.clone(),
             bytes: Kept(payload),
+        }
+    }
+
+    #[test]
+    fn opened_pack_and_range_scope_warm_hits() {
+        use vicity_formats::bcpack::{Tables, decode};
+        let tables = Tables::builtin().unwrap();
+        // One BC1 block. Each lane has header 3 and a four-byte payload.
+        let a = [3u8; 128];
+        let mut b = a;
+        b[32 + 2] = 254;
+        let decoded = |bytes: &[u8]| {
+            let mut out = [0; 8];
+            decode(1, bytes, &mut out, &tables).unwrap();
+            out
+        };
+        assert_ne!(decoded(&a), decoded(&b));
+        for (first, second) in [(a, b), (b, a)] {
+            let dir = TempDir::new("source");
+            let store = Store::new(&dir.0, 64 << 20);
+            let mut files = load(&store, &dir.0).unwrap();
+            let write = |path: &Path, bytes: &[u8]| {
+                std::fs::write(path, bytes).unwrap();
+                std::fs::File::options().write(true).open(path).unwrap()
+                    .set_modified(std::time::UNIX_EPOCH).unwrap();
+            };
+            let one = dir.0.join("one");
+            let two = dir.0.join("two");
+            let alias = dir.0.join("alias");
+            write(&one, &first);
+            write(&two, &second);
+            std::fs::hard_link(&one, &alias).unwrap();
+            let req = Request {
+                options: 1 << 1, destination_size: 8, source_size: 128,
+                destination: std::ptr::null_mut(), _page_offset: 0,
+                source: std::ptr::null(), offset: 0, intermediate_size: 0,
+                tag: 0, name: std::ptr::null(),
+            };
+            let mut fetch = |path: &Path, hit: bool| {
+                let handle = std::fs::File::open(path).unwrap();
+                let file = FileId::of("textures.rpf", &handle).unwrap();
+                let mut bytes = [0; 128];
+                read_all_at(&handle, &mut bytes, 0).unwrap();
+                let key = Key::of(&file, &req, &bytes);
+                let found = Wanted { key, file: &file }.get_from(&store);
+                assert_eq!(found.is_some(), hit);
+                if let Some(found) = found {
+                    return found.bytes().to_vec();
+                }
+                let out = decoded(&bytes).to_vec();
+                let mut entry = make_entry(&file, 0, out.clone());
+                entry.key = key;
+                append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
+                out
+            };
+            assert_eq!(fetch(&one, false), decoded(&first));
+            assert_eq!(fetch(&two, false), decoded(&second));
+            assert_eq!(fetch(&two, true), decoded(&second));
+            assert_eq!(fetch(&one, true), decoded(&first));
+            assert_eq!(fetch(&alias, true), decoded(&first));
+            // Same file ID and restored time, now identical bytes to two.
+            write(&one, &second);
+            assert_eq!(fetch(&one, false), decoded(&second));
+            assert_eq!(fetch(&alias, true), decoded(&second));
         }
     }
 
