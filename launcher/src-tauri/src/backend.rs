@@ -167,8 +167,10 @@ fn boot(app: State<'_, App>) -> Boot {
         }
     }
     // The window of a launcher an update started has come up: the update stays (see `update`).
-    if let Ok(root) = app.install() {
-        update::mark_started(root);
+    if let Ok(root) = app.install()
+        && let Err(error) = update::mark_started(root)
+    {
+        game::message("ViCity", &handoff_error(error));
     }
     boot_of(&app)
 }
@@ -366,6 +368,8 @@ async fn play(
         {
             return Err("game-files".to_owned());
         }
+        let play_lock =
+            update::Lock::for_play(&root).ok_or_else(|| tr!("main.update.other_window"))?;
         if game::running() {
             if !force {
                 return Err("running".to_owned());
@@ -385,13 +389,16 @@ async fn play(
         let report = |event: fetch::Progress| {
             let _ = h.emit("addon-progress", event);
         };
+        let trial = update::Trial::begin(&root, &play_lock);
         let (started, child) =
             start::start_observed(&inp, &say, &start::Opts::default(), Some(&report))?;
+        drop(play_lock);
+        if let Some(trial) = trial {
+            trial.watch(&child, true);
+        }
         if let Ok(mut g) = app.game.lock() {
             *g = Some(child);
         }
-        // The game started with this version: an update's previous version is not kept any longer.
-        update::game_started(&root);
         Ok(started)
     })
     .await
@@ -802,9 +809,13 @@ fn launcher_after(root: &Path, own: Option<PathBuf>) -> Option<PathBuf> {
     }
 }
 
+fn handoff_error(error: String) -> String {
+    format!("{error}\n{} > {} > {}", tr!("ui.tools.title"), tr!("ui.upd.title"), tr!("ui.upd.go_back"))
+}
+
 /// Downloads the release the window showed, checks its SHA-256, puts it in place (`update-progress` says how
 /// far), starts the new launcher and closes this one once the new one's window has come up. When it does not
-/// come up within a minute and a half, the previous version is put back and this window stays.
+/// come up within a minute and a half, this window stays open with Go Back available.
 #[tauri::command]
 async fn update_install(handle: AppHandle) -> Reply<String> {
     let app = handle.state::<App>();
@@ -828,19 +839,28 @@ async fn update_install(handle: AppHandle) -> Reply<String> {
         let step = |s: update::Step| {
             let _ = h.emit("update-progress", s);
         };
-        // Held until the new launcher is up (or the previous version is back): no other launcher touches the
+        // Held until the new launcher is up or the handoff fails: no other launcher touches the
         // update meanwhile.
         let lock = update::Lock::take(&root).ok_or_else(|| tr!("main.update.another"))?;
-        let j = update::install(&root, &current, &release, &step, &lock)?;
+        let j = update::install(&root, &current, &release, &step, &lock).map_err(|why| {
+            if update::read_journal(&root).is_some_and(|j| j.state == "waiting") {
+                handoff_error(why)
+            } else {
+                why
+            }
+        })?;
+        let lock = lock.handoff();
         step(update::Step {
             say: tr!("main.update.starting_new"),
             done: 1,
             total: 1,
         });
-        let back = |why: String| -> String {
-            match update::rollback(&root) {
-                Ok(()) => tr!("main.update.back", why = why, current = current),
-                Err(e) => tr!("main.update.back_failed", why = why, error = e),
+        // A complete install with a failed launcher handoff still belongs
+        // to the player. Expose Go Back in the existing window.
+        let failed = |why: String| {
+            match update::mark_started(&root) {
+                Ok(()) => handoff_error(why),
+                Err(error) => handoff_error(format!("{why}\n{error}")),
             }
         };
         let own = if update::replaced_launcher(&j) {
@@ -849,11 +869,11 @@ async fn update_install(handle: AppHandle) -> Reply<String> {
             own
         };
         let Some(exe) = launcher_after(&root, own) else {
-            return Err(back(tr!("main.update.no_launcher")));
+            return Err(failed(tr!("main.update.no_launcher")));
         };
         let mut child = match std::process::Command::new(&exe).current_dir(&root).spawn() {
             Ok(c) => c,
-            Err(e) => return Err(back(tr!("main.update.launcher_failed", error = e))),
+            Err(e) => return Err(failed(tr!("main.update.launcher_failed", error = e))),
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
@@ -866,7 +886,7 @@ async fn update_install(handle: AppHandle) -> Reply<String> {
             if ended || std::time::Instant::now() > deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(back(tr!(
+                return Err(failed(tr!(
                     "main.update.not_started",
                     version = release.version
                 )));
@@ -890,14 +910,10 @@ async fn update_go_back(handle: AppHandle) -> Reply<()> {
         let app = h.state::<App>();
         let _updating = Preparing(&app.updating);
         let _lock = update::Lock::take(&root).ok_or_else(|| tr!("main.update.other_window"))?;
-        match update::read_journal(&root).map(|j| j.state) {
-            Some(s) if s == "started" || s == "rolling-back" => {}
-            Some(_) => {
-                return Err(tr!("main.update.in_place"));
-            }
-            None => return Err(tr!("main.update.no_previous")),
+        if game::running() {
+            return Err(tr!("main.update.game"));
         }
-        update::rollback(&root)?;
+        update::go_back(&root, &_lock)?;
         if let Some(exe) = launcher_after(&root, own) {
             let _ = std::process::Command::new(exe).current_dir(&root).spawn();
         }
@@ -2356,13 +2372,21 @@ fn main() {
             detail_choices: &choices,
             io: &app.io,
         };
+        let Some(play_lock) = update::Lock::for_play(&root) else {
+            eprintln!("{}", tr!("main.update.other_window"));
+            std::process::exit(1);
+        };
+        let trial = update::Trial::begin(&root, &play_lock);
         match start::start(&inp, &|m| eprintln!("{m}")) {
-            Ok((started, _)) => {
-                update::game_started(&root);
+            Ok((started, child)) => {
+                drop(play_lock);
                 for w in &started.warnings {
                     eprintln!("{}", tr!("main.play_cli.warning", warning = w));
                 }
                 println!("{}", started.summary);
+                if let Some(trial) = trial {
+                    trial.watch(&child, false);
+                }
                 return;
             }
             Err(e) => {
