@@ -60,13 +60,13 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
-const HEAP: u64 = 128 << 20;
+pub(crate) const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
 /// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -82,7 +82,7 @@ pub(crate) enum Kind {
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
-    fn place(self) -> crate::hostmem::Place {
+    pub(crate) fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
 }
@@ -174,50 +174,48 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             if pool.spare.is_some_and(|(slot, _)| slot == i) {
                 pool.spare = None;
             }
+            // Under half a heap free in the kind's heaps: the next take may
+            // find no room, so a heap is made ahead (`crate::spareheap`,
+            // `VICITY_SPARE_HEAP`; asked with `POOLS` let go).
+            let low = crate::spareheap::wants_room_news(kind)
+                && pool.heaps.iter().flatten().map(|h| h.free_bytes).sum::<u64>() < HEAP / 2;
+            drop(pools);
+            if low {
+                crate::spareheap::room_low(kind);
+            }
             return Some((heap, i, at));
         }
         if pool.refused {
             return None;
         }
     }
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            REFUSED.fetch_or(1 << kind as u32, Ordering::Relaxed);
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+    // A heap made ahead, off this thread (`crate::spareheap`), where one is
+    // ready: made as below, by the same description and set-up; else one
+    // is made here.
+    let heap = match crate::spareheap::hand_over(device, kind) {
+        Some(heap) => heap,
+        None => {
+            let mut heap: Option<ID3D12Heap> = None;
+            let began = std::time::Instant::now();
+            // SAFETY: plain creation.
+            let made = unsafe { device.CreateHeap(&desc(kind), &mut heap) };
+            let Some(heap) = made.ok().and(heap) else {
+                let mut pools = pools();
+                let pool = &mut pools[kind as usize];
+                if !pool.refused {
+                    pool.refused = true;
+                    REFUSED.fetch_or(1 << kind as u32, Ordering::Relaxed);
+                    tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+                }
+                return None;
+            };
+            crate::spareheap::made_on_demand(kind, began.elapsed());
+            crate::made::at("heap of placed buffers", HEAP);
+            set_up(device, kind, &heap);
+            heap
         }
-        return None;
     };
     MADE[kind as usize].fetch_add(1, Ordering::Relaxed);
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
-    crate::residency::set_heap(
-        device,
-        &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
-    );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
     if HEAP > len {
         free.insert(len, HEAP - len);
@@ -237,6 +235,56 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     };
     Some((heap, number, 0))
+}
+
+/// The description of every heap of `kind` (`take`'s and `crate::spareheap`'s
+/// alike): [`HEAP`] bytes of buffers only, at the default alignment.
+fn desc(kind: Kind) -> D3D12_HEAP_DESC {
+    D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: match kind {
+            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    }
+}
+
+/// What every heap of `kind` gets once made, wherever it is made: counted
+/// in `crate::hostmem` (given back by [`release`], or by
+/// `crate::spareheap` for one made ahead and never installed), its
+/// residency priority and its name.
+fn set_up(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) {
+    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::residency::set_heap(
+        device,
+        heap,
+        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+    );
+    crate::host::name(heap, || "a heap of placed buffers".into());
+}
+
+/// A heap of `kind` made ahead of need (`crate::spareheap`'s thread): as
+/// [`take`] makes one, with the same [`desc`] and [`set_up`], not installed.
+/// `None` where the driver makes none; unlike [`take`]'s, that refuses
+/// nothing (the kind's next take still tries).
+#[track_caller]
+pub(crate) fn make_ahead(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    let made = unsafe { device.CreateHeap(&desc(kind), &mut heap) };
+    let heap = made.ok().and(heap)?;
+    crate::made::at("heap of placed buffers, made ahead", HEAP);
+    set_up(device, kind, &heap);
+    Some(heap)
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -574,6 +622,13 @@ pub(crate) fn free_detail() -> [[u64; 4]; 4] {
         }
         out
     })
+}
+
+/// The free bytes in the heaps of `kind`, for `crate::spareheap`'s thread:
+/// `None` where `POOLS` is busy (the thread never waits for it).
+pub(crate) fn free_bytes(kind: Kind) -> Option<u64> {
+    let pools = POOLS.try_lock().ok()?;
+    Some(pools[kind as usize].heaps.iter().flatten().map(|h| h.free_bytes).sum())
 }
 
 /// For the memory line (`crate::shadow::memory_line`), with no lock: heaps
