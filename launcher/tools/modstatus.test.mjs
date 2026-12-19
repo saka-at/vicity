@@ -52,3 +52,11 @@ test("the bundled queue claims nothing nobody tested", () => {
     assert.equal(testedWith(q.id, q.version, "any build", q.loader, data.tested), null, q.id);
   }
 });
+
+test("an installed copy of unknown version is never tested, whatever upstream says", async () => {
+  const { testVersion } = await import("../src/modstatus.ts");
+  assert.equal(testVersion({ found: true, folder: "bin\\scripts", enabled: true, version: "" }, { version: "v1.3.0", source: "noted", noted: "2026-12-19", checked: 0 }), "");
+  assert.equal(testVersion({ found: true, folder: "mods", enabled: true, version: "1.2.0" }, { version: "v1.3.0", source: "noted", noted: "2026-12-19", checked: 0 }), "1.2.0");
+  assert.equal(testVersion(undefined, { version: "v1.3.0", source: "noted", noted: "2026-12-19", checked: 0 }), "v1.3.0");
+  assert.equal(testVersion({ found: false, folder: "", enabled: false, version: "" }, null), "");
+});

@@ -35,6 +35,13 @@ export function installState(inst: Installed | undefined, upstream: Upstream): I
   return sameVersion(inst.version, upstream.version) ? "matches" : "differs";
 }
 
+/** The mod version a test record must name: the installed copy's when there is one (an installed copy of unknown
+ *  version is never tested, whatever upstream says), else upstream's release (what installing it gives). */
+export function testVersion(inst: Installed | undefined, upstream: Upstream): string {
+  if (inst?.found) return inst.version;
+  return upstream?.version ?? "";
+}
+
 /** The test record for exactly this mod version, ViCity build and loader; none means not tested. */
 export function testedWith(id: string, modVersion: string, vicity: string, loader: string, records: TestRecord[]): TestRecord | null {
   if (!modVersion || !vicity) return null;

@@ -19,7 +19,7 @@ import { canApply, changing, modesFor, planRows, type PlanKind, type PlanRow, ty
 import guides from "./guides.json";
 import catalog from "./discover.json";
 import compatData from "./compat.json";
-import { installState, refreshState, testedWith, upstreamOf, type Compat, type Installed, type Releases } from "./modstatus";
+import { installState, refreshState, testedWith, testVersion, upstreamOf, type Compat, type Installed, type Releases } from "./modstatus";
 import { DEFAULTS, PAGES, PROFILES, STAR, choiceLists, findSetting, helpOf, labelOf, unstar, type Ctx, type Setting } from "./schema";
 import { escape as esc, languageCode, setLanguage, t, th, tn } from "./i18n";
 
@@ -2737,10 +2737,10 @@ function cardStatus(item: (typeof catalog)[number]): string {
         : state === "matches" ? t("ui.discover.inst_matches", { version: inst!.version, folder: where })
           : state === "differs" ? t("ui.discover.inst_differs", { version: inst!.version, folder: where })
             : t("ui.discover.inst_known", { version: inst!.version, folder: where });
-  const rec = testedWith(item.id, inst?.version || up?.version || "", boot.version ?? "", item.loader, compat.tested);
+  const rec = testedWith(item.id, testVersion(inst, up), boot.version ?? "", item.loader, compat.tested);
   const testText = !rec ? t("ui.discover.not_tested")
-    : rec.result === "works" ? t("ui.discover.tested_works", { vicity: rec.vicity, date: rec.date })
-      : t("ui.discover.tested_fails", { vicity: rec.vicity, date: rec.date });
+    : rec.result === "works" ? t("ui.discover.tested_works", { vicity: rec.vicity, date: rec.date, version: rec.version })
+      : t("ui.discover.tested_fails", { vicity: rec.vicity, date: rec.date, version: rec.version });
   const fact = (k: string, v: string) => `<div><dt>${esc(k)}</dt><dd title="${esc(v)}">${esc(v)}</dd></div>`;
   return `<dl class="mod-facts">${fact(t("ui.discover.bundled"), item.version)}${fact(t("ui.discover.upstream"), upText)}${fact(t("ui.discover.installed"), instText)}${fact(t("ui.discover.tested"), testText)}</dl>`;
 }
@@ -2765,7 +2765,7 @@ function queueSection(): string {
   };
   const rows = compat.queue.map((q) => {
     const rec = testedWith(q.id, q.version, boot.version ?? "", q.loader, compat.tested);
-    return `<article><div class="mod-kind">${esc(policy(q.policy))}<span>${esc(rec ? (rec.result === "works" ? t("ui.discover.tested_works", { vicity: rec.vicity, date: rec.date }) : t("ui.discover.tested_fails", { vicity: rec.vicity, date: rec.date })) : t("ui.discover.not_tested"))}</span></div>
+    return `<article><div class="mod-kind">${esc(policy(q.policy))}<span>${esc(rec ? (rec.result === "works" ? t("ui.discover.tested_works", { vicity: rec.vicity, date: rec.date, version: rec.version }) : t("ui.discover.tested_fails", { vicity: rec.vicity, date: rec.date, version: rec.version })) : t("ui.discover.not_tested"))}</span></div>
       <h3>${esc(q.name)}</h3><div class="mod-by">${esc(q.repo.split("/")[0])} <span>${esc(q.version)}</span></div>
       <ul class="mod-checks">${q.checks.map((c) => `<li>${esc(check(c))}</li>`).join("")}</ul>
       <button class="btn sm" data-setup-link="queue:${esc(q.id)}">${esc(t("ui.discover.source"))}${ICON_OPEN}</button></article>`;

@@ -92,18 +92,27 @@ fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-/// Where a loader reads its files, in its order, with the folder's name and whether a file there is on.
+/// Where a loader reads its files, in its order, with the folder's name and whether a file there is on: every folder
+/// it loads from first, then the folders of files turned off (a copy turned off never hides the one in use).
 fn places(d: &Dirs, loader: &str) -> Vec<(PathBuf, String, bool)> {
     match loader {
-        "native" => Place::ALL
-            .iter()
-            .filter_map(|&p| Some((d.dir(p)?, p.label().to_owned())))
-            .flat_map(|(dir, label)| {
-                let off = dir.join(mods::DISABLED);
-                let off_label = format!("{label}\\{}", mods::DISABLED);
-                [(dir, label, true), (off, off_label, false)]
-            })
-            .collect(),
+        "native" => {
+            let on: Vec<(PathBuf, String)> = Place::ALL
+                .iter()
+                .filter_map(|&p| Some((d.dir(p)?, p.label().to_owned())))
+                .collect();
+            let off = on.iter().map(|(dir, label)| {
+                (
+                    dir.join(mods::DISABLED),
+                    format!("{label}\\{}", mods::DISABLED),
+                    false,
+                )
+            });
+            on.iter()
+                .map(|(dir, label)| (dir.clone(), label.clone(), true))
+                .chain(off)
+                .collect()
+        }
         "plugins" => vec![(
             d.root.join("bin").join("plugins"),
             "bin\\plugins".to_owned(),
@@ -304,5 +313,29 @@ mod tests {
                 "{r}"
             );
         }
+    }
+
+    #[test]
+    fn the_copy_the_loader_loads_wins_over_a_turned_off_one() {
+        let t = TempDir::new("discover-mask").unwrap();
+        let root = t.join("install");
+        let d = Dirs {
+            root: root.clone(),
+            user: Some(t.join("local").join("vicity").join("mods")),
+        };
+        let put = |p: PathBuf| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"x").unwrap();
+        };
+        // An old copy turned off in mods\disabled, the one in use in bin\mods.
+        put(root.join("mods").join("disabled").join("fp_drivecam.dll"));
+        put(root.join("bin").join("mods").join("fp_drivecam.dll"));
+        let got = installed_with(&d, |p| {
+            (p.display().to_string(), String::new(), String::new())
+        });
+        let fp = &got["fp-drivecam"];
+        assert!(fp.found && fp.enabled, "{fp:?}");
+        assert_eq!(fp.folder, "bin\\mods");
+        assert!(fp.version.contains("bin"), "{}", fp.version);
     }
 }
