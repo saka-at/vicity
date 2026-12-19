@@ -43,6 +43,10 @@ const NOTE_IMPORT: &str = "Before an import"; // i18n-ignore
 const NOTE_PRESET: &str = "Before loading a preset"; // i18n-ignore
 const NOTE_BUNDLED: &str = "Before the bundled save was put in place"; // i18n-ignore
 const NOTE_UNDONE: &str = "Set aside when an interrupted change was undone"; // i18n-ignore
+/// What Tune's or the Benchmark's runs played on and wrote (their own data folder, kept: see `tune::RunData`).
+pub(crate) const NOTE_RUN: &str = "Played in Tune or the Benchmark"; // i18n-ignore
+/// The copy of the saves an earlier Tune took to put back, kept instead (the saves keep what its runs wrote).
+pub(crate) const NOTE_TUNE_KEPT: &str = "Before Tune (kept)"; // i18n-ignore
 
 /// A backup's note as the window shows it.
 fn note_shown(note: &str) -> String {
@@ -52,6 +56,8 @@ fn note_shown(note: &str) -> String {
         NOTE_PRESET => tr!("saves.note.preset"),
         NOTE_BUNDLED => tr!("saves.note.bundled"),
         NOTE_UNDONE => tr!("saves.note.undone"),
+        NOTE_RUN => tr!("saves.note.tune_run"),
+        NOTE_TUNE_KEPT => tr!("saves.note.tune_kept"),
         _ => note.to_owned(),
     }
 }
@@ -1468,6 +1474,66 @@ fn keep_aside(dir: &Path, id: &str, note: &str) -> io::Result<()> {
         ""
     };
     write_manifest(&to, kept)
+}
+
+/// Every file under `dir` (`/`-separated, with its size and SHA-256), as a backup's manifest lists them. A missing
+/// folder has none; a link in it is an error.
+pub(crate) fn listing(dir: &Path) -> io::Result<BTreeMap<String, (u64, String)>> {
+    files_of(dir, &[])
+}
+
+/// A folder of the launcher's own holding saves and the game's storage (Tune's runs, an earlier Tune's copy) made a
+/// backup of the title's folder `dir`, by renames: `saves` at its top, `storage` in `storage`, the note, and the
+/// manifest. `folder` is "auto-backups" (the id `save-<stamp>`) or "backups" (`<stamp>`). Nothing is copied or
+/// deleted, and nothing of the title's own saves is touched. Its id; None when neither folder is there.
+pub(crate) fn keep_moved(
+    dir: &Path,
+    folder: &str,
+    saves: &Path,
+    storage: &Path,
+    note: &str,
+) -> io::Result<Option<String>> {
+    let is_dir =
+        |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    let (s, st) = (is_dir(saves), is_dir(storage));
+    if !s && !st {
+        return Ok(None);
+    }
+    if s && let Some(n) = reserved_in(saves) {
+        return Err(io::Error::other(tr!("saves.reserved_name", name = n)));
+    }
+    let base = dir.join(folder);
+    let prefix = if folder == "auto-backups" {
+        "save-"
+    } else {
+        ""
+    };
+    let mut id = crate::start::stamp();
+    while there(&base.join(format!("{prefix}{id}")))
+        || there(&base.join(format!("{prefix}{id}.vicity-part")))
+    {
+        id = next_second(&id);
+    }
+    let name = format!("{prefix}{id}");
+    let to = base.join(&name);
+    mkdir(&base)?;
+    if s {
+        mv(saves, &to)?;
+    } else {
+        step()?;
+        fs::create_dir(&to)?;
+    }
+    if st {
+        mv(storage, &to.join("storage"))?;
+    }
+    if !note.is_empty() {
+        write_synced(&to.join(NOTE), note.as_bytes())?;
+    }
+    // (A link in it is kept as it is, the link itself: nothing is read through it, so it has no list.)
+    if !holds_link(&to) {
+        write_manifest(&to, if st { STORAGE_PRESENT } else { "" })?;
+    }
+    Ok(Some(name))
 }
 
 // ---------- restore and import: a preview first, then the same plan applied ----------

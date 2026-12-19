@@ -207,7 +207,7 @@ pub fn compile(
     // The game's own switches change the translated shaders (the AMD crash fix): compiled without them, every
     // pipeline would be made again at the next start.
     let plan = launch::plan(inp.hw, &s, &start::ctx(root, inp.hw));
-    let env = start::engine_env(root, &d, &s, &cache, &plan.env);
+    let env = start::engine_env(&root.join("data"), &d, &s, &cache, &plan.env);
 
     let _ = fs::create_dir_all(root.join("logs"));
     let log = root

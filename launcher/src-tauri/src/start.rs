@@ -249,21 +249,27 @@ pub(crate) fn saves_for_play(root: &Path, title_id: &str) -> R<Option<crate::sav
     Ok(Some(lock))
 }
 
-/// `Install-BundledSave` with `Import-SaveFrom` (quiet): a save shipped in saves\*.zip, put in place at the first
-/// start of an install that has none. As a restore is: what it replaces is kept as a backup the Saves page lists
-/// (restoring it undoes this), and the folders are swapped with a journal.
-fn install_bundled_save(lock: &crate::saves::Lock, root: &Path, title_id: &str) -> R<()> {
-    let here = root.join("data").join(title_id);
-    // The saves or the storage linked to another place: left as they are (a folder would take the link's place).
-    if crate::saves::linked(&here).is_some() {
-        return Ok(());
-    }
-    let saves = here.join("saves");
+/// The title's own container in a saves folder (where the bundled slots go).
+fn container(saves: &Path, title_id: &str) -> PathBuf {
+    saves.join("0009000000000001").join(format!(
+        "00000000-0000-0000-0000-0000{}",
+        title_id.to_ascii_lowercase()
+    ))
+}
+
+/// Whether a saves folder holds a slot (a game saved there).
+fn has_slot(saves: &Path) -> bool {
     let mut dirs = Vec::new();
-    all_dirs(&saves, &mut dirs);
-    if dirs.iter().any(|d| is_slot(&name_of(d))) {
-        return Ok(());
-    }
+    all_dirs(saves, &mut dirs);
+    dirs.iter().any(|d| is_slot(&name_of(d)))
+}
+
+/// The bundled save (the first saves\*.zip) unpacked into `t`: its slot folders and its storage folder. None when
+/// there is none, or one that cannot be unpacked safely (the game starts as it would without it).
+fn bundled_unpacked(
+    root: &Path,
+    t: &crate::fetch::TempDir,
+) -> R<Option<(Vec<PathBuf>, Option<PathBuf>)>> {
     let mut zips: Vec<PathBuf> = fs::read_dir(root.join("saves"))
         .map(|rd| {
             rd.flatten()
@@ -276,11 +282,9 @@ fn install_bundled_save(lock: &crate::saves::Lock, root: &Path, title_id: &str) 
         .unwrap_or_default();
     zips.sort();
     let Some(zip) = zips.first() else {
-        return Ok(());
+        return Ok(None);
     };
-    let t = crate::fetch::TempDir::new("save")?;
     let x = t.join("x");
-    // One that cannot be unpacked safely is not used: the game starts as it would without it.
     if crate::fetch::unzip_capped(
         zip,
         &x,
@@ -289,44 +293,87 @@ fn install_bundled_save(lock: &crate::saves::Lock, root: &Path, title_id: &str) 
     )
     .is_err()
     {
-        return Ok(());
+        return Ok(None);
     }
     let mut found = Vec::new();
     all_dirs(&x, &mut found);
-    let slots: Vec<&PathBuf> = found.iter().filter(|d| is_slot(&name_of(d))).collect();
+    let slots: Vec<PathBuf> = found
+        .iter()
+        .filter(|d| is_slot(&name_of(d)))
+        .cloned()
+        .collect();
     if slots.is_empty() {
+        return Ok(None);
+    }
+    let storage = found
+        .into_iter()
+        .find(|d| name_of(d).eq_ignore_ascii_case("storage"));
+    Ok(Some((slots, storage)))
+}
+
+fn copy_dir(from: &Path, to: &Path) -> R<()> {
+    crate::fetch::copy_tree(from, to, crate::fetch::Existing::Replace, &[])
+        .map_err(|e| e.to_string())
+}
+
+/// `Install-BundledSave` with `Import-SaveFrom` (quiet): a save shipped in saves\*.zip, put in place at the first
+/// start of an install that has none. As a restore is: what it replaces is kept as a backup the Saves page lists
+/// (restoring it undoes this), and the folders are swapped with a journal.
+fn install_bundled_save(lock: &crate::saves::Lock, root: &Path, title_id: &str) -> R<()> {
+    let here = root.join("data").join(title_id);
+    // The saves or the storage linked to another place: left as they are (a folder would take the link's place).
+    if crate::saves::linked(&here).is_some() {
         return Ok(());
     }
+    let saves = here.join("saves");
+    if has_slot(&saves) {
+        return Ok(());
+    }
+    let t = crate::fetch::TempDir::new("save")?;
+    let Some((slots, storage)) = bundled_unpacked(root, &t)? else {
+        return Ok(());
+    };
     // The saves after it: these, with the title's container holding the bundled slots only.
     let composed = t.join("saves");
-    let copy = |from: &Path, to: &Path| {
-        crate::fetch::copy_tree(from, to, crate::fetch::Existing::Replace, &[])
-            .map_err(|e| e.to_string())
-    };
     fs::create_dir_all(&composed).map_err(|e| e.to_string())?;
     if saves.is_dir() {
-        copy(&saves, &composed)?;
+        copy_dir(&saves, &composed)?;
     }
-    let part = composed.join("0009000000000001").join(format!(
-        "00000000-0000-0000-0000-0000{}",
-        title_id.to_ascii_lowercase()
-    ));
+    let part = container(&composed, title_id);
     if part.exists() {
         fs::remove_dir_all(&part).map_err(|e| e.to_string())?;
     }
     for d in &slots {
-        copy(d, &part.join(name_of(d)))?;
+        copy_dir(d, &part.join(name_of(d)))?;
     }
-    let storage = found
-        .iter()
-        .find(|d| name_of(d).eq_ignore_ascii_case("storage"));
-    crate::saves::put_for_play(
-        lock,
-        root,
-        title_id,
-        &composed,
-        storage.map(PathBuf::as_path),
-    )?;
+    crate::saves::put_for_play(lock, root, title_id, &composed, storage.as_deref())?;
+    Ok(())
+}
+
+/// Play's bundled save for the runs' own data folder `data` (Tune, the Benchmark: a copy the launcher made there,
+/// before any run): put in place in it as Play puts it in the install's, when that copy has no save. Nothing of the
+/// install's own data is read or written but the zip.
+pub(crate) fn bundled_into(root: &Path, data: &Path, title_id: &str) -> R<()> {
+    let here = data.join(title_id);
+    let saves = here.join("saves");
+    if title_id.is_empty() || has_slot(&saves) {
+        return Ok(());
+    }
+    let t = crate::fetch::TempDir::new("save")?;
+    let Some((slots, storage)) = bundled_unpacked(root, &t)? else {
+        return Ok(());
+    };
+    let part = container(&saves, title_id);
+    // (The launcher's own copy, made for the runs a moment ago: no run has written there yet.)
+    crate::tune::remove_no_follow(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+    for d in &slots {
+        copy_dir(d, &part.join(name_of(d)))?;
+    }
+    if let Some(st) = storage {
+        let to = here.join("storage");
+        crate::tune::remove_no_follow(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+        copy_dir(&st, &to)?;
+    }
     Ok(())
 }
 
@@ -383,12 +430,13 @@ fn line_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(v.trim_matches([' ', '\t']))
 }
 
-/// `Set-GameSettings`: the plan's keys into data\<title id>\settings.ini. A
+/// `Set-GameSettings`: the plan's keys into `<data>\<title id>\settings.ini` (`data`: the install's data folder,
+/// or the runs' own for Tune and the Benchmark). A
 /// key changed in the game's F10 menu since the launcher wrote it (while the
 /// launcher's pick stayed the same) is kept, and taken into the Detail pick.
 /// The `D_` settings it took, to save.
 pub fn set_game_settings(
-    root: &Path,
+    data: &Path,
     title_id: &str,
     game: &mut BTreeMap<String, String>,
     s: &Settings,
@@ -398,7 +446,7 @@ pub fn set_game_settings(
     if title_id.is_empty() {
         return Ok(taken);
     }
-    let dir = root.join("data").join(title_id);
+    let dir = data.join(title_id);
     let file = dir.join("settings.ini");
     let wrote_file = dir.join("launcher-wrote.ini");
     fs::create_dir_all(&dir)?;
@@ -581,6 +629,16 @@ pub struct Opts<'a> {
     /// The saves' lock, held by the caller (Tune, the Benchmark) for all its runs: the start uses it instead of
     /// taking its own.
     pub saves: Option<&'a crate::saves::Lock>,
+    /// The game's data folder for this start in place of the install's `data` (Tune's and the Benchmark's runs: a
+    /// folder of their own, see `tune::RunData`): the engine's `VICITY_DATA_DIR` and the game's settings file are
+    /// there, and nothing of the install's `data\<title id>` is written (no bundled save, no backup).
+    pub data: Option<&'a Path>,
+}
+
+/// The game's data folder for a start: the install's `data`, or the one `opts` gives.
+fn data_of(root: &Path, opts: &Opts) -> PathBuf {
+    opts.data
+        .map_or_else(|| root.join("data"), Path::to_path_buf)
 }
 
 /// Prepares and starts the game. `say` reports each step for the window.
@@ -615,6 +673,7 @@ pub fn start_observed(
         .filter(|t| !s.get("GameDir").is_empty() && game_dir.join(&t.exe).is_file())
         .ok_or_else(|| tr!("start.pick_game_dir"))?;
     let on = |k: &str| s.get(k).eq_ignore_ascii_case("On");
+    let data = data_of(root, opts);
 
     say(&tr!("start.checking_mods"));
     addons::remove_old_mods(&d)?;
@@ -642,13 +701,17 @@ pub fn start_observed(
     say(&tr!("start.preparing_cache"));
     let cache = initialize_cache(inp, &mut s, say);
     // (Held until the game is started: nothing changes the saves meanwhile.)
-    let _saves = match opts.saves {
-        Some(held) => {
+    let _saves = match (opts.saves, opts.data) {
+        (Some(held), own) => {
             crate::saves::recover_under(held, root, &title.title_id)?;
-            install_bundled_save(held, root, &title.title_id)?;
+            // A run's own data folder got its save when it was made (`tune::RunData`).
+            if own.is_none() {
+                install_bundled_save(held, root, &title.title_id)?;
+            }
             None
         }
-        None => saves_for_play(root, &title.title_id)?,
+        (None, Some(_)) => None,
+        (None, None) => saves_for_play(root, &title.title_id)?,
     };
 
     let mut p = launch::plan(hw, &s, &ctx(root, hw));
@@ -727,7 +790,7 @@ pub fn start_observed(
         _ => {}
     }
     say(&tr!("start.game_settings"));
-    match set_game_settings(root, &title.title_id, &mut p.game, &s, inp.detail_choices) {
+    match set_game_settings(&data, &title.title_id, &mut p.game, &s, inp.detail_choices) {
         Ok(taken) if !taken.is_empty() => {
             let pairs: Vec<(&str, &str)> = taken
                 .iter()
@@ -739,9 +802,9 @@ pub fn start_observed(
         Err(e) => warnings.push(tr!("start.game_settings_failed", error = e)),
     }
 
-    let env = engine_env(root, &d, &s, &cache, &p.env);
+    let env = engine_env(&data, &d, &s, &cache, &p.env);
     let _ = fs::create_dir_all(root.join("logs"));
-    let _ = fs::create_dir_all(root.join("data"));
+    let _ = fs::create_dir_all(&data);
     let st = stamp();
     let log = root.join("logs").join(format!("run-{st}.log"));
     let mut lines = vec![
@@ -762,7 +825,7 @@ pub fn start_observed(
         root.join("logs").join(format!("settings-{st}.txt")),
         lines.iter().map(|l| format!("{l}\r\n")).collect::<String>(),
     );
-    if !opts.tune {
+    if !opts.tune && opts.data.is_none() {
         backup_saves(root, &title.title_id);
     }
 
@@ -801,10 +864,11 @@ pub fn start_observed(
     ))
 }
 
-/// The engine's environment: the install's folders, then the plan's (an empty value takes one away). None of
-/// this process's own VICITY_ or JAXE_ variables go with it (`clear_vicity_env`).
+/// The engine's environment: the install's folders (`data`: the game's data folder, the install's `data` or a run's
+/// own), then the plan's (an empty value takes one away). None of this process's own VICITY_ or JAXE_ variables go
+/// with it (`clear_vicity_env`).
 pub(crate) fn engine_env(
-    root: &Path,
+    data: &Path,
     d: &Dirs,
     s: &Settings,
     cache: &Path,
@@ -813,10 +877,7 @@ pub(crate) fn engine_env(
     let mut env: Vec<(String, String)> = vec![
         ("VICITY_GAME_DIR".into(), s.get("GameDir").to_owned()),
         ("VICITY_CACHE_DIR".into(), cache.display().to_string()),
-        (
-            "VICITY_DATA_DIR".into(),
-            root.join("data").display().to_string(),
-        ),
+        ("VICITY_DATA_DIR".into(), data.display().to_string()),
         (
             "VICITY_FSR_PATH".into(),
             d.bin.join("fsr").display().to_string(),
@@ -912,7 +973,7 @@ mod tests {
         let mut game: BTreeMap<String, String> = BTreeMap::new();
         game.insert("lod_scale".into(), "1".into());
         game.insert("grass_lod".into(), "\u{2605} 1.5".into());
-        let taken = set_game_settings(&root, "ABC", &mut game, &s, &choices).unwrap();
+        let taken = set_game_settings(&root.join("data"), "ABC", &mut game, &s, &choices).unwrap();
         assert_eq!(taken, vec![("D_lod_scale".to_owned(), "1.5".to_owned())]);
         let text = fs::read_to_string(dir.join("settings.ini")).unwrap();
         assert_eq!(
@@ -926,7 +987,7 @@ mod tests {
         // Next start, the pick is the file's: written over all lines with the key.
         let mut game: BTreeMap<String, String> = BTreeMap::new();
         game.insert("lod_scale".into(), "0.5".into());
-        let taken = set_game_settings(&root, "ABC", &mut game, &s, &choices).unwrap();
+        let taken = set_game_settings(&root.join("data"), "ABC", &mut game, &s, &choices).unwrap();
         assert!(taken.is_empty());
         let text = fs::read_to_string(dir.join("settings.ini")).unwrap();
         assert_eq!(
@@ -953,14 +1014,14 @@ mod tests {
         .unwrap();
         let s = Settings::from_entries(&vec![]);
         let mut game = BTreeMap::new();
-        set_game_settings(&t.0, "ABC", &mut game, &s, &BTreeMap::new()).unwrap();
+        set_game_settings(&t.0.join("data"), "ABC", &mut game, &s, &BTreeMap::new()).unwrap();
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.contains("manual_mip_bias = default"));
         assert!(text.contains("tree_quality = high"));
         assert!(text.contains("water_quality = medium"));
         assert_eq!(game.len(), 1);
         game.clear();
-        set_game_settings(&t.0, "ABC", &mut game, &s, &BTreeMap::new()).unwrap();
+        set_game_settings(&t.0.join("data"), "ABC", &mut game, &s, &BTreeMap::new()).unwrap();
         assert!(game.is_empty());
     }
 
@@ -973,7 +1034,7 @@ mod tests {
         let s = Settings::from_entries(&Vec::new());
         let mut game: BTreeMap<String, String> = BTreeMap::new();
         game.insert("lod_scale".into(), "0.5".into());
-        set_game_settings(&t.0, "ABC", &mut game, &s, &BTreeMap::new()).unwrap();
+        set_game_settings(&t.0.join("data"), "ABC", &mut game, &s, &BTreeMap::new()).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join("settings.ini")).unwrap(),
             "lod_scale = 0.5\r\n"
@@ -1128,6 +1189,106 @@ mod tests {
                 .is_symlink()
         );
         assert!(!outside.join(format!("{cont}/SARC0001~slot")).exists());
+    }
+
+    #[test]
+    fn a_runs_data_folder_reaches_the_engine_and_the_game_settings() {
+        let t = tmp("start-data");
+        let root = t.0.join("install");
+        let run = root.join("data").join("vicity-tune").join("run-1");
+        fs::create_dir_all(root.join("data").join("ABC")).unwrap();
+        fs::write(
+            root.join("data").join("ABC").join("settings.ini"),
+            "lod_scale = 1\r\n",
+        )
+        .unwrap();
+        let live_before = fs::read(root.join("data").join("ABC").join("settings.ini")).unwrap();
+        assert_eq!(data_of(&root, &Opts::default()), root.join("data"));
+        let opts = Opts {
+            data: Some(&run),
+            ..Opts::default()
+        };
+        let data = data_of(&root, &opts);
+        assert_eq!(data, run);
+        let s = Settings::from_entries(&vec![("GameDir".into(), "G:\\game".into())]);
+        let env = engine_env(
+            &data,
+            &Dirs::new(&root),
+            &s,
+            &t.0.join("cache"),
+            &launch::Env::default(),
+        );
+        let got: Vec<&(String, String)> =
+            env.iter().filter(|(k, _)| k == "VICITY_DATA_DIR").collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, run.display().to_string());
+        let mut game = BTreeMap::new();
+        game.insert("lod_scale".to_owned(), "0.5".to_owned());
+        set_game_settings(&data, "ABC", &mut game, &s, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            fs::read_to_string(run.join("ABC").join("settings.ini")).unwrap(),
+            "[untested]\r\nlod_scale = 0.5\r\n"
+        );
+        assert_eq!(
+            fs::read_to_string(run.join("ABC").join("launcher-wrote.ini")).unwrap(),
+            "lod_scale=0.5\r\n"
+        );
+        // The install's own settings file is not written.
+        assert_eq!(
+            fs::read(root.join("data").join("ABC").join("settings.ini")).unwrap(),
+            live_before
+        );
+        assert!(
+            !root
+                .join("data")
+                .join("ABC")
+                .join("launcher-wrote.ini")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn the_bundled_save_goes_into_a_runs_copy_only() {
+        let t = tmp("save-run");
+        let root = t.0.clone();
+        bundled_zip(&root);
+        let run = root.join("data").join("vicity-tune").join("run-1");
+        let cont = "saves/0009000000000001/00000000-0000-0000-0000-00001a2b";
+        fs::create_dir_all(run.join("1A2B").join(cont)).unwrap();
+        fs::create_dir_all(run.join("1A2B").join("storage")).unwrap();
+        fs::write(run.join("1A2B").join("storage").join("old"), "copy").unwrap();
+        bundled_into(&root, &run, "1A2B").unwrap();
+        assert_eq!(
+            fs::read_to_string(
+                run.join("1A2B")
+                    .join(format!("{cont}/SARC0001~slot/data.bin"))
+            )
+            .unwrap(),
+            "save"
+        );
+        assert_eq!(
+            fs::read_to_string(run.join("1A2B/storage/s.bin")).unwrap(),
+            "st"
+        );
+        assert!(!run.join("1A2B/storage/old").exists());
+        // The install's data folder is not touched: no saves, no backup.
+        assert!(!root.join("data").join("1A2B").exists());
+        // With a save there, nothing changes.
+        fs::write(
+            run.join("1A2B")
+                .join(format!("{cont}/SARC0001~slot/data.bin")),
+            "played",
+        )
+        .unwrap();
+        bundled_into(&root, &run, "1A2B").unwrap();
+        assert_eq!(
+            fs::read_to_string(
+                run.join("1A2B")
+                    .join(format!("{cont}/SARC0001~slot/data.bin"))
+            )
+            .unwrap(),
+            "played"
+        );
     }
 
     #[test]
