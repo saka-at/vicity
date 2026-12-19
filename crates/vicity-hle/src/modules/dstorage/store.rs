@@ -1,9 +1,9 @@
 //! The decoded-result store: the bytes a BCPack request with a file source
-//! decoded to, kept across runs so that the same request again is a source check
-//! and a store read, with no inflate and no BCPack decode.
+//! decoded to, kept across runs so that the same request again is normally
+//! just a store read, with no inflate and no BCPack decode.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
-//! opened it (handle identity, virtual path and range digest), the source offset and
+//! opened it (open revision or verified range digest), the source offset and
 //! size, the size between the zlib and BCPack stages (with zlib), the
 //! options' decoding bits and the destination size. A request from a
 //! memory source is never served, and a decode that failed is never
@@ -19,7 +19,7 @@
 //! At the start the index is read whole: a record whose CRC fails or that
 //! points past the data is ignored, a torn record at the end and data no
 //! record names (a run killed while writing) are cut off. A hit reads the
-//! record and checks its magic, key, path and CRC before it is served; one
+//! record and checks its magic, key and CRC before it is served; one
 //! that fails is dropped from the index and decoded again.
 //!
 //! Entries are written by one thread from a queue of at most 256 MiB of
@@ -49,7 +49,7 @@ pub(crate) fn check() -> bool {
 /// The files' first bytes, from before the rename to ViCity: kept, so a player's store stays readable.
 const MAGIC: &[u8; 16] = b"jaxe dstorage\0\0\0";
 /// The layout of the two files.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 /// Magic and identity.
 const HEADER: u64 = 48;
 const KEY: usize = 48;
@@ -84,6 +84,10 @@ static FULL: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
 // Counts since the last report (the last two are the store's size).
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static ID_BYTES: AtomicU64 = AtomicU64::new(0);
+static REVISIONS: AtomicU64 = AtomicU64::new(0);
+static RANGE_FILES: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -484,36 +488,84 @@ fn write(store: &Store, mut files: Files) {
     }
 }
 
-/// A virtual name can map to different packs. Re-query the volume and
-/// 128-bit file ID on every open. Unsupported filesystems bypass the store.
+/// OpenFile denies writers for the handle lifetime. Only reuse metadata
+/// with a journal-scoped USN. Virtual paths are diagnostic labels only.
 pub(crate) struct FileId {
     path: Box<str>,
-    volume: u64,
-    id: [u8; 16],
+    revision: Option<[u8; 24]>,
+    scope: [u8; 24],
+}
+
+fn journal_revision(file: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_FILE_USN_DATA};
+    fn query(file: &std::fs::File, code: u32, buf: &mut [u8]) -> Option<usize> {
+        let mut n = 0;
+        // SAFETY: synchronous, no input, writable buffer of the supplied length.
+        let ok = unsafe {
+            DeviceIoControl(file.as_raw_handle(), code, std::ptr::null(), 0,
+                buf.as_mut_ptr().cast(), buf.len() as u32, &mut n, std::ptr::null_mut())
+        };
+        (ok != 0).then_some(n as usize)
+    }
+    let path = super::volume_path(file)?;
+    let name = std::ffi::OsString::from_wide(&path[..path.len() - 1]);
+    let volume = OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(name).ok()?;
+    let mut buf = [0u8; 512];
+    // USN_RECORD_V2 and V3 differ in the width of both file references.
+    let len = query(file, FSCTL_READ_FILE_USN_DATA, &mut buf)?;
+    let at = match u16::from_le_bytes([buf[4], buf[5]]) {
+        2 if len >= 60 => 24,
+        3 if len >= 76 => 40,
+        _ => return None,
+    };
+    let usn = u64::from_le_bytes(buf[at..at + 8].try_into().ok()?);
+    if usn == 0 || query(&volume, FSCTL_QUERY_USN_JOURNAL, &mut buf)? < 56 {
+        return None;
+    }
+    let journal = u64::from_le_bytes(buf[..8].try_into().ok()?);
+    (journal != 0).then_some((journal, usn))
 }
 
 impl FileId {
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+            FILE_ID_INFO, FILE_BASIC_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
         };
-        let mut info = FILE_ID_INFO::default();
-        // SAFETY: the live file handle and writable buffer match FileIdInfo.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(), FileIdInfo, (&raw mut info).cast(),
-                std::mem::size_of::<FILE_ID_INFO>() as u32,
-            )
-        };
-        if ok == 0 || info.FileId.Identifier == [0; 16] {
-            return None;
-        }
-        Some(FileId {
-            path: path.to_lowercase().into(),
-            volume: info.VolumeSerialNumber,
-            id: info.FileId.Identifier,
-        })
+        let mut scope = [0; 24];
+        let revision = (|| {
+            let mut info = FILE_ID_INFO::default();
+            let mut basic = FILE_BASIC_INFO::default();
+            // SAFETY: both output types and sizes match the respective information classes.
+            unsafe {
+                if GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
+                    (&raw mut info).cast(), size_of_val(&info) as u32) == 0
+                    || info.FileId.Identifier == [0; 16] {
+                    return None;
+                }
+                scope[..8].copy_from_slice(&info.VolumeSerialNumber.to_le_bytes());
+                scope[8..].copy_from_slice(&info.FileId.Identifier);
+                if GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo,
+                    (&raw mut basic).cast(), size_of_val(&basic) as u32) == 0 {
+                    return None;
+                }
+            }
+            let (journal, usn) = journal_revision(file)?;
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"revision");
+            hash.update(&scope);
+            for word in [file.metadata().ok()?.len(), basic.LastWriteTime as u64,
+                         basic.ChangeTime as u64, journal, usn] {
+                hash.update(&word.to_le_bytes());
+            }
+            hash.finalize().as_bytes()[..24].try_into().ok()
+        })();
+        let counter = if revision.is_some() { &REVISIONS } else { &RANGE_FILES };
+        counter.fetch_add(1, Relaxed);
+        Some(FileId { path: path.into(), revision, scope })
     }
 }
 
@@ -540,14 +592,15 @@ impl Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
         let intermediate = if decoding & ZLIB != 0 { request.intermediate_size } else { 0 };
-        // A file ID can survive an in-place edit or be recycled. Bind the
-        // key to exactly the compressed bytes the decoder will consume.
-        let mut hash = blake3::Hasher::new();
-        hash.update(&file.volume.to_le_bytes());
-        hash.update(&file.id);
-        hash.update(file.path.as_bytes());
-        hash.update(source);
-        key[..24].copy_from_slice(&hash.finalize().as_bytes()[..24]);
+        if let Some(revision) = file.revision {
+            key[..24].copy_from_slice(&revision);
+        } else {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"range");
+            hash.update(&file.scope);
+            hash.update(source);
+            key[..24].copy_from_slice(&hash.finalize().as_bytes()[..24]);
+        }
         key[24..32].copy_from_slice(&request.offset.to_le_bytes());
         let small = [request.source_size, intermediate, request.destination_size, decoding as u32];
         for (i, w) in small.iter().enumerate() {
@@ -563,11 +616,16 @@ pub(crate) struct Wanted<'a> {
     file: &'a FileId,
 }
 
+pub(super) fn needs_range(request: &Request, file: Option<&FileId>) -> bool {
+    request.options & BCPACK != 0 && file.is_some_and(|f| f.revision.is_none())
+        && matches!(STATE.load(Acquire), LOADING | READY)
+}
+
 /// The store's interest in a request: a BCPack request (with or without
 /// zlib) from a file the store can tell apart, while the store is open.
 /// zlib alone is not stored: its inflate is a small part of the requests'
 /// time, and a hit would read more bytes than the source it saves.
-pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>, source: &[u8]) -> Option<Wanted<'a>> {
+pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>, source: Option<&[u8]>) -> Option<Wanted<'a>> {
     if request.options & BCPACK == 0 {
         return None;
     }
@@ -583,6 +641,12 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>, source: &[
         UNKNOWN_FILE.fetch_add(1, Relaxed);
         return None;
     };
+    let source = if file.revision.is_none() {
+        let bytes = source.filter(|s| s.len() == request.source_size as usize)?;
+        FALLBACKS.fetch_add(1, Relaxed);
+        ID_BYTES.fetch_add(bytes.len() as u64, Relaxed);
+        bytes
+    } else { &[] };
     Some(Wanted {
         key: Key::of(file, request, source),
         file,
@@ -734,7 +798,6 @@ impl Wanted<'_> {
             && slice[..4] == RECORD_MAGIC.to_le_bytes()
             && slice[4..8] == loc.path_len.to_le_bytes()
             && slice[8..RECORD_HEAD] == self.key.0
-            && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
             && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
         if ok {
             Ok(Stored { record, start, end: need })
@@ -768,7 +831,7 @@ impl Wanted<'_> {
         let Some(store) = STORE.get() else { return };
         let entry = Entry {
             key: self.key,
-            path: self.file.path.clone(),
+            path: "".into(),
             bytes,
         };
         let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -806,6 +869,16 @@ impl Wanted<'_> {
     }
 }
 
+/// Opt-in release counters without enabling diagnostics instrumentation.
+#[cfg(not(feature = "diagnostics"))]
+pub(super) fn report_identity() {
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    tracing::info!(
+        "dstorage store: hits {}, misses {}, revision opens {}, range opens {}, identity fallbacks {}, identity bytes {}",
+        take(&HITS), take(&MISSES), take(&REVISIONS), take(&RANGE_FILES), take(&FALLBACKS), take(&ID_BYTES),
+    );
+}
+
 /// The store's line of the diagnostics report.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
@@ -820,10 +893,10 @@ pub(crate) fn report() {
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
+        "dstorage store ({state}): BCPack requests hits {} ({:.1} MB), misses {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
-         {:.2} GB; checked {}, different {}",
+         {:.2} GB; checked {}, different {}; revision opens {}, range opens {}, identity fallbacks {}, identity bytes {}",
         take(&HITS),
         mb(take(&HIT_BYTES)),
         take(&MISSES),
@@ -840,6 +913,7 @@ pub(crate) fn report() {
         DATA_END.load(Relaxed) as f64 / 1e9,
         take(&CHECKED),
         take(&DIFFERENT),
+        take(&REVISIONS), take(&RANGE_FILES), take(&FALLBACKS), take(&ID_BYTES),
     );
 }
 
@@ -882,8 +956,8 @@ mod tests {
         let lower: Box<str> = path.to_lowercase().into();
         FileId {
             path: lower,
-            volume: 1,
-            id: [2; 16],
+            revision: Some([2; 24]),
+            scope: [1; 24],
         }
     }
 
@@ -911,6 +985,18 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn revision_is_independent_of_path_and_needs_no_range() {
+        let mut file = fake_file("a");
+        let key = fake_key(&file, 42, 128);
+        file.path = "alias".into();
+        assert!(key == fake_key(&file, 42, 128));
+        file.revision = Some([3; 24]);
+        assert!(key != fake_key(&file, 42, 128));
+        file.revision = None;
+        assert!(key != fake_key(&file, 42, 128));
     }
 
     #[test]
@@ -949,15 +1035,21 @@ mod tests {
                 tag: 0, name: std::ptr::null(),
             };
             let mut fetch = |path: &Path, hit: bool| {
-                let handle = std::fs::File::open(path).unwrap();
-                let file = FileId::of("textures.rpf", &handle).unwrap();
+                let handle = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap();
+                let name = if path == alias { "alias.rpf" } else { "textures.rpf" };
+                let file = FileId::of(name, &handle).unwrap();
                 let mut bytes = [0; 128];
-                read_all_at(&handle, &mut bytes, 0).unwrap();
+                if file.revision.is_none() {
+                    read_all_at(&handle, &mut bytes, 0).unwrap();
+                }
                 let key = Key::of(&file, &req, &bytes);
                 let found = Wanted { key, file: &file }.get_from(&store);
                 assert_eq!(found.is_some(), hit);
                 if let Some(found) = found {
                     return found.bytes().to_vec();
+                }
+                if file.revision.is_some() {
+                    read_all_at(&handle, &mut bytes, 0).unwrap();
                 }
                 let out = decoded(&bytes).to_vec();
                 let mut entry = make_entry(&file, 0, out.clone());

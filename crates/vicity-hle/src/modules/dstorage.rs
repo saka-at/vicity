@@ -447,21 +447,8 @@ fn own_handles_from(text: Option<&str>) -> OwnHandles {
     }
 }
 
-/// Whether the drive under `file` pays for seeks (a spinning disk), where
-/// reads side by side could cost more seeks than they save. `None` if the
-/// host can't tell. Asked once per volume.
-fn seek_penalty(file: &std::fs::File) -> Option<bool> {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
-        VOLUME_NAME_GUID,
-    };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::{
-        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
-        StorageDeviceSeekPenaltyProperty,
-    };
-    static VOLUMES: Mutex<BTreeMap<Vec<u16>, Option<bool>>> = Mutex::new(BTreeMap::new());
+fn volume_path(file: &std::fs::File) -> Option<Vec<u16>> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
     // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
     let mut path = vec![0u16; 512];
     loop {
@@ -488,6 +475,24 @@ fn seek_penalty(file: &std::fs::File) -> Option<bool> {
         .0;
     path.truncate(end);
     path.push(0);
+    Some(path)
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// reads side by side could cost more seeks than they save. `None` if the
+/// host can't tell. Asked once per volume.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    static VOLUMES: Mutex<BTreeMap<Vec<u16>, Option<bool>>> = Mutex::new(BTreeMap::new());
+    let path = volume_path(file)?;
     let mut volumes = VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&seeks) = volumes.get(&path) {
         return seeks;
@@ -764,6 +769,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         );
         #[cfg(feature = "diagnostics")]
         vicity_gpu::on_report(stats::report);
+        #[cfg(not(feature = "diagnostics"))]
+        if std::env::var_os("VICITY_DSTORAGE_CACHE_STATS").is_some_and(|v| v == "1") {
+            vicity_gpu::on_every_report(store::report_identity);
+        }
     });
     Some(scheduler)
 }
@@ -1472,9 +1481,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // Read once, including on hits. A failed read cannot fall back to stale data.
-    let raw = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    let wanted = stats::timed(Phase::Store, || store::wanted(request, file_id(request), &raw));
+    let read = || read_source(request).map_err(|hr| fail(hr, "reading the source"));
+    let file = file_id(request);
+    let raw = if store::needs_range(request, file) { Some(read()?) } else { None };
+    let wanted = store::wanted(request, file, raw.as_deref());
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let Some(stored) = &stored && !store::check() {
         let bytes = stored.bytes();
@@ -1487,7 +1497,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, raw)?;
+    let source = unpacked_source(request, bc, match raw { Some(bytes) => bytes, None => read()? })?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -1922,7 +1932,7 @@ mod queue_tests {
         assert!(file_id(&req).is_none());
         let source = read_source(&req).unwrap();
         assert_eq!(&*source, &[3; 128]);
-        assert!(store::wanted(&req, file_id(&req), &source).is_none());
+        assert!(store::wanted(&req, file_id(&req), Some(&source)).is_none());
         drop(source);
         req.offset = 1;
         assert!(matches!(execute(&req, None), Err(END_OF_FILE)));
