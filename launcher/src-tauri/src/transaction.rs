@@ -84,7 +84,9 @@ pub fn checked(root: &Path, rel: &Path) -> io::Result<PathBuf> {
         }
         p.push(n);
         #[cfg(windows)]
-        if p.as_os_str().len() >= 248 && !p.starts_with(r"\\?\") {
+        use std::os::windows::ffi::OsStrExt;
+        #[cfg(windows)]
+        if p.as_os_str().encode_wide().count() >= 248 && !p.starts_with(r"\\?\") {
             return Err(io::Error::other(tr!("txn.long", path = p.display())));
         }
         match fs::symlink_metadata(&p) {
@@ -195,7 +197,11 @@ pub fn execute(
                     let _ = fs::remove_file(slot);
                     return Err(e);
                 }
-                verify(&slot, &h)?;
+                if let Err(e) = verify(&slot, &h) {
+                    // Private, newly created staging slot, never published.
+                    let _ = fs::remove_file(slot);
+                    return Err(e);
+                }
             }
             Some(Source::Bytes(b)) => write(&slot, &b)?,
             _ => (),
@@ -284,6 +290,16 @@ fn undo(root: &Path, mut step: impl FnMut() -> io::Result<()>) -> io::Result<()>
             } else {
                 dir.join(format!("new{i}"))
             };
+            // Forced restore moves the replacement to edited{i}, not new{i}.
+            // A crash between restoring old{i} and closing the journal leaves
+            // both numbered slots absent but the original bytes already live.
+            if !e.old.is_empty()
+                && !backup.try_exists()?
+                && !slot.try_exists()?
+                && hash(&p)? == e.old
+            {
+                return Ok(());
+            }
             if !e.new.is_empty() && !slot.try_exists()? && p.try_exists()? {
                 verify(&p, &e.new)?;
                 rename_new(&p, &slot)?;
@@ -309,11 +325,22 @@ fn undo(root: &Path, mut step: impl FnMut() -> io::Result<()>) -> io::Result<()>
     if let Some(e) = error {
         return Err(e);
     }
-    rename_new(&dir, &unique(root))
+    let displaced = (0..entries.len()).any(|i| dir.join(format!("edited{i}")).exists());
+    close_journal(root, &dir, displaced)
+}
+
+fn close_journal(root: &Path, dir: &Path, kept: bool) -> io::Result<()> {
+    let mut target = unique(root);
+    if kept {
+        target.set_extension("kept");
+    }
+    rename_new(dir, &target)?;
+    let _ = backups(root, false);
+    Ok(())
 }
 
 /// Only journaled slots still matching the recorded bytes are disposable.
-/// User-resolved journals are kept separately and never aged out.
+/// Recovery folders share the same budget. Move displaced edits out before pruning.
 pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
     let mut dirs = vec![];
     for item in fs::read_dir(root)? {
@@ -322,7 +349,7 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
             .file_name()
             .to_string_lossy()
             .strip_prefix(".vicity-backup-")
-            .is_some_and(|s| s.parse::<u128>().is_ok())
+            .is_some_and(|s| s.strip_suffix(".kept").unwrap_or(s).parse::<u128>().is_ok())
             && !linked(&fs::symlink_metadata(item.path())?)
         {
             dirs.push(item.path());
@@ -347,18 +374,16 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
         let mut slots = vec![];
         let mut bytes = 0;
         for (i, e) in entries.iter().enumerate() {
-            if e.path.starts_with(".vicity-defaults") && !e.new.is_empty() {
-                let p = checked(root, &e.path)?;
-                if p.try_exists()? && hash(&p)? == e.new {
-                    bytes += fs::metadata(&p)?.len();
-                    slots.push((p, &e.new));
-                }
+            let edited = dir.join(format!("edited{i}"));
+            if edited.try_exists()? {
+                bytes += fs::symlink_metadata(&edited)?.len();
+                slots.push((edited, None, &e.path));
             }
             for (kind, h) in [("old", &e.old), ("new", &e.new)] {
                 let p = dir.join(format!("{kind}{i}"));
                 if !h.is_empty() && p.try_exists()? {
                     bytes += fs::symlink_metadata(&p)?.len();
-                    slots.push((p, h));
+                    slots.push((p, Some(h), &e.path));
                 }
             }
         }
@@ -366,11 +391,20 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
             .entry(entries.first().map(|e| e.group.clone()).unwrap_or_default())
             .or_insert(0);
         if clear || *count >= 3 || used + bytes > cap || bytes == 0 {
-            for (p, h) in slots {
-                if hash(&p).as_ref().ok() == Some(h) {
+            for (p, h, original) in slots {
+                if h.is_some() && hash(&p).as_ref().ok() == h {
                     fs::remove_file(p)?;
                 } else {
-                    used += fs::symlink_metadata(p)?.len();
+                    // These are user bytes. Preserve their original path in
+                    // a separate folder outside the disposable backup set.
+                    let name = p.file_name().unwrap().to_string_lossy();
+                    let rel = Path::new(".vicity-recovered")
+                        .join(dir.file_name().unwrap())
+                        .join(name.as_ref())
+                        .join(original);
+                    let dest = checked(root, &rel)?;
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    rename_new(&p, &dest)?;
                 }
             }
             if journal.is_file() && fs::read_dir(&dir)?.count() == 1 {
@@ -420,7 +454,10 @@ pub fn resolve(root: &Path, shown: Review, restore: bool) -> Result<(), String> 
     }
     (|| -> io::Result<()> {
         let dir = checked(root, Path::new(PENDING))?;
-        if shown.is_empty() || shown != review(root)? {
+        if !dir.try_exists()? {
+            return Ok(());
+        }
+        if (restore && shown.is_empty()) || shown != review(root)? {
             return Err(io::Error::other(tr!(
                 "mods.files_changed_review_the_package_again"
             )));
@@ -460,7 +497,7 @@ pub fn resolve(root: &Path, shown: Review, restore: bool) -> Result<(), String> 
                 }
             }
         }
-        rename_new(&dir, &unique(root).with_extension("kept"))
+        close_journal(root, &dir, true)
     })()
     .map_err(|e| e.to_string())
 }
@@ -502,6 +539,77 @@ mod tests {
                 if mode == 1 { &b"later"[..] } else { b"old" }
             );
         }
+    }
+    #[test]
+    fn r3_resume_after_final_restore() {
+        let t = crate::fetch::TempDir::new("resume").unwrap();
+        let root = &t.0;
+        let p = t.join("A.ini");
+        write(&p, b"old").unwrap();
+        let changes = vec![("A.ini".into(), hash(&p).unwrap(), Some(b"new".to_vec()))];
+        let crash = std::panic::catch_unwind(|| {
+            let mut i = 0;
+            run(root, changes, || {
+                i += 1;
+                assert_ne!(i, 4);
+                Ok(())
+            })
+        });
+        assert!(crash.is_err());
+        let dir = t.join(PENDING);
+        fs::write(&p, b"edited").unwrap();
+        rename_new(&p, &dir.join("edited0")).unwrap();
+        rename_new(&dir.join("old0"), &p).unwrap();
+        assert!(review(root).unwrap().is_empty());
+        for _ in 0..2 {
+            drop(lock(root).unwrap());
+        }
+        assert_eq!(fs::read(p).unwrap(), b"old");
+        assert!(!dir.exists());
+        assert_eq!(backups(root, false).unwrap(), 6);
+        assert_eq!(backups(root, true).unwrap(), 0);
+        let saved = fs::read_dir(t.join(".vicity-recovered"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(saved.join("edited0/A.ini")).unwrap(), b"edited");
+    }
+    #[test]
+    fn r3_defaults_are_not_backups() {
+        let t = crate::fetch::TempDir::new("defaults").unwrap();
+        let n = ".vicity-defaults/mod/hash/file.ini";
+        apply(
+            &t.0,
+            vec![(n.into(), String::new(), Some(b"default".to_vec()))],
+        )
+        .unwrap();
+        backups(&t.0, true).unwrap();
+        assert_eq!(fs::read(t.join(n)).unwrap(), b"default");
+    }
+    #[test]
+    fn r3_kept_slots_count_and_clean() {
+        let t = crate::fetch::TempDir::new("kept").unwrap();
+        let p = t.join("A");
+        write(&p, b"old").unwrap();
+        let dir = apply(
+            &t.0,
+            vec![("A".into(), hash(&p).unwrap(), Some(b"new".to_vec()))],
+        )
+        .unwrap();
+        let kept = dir.with_extension("kept");
+        rename_new(&dir, &kept).unwrap();
+        assert_eq!(backups(&t.0, false).unwrap(), 3);
+        assert_eq!(backups(&t.0, true).unwrap(), 0);
+        assert!(!kept.exists());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn r3_utf16_paths() {
+        let t = crate::fetch::TempDir::new("paths").unwrap();
+        assert!(checked(&t.0, Path::new(&"界".repeat(90))).is_ok());
+        assert!(checked(&t.0, Path::new(&"😀".repeat(124))).is_err());
     }
     #[test]
     fn retention() {
