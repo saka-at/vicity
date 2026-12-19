@@ -1813,7 +1813,7 @@ trait MipTexture: Sized {
     /// A change of `handle` asks for a retry, or its texture's making, from
     /// `due_us` on ([`advance`]): the retry thread's to do ([`retry_wake`]);
     /// tests drive [`take_retry`] themselves. False: no one will.
-    fn schedule(handle: u64, due_us: u64) -> bool;
+    fn schedule(&self, handle: u64, due_us: u64) -> bool;
     fn exchange(
         handle: u64, r: &Record<Self>, first: u32, shape: Arc<Shape>, hosted: Arc<Self>, copies: Vec<(u32, u32)>,
     );
@@ -1855,7 +1855,7 @@ impl MipTexture for Hosted {
         Hosted::bytes(self)
     }
 
-    fn schedule(handle: u64, due_us: u64) -> bool {
+    fn schedule(&self, handle: u64, due_us: u64) -> bool {
         retry_wake(handle, due_us)
     }
 
@@ -2006,7 +2006,7 @@ fn waits_for_retry<H: MipTexture>(handle: u64, r: &mut Record<H>) -> bool {
         }
     };
     match due {
-        Some(due) if H::schedule(handle, due) => {
+        Some(due) if c.hosted.as_ref().is_some_and(|h| h.schedule(handle, due)) => {
             c.due_us = Some(due);
             true
         }
@@ -3645,6 +3645,8 @@ mod coverage_tests {
         fail: Cell<Failure>,
         made: Cell<bool>,
         unmade: Cell<bool>,
+        /// The retry thread could not be started: nothing is scheduled.
+        no_thread: Cell<bool>,
         shows: Cell<u32>,
         publication: Cell<Option<(Option<u32>, u32)>>,
         replaced: Cell<bool>,
@@ -3683,8 +3685,8 @@ mod coverage_tests {
             None
         }
 
-        fn schedule(_: u64, _: u64) -> bool {
-            true
+        fn schedule(&self, _: u64, _: u64) -> bool {
+            !self.no_thread.get()
         }
 
         fn footprint(&self, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
@@ -4503,6 +4505,81 @@ mod coverage_tests {
             assert_eq!(Arc::ptr_eq(&shown, &texture), !refused);
             assert!(shown.made.get() && old.replaced.get());
             assert_eq!(*shown.copies.borrow(), [(1, 0)]);
+        }
+    }
+
+    /// Review r1, finding 4: a newer request cancels older work still
+    /// waiting. Shown 2; a growth to 1 waits for its retry; the title then
+    /// drops to 3. The drop does not wait behind the growth's retries, and
+    /// the obsolete growth is never shown, even where its retry would pass.
+    #[test]
+    fn a_newer_drop_cancels_a_growth_waiting_for_its_retry() {
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        request_levels(&mut store, &mut r, 1);
+        let growth = r.changes[0].hosted.clone().unwrap();
+        let _ = land_all(&mut r.changes[0], 0, Failure::Staging);
+        advance(&mut store, 1, &mut r);
+        assert!(r.changes[0].due_us.is_some());
+        request_levels(&mut store, &mut r, 3);
+        let drop = r.changes[1].hosted.clone().unwrap();
+        r.changes[1].issued = true;
+        advance(&mut store, 1, &mut r);
+        growth.fail.set(Failure::None);
+        settle(&mut store, &mut r);
+        assert_eq!(growth.shows.get(), 0, "an obsolete growth was shown");
+        assert!(r.changes.is_empty() && !r.retry);
+        let (first, _, shown) = r.shown.clone().unwrap();
+        assert_eq!(first, 3);
+        assert!(Arc::ptr_eq(&shown, &drop));
+    }
+
+    /// Finding 4: a growth whose pieces all reached their uploads is shown
+    /// where it completes, also behind an older drop whose texture is
+    /// still to be made (no wait for the retry thread).
+    #[test]
+    fn a_ready_growth_does_not_wait_behind_a_drop_being_made() {
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        request_levels(&mut store, &mut r, 3);
+        r.changes[0].issued = true;
+        advance(&mut store, 1, &mut r);
+        assert!(r.changes[0].due_us.is_some(), "the drop waits for its texture");
+        request_levels(&mut store, &mut r, 1);
+        let growth = r.changes[1].hosted.clone().unwrap();
+        let _ = land_all(&mut r.changes[1], usize::MAX, Failure::None);
+        advance(&mut store, 1, &mut r);
+        assert_eq!(r.shown.as_ref().unwrap().0, 1, "the uploaded growth is shown at once");
+        assert_eq!(growth.shows.get(), 1);
+        assert!(r.changes.is_empty());
+    }
+
+    /// Finding 5: with no retry thread, a drop's texture is still made
+    /// before it is shown (on the completing thread), and one the host
+    /// refuses keeps the shown texture (83a's give-up), never a texture
+    /// the drain would make and its copies miss.
+    #[test]
+    fn with_no_retry_thread_a_drop_is_made_before_shown_or_given_up() {
+        for refused in [false, true] {
+            let mut store = Store::default();
+            let mut r = initial(&mut store, 1);
+            let old = r.shown.as_ref().unwrap().2.clone();
+            request_levels(&mut store, &mut r, 3);
+            let texture = r.changes[0].hosted.clone().unwrap();
+            texture.no_thread.set(true);
+            if refused {
+                texture.fail.set(Failure::Make);
+            }
+            r.changes[0].issued = true;
+            advance(&mut store, 1, &mut r);
+            assert!(r.changes.is_empty());
+            if refused {
+                assert!(r.retry && !old.replaced.get() && texture.shows.get() == 0);
+                assert_eq!(r.shown.as_ref().unwrap().0, 2);
+            } else {
+                assert!(texture.made.get() && texture.shows.get() == 1);
+                assert_eq!(r.shown.as_ref().unwrap().0, 3);
+            }
         }
     }
 

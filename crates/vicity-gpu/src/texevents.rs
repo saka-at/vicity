@@ -526,6 +526,24 @@ impl Hosted {
         })
     }
 
+    /// For tests with no host: as [`Hosted::for_handle`], never made.
+    #[cfg(test)]
+    pub(crate) fn for_test(shape: &Shape) -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: crate::resource::placed_host_desc(&shape.desc).expect("a texture's description"),
+            title: shape.desc,
+            made: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+        })
+    }
+
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
@@ -6107,5 +6125,238 @@ mod tests {
         *g = None;
         drop(g);
         QUEUE.clear_poison();
+    }
+}
+
+/// Review r1 of #83b, findings 1 and 2: what a slot showing a mip handle is
+/// made of, through the registry's own calls in the order the layer makes
+/// them (`crate::mips` `exchange`, `Host::texture_send`, the descriptor
+/// makings). No host: a drain is its calls on the registry.
+#[cfg(test)]
+mod handle_publish_tests {
+    use super::*;
+
+    const KEY_H: [u32; 14] = [3, 0, 0, 0, 256, 0, 256, 4 << 16 | 1, 28, 1, 0, 0, 0, 0];
+    const KEY_X: [u32; 14] = [3, 0, 0, 0, 256, 0, 256, 4 << 16 | 1, 71, 1, 0, 0, 0, 0];
+
+    // Handles and title slots of these tests alone: the registry is the
+    // process's.
+    static NEXT: AtomicU64 = AtomicU64::new(0x00C0_0000);
+    fn fresh_handle() -> u64 {
+        crate::mips::HANDLE | NEXT.fetch_add(1, Relaxed)
+    }
+    fn fresh_slot() -> u64 {
+        0x7E00_0000_0000 + NEXT.fetch_add(1, Relaxed) * 8
+    }
+
+    /// The title's 2D view of every level of `key`'s texture at `handle`.
+    fn view(key: &[u32; 14], handle: u64) -> View {
+        let mut d = [0u32; 16];
+        d[0] = key[8];
+        d[1] = 4;
+        d[5] = u32::MAX;
+        d[10] = handle as u32;
+        d[11] = (handle >> 32) as u32;
+        View::Placed(false, *key, d)
+    }
+
+    fn texture(key: &[u32; 14]) -> (Arc<Shape>, Arc<Hosted>) {
+        let shape = handle_shape(key, 0).expect("a layout");
+        let hosted = Hosted::for_test(&shape);
+        (shape, hosted)
+    }
+
+    /// What a making of the slot from its record reads, as
+    /// `crate::descriptor::host` `make_from` makes it.
+    enum Made {
+        Kept,
+        Null,
+        Shows(Arc<Hosted>),
+    }
+
+    fn make(slot: u64, record: u64, v: &View) -> Made {
+        match hold(slot, record, v, false) {
+            Hold::Keep => Made::Kept,
+            Hold::Make(_, found) => match found.texture {
+                Ok((hosted, _)) => Made::Shows(hosted),
+                Err(_) => {
+                    unshown(slot);
+                    Made::Null
+                }
+            },
+        }
+    }
+
+    /// The rule of #83: a slot is never made of a texture no drain has
+    /// sent (its copies not ahead of every list that can read it).
+    fn never_unsent(made: &Made) {
+        if let Made::Shows(t) = made {
+            assert_ne!(t.sent.load(Relaxed), 0, "a slot made of a texture whose copies were not sent");
+        }
+    }
+
+    /// Finding 1. A live slot showing another texture (another format) is
+    /// written with the view of a handle whose first texture a retry
+    /// exchanges after the drain took the queued ops: that drain's making
+    /// must not show it; the drain that sends it makes the slot.
+    #[test]
+    fn a_reused_slot_never_shows_an_unsent_first_texture() {
+        let (hx, hh, slot) = (fresh_handle(), fresh_handle(), fresh_slot());
+        let (sx, x) = texture(&KEY_X);
+        x.set_sent(1);
+        handle_shows(hx, KEY_X, 0, sx, x.clone());
+        assert!(matches!(make(slot, 1, &view(&KEY_X, hx)), Made::Shows(t) if Arc::ptr_eq(&t, &x)));
+        // Drain N has taken the ops; the retry thread exchanges H now.
+        let (sh, h) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, sh, h.clone());
+        // Drain N makes the title's write of H's view over the slot.
+        let made = make(slot, 2, &view(&KEY_H, hh));
+        never_unsent(&made);
+        // Drain N + 1 sends H's copies, then makes the slots of H again.
+        h.set_sent(1);
+        handle_sent(hh, &h);
+        assert!(slots_showing(hh).contains(&slot), "the slot is made again once H is sent");
+        assert!(matches!(make(slot, 2, &view(&KEY_H, hh)), Made::Shows(t) if Arc::ptr_eq(&t, &h)));
+        not_shown(slot);
+        handle_released(hh);
+        handle_released(hx);
+    }
+
+    /// Finding 2. A slot made null while its handle had no texture yet
+    /// (the title saw its reads done, the change waited for a retry) is
+    /// made again by the drain that sends the handle's first texture: no
+    /// list keeps reading it null by index.
+    #[test]
+    fn a_slot_nulled_before_the_first_texture_is_made_at_its_drain() {
+        let (hh, slot) = (fresh_handle(), fresh_slot());
+        let (sh, h) = texture(&KEY_H);
+        assert!(matches!(make(slot, 1, &view(&KEY_H, hh)), Made::Null));
+        handle_shows(hh, KEY_H, 0, sh, h.clone());
+        h.set_sent(1);
+        handle_sent(hh, &h);
+        assert!(slots_showing(hh).contains(&slot), "the nulled slot is made again");
+        assert!(matches!(make(slot, 1, &view(&KEY_H, hh)), Made::Shows(t) if Arc::ptr_eq(&t, &h)));
+        not_shown(slot);
+        handle_released(hh);
+    }
+
+    /// A slot nulled for a handle and then given to another texture is
+    /// that texture's: the handle's drain does not take it.
+    #[test]
+    fn a_reused_null_slot_is_not_made_again_for_the_handle() {
+        let (hh, hx, slot) = (fresh_handle(), fresh_handle(), fresh_slot());
+        assert!(matches!(make(slot, 1, &view(&KEY_H, hh)), Made::Null));
+        let (sx, x) = texture(&KEY_X);
+        x.set_sent(1);
+        handle_shows(hx, KEY_X, 0, sx, x.clone());
+        assert!(matches!(make(slot, 2, &view(&KEY_X, hx)), Made::Shows(_)));
+        let (sh, h) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, sh, h.clone());
+        h.set_sent(1);
+        handle_sent(hh, &h);
+        assert!(!slots_showing(hh).contains(&slot));
+        not_shown(slot);
+        handle_released(hh);
+        handle_released(hx);
+    }
+
+    /// A handle released while its first texture waits for its drain:
+    /// that drain does not bring it back.
+    #[test]
+    fn a_released_handle_keeps_no_waiting_texture() {
+        let (hh, slot) = (fresh_handle(), fresh_slot());
+        let (sh, h) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, sh, h.clone());
+        handle_released(hh);
+        h.set_sent(1);
+        handle_sent(hh, &h);
+        assert!(matches!(make(slot, 1, &view(&KEY_H, hh)), Made::Null));
+        assert_eq!(h.entries.load(Relaxed), 0);
+        assert!(h.left.load(Relaxed));
+        not_shown(slot);
+    }
+
+    /// Exchanges (a storage worker's or the retry thread's), drains and the
+    /// title's slot makings on three threads at once, handles released and
+    /// given a first texture again all along: no making, the title's or a
+    /// drain's, ever shows an unsent texture. Bounded (about a second).
+    #[test]
+    fn drains_exchanges_and_makings_on_threads() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        const HANDLES: usize = 16;
+        let handles: Vec<u64> = (0..HANDLES).map(|_| fresh_handle()).collect();
+        let slots: Vec<u64> = (0..HANDLES).map(|_| fresh_slot()).collect();
+        let shape = handle_shape(&KEY_H, 0).unwrap();
+        // The ops queue (`crate::mips` `OPS`): an exchange queues its show
+        // under it, as it calls `handle_shows`.
+        let ops: Arc<Mutex<Vec<(u64, Arc<Hosted>)>>> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let end = Instant::now() + Duration::from_millis(1000);
+        let (made, remade) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        std::thread::scope(|scope| {
+            // The exchanges, and the releases that make the next one a
+            // handle's first again.
+            scope.spawn(|| {
+                let mut round = 0u64;
+                while Instant::now() < end {
+                    for &h in &handles {
+                        let hosted = Hosted::for_test(&shape);
+                        let mut q = ops.lock().unwrap();
+                        handle_shows(h, KEY_H, 0, shape.clone(), hosted.clone());
+                        q.push((h, hosted));
+                    }
+                    round += 1;
+                    if round % 3 == 0 {
+                        // (Its ops stay queued: the drain sends a texture
+                        // of a released handle, as the host's does.)
+                        for &h in &handles {
+                            handle_released(h);
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+                stop.store(true, Relaxed);
+            });
+            // The drains.
+            scope.spawn(|| {
+                let mut number = 0;
+                while !stop.load(Relaxed) {
+                    number += 1;
+                    let taken = std::mem::take(&mut *ops.lock().unwrap());
+                    for (h, hosted) in &taken {
+                        // (Sent ahead of every list: `copied_before_any_reader`.)
+                        hosted.set_sent(1);
+                        handle_sent(*h, hosted);
+                    }
+                    for (h, _) in &taken {
+                        for slot in slots_showing(*h) {
+                            let i = slots.iter().position(|&s| s == slot).expect("a slot of the test");
+                            let m = make(slot, 1, &view(&KEY_H, handles[i]));
+                            never_unsent(&m);
+                            remade.fetch_add(1, Relaxed);
+                        }
+                    }
+                    let _ = number;
+                    std::thread::yield_now();
+                }
+            });
+            // The title's writes, each slot of its own handle.
+            scope.spawn(|| {
+                while !stop.load(Relaxed) {
+                    for (i, &slot) in slots.iter().enumerate() {
+                        let m = make(slot, 1, &view(&KEY_H, handles[i]));
+                        never_unsent(&m);
+                        made.fetch_add(1, Relaxed);
+                    }
+                    std::thread::yield_now();
+                }
+            });
+        });
+        assert!(made.load(Relaxed) > 0);
+        for (&slot, &h) in slots.iter().zip(&handles) {
+            not_shown(slot);
+            handle_released(h);
+        }
     }
 }
