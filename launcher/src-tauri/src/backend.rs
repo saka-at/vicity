@@ -367,13 +367,15 @@ async fn play(
         let report = |event: fetch::Progress| {
             let _ = h.emit("addon-progress", event);
         };
+        let trial = update::Trial::begin(&root);
         let (started, child) =
             start::start_observed(&inp, &say, &start::Opts::default(), Some(&report))?;
+        if let Some(trial) = trial {
+            trial.watch(&child, true);
+        }
         if let Ok(mut g) = app.game.lock() {
             *g = Some(child);
         }
-        // The game started with this version: an update's previous version is not kept any longer.
-        update::game_started(&root);
         Ok(started)
     })
     .await
@@ -2305,9 +2307,12 @@ fn main() {
             detail_choices: &choices,
             io: &app.io,
         };
+        let trial = update::Trial::begin(&root);
         match start::start(&inp, &|m| eprintln!("{m}")) {
-            Ok((started, _)) => {
-                update::game_started(&root);
+            Ok((started, child)) => {
+                if let Some(trial) = trial {
+                    trial.watch(&child, false);
+                }
                 for w in &started.warnings {
                     eprintln!("{}", tr!("main.play_cli.warning", warning = w));
                 }
