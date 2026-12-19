@@ -1855,10 +1855,19 @@ impl MipTexture for Hosted {
     type Upload = Op;
 
     fn make_resource(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if self.made().is_none() && !self.unmade() && fault(&FAULT_MAKES) {
+            self.refuse();
+        }
         self.texture(crate::texevents::Maker::Thread).is_some()
     }
 
     fn upload_memory(&self, len: u64) -> Option<(Self::Buffer, u64, *mut u8)> {
+        #[cfg(feature = "diagnostics")]
+        if fault(&FAULT_UPLOADS) {
+            add(NO_UPLOAD_FAULT, 1);
+            return None;
+        }
         crate::texevents::upload_memory(len)
     }
 
@@ -1900,6 +1909,39 @@ impl MipTexture for Hosted {
         }
         exchange(handle, r, first, shape, hosted, ops);
     }
+}
+
+/// Diagnostics: `VICITY_MIP_FAULT=<n>` (n > 0) makes every n-th making of
+/// a mip handle's texture fail as when the host has no memory for it, and
+/// every n-th request for upload memory of its pieces come back empty, so
+/// that the lab sees the retries (#83b) recover. Only in a diagnostics
+/// build (`--features diagnostics`), never in a play build; off unless
+/// set. Read once.
+#[cfg(feature = "diagnostics")]
+fn fault(count: &AtomicU64) -> bool {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        let every = std::env::var("VICITY_MIP_FAULT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if every > 0 {
+            tracing::warn!(
+                "mip handles: VICITY_MIP_FAULT={every}: every {every}th making of a handle's texture and every \
+                 {every}th request for its upload memory fails (diagnostics build)"
+            );
+        }
+        every
+    });
+    nth(count, every)
+}
+
+#[cfg(feature = "diagnostics")]
+static FAULT_MAKES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static FAULT_UPLOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this call, counted in `count`, is an `every`-th (never for 0).
+#[cfg(any(test, feature = "diagnostics"))]
+fn nth(count: &AtomicU64, every: u64) -> bool {
+    every > 0 && (count.fetch_add(1, Relaxed) + 1).is_multiple_of(every)
 }
 
 fn piece_slices(shape: &Shape) -> u32 {
@@ -3728,7 +3770,9 @@ const RETRIES_GIVEN_UP: usize = 49;
 const MADE_AHEAD: usize = 50;
 const CANCELLED: usize = 51;
 const KEPT_GIVEN_UP: usize = 52;
-const COUNTS: usize = 53;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // (`VICITY_MIP_FAULT`, diagnostics builds)
+const NO_UPLOAD_FAULT: usize = 53;
+const COUNTS: usize = 54;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3764,8 +3808,8 @@ pub(crate) fn line(frames: f64) {
                  subresources, {:.2} MB; views of handles {:.1}, through device 0x230 {:.2}; textures exchanged \
                  {:.2}, slots made again {:.1}; resource objects asked for at a handle {:.2}; retries of changes \
                  {:.2}, given up {:.2}, textures made before their change was shown {:.2}, changes cancelled by a \
-                 newer one {:.2}, given up over the kept bytes' cap {:.2}; now {live} handles, {buffers} buffers \
-                 waiting for bytes",
+                 newer one {:.2}, given up over the kept bytes' cap {:.2}, upload memory refused by \
+                 VICITY_MIP_FAULT {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
                 c[GROWN],
@@ -3792,6 +3836,7 @@ pub(crate) fn line(frames: f64) {
                 c[MADE_AHEAD],
                 c[CANCELLED],
                 c[KEPT_GIVEN_UP],
+                c[NO_UPLOAD_FAULT],
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
@@ -5046,6 +5091,16 @@ mod coverage_tests {
         let r = slots[0].record.as_ref().unwrap();
         assert!(r.changes.is_empty() && r.retry && !old.replaced.get());
         assert!(kept.iter().all(|m| m.upgrade().is_none()), "its kept bytes let go");
+    }
+
+    /// The fault switch's count (`VICITY_MIP_FAULT`, diagnostics builds):
+    /// every n-th call, never with 0.
+    #[test]
+    fn the_fault_switch_fails_every_nth_call() {
+        let count = AtomicU64::new(0);
+        let hits: Vec<bool> = (0..6).map(|_| nth(&count, 3)).collect();
+        assert_eq!(hits, [false, false, true, false, false, true]);
+        assert!((0..5).all(|_| !nth(&count, 0)));
     }
 
     static LANE_RELEASE: AtomicBool = AtomicBool::new(false);

@@ -640,6 +640,15 @@ impl Hosted {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
     }
 
+    /// Diagnostics, `VICITY_MIP_FAULT` (`crate::mips`): the host refuses it,
+    /// as when it has no memory for it, if it is not made yet.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn refuse(&self) {
+        if self.made.set(None).is_ok() {
+            NOT_MADE.fetch_add(1, Relaxed);
+        }
+    }
+
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
         matches!(self.made.get(), Some(None))
@@ -6420,6 +6429,11 @@ mod handle_publish_tests {
         Freed,
     }
 
+    /// A slot of the threaded test's heap: what the title's record names,
+    /// what the host slot shows of the registry, and the count of its
+    /// handle's releases when the title last wrote its view.
+    type Heaped = (Rec, Option<Arc<Hosted>>, u64);
+
     /// A host slot after a making: what it shows of the registry.
     fn apply(content: &mut Option<Arc<Hosted>>, made: Made) {
         match made {
@@ -6436,7 +6450,7 @@ mod handle_publish_tests {
     /// makes from the new record, is not taken for a stale note). Every
     /// slot the drain makes is one whose record names its handle (N1).
     fn drain(
-        ops: &Mutex<Vec<(u64, Arc<Hosted>)>>, heap: &Mutex<Vec<(Rec, Option<Arc<Hosted>>)>>, handles: &[u64], slots: &[u64],
+        ops: &Mutex<Vec<(u64, Arc<Hosted>)>>, heap: &Mutex<Vec<Heaped>>, handles: &[u64], slots: &[u64],
     ) -> u64 {
         let taken = std::mem::take(&mut *ops.lock().unwrap());
         let mut heap = heap.lock().unwrap();
@@ -6471,7 +6485,7 @@ mod handle_publish_tests {
     /// second).
     #[test]
     fn drains_exchanges_and_makings_on_threads() {
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use std::time::{Duration, Instant};
         const HANDLES: usize = 16;
         let handles: Vec<u64> = (0..HANDLES).map(|_| fresh_handle()).collect();
@@ -6490,7 +6504,9 @@ mod handle_publish_tests {
         // under it, as it calls `handle_shows`.
         let ops: Mutex<Vec<(u64, Arc<Hosted>)>> = Mutex::default();
         // The heap: each slot's record and what its host slot shows.
-        let heap: Mutex<Vec<(Rec, Option<Arc<Hosted>>)>> = Mutex::new(vec![(Rec::Freed, None); HANDLES]);
+        let heap: Mutex<Vec<Heaped>> = Mutex::new(vec![(Rec::Freed, None, 0); HANDLES]);
+        // Each handle's releases.
+        let releases: Vec<AtomicU64> = (0..HANDLES).map(|_| AtomicU64::new(0)).collect();
         let stop = AtomicBool::new(false);
         let end = Instant::now() + Duration::from_millis(1000);
         let (made, remade, buffers, freed) =
@@ -6514,8 +6530,9 @@ mod handle_publish_tests {
                     if round.is_multiple_of(3) {
                         // (Its ops stay queued: the drain sends a texture
                         // of a released handle, as the host's does.)
-                        for &h in &handles {
+                        for (&h, n) in handles.iter().zip(&releases) {
                             handle_released(h);
+                            n.fetch_add(1, SeqCst);
                         }
                     }
                     std::thread::yield_now();
@@ -6539,7 +6556,7 @@ mod handle_publish_tests {
                         heap[i].0 = Rec::Other;
                         let m = make(slot, 2, &view(&KEY_X, others[i]));
                         apply(&mut heap[i].1, m);
-                        heap[i].0 = Rec::Handle;
+                        (heap[i].0, heap[i].2) = (Rec::Handle, releases[i].load(SeqCst));
                         let m = make(slot, 1, &view(&KEY_H, handles[i]));
                         never_unsent(&m);
                         apply(&mut heap[i].1, m);
@@ -6574,18 +6591,37 @@ mod handle_publish_tests {
             });
         });
         // The last textures, sent by a last drain: every slot whose record
-        // names its handle shows the handle's texture.
+        // names its handle shows the handle's texture. (Of a slot written
+        // before its handle's last release: the release let it go; the host
+        // never gives a released handle out again, this test does.) Then
+        // once more after a last write of every slot's view.
+        let check = |heap: &Mutex<Vec<Heaped>>| {
+            let mut checked = 0;
+            for (i, (rec, content, at)) in heap.lock().unwrap().iter().enumerate() {
+                if *rec == Rec::Handle && *at == releases[i].load(SeqCst) {
+                    let entry = with_registry(|r| r.entries.get(&handles[i]).map(|e| e.hosted.clone())).expect("sent");
+                    assert!(content.as_ref().is_some_and(|t| Arc::ptr_eq(t, &entry)), "slot {i} of a sent handle left unmade");
+                    checked += 1;
+                }
+            }
+            checked
+        };
         for &h in &handles {
             exchange(h);
         }
         remade.fetch_add(drain(&ops, &heap, &handles, &slots), Relaxed);
-        let heap = heap.into_inner().unwrap();
-        for (i, (rec, content)) in heap.iter().enumerate() {
-            if *rec == Rec::Handle {
-                let entry = with_registry(|r| r.entries.get(&handles[i]).map(|e| e.hosted.clone())).expect("sent");
-                assert!(content.as_ref().is_some_and(|t| Arc::ptr_eq(t, &entry)), "slot {i} of a sent handle left unmade");
-            }
+        let _ = check(&heap);
+        for (i, &slot) in slots.iter().enumerate() {
+            let mut heap = heap.lock().unwrap();
+            (heap[i].0, heap[i].2) = (Rec::Handle, releases[i].load(SeqCst));
+            let m = make(slot, 1, &view(&KEY_H, handles[i]));
+            apply(&mut heap[i].1, m);
         }
+        for &h in &handles {
+            exchange(h);
+        }
+        remade.fetch_add(drain(&ops, &heap, &handles, &slots), Relaxed);
+        assert_eq!(check(&heap), HANDLES);
         assert!(made.load(Relaxed) > 0 && remade.load(Relaxed) > 0);
         assert!(buffers.load(Relaxed) > 0 && freed.load(Relaxed) > 0);
         for ((&slot, &h), &o) in slots.iter().zip(&handles).zip(&others) {
