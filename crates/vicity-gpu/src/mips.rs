@@ -73,17 +73,21 @@
 //! again from the same bytes on the retry thread, a bounded number of times
 //! ([`RETRY_TRIES`]), while its change waits at the front of the handle's
 //! changes and the texture shown before stays in use; then it is given up.
-//! A change with nothing to upload has its texture made there before it is
-//! shown (#83b; the section "Retries" below).
+//! A change with nothing to upload has its texture made before it is shown,
+//! on a thread of its own. A newer change needing nothing of the older ones
+//! cancels those still waiting; the bytes kept are capped
+//! ([`RETAINED_CAP`]), the oldest change given up beyond it (#83b; the
+//! section "Retries" below).
 //!
 //! **Order.** The uploads, card copies and exchanges are one list in the
 //! order they were queued (`Host::texture_send`, ahead of the submission's
 //! lists): a change's uploads come before its completion, which comes after
 //! the completion of the change before it, so a card copy follows its
 //! source's uploads. Until the drain that sends a new texture's copies, a
-//! making of a slot showing the handle finds the texture before it
-//! (`crate::texevents::handle_shows`), whose copies are ahead of every list
-//! sent since; a slot made again is held on its old texture until the
+//! making of a slot showing the handle finds the texture before it, or none
+//! (null) for the handle's first, which that drain makes again
+//! (`crate::texevents::handle_shows`); the one before has its copies ahead
+//! of every list sent since; a slot made again is held on its old texture until the
 //! new one's copies run before every list that can read it
 //! (`crate::texevents::hold`).
 //!
@@ -384,8 +388,8 @@ struct Change<H = Hosted> {
     /// The buffers (memory, offset in the range's image) of its reads
     /// whose bytes all landed but whose pieces did not all reach an upload:
     /// no texture, no upload memory, a slice not detiled. Kept for a retry
-    /// (module comment, "Retries").
-    retained: Vec<(Arc<Memory>, u64)>,
+    /// (module comment, "Retries"), at most [`RETAINED_CAP`] bytes in all.
+    retained: Vec<Retained>,
     /// Retries made of it so far ([`RETRY_TRIES`] at most).
     tries: u32,
     /// When its next retry (or its texture's making) is due
@@ -1448,7 +1452,7 @@ pub fn landed(into: Destination, ok: bool) {
     // A piece whose bytes are here but did not reach an upload (no texture,
     // no upload memory, a slice not detiled) is tried again from these
     // bytes ("Retries"): they are kept with the change.
-    let keep = d.retry.then(|| (b.memory.clone(), b.offset));
+    let keep = d.retry.then(|| Retained::new(b.memory.clone(), b.offset));
     // The buffer goes here, its bytes in upload memory: the map's reference
     // to its memory with it, which the memory outlives while a request still
     // holds it.
@@ -1466,6 +1470,20 @@ pub fn landed(into: Destination, ok: bool) {
         c.retained.extend(keep);
         c.open -= 1;
         advance(&mut m.store, handle, r);
+        // Over the cap, the oldest change waiting with kept bytes is given
+        // up ([`cap_retained`]).
+        if RETAINED_BYTES.load(Relaxed) > RETAINED_CAP {
+            let records = m
+                .slots
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let handle = handle_of(i as u32, s.generation);
+                    s.record.as_mut().map(|r| (handle, r))
+                })
+                .collect();
+            cap_retained(&mut m.store, records, RETAINED_CAP);
+        }
     });
 }
 
@@ -1810,10 +1828,11 @@ trait MipTexture: Sized {
     /// Its texture was made ([`MipTexture::make_resource`] answered yes).
     fn is_made(&self) -> bool;
     fn bytes(&self) -> Option<u64>;
-    /// A change of `handle` asks for a retry, or its texture's making, from
-    /// `due_us` on ([`advance`]): the retry thread's to do ([`retry_wake`]);
-    /// tests drive [`take_retry`] themselves. False: no one will.
-    fn schedule(&self, handle: u64, due_us: u64) -> bool;
+    /// A change of `handle` asks for a retry, or its texture's making
+    /// (`make`), from `due_us` on ([`advance`]): the retry thread's or the
+    /// making thread's to do ([`Lane::wake`]); tests drive [`take_retry`]
+    /// themselves. False: no one will.
+    fn schedule(&self, handle: u64, due_us: u64, make: bool) -> bool;
     fn exchange(
         handle: u64, r: &Record<Self>, first: u32, shape: Arc<Shape>, hosted: Arc<Self>, copies: Vec<(u32, u32)>,
     );
@@ -1855,8 +1874,8 @@ impl MipTexture for Hosted {
         Hosted::bytes(self)
     }
 
-    fn schedule(&self, handle: u64, due_us: u64) -> bool {
-        retry_wake(handle, due_us)
+    fn schedule(&self, handle: u64, due_us: u64, make: bool) -> bool {
+        lane(make).wake(handle, due_us)
     }
 
     fn exchange(
@@ -1886,8 +1905,12 @@ fn has_upload_target<H>(c: &Change<H>) -> bool {
 /// further reads and check what actually arrived when it completes.
 /// Queued uploads retain their own buffer and destination until drained.
 fn advance<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>) {
+    supersede(store, r);
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0 && !c.out) {
         if waits_for_retry(handle, r) {
+            if supersede(store, r) {
+                continue;
+            }
             break;
         }
         let Some(c) = r.changes.pop_front() else { break };
@@ -1929,15 +1952,132 @@ fn advance<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>) 
 // wait for its reads. A change with nothing to upload (a drop, a level set
 // whose new levels all come from copies) has its texture made on the retry
 // thread before it is shown, not by the drain, which, short of memory,
-// would show a texture its copies never reached. The success path is the
-// same as before: a change whose pieces all reached their uploads is shown
-// where it completes, with no wait.
+// would show a texture its copies never reached; on a thread of its own
+// (a lane, [`Lane`]), so a drop that gives memory back never waits behind
+// another handle's retry. A newer change that needs nothing of the older
+// ones waiting for a retry or a making cancels them ([`supersede`]): it is
+// not held behind work the title no longer wants. The bytes kept are at
+// most [`RETAINED_CAP`] in all: over it, the change that kept bytes first
+// is given up as before ([`cap_retained`]). With no thread for its lane, a
+// change is given up at once as before, and a texture still to make is
+// made where its change completes, before it is shown (refused: given up).
+// The success path is the same as before: a change whose pieces all
+// reached their uploads is shown where it completes, with no wait.
 
 /// Retries of a change at most.
 const RETRY_TRIES: u32 = 3;
 /// How long after its failure (or after its last retry) each retry is due:
 /// about a frame, then longer while the memory stays short.
 const RETRY_AFTER_US: [u64; RETRY_TRIES as usize] = [16_000, 100_000, 500_000];
+
+/// The bytes kept for retries at most, in all ([`cap_retained`]): about
+/// 2 % of a 16 GB machine's memory, some 20 to 60 of the title's level
+/// reads. They are kept only while a change waits for a retry (at most
+/// about 0.6 s, [`RETRY_AFTER_US`]), so the cap is reached only where many
+/// changes fail at once (the card's memory short for a while).
+const RETAINED_CAP: u64 = 256 << 20;
+
+/// The bytes kept for retries now (all the [`Retained`] alive), and the
+/// order they were kept in.
+static RETAINED_BYTES: AtomicU64 = AtomicU64::new(0);
+static RETAINED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A read's buffer kept for a retry ([`Change::retained`]): its memory and
+/// offset in the range's image, counted in [`RETAINED_BYTES`] while kept.
+struct Retained {
+    memory: Arc<Memory>,
+    offset: u64,
+    /// When it was kept ([`RETAINED_SEQ`]).
+    seq: u64,
+}
+
+impl Retained {
+    fn new(memory: Arc<Memory>, offset: u64) -> Self {
+        RETAINED_BYTES.fetch_add(memory.len as u64, Relaxed);
+        Self { memory, offset, seq: RETAINED_SEQ.fetch_add(1, Relaxed) }
+    }
+
+    fn len(&self) -> u64 {
+        self.memory.len as u64
+    }
+}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        RETAINED_BYTES.fetch_sub(self.memory.len as u64, Relaxed);
+    }
+}
+
+/// Gives up changes of `records` (handle, record) waiting with kept bytes
+/// while those bytes are more than `cap`, the one that kept bytes first
+/// first: its bytes let go and no retry more, so it fails where it
+/// completes, as a change with pieces missing failed before #83b (the
+/// shown texture stays, `Record::retry`). The number given up.
+fn cap_retained<H: MipTexture>(store: &mut Store<H>, mut records: Vec<(u64, &mut Record<H>)>, cap: u64) -> u32 {
+    let kept = |c: &Change<H>| c.retained.iter().map(Retained::len).sum::<u64>();
+    let mut total: u64 = records.iter().flat_map(|(_, r)| r.changes.iter()).map(kept).sum();
+    let mut given = 0;
+    while total > cap {
+        let oldest = records
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (_, r))| r.changes.iter().enumerate().filter_map(move |(j, c)| Some((c.retained.first()?.seq, i, j))))
+            .min();
+        let Some((_, i, j)) = oldest else { break };
+        let (handle, r) = &mut records[i];
+        let c = &mut r.changes[j];
+        total -= kept(c);
+        c.retained = Vec::new();
+        c.tries = RETRY_TRIES;
+        c.due_us = None;
+        add(KEPT_GIVEN_UP, 1);
+        given += 1;
+        if j == 0 {
+            advance(store, *handle, r);
+        }
+    }
+    given
+}
+
+/// Whether `c` needs nothing of the changes before it, the texture shown
+/// from `shown`: found whole in the store, or bringing (by its own reads,
+/// or by copies from the texture shown) every level it shows.
+fn independent<H>(c: &Change<H>, shown: Option<u32>) -> bool {
+    let Some(shape) = &c.shape else { return false };
+    let before = shown.unwrap_or(shape.layout().desc.mips);
+    c.found || c.first >= before || (c.new.0 <= c.first && c.new.1 >= before)
+}
+
+/// Where `r`'s front change waits for a retry or its texture's making and
+/// a newer change, its reads all landed, needs nothing of it
+/// ([`independent`]): the changes before that one are cancelled (never
+/// shown, their kept bytes let go), and true. Changes still waiting for
+/// reads are never cancelled, nor is a front change not waiting: the
+/// success path is as before.
+fn supersede<H: MipTexture>(store: &mut Store<H>, r: &mut Record<H>) -> bool {
+    if !r.changes.front().is_some_and(|c| c.due_us.is_some() || c.out) {
+        return false;
+    }
+    let shown = r.shown.as_ref().map(|s| s.0);
+    let Some(newer) = r.changes.iter().rposition(|c| c.issued && c.open == 0 && !c.out && independent(c, shown)) else {
+        return false;
+    };
+    if newer == 0 || r.changes.iter().take(newer).any(|c| !c.issued || c.open > 0) {
+        return false;
+    }
+    for c in r.changes.drain(..newer) {
+        if c.found
+            && let (Some(name), Some(hosted)) = (c.name, &c.hosted)
+        {
+            store.release(name, hosted);
+        }
+        add(CANCELLED, 1);
+    }
+    // (As where a change is given up: the title may hold fewer levels than
+    // it believes until the newer change completes.)
+    r.retry = true;
+    true
+}
 
 /// What the front change still needs before it can complete ([`needs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1996,7 +2136,8 @@ fn waits_for_retry<H: MipTexture>(handle: u64, r: &mut Record<H>) -> bool {
     if c.due_us.is_some() {
         return true;
     }
-    let due = match needs(c, shown, whole) {
+    let need = needs(c, shown, whole);
+    let due = match need {
         Need::Nothing => None,
         Need::Make => Some(crate::host::now_us()),
         Need::Retry if c.tries < RETRY_TRIES => Some(crate::host::now_us() + RETRY_AFTER_US[c.tries as usize]),
@@ -2006,12 +2147,13 @@ fn waits_for_retry<H: MipTexture>(handle: u64, r: &mut Record<H>) -> bool {
         }
     };
     match due {
-        Some(due) if c.hosted.as_ref().is_some_and(|h| h.schedule(handle, due)) => {
+        Some(due) if c.hosted.as_ref().is_some_and(|h| h.schedule(handle, due, need == Need::Make)) => {
             c.due_us = Some(due);
             true
         }
-        // (No retry thread: as before, a change is given up at once, and a
-        // texture still to make is the drain's.)
+        // (No thread for its lane: as before, a change is given up at once;
+        // a texture still to make is made where it completes, before it is
+        // shown, [`complete`].)
         _ => {
             c.retained = Vec::new();
             false
@@ -2044,23 +2186,26 @@ struct Retried<U> {
     hashes: Vec<((u32, u32), u64)>,
 }
 
-/// The retry (or making) of `r`'s front change if it is due at `now_us`:
-/// `Err(Some(due))` when it is due later, `Err(None)` when none is asked.
-/// A texture the host could not make is replaced by a new one of `fresh`'s
+/// The retry (or making) of `r`'s front change if it is due at `now_us`
+/// and of `lane` (a making: `Some(true)`; a retry: `Some(false)`; either:
+/// `None`): `Err(Some((due, make)))` when it is due later or of the other
+/// lane (`make`: the making lane's), `Err(None)` when none is asked. A
+/// texture the host could not make is replaced by a new one of `fresh`'s
 /// (none: the old one, whose making fails again). Counted a try where it
 /// retries pieces or a texture.
 fn take_retry<H: MipTexture>(
-    r: &mut Record<H>, now_us: u64, fresh: impl FnOnce(&Shape) -> Option<Arc<H>>,
-) -> Result<Retry<H>, Option<u64>> {
+    r: &mut Record<H>, now_us: u64, fresh: impl FnOnce(&Shape) -> Option<Arc<H>>, lane: Option<bool>,
+) -> Result<Retry<H>, Option<(u64, bool)>> {
     let (key, cpu, origin) = (r.key, r.range.cpu_read, (r.range.kind, r.range.shifted));
     let c = r.changes.front_mut().filter(|c| !c.out).ok_or(None)?;
     let due = c.due_us.ok_or(None)?;
-    if due > now_us {
-        return Err(Some(due));
+    let make = c.retained.is_empty() && !c.hosted.as_ref().is_some_and(|h| h.unmade());
+    if due > now_us || lane.is_some_and(|l| l != make) {
+        return Err(Some((due, make)));
     }
     c.due_us = None;
     let (Some(shape), Some(hosted)) = (c.shape.clone(), c.hosted.clone()) else { return Err(None) };
-    if hosted.unmade() || !c.retained.is_empty() {
+    if !make {
         c.tries += 1;
         add(RETRIES, 1);
     } else {
@@ -2082,7 +2227,7 @@ fn take_retry<H: MipTexture>(
         shape,
         hosted: c.hosted.clone().expect("a change's texture"),
         new: c.new,
-        retained: c.retained.clone(),
+        retained: c.retained.iter().map(|k| (k.memory.clone(), k.offset)).collect(),
         skip: c.done.iter().copied().collect(),
         cpu,
         image,
@@ -2146,71 +2291,103 @@ fn apply_retry<H: MipTexture>(
     advance(store, handle, r);
 }
 
-/// The handles whose front change asked for a retry, with when it is due.
-static RETRY_DUE: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
-static RETRY_ASKED: std::sync::Condvar = std::sync::Condvar::new();
-/// The retry thread was started.
-static RETRY_THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// [`MipTexture::schedule`] for the host's textures: the retry thread
-/// (started at the first) wakes for `handle` at `due_us`. False where it
-/// could not be started.
-fn retry_wake(handle: u64, due_us: u64) -> bool {
-    let started = *RETRY_THREAD.get_or_init(|| {
-        let made = std::thread::Builder::new().name("vicity-mip-retry".into()).spawn(retry_thread);
-        if let Err(e) = &made {
-            tracing::warn!("mip handles: no retry thread ({e}): an incomplete change is given up at once");
-        }
-        made.is_ok()
-    });
-    if started {
-        let mut due = RETRY_DUE.lock().unwrap_or_else(|e| e.into_inner());
-        let at = due.entry(handle).or_insert(due_us);
-        *at = (*at).min(due_us);
-        drop(due);
-        RETRY_ASKED.notify_one();
-    }
-    started
+/// A thread for the retries ([`RETRY_LANE`]) or for the makings of
+/// textures still to make before their change is shown ([`MAKE_LANE`]),
+/// apart so that a drop, which gives memory back, never waits behind a
+/// retry: the handles whose front change asked for it, with when it is due.
+struct Lane {
+    name: &'static str,
+    make: bool,
+    due: Mutex<BTreeMap<u64, u64>>,
+    asked: std::sync::Condvar,
+    /// Its thread was started (false: it could not be).
+    started: std::sync::OnceLock<bool>,
 }
 
-/// The retry thread: the retries and makings due, each with the handles'
-/// lock only to take it and to apply it.
-fn retry_thread() {
-    loop {
-        let ready: Vec<u64> = {
-            let mut due = RETRY_DUE.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                let now = crate::host::now_us();
-                let ready: Vec<u64> = due.iter().filter(|&(_, &at)| at <= now).map(|(&h, _)| h).collect();
-                if !ready.is_empty() {
-                    for h in &ready {
-                        due.remove(h);
-                    }
-                    break ready;
-                }
-                let wait = due.values().min().map_or(std::time::Duration::from_secs(1), |&at| {
-                    std::time::Duration::from_micros(at.saturating_sub(now).max(1000))
-                });
-                due = RETRY_ASKED.wait_timeout(due, wait).unwrap_or_else(|e| e.into_inner()).0;
+static RETRY_LANE: Lane = Lane::new("vicity-mip-retry", false);
+static MAKE_LANE: Lane = Lane::new("vicity-mip-make", true);
+
+fn lane(make: bool) -> &'static Lane {
+    if make { &MAKE_LANE } else { &RETRY_LANE }
+}
+
+impl Lane {
+    const fn new(name: &'static str, make: bool) -> Self {
+        Self { name, make, due: Mutex::new(BTreeMap::new()), asked: std::sync::Condvar::new(), started: std::sync::OnceLock::new() }
+    }
+
+    /// [`MipTexture::schedule`] for the host's textures: the lane's thread
+    /// (started at the first) wakes for `handle` at `due_us`. False where
+    /// it could not be started.
+    fn wake(&'static self, handle: u64, due_us: u64) -> bool {
+        let started = *self.started.get_or_init(|| {
+            let made = std::thread::Builder::new().name(self.name.into()).spawn(move || self.run());
+            if let Err(e) = &made {
+                tracing::warn!(
+                    "mip handles: no thread {} ({e}): an incomplete change is given up at once, a texture still to \
+                     make is made where its change completes",
+                    self.name
+                );
             }
-        };
-        for handle in ready {
-            retry_one(handle);
+            made.is_ok()
+        });
+        if started {
+            let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+            let at = due.entry(handle).or_insert(due_us);
+            *at = (*at).min(due_us);
+            drop(due);
+            self.asked.notify_one();
+        }
+        started
+    }
+
+    /// The lane's thread: the work due, each with the handles' lock only
+    /// to take it and to apply it.
+    fn run(&'static self) {
+        loop {
+            let ready: Vec<u64> = {
+                let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let now = crate::host::now_us();
+                    let ready: Vec<u64> = due.iter().filter(|&(_, &at)| at <= now).map(|(&h, _)| h).collect();
+                    if !ready.is_empty() {
+                        for h in &ready {
+                            due.remove(h);
+                        }
+                        break ready;
+                    }
+                    let wait = due.values().min().map_or(std::time::Duration::from_secs(1), |&at| {
+                        std::time::Duration::from_micros(at.saturating_sub(now).max(1000))
+                    });
+                    due = self.asked.wait_timeout(due, wait).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            };
+            for handle in ready {
+                retry_one(handle, self.make);
+            }
         }
     }
 }
 
-/// The retry of `handle`'s front change, if one is due.
-fn retry_one(handle: u64) {
+/// The retry (`make`: the making) of `handle`'s front change, if one is
+/// due.
+fn retry_one(handle: u64, make: bool) {
     let job = with_mips(|m| {
         // (A handle released since, or of another kind: nothing to retry,
         // and no premise said for it.)
         mip_record(m, handle).ok()?;
         let r = record_in(&mut m.slots, handle).ok()?;
-        match take_retry(r, crate::host::now_us(), Hosted::for_handle) {
+        match take_retry(r, crate::host::now_us(), Hosted::for_handle, Some(make)) {
             Ok(job) => Some(job),
-            Err(Some(due)) => {
-                retry_wake(handle, due);
+            Err(Some((due, of))) => {
+                // (No thread for the other lane: given up, or made where it
+                // completes, as with no thread at all.)
+                if !lane(of).wake(handle, due) {
+                    if let Some(c) = r.changes.front_mut() {
+                        c.due_us = None;
+                    }
+                    advance(&mut m.store, handle, r);
+                }
                 None
             }
             Err(None) => {
@@ -2302,6 +2479,13 @@ fn complete<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>,
         add(CARD_COPIES, subresources.len() as u64);
         #[cfg(feature = "diagnostics")]
         add(CARD_BYTES, bytes);
+    }
+    // Made before it is shown (made ahead on the making lane; here only
+    // where that lane has no thread): never the drain's to make, which,
+    // short of memory, would show a texture its copies never reached.
+    // Refused: the shown texture stays ([`advance`] says it).
+    if !hosted.is_made() && !hosted.make_resource() {
+        return false;
     }
     H::exchange(handle, r, c.first, shape.clone(), hosted.clone(), subresources);
     let hashes = kept_check().then(|| Arc::new(hashes));
@@ -3455,7 +3639,9 @@ const PAGES_BACK_NS: usize = 47;
 const RETRIES: usize = 48;
 const RETRIES_GIVEN_UP: usize = 49;
 const MADE_AHEAD: usize = 50;
-const COUNTS: usize = 51;
+const CANCELLED: usize = 51;
+const KEPT_GIVEN_UP: usize = 52;
+const COUNTS: usize = 53;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3490,8 +3676,9 @@ pub(crate) fn line(frames: f64) {
                  {:.2} MB (reads with no upload memory {:.2}, slices not detiled {:.2}); card copies {:.1} \
                  subresources, {:.2} MB; views of handles {:.1}, through device 0x230 {:.2}; textures exchanged \
                  {:.2}, slots made again {:.1}; resource objects asked for at a handle {:.2}; retries of changes \
-                 {:.2}, given up {:.2}, textures made before their change was shown {:.2}; now {live} handles, \
-                 {buffers} buffers waiting for bytes",
+                 {:.2}, given up {:.2}, textures made before their change was shown {:.2}, changes cancelled by a \
+                 newer one {:.2}, given up over the kept bytes' cap {:.2}; now {live} handles, {buffers} buffers \
+                 waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
                 c[GROWN],
@@ -3516,6 +3703,8 @@ pub(crate) fn line(frames: f64) {
                 c[RETRIES],
                 c[RETRIES_GIVEN_UP],
                 c[MADE_AHEAD],
+                c[CANCELLED],
+                c[KEPT_GIVEN_UP],
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
@@ -3685,7 +3874,7 @@ mod coverage_tests {
             None
         }
 
-        fn schedule(&self, _: u64, _: u64) -> bool {
+        fn schedule(&self, _: u64, _: u64, _: bool) -> bool {
             !self.no_thread.get()
         }
 
@@ -4199,7 +4388,7 @@ mod coverage_tests {
         assert!(!d.misplaced);
         c.done.extend(d.done);
         if d.retry {
-            c.retained.push((memory.clone(), offset));
+            c.retained.push(Retained::new(memory.clone(), offset));
         }
         (d.upload, Arc::downgrade(&memory))
     }
@@ -4223,7 +4412,7 @@ mod coverage_tests {
     /// `fresh` for a texture the host could not make. The uploads queued.
     fn retries(store: &mut Store<Fake>, r: &mut Record<Fake>, now_us: u64, fresh: &dyn Fn(&Shape) -> Option<Arc<Fake>>) -> Vec<Upload> {
         let mut uploads = Vec::new();
-        while let Ok(job) = take_retry(r, now_us, fresh) {
+        while let Ok(job) = take_retry(r, now_us, fresh, None) {
             let got = run_retry(&job);
             apply_retry(store, 1, r, &job, got, |u| uploads.push(u));
         }
@@ -4282,7 +4471,7 @@ mod coverage_tests {
                 assert_eq!(r.shown.as_ref().unwrap().0, 2);
                 assert!(Arc::ptr_eq(&old, &r.shown.as_ref().unwrap().2));
                 // Not due yet: nothing runs.
-                assert!(matches!(take_retry(&mut r, 0, fresh_ok), Err(Some(_))));
+                assert!(matches!(take_retry(&mut r, 0, fresh_ok, None), Err(Some(_))));
                 // The cause passes.
                 first_texture.fail.set(Failure::None);
                 let retried = retries(&mut store, &mut r, u64::MAX, &fresh_ok);
@@ -4583,6 +4772,66 @@ mod coverage_tests {
         }
     }
 
+    /// Finding 3: the bytes kept for retries are capped. Over the cap the
+    /// change that kept bytes first is given up as a change with pieces
+    /// missing was before #83b (its bytes let go, the shown texture
+    /// stays); the other keeps waiting and is shown whole by its retry.
+    #[test]
+    fn kept_bytes_over_the_cap_give_up_the_oldest_change() {
+        let (mut store_a, mut store_b) = (Store::default(), Store::default());
+        let mut a = initial(&mut store_a, 1);
+        let mut b = initial(&mut store_b, 1);
+        let old_a = a.shown.as_ref().unwrap().2.clone();
+        let mut kept = Vec::new();
+        for (store, r) in [(&mut store_a, &mut a), (&mut store_b, &mut b)] {
+            request_levels(store, r, 0);
+            let (_, memory) = land_all(&mut r.changes[0], 0, Failure::Staging);
+            advance(store, 1, r);
+            assert!(r.changes[0].due_us.is_some() && !r.changes[0].retained.is_empty());
+            kept.push((r.changes[0].retained.iter().map(Retained::len).sum::<u64>(), memory));
+        }
+        let (kept_a, kept_b) = (kept[0].0, kept[1].0);
+        assert_eq!(cap_retained(&mut store_a, vec![(1, &mut a), (2, &mut b)], kept_a + kept_b), 0, "at the cap: kept");
+        assert_eq!(cap_retained(&mut store_a, vec![(1, &mut a), (2, &mut b)], kept_a + kept_b - 1), 1);
+        // The older: given up, its bytes let go, the shown texture in use.
+        assert!(a.changes.is_empty() && a.retry);
+        assert_eq!(a.shown.as_ref().unwrap().0, 2);
+        assert!(Arc::ptr_eq(&old_a, &a.shown.as_ref().unwrap().2) && !old_a.replaced.get());
+        assert!(kept[0].1.iter().all(|m| m.upgrade().is_none()), "the given-up change's bytes are let go");
+        // The newer: still waiting, shown whole once its retry passes.
+        assert!(b.changes[0].due_us.is_some() && !b.changes[0].retained.is_empty());
+        b.changes[0].hosted.as_ref().unwrap().fail.set(Failure::None);
+        settle(&mut store_b, &mut b);
+        assert!(b.changes.is_empty() && !b.retry);
+        assert_eq!(b.shown.as_ref().unwrap().0, 0);
+    }
+
+    /// Finding 3: a texture's making and a retry are taken on lanes (threads)
+    /// of their own, so a drop is never queued behind another handle's
+    /// retry: a lane asked for the other's work takes nothing and names
+    /// the other lane.
+    #[test]
+    fn makings_and_retries_are_taken_on_their_own_lanes() {
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        request_levels(&mut store, &mut r, 3);
+        r.changes[0].issued = true;
+        advance(&mut store, 1, &mut r);
+        assert!(matches!(take_retry(&mut r, u64::MAX, fresh_ok, Some(false)), Err(Some((_, true)))));
+        assert!(r.changes[0].due_us.is_some() && !r.changes[0].out);
+        assert!(take_retry(&mut r, u64::MAX, fresh_ok, Some(true)).is_ok());
+
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        request_levels(&mut store, &mut r, 0);
+        let _ = land_all(&mut r.changes[0], 0, Failure::Staging);
+        advance(&mut store, 1, &mut r);
+        assert!(matches!(take_retry(&mut r, u64::MAX, fresh_ok, Some(true)), Err(Some((_, false)))));
+        assert!(r.changes[0].due_us.is_some() && !r.changes[0].out);
+        assert!(take_retry(&mut r, u64::MAX, fresh_ok, Some(false)).is_ok());
+        assert!(!std::ptr::eq(lane(true), lane(false)) && lane(true).name != lane(false).name);
+    }
+
     /// A retry taken from a change that is gone when it comes back (the
     /// handle released and its slot used again, or the change superseded)
     /// queues nothing and touches nothing.
@@ -4594,10 +4843,10 @@ mod coverage_tests {
         let _ = land_all(&mut r.changes[0], 0, Failure::Staging);
         advance(&mut store, 1, &mut r);
         r.changes[0].hosted.as_ref().unwrap().fail.set(Failure::None);
-        let job = take_retry(&mut r, u64::MAX, fresh_ok).ok().unwrap();
+        let job = take_retry(&mut r, u64::MAX, fresh_ok, None).ok().unwrap();
         assert!(r.changes[0].out);
         // Taken out: no second retry of it, and nothing completes it.
-        assert!(matches!(take_retry(&mut r, u64::MAX, fresh_ok), Err(None)));
+        assert!(matches!(take_retry(&mut r, u64::MAX, fresh_ok, None), Err(None)));
         advance(&mut store, 1, &mut r);
         assert_eq!(r.changes.len(), 1);
         let got = run_retry(&job);

@@ -95,7 +95,7 @@
 //! arena the others short of room wait for, and the next is made ahead on
 //! a thread of its own ([`make_ahead`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -746,6 +746,14 @@ struct Registry {
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
     waiting: BTreeMap<u64, Vec<Entry>>,
+    /// Title slots made null from a view of a mip handle that had no
+    /// texture yet ([`Miss::Creation`]), by the handle, and the handle by
+    /// slot: the drain that sends the handle's texture makes them again
+    /// ([`slots_showing`]), so a slot no list binds again does not stay
+    /// null (#83b). A slot leaves when it is made from another record
+    /// ([`Registry::show`], [`not_shown`]).
+    unborn: BTreeMap<u64, BTreeSet<u64>>,
+    unborn_of: BTreeMap<u64, u64>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
@@ -756,12 +764,35 @@ impl Registry {
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
         self.forget_slot(handle);
+        self.unborn_forget(handle);
         let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
         self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+    }
+
+    /// The title slot at `handle` was made null from a view of mip handle
+    /// `address` with no texture yet ([`Registry::unborn`]).
+    fn unborn_note(&mut self, address: u64, handle: u64) {
+        self.unborn_forget(handle);
+        self.unborn.entry(address).or_default().insert(handle);
+        self.unborn_of.insert(handle, address);
+    }
+
+    fn unborn_forget(&mut self, handle: u64) {
+        if self.unborn_of.is_empty() {
+            return;
+        }
+        if let Some(at) = self.unborn_of.remove(&handle)
+            && let Some(slots) = self.unborn.get_mut(&at)
+        {
+            slots.remove(&handle);
+            if slots.is_empty() {
+                self.unborn.remove(&at);
+            }
+        }
     }
 
     fn forget_slot(&mut self, handle: u64) {
@@ -2468,7 +2499,10 @@ pub(crate) fn unshown(handle: u64) {
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    with_registry(|r| {
+        r.forget_slot(handle);
+        r.unborn_forget(handle);
+    });
     not_held(handle);
 }
 
@@ -2793,6 +2827,12 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             // (Kept on the released texture; else made null.)
             if !released {
                 r.show(handle, view, &texture);
+            }
+            // A mip handle's view before its texture (none yet, or one no
+            // drain has sent: [`handle_shows`]): made again by the drain
+            // that sends it.
+            if matches!(texture.texture, Err(Miss::Creation)) {
+                r.unborn_note(address, handle);
             }
             return (texture, Err(released));
         };
@@ -3348,16 +3388,21 @@ pub(crate) fn handle_released(handle: u64) {
 /// slot it writes is read by every list that names it, those of a
 /// submission in its drain among them.
 ///
+/// A handle's first texture waits too while no drain has sent it (#83b):
+/// a slot made of it before (a live slot the title gave a view of the
+/// handle over another texture's, made at once by [`hold`]) would be read
+/// by lists ahead of its copies. Until its drain a making finds no texture
+/// at the handle ([`Miss::Creation`]) and reads null, noted
+/// ([`Registry::unborn`]) so that drain makes the slot again.
+///
 /// A texture already sent (a kept one drained before) replaces the entry
-/// at once, and those waiting before it are passed over; so does any
-/// texture at a handle with no entry yet (its first: no older texture to
-/// show; the records written before it are its creation view, null).
-/// Either way a staged view of the handle is made again at its next use.
+/// at once, and those waiting before it are passed over. A staged view of
+/// the handle is made again at its next use.
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let waits = hosted.sent.load(Relaxed) == 0;
         hosted.enter();
         let entry = Entry {
             key,
@@ -3412,12 +3457,10 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
             e.hosted.leave();
         }
         // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
+        // those waiting with it. None yet: this is its first.)
+        if let Some(old) = r.entries.insert(handle, entry) {
+            old.hosted.leave();
+        }
         add(HANDLE_SENT, 1);
         true
     });
@@ -3427,9 +3470,22 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 }
 
 /// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
+/// `address` (a mip handle's, `crate::mips`), and those made null from a
+/// view of it before it had a texture ([`Registry::unborn`], taken: a
+/// making that finds no texture still notes the slot again).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+    with_registry(|r| {
+        let mut slots: Vec<u64> = r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default();
+        if let Some(unborn) = r.unborn.remove(&address) {
+            for slot in unborn {
+                r.unborn_of.remove(&slot);
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+        slots
+    })
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -3456,6 +3512,18 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         for a in &gone {
             r.remove_entry(*a);
             told(*a);
+        }
+        // A mip handle's first texture waiting for its drain, with no entry
+        // yet ([`handle_shows`]), and the slots noted for it.
+        let waiting: Vec<u64> = r.waiting.range(start..end).map(|(a, _)| *a).collect();
+        for a in waiting {
+            r.remove_entry(a);
+        }
+        let unborn: Vec<u64> = r.unborn.range(start..end).map(|(a, _)| *a).collect();
+        for a in unborn {
+            for slot in r.unborn.remove(&a).unwrap_or_default() {
+                r.unborn_of.remove(&slot);
+            }
         }
         add(REMOVED, gone.len() as u64);
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
