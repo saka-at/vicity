@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trn};
 
 struct App {
     root: Option<PathBuf>,
@@ -1709,6 +1709,123 @@ fn tune_forget(app: State<'_, App>) {
     }
 }
 
+/// `vicity.exe --saves-play`, `--saves-plan --from <path> [--preset]`, `--saves-apply --from <path> --token <t>
+/// [--preset] [--ack]`: the saves part of Play, and a restore or import's preview and change, for the classic
+/// launcher (which changes no save itself). One JSON object on the output: `{"ok":true,...}` (exit 0), or
+/// `{"ok":false,"error":...}` (exit 1); exit 2 for no install or a bad argument. Texts in the launcher's language.
+fn saves_cli(root: &Path, args: &[String]) -> i32 {
+    let out = |v: serde_json::Value, code: i32| {
+        println!("{v}");
+        code
+    };
+    let fail = |e: String, code: i32| out(serde_json::json!({ "ok": false, "error": e }), code);
+    let Some(tid) = saved(root).1 else {
+        return fail(tr!("start.pick_game_dir"), 2);
+    };
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let value = |f: &str| {
+        args.iter()
+            .position(|a| a == f)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    // Nothing changes the saves while the game, Tune or the Benchmark has them.
+    let busy = || -> Reply<()> {
+        if game::running() {
+            return Err(tr!("main.saves.game"));
+        }
+        if tune::running_elsewhere(root) || tune::pending(root) {
+            return Err(tr!("main.play_cli.tune"));
+        }
+        Ok(())
+    };
+    if has("--saves-play") {
+        let r = busy()
+            .and_then(|()| start::saves_for_play(root, &tid))
+            .map(|held| match &held {
+                Some(l) => saves::auto_backup(l, root, &tid),
+                None => Vec::new(),
+            });
+        return match r {
+            Ok(warnings) => out(serde_json::json!({ "ok": true, "warnings": warnings }), 0),
+            Err(e) => fail(e, 1),
+        };
+    }
+    let Some(from) = value("--from") else {
+        return fail(tr!("saves.cli.no_from"), 2);
+    };
+    let path = PathBuf::from(&from);
+    let local = saves::local_appdata();
+    let source = if has("--preset") {
+        saves::Source::Preset {
+            file: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
+    } else if path.is_file()
+        && path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+    {
+        // Another install's vicity-engine.exe: its saves, as the window's Another install takes them.
+        match saves::other_install(root, &tid, &path) {
+            Ok(o) => saves::Source::Other {
+                path: from.clone(),
+                expect: o.from,
+            },
+            Err(e) => return fail(e, 1),
+        }
+    } else {
+        saves::Source::Path { path: from.clone() }
+    };
+    let mode = saves::Mode::Full;
+    if has("--saves-plan") {
+        return match busy().and_then(|()| saves::plan(root, &tid, &source, mode, None, local.as_deref())) {
+            Ok(p) => out(
+                serde_json::json!({
+                    "ok": true,
+                    "token": p.token,
+                    "ack": p.ack,
+                    "changes": p.changes,
+                    "summary": saves::summary(&p),
+                }),
+                0,
+            ),
+            Err(e) => fail(e, 1),
+        };
+    }
+    if has("--saves-apply") {
+        let Some(token) = value("--token") else {
+            return fail(tr!("saves.cli.no_from"), 2);
+        };
+        return match saves::apply(
+            root,
+            &tid,
+            &source,
+            mode,
+            None,
+            &token,
+            has("--ack"),
+            local.as_deref(),
+            &busy,
+        ) {
+            Ok(a) => {
+                let message = match &a.backup {
+                    Some(b) => trn!("saves.cli.applied", a.changes, backup = b),
+                    None => tr!("saves.cli.nothing"),
+                };
+                out(
+                    serde_json::json!({ "ok": true, "message": message, "backup": a.backup }),
+                    0,
+                )
+            }
+            Err(e) => fail(e, 1),
+        };
+    }
+    fail(tr!("saves.cli.no_from"), 2)
+}
+
 /// `vicity.exe --tune <fps>`: Tune with no window (the classic launcher's `-Tune <fps>`); the report on the
 /// output, how far it is on the error output. `--apply` saves the recommended settings (without it nothing is
 /// saved); `--save <name>` plays on the save preset `saves\presets\<name>.zip` in place of the player's own. Ctrl+C
@@ -2350,6 +2467,19 @@ fn main() {
         }
     }
     let args: Vec<String> = std::env::args().collect();
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--saves-play" | "--saves-plan" | "--saves-apply"))
+    {
+        let root = match app.install() {
+            Ok(r) => r.to_path_buf(),
+            Err(e) => {
+                println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                std::process::exit(2);
+            }
+        };
+        std::process::exit(saves_cli(&root, &args));
+    }
     if args.iter().any(|a| a == "--tune") {
         let root = match app.install() {
             Ok(r) => r.to_path_buf(),
