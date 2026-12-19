@@ -61,6 +61,31 @@ pub fn local_item(item: &str) -> Option<PathBuf> {
     Some(user_item(Path::new(&base), item))
 }
 
+/// [`user_item`] under `%LOCALAPPDATA%`, read only: see [`peek_item`].
+pub fn peek_local_item(item: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    Some(peek_item(Path::new(&base), item))
+}
+
+/// Where `item` of the player's folder under `base` is now, read only: the place [`user_item`]
+/// would use if it made no move. Nothing is moved, noted, linked or made (a page that only
+/// shows what is there, such as the launcher's Discover, asks with this).
+pub fn peek_item(base: &Path, item: &str) -> PathBuf {
+    let new = base.join(DATA_DIR).join(item);
+    let old = base.join(OLD_DATA_DIR).join(item);
+    if std::fs::symlink_metadata(&old).is_err()
+        || listed(base, item)
+        || std::fs::metadata(&old).is_err()
+    {
+        return new;
+    }
+    if std::fs::symlink_metadata(&new).is_ok() && begun(base, item) {
+        return new;
+    }
+    // Only the old one there (not moved yet), or both and the new one not ours.
+    old
+}
+
 /// Where `item` of the player's folder under `base` is: see the module's notes. Takes the old
 /// one over when it can.
 pub fn user_item(base: &Path, item: &str) -> PathBuf {
@@ -376,6 +401,37 @@ mod tests {
         // Asked again (each start): the same place, nothing more done.
         assert_eq!(user_item(&b.0, "cache"), b.new_("cache"));
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), "translated");
+    }
+
+    /// The read-only look names the same place as `user_item` would without a move, and changes
+    /// nothing: no move, no list, no link, no folder.
+    #[test]
+    fn a_look_moves_and_writes_nothing() {
+        let b = Base::new("peek");
+        put(&b.old("mods").join("a.asi"), "mod");
+        let before = || {
+            (
+                std::fs::symlink_metadata(b.0.join(DATA_DIR)).is_ok(),
+                is_link(&b.old("mods")),
+            )
+        };
+        assert_eq!(
+            peek_item(&b.0, "mods"),
+            b.old("mods"),
+            "not moved yet: the old one"
+        );
+        assert_eq!(before(), (false, false), "nothing made, moved or linked");
+        assert!(!listed(&b.0, "mods"));
+        // Neither there: the new place, and nothing noted (user_item would note it).
+        assert_eq!(peek_item(&b.0, "data"), b.new_("data"));
+        assert!(std::fs::symlink_metadata(b.0.join(DATA_DIR)).is_err());
+        // Both there, not ours: the old one; once moved (listed): the new one.
+        put(&b.new_("mods").join("b.asi"), "other");
+        assert_eq!(peek_item(&b.0, "mods"), b.old("mods"));
+        note_moved(&b.0, "mods");
+        assert_eq!(peek_item(&b.0, "mods"), b.new_("mods"));
+        // It agrees with the real rule where that makes no move.
+        assert_eq!(user_item(&b.0, "mods"), b.new_("mods"));
     }
 
     #[test]

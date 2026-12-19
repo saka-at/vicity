@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
+import {runInNewContext} from "node:vm";
+import ts from "typescript";
 import {Inventory, installKey, installState, refreshState, sameVersion, testKey, testedWith, upstreamOf} from "../src/modstatus.ts";
 
 // The environment a test record names besides the mod: ViCity build, game build, loader revision, platform.
@@ -227,3 +229,57 @@ test("inventory: the page reads again after every change to the mods, each visit
   // The page keeps no other copy of the inventory.
   assert.doesNotMatch(main, /installedMods|installedFailed/);
 });
+
+/** main.ts's own functions `names`, run in `context` (its globals). */
+function fromMain(names, context) {
+  const file = ts.createSourceFile("main.ts", readFileSync(new URL("../src/main.ts", import.meta.url), "utf8"), ts.ScriptTarget.ES2022);
+  const text = names.map((n) => {
+    const fn = file.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === n);
+    assert.ok(fn, n);
+    return fn.getText(file);
+  }).join("\n");
+  runInNewContext(ts.transpile(text, {target: ts.ScriptTarget.ES2022}), context);
+  return context;
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+/** Back on Mods (Discover shown) with the mods list still pending: the first draw never shows the last visit's "Not
+ *  found", and the install is read again without waiting for the list. */
+for (const outcome of ["read", "refused"]) {
+  test(`page return with the list pending: never the old Not found, the install read at once (${outcome})`, async () => {
+    const inventory = new Inventory();
+    await inventory.read(async () => ({"fp-drivecam": missing}));
+    assert.equal(shown(inventory, "fp-drivecam"), "ui.discover.not_found", "the last visit: absent");
+    let release;
+    const list = new Promise((r) => { release = r; });
+    const calls = [];
+    const shows = [];
+    const ctx = fromMain(["go", "loadMods", "readInstalled"], {
+      page: "play", discover: true, boot: {rootOk: true, recoveryPending: false}, demo: false,
+      modsGen: 0, modList: null, modsErr: "", inventory, cat: true,
+      loadSaves() {}, catRead() {}, loadChecks() {}, loadDownloads() {},
+      call: (cmd) => {
+        calls.push(cmd);
+        if (cmd === "mods_list") return list;
+        if (cmd === "mods_installed") return outcome === "read" ? Promise.resolve({"fp-drivecam": there}) : Promise.reject(new Error("os error 5"));
+        return Promise.resolve(false);
+      },
+      // A draw of Discover: it starts a read when none is done or running (discoverPage), then shows the card.
+      render() {
+        if (ctx.page === "mods" && ctx.discover && inventory.needsRead()) void ctx.readInstalled();
+        shows.push(shown(inventory, "fp-drivecam"));
+      },
+    });
+    ctx.go("mods");
+    assert.equal(shows[0], "ui.discover.reading", "the first draw: looking, not the old result");
+    assert.ok(calls.includes("mods_installed"), "read at once, not after the list");
+    await tick(); await tick();
+    assert.equal(calls.filter((c) => c === "mods_installed").length, 1, "one read");
+    assert.equal(shows.at(-1), outcome === "read" ? "ui.discover.inst_known" : "ui.discover.read_failed", "shown while the list is still pending");
+    release({mods: [], folders: []});
+    await tick(); await tick();
+    assert.equal(shows.at(-1), outcome === "read" ? "ui.discover.inst_known" : "ui.discover.read_failed");
+    assert.ok(!shows.includes("ui.discover.not_found"), shows.join(","));
+  });
+}

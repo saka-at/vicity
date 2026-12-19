@@ -2487,8 +2487,9 @@ const modKey = (m: Mod) => `${m.place}:${m.enabled ? 1 : 0}:${m.name}`;
 /** Reads the mods folders again. */
 async function loadMods() {
   if (!boot.rootOk) return;
-  // Discover reads the install again too (on its next draw): what it showed may have changed.
+  // Discover reads the install again too, at once and not after the list: what it showed may have changed.
   inventory.invalidate();
+  if (page === "mods" && discover) void readInstalled();
   const gen = ++modsGen;
   let next: ModList | null = null;
   let err = "";
@@ -3984,13 +3985,15 @@ function rest() {
 function go(id: string) {
   if (id === page) return;
   page = id;
+  // Before the first draw: the page never shows the last visit's read of the install (Discover's read starts here,
+  // not after the list).
+  if (id === "mods") loadMods();
   render();
   if (id === "saves") {
     loadSaves();
     if (!cat) void catRead(false);
   }
   if (id === "setup") loadChecks();
-  if (id === "mods") loadMods();
   if (id === "tools") loadDownloads();
 }
 

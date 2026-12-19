@@ -89,7 +89,7 @@ fn cards() -> &'static [Card] {
 /// The file named `name` (any case) directly in `dir`, as the engine's loader takes it (`apps/vicity/src/mods.rs`
 /// `load_mods`: `Path::is_file`, which follows a link to a file; a link that leads nowhere is no file). A folder
 /// that does not exist has none; one that exists but cannot be read is an error: what is in it is unknown.
-fn file_in(dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+fn file_in(dir: &Path, name: &str, meta: &Meta<'_>) -> io::Result<Option<PathBuf>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -98,12 +98,25 @@ fn file_in(dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
     // (An entry that cannot be read is an error too: it may be the file.)
     for e in entries {
         let e = e?;
-        if e.file_name().eq_ignore_ascii_case(name) && e.path().is_file() {
-            return Ok(Some(e.path()));
+        if !e.file_name().eq_ignore_ascii_case(name) {
+            continue;
+        }
+        // Followed as `is_file` follows it, but only a link to nothing (not found) is no file: any other error
+        // (access denied) leaves unknown whether this is the copy the loader takes, so it is an error, never
+        // absence or a copy in a later folder.
+        let path = e.path();
+        match meta(&path) {
+            Ok(m) if m.is_file() => return Ok(Some(path)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(None)
 }
+
+/// How a file's metadata is read, links followed (`fs::metadata`; tests put a refusal in its place).
+type Meta<'a> = dyn Fn(&Path) -> io::Result<fs::Metadata> + 'a;
 
 /// Where a loader reads its files, in its order, with the folder's name and whether a file there is on: every folder
 /// it loads from first, then the folders of files turned off (a copy turned off never hides the one in use).
@@ -149,6 +162,18 @@ fn installed_with(
     d: &Dirs,
     version: impl Fn(&Path) -> (String, String, String),
 ) -> HashMap<String, Installed> {
+    installed_by(d, version, &metadata)
+}
+
+fn metadata(p: &Path) -> io::Result<fs::Metadata> {
+    fs::metadata(p)
+}
+
+fn installed_by(
+    d: &Dirs,
+    version: impl Fn(&Path) -> (String, String, String),
+    meta: &Meta<'_>,
+) -> HashMap<String, Installed> {
     cards()
         .iter()
         .map(|c| {
@@ -156,7 +181,7 @@ fn installed_with(
             // cannot be read before that leaves which copy unknown (never "not found").
             let mut got = Installed::default();
             for (dir, folder, enabled) in places(d, &c.loader) {
-                match file_in(&dir, &c.file) {
+                match file_in(&dir, &c.file, meta) {
                     Ok(None) => continue,
                     Ok(Some(path)) => {
                         got = Installed {
@@ -523,6 +548,69 @@ mod tests {
         drop(lock);
         // A card that is found does not say "error" to the page.
         assert!(serde_json::to_value(&fp).unwrap().get("error").is_none());
+    }
+
+    /// The matching name is there but its metadata cannot be read (access denied): which copy the loader takes is
+    /// unknown, so the card says it cannot read that folder, never "not found" and never a copy in a later folder.
+    #[test]
+    fn a_denied_lookup_of_the_file_is_an_error_never_absence() {
+        let t = TempDir::new("discover-denied").unwrap();
+        let root = t.join("install");
+        let d = Dirs {
+            root: root.clone(),
+            user: None,
+        };
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::create_dir_all(root.join("bin").join("mods")).unwrap();
+        fs::write(root.join("mods").join("FP_DriveCam.dll"), b"x").unwrap();
+        fs::write(root.join("bin").join("mods").join("fp_drivecam.dll"), b"x").unwrap();
+        let denied = root.join("mods").join("FP_DriveCam.dll");
+        let version = |p: &Path| (p.display().to_string(), String::new(), String::new());
+        let deny = |p: &Path| {
+            if p == denied {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::metadata(p)
+            }
+        };
+        let fp = installed_by(&d, version, &deny)["fp-drivecam"].clone();
+        assert!(!fp.found && !fp.enabled, "{fp:?}");
+        assert_eq!(fp.folder, "mods", "not the later copy in bin\\mods: {fp:?}");
+        assert!(!fp.error.is_empty(), "{fp:?}");
+        // Only the later copy there and its lookup denied: still an error, never "not found".
+        fs::remove_file(&denied).unwrap();
+        let later = root.join("bin").join("mods").join("fp_drivecam.dll");
+        let deny_later = |p: &Path| {
+            if p == later {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::metadata(p)
+            }
+        };
+        let fp = installed_by(&d, version, &deny_later)["fp-drivecam"].clone();
+        assert!(
+            !fp.found && fp.folder == "bin\\mods" && !fp.error.is_empty(),
+            "{fp:?}"
+        );
+        // Not found (a link to nothing) stays no file: the next folder decides, as the loader does.
+        let gone = |p: &Path| {
+            if p == later {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            } else {
+                fs::metadata(p)
+            }
+        };
+        assert_eq!(
+            installed_by(&d, version, &gone)["fp-drivecam"],
+            Installed::default()
+        );
+        // A folder of that name is no file either.
+        fs::remove_file(&later).unwrap();
+        fs::create_dir_all(&later).unwrap();
+        assert_eq!(
+            installed_with(&d, version)["fp-drivecam"],
+            Installed::default()
+        );
     }
 
     /// The per-user folder still at its old name (`jaxe\mods`): the card names the folder read, not `vicity\mods`.

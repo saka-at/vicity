@@ -202,6 +202,15 @@ impl Dirs {
         }
     }
 
+    /// The same folders, read only: the per-user one where it is now, the move from its old name
+    /// (`renamed`) neither tried nor noted. For pages that only look (Discover).
+    pub fn look(root: &Path) -> Dirs {
+        Dirs {
+            root: root.to_path_buf(),
+            user: crate::renamed::peek_local_item("mods"),
+        }
+    }
+
     /// How the page names the folder `dir(p)` really is. The per-user folder can still be the old
     /// `%LOCALAPPDATA%\jaxe\mods` (the rename's rule keeps it when it cannot be moved, or when both are there and the
     /// new one is not ours): then that is the folder named, never one that may not exist.

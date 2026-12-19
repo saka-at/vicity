@@ -1017,11 +1017,12 @@ async fn clean_backups(handle: AppHandle) -> Reply<()> {
     .await
 }
 
-/// Each bundled card's copy in the install (read only: found, folder, on, version resource).
+/// Each bundled card's copy in the install (read only: found, folder, on, version resource). The per-user folder
+/// is looked up read only: a refresh never tries the move from its old name.
 #[tauri::command]
 async fn mods_installed(handle: AppHandle) -> Reply<HashMap<String, discover::Installed>> {
     let root = handle.state::<App>().install()?.to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || discover::installed(&mods::Dirs::new(&root)))
+    tauri::async_runtime::spawn_blocking(move || discover::installed(&mods::Dirs::look(&root)))
         .await
         .map_err(err)
 }
