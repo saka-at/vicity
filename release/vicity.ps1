@@ -1077,22 +1077,20 @@ function Test-Ready($s) {
 
 # A file's SHA-256, or '' where there is none.
 function Get-Sha256($path) { if (Test-Path -LiteralPath $path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash } else { '' } }
-# Old mods taken out of every install (an update only copies files over, so leftovers stay): Menyoo (the old
-# mod menu, it cost frame time) and the Sprint Everywhere script. Menyoo's dxgi.dll in bin\ goes only where it is
-# the launcher's (bin\menyooStuff\jaxe-copy.txt, from before the rename to ViCity, holds its hash, or it matches menyoo\dxgi.dll): a dxgi.dll the
-# player put there (OptiScaler's usual name) stays, and one moved to bin\yours\ for the menu comes back.
+# Only migrate a positively identified proxy. Preserve mixed folders and scripts.
 function Remove-OldMods {
     $dll = Join-Path $Bin 'dxgi.dll'
     $mark = Join-Path $Bin 'menyooStuff\jaxe-copy.txt'
-    $have = Get-Sha256 $dll
-    $ref = if (Test-Path -LiteralPath $mark) { (Get-Content -LiteralPath $mark -Raw).Trim() } else { Get-Sha256 (Join-Path $Root 'menyoo\dxgi.dll') }
-    if ($have -and $ref -and $have -eq $ref) {
-        Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue
-        $kept = Join-Path $Bin 'yours\dxgi.dll'
-        if (Test-Path -LiteralPath $kept) { Move-Item -LiteralPath $kept $Bin -Force -ErrorAction SilentlyContinue }
+    if (-not (Test-Path -LiteralPath $mark)) { return }
+    $ref = (Get-Content -LiteralPath $mark -Raw).Trim()
+    if ($ref.Length -ne 64) { return }
+    $backup = Join-Path $Bin 'menyooStuff\legacy-dxgi.bak'
+    if (-not (Test-Path -LiteralPath $backup) -and (Get-Sha256 $dll) -eq $ref) {
+        [IO.File]::Move($dll, $backup)
     }
-    foreach ($old in (Join-Path $Bin 'menyooStuff'), (Join-Path $Root 'menyoo'), (Join-Path $Bin 'scripts\SprintEverywhere.luau'), (Join-Path $Root 'vise-scripts\SprintEverywhere.luau')) {
-        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue }
+    $kept = Join-Path $Bin 'yours\dxgi.dll'
+    if (-not (Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $kept) -and (Get-Sha256 $backup) -eq $ref) {
+        [IO.File]::Move($kept, $dll)
     }
 }
 

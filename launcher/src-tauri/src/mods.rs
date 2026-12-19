@@ -293,13 +293,69 @@ fn managed_in(d: &Dirs, p: Place) -> HashSet<String> {
     }
 }
 
-// ---------- companions ----------
+use crate::transaction as tx;
+use std::collections::BTreeMap;
+type Files = BTreeMap<String, String>;
+type Packages = BTreeMap<String, Files>;
+const RECEIPT: &str = ".vicity-packages.json";
+fn receipts(root: &Path) -> io::Result<Packages> {
+    let p = root.join(RECEIPT);
+    if !p.try_exists()? {
+        return Ok(Packages::new());
+    }
+    Ok(serde_json::from_slice(&fs::read(p)?)?)
+}
+fn prefix(enabled: bool) -> &'static str {
+    if enabled { "" } else { "disabled/" }
+}
+fn live(root: &Path, n: &str) -> io::Result<String> {
+    tx::hash(&tx::checked(root, &Path::new("mods").join(n))?)
+}
+fn owned(
+    root: &Path,
+    packages: &Packages,
+    name: &str,
+    on: bool,
+) -> io::Result<Option<(String, Vec<String>)>> {
+    let path = format!("{}{name}", prefix(on));
+    let Some((id, files)) = packages.iter().find(|(_, f)| f.contains_key(&path)) else {
+        return Ok(None);
+    };
+    let mut names = vec![];
+    for (n, h) in files {
+        if h.is_empty()
+            || packages.values().filter(|f| f.contains_key(n)).count() != 1
+            || live(root, n)? != *h
+        {
+            continue;
+        }
+        if let Some(rel) = n.strip_prefix(prefix(on)) {
+            names.push(rel.to_owned())
+        }
+    }
+    if !names.contains(&name.to_owned()) {
+        return Err(io::Error::other(tr!(
+            "mods.name_changed_or_is_shared",
+            name = name
+        )));
+    }
+    Ok(Some((id.clone(), names)))
+}
+fn companions(d: &Dirs, p: Place, on: bool, name: &str, packages: &Packages) -> Vec<String> {
+    if p != Place::Install {
+        return vec![];
+    }
+    owned(&d.root, packages, name, on)
+        .ok()
+        .flatten()
+        .map(|(_, mut names)| {
+            names.retain(|n| n != name);
+            names
+        })
+        .unwrap_or_default()
+}
 
-/// The entries beside the mod `name` in `dir` that go with it: a folder or file named like the mod without its
-/// extension (`Foo`, `Foo.ini`, `Foo.asi.ini`, `Foo.log`). Other mods, the `disabled` folder and managed files never
-/// count. A name that fits two mods (`Foo.Bar.ini` beside `Foo.asi` and `Foo.Bar.asi`) goes with the longer name; one
-/// that fits two mods of the same name (`Foo.dll` and `Foo.asi`) goes with neither, so it stays where it is.
-pub fn companions(dir: &Path, name: &str, managed: &HashSet<String>) -> Vec<String> {
+fn legacy_companions(dir: &Path, name: &str, managed: &HashSet<String>) -> Vec<String> {
     let mods = mod_files(dir);
     let stem = |m: &str| {
         Path::new(m)
@@ -334,6 +390,53 @@ pub fn companions(dir: &Path, name: &str, managed: &HashSet<String>) -> Vec<Stri
         }
     }
     out
+}
+
+/// Prior launcher versions installed into root/mods only. Adopt once on first listing,
+/// before showing the files the user will confirm. Never claim a changed receipt entry.
+pub fn adopt(d: &Dirs) -> io::Result<()> {
+    let path = d.root.join(RECEIPT);
+    let old = tx::hash(&path)?;
+    let mut packages = receipts(&d.root)?;
+    let managed = managed_names(&d.root);
+    let mut changed = false;
+    for on in [true, false] {
+        let dir = tx::checked(&d.root, &Path::new("mods").join(prefix(on)))?;
+        for name in mod_files(&dir) {
+            let id = format!("{}{name}", prefix(on));
+            if managed.contains(&name.to_ascii_lowercase())
+                || packages
+                    .values()
+                    .any(|f| f.keys().any(|n| n.eq_ignore_ascii_case(&id)))
+                || packages.contains_key(&name)
+            {
+                continue;
+            }
+            let mut files = Files::new();
+            files.insert(id.clone(), live(&d.root, &id)?);
+            for n in legacy_companions(&dir, &name, &managed) {
+                let p = tx::checked(&dir, Path::new(&n))?;
+                let rel = format!("{}{n}", prefix(on));
+                if p.is_dir() {
+                    for (child, h) in tree(&p)? {
+                        files.insert(format!("{rel}/{child}"), h);
+                    }
+                } else {
+                    files.insert(rel, tx::hash(&p)?);
+                }
+            }
+            files.retain(|n, _| !packages.values().any(|f| f.contains_key(n)));
+            packages.insert(name, files);
+            changed = true;
+        }
+    }
+    if changed {
+        tx::apply(
+            &d.root,
+            vec![(RECEIPT.into(), old, Some(serde_json::to_vec(&packages)?))],
+        )?;
+    }
+    Ok(())
 }
 
 // ---------- the list ----------
@@ -375,6 +478,7 @@ pub struct Folder {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
+    pub bytes: u64,
     pub mods: Vec<Mod>,
     pub folders: Vec<Folder>,
 }
@@ -388,6 +492,7 @@ fn modified(m: &fs::Metadata) -> u64 {
 
 /// Every mod in the three folders, on or off, in the engine's order.
 pub fn list(d: &Dirs) -> Listing {
+    let packages = receipts(&d.root).unwrap_or_default();
     let mut first: HashMap<String, Place> = HashMap::new();
     let mut mods = Vec::new();
     let mut folders = Vec::new();
@@ -435,7 +540,7 @@ pub fn list(d: &Dirs) -> Listing {
                     product,
                     description,
                     sha256: fetch::sha256(&path),
-                    companions: companions(&at, &name, &managed),
+                    companions: companions(d, p, enabled, &name, &packages),
                     managed: managed.contains(&lc).then(sixm_why),
                     shadowed,
                     name,
@@ -443,7 +548,11 @@ pub fn list(d: &Dirs) -> Listing {
             }
         }
     }
-    Listing { mods, folders }
+    Listing {
+        mods,
+        folders,
+        bytes: 0,
+    }
 }
 
 // ---------- turning on and off, removing ----------
@@ -474,7 +583,7 @@ fn folder_of(d: &Dirs, p: Place, enabled: bool) -> R<PathBuf> {
 
 /// Renames `from` to `to`, never over something already at `to` (`fs::rename` replaces a file on Windows).
 #[cfg(windows)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
     use windows::core::HSTRING;
     // SAFETY: two NUL-terminated paths; no flag: the move fails when `to` exists.
@@ -489,89 +598,17 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     if there(to) {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     fs::rename(from, to)
 }
 
-/// Moves `names` from `from` to `to`, all or none: a name `to` already has refuses the whole move, and a move that
-/// fails half way puts back what had moved (and says so when that fails too). Nothing is moved over anything.
-fn move_all(from: &Path, to: &Path, names: &[String], to_label: &str) -> R<()> {
-    for n in names {
-        if there(&to.join(n)) {
-            return Err(tr!("mods.already_has", folder = to_label, name = n));
-        }
-    }
-    fs::create_dir_all(to).map_err(|e| format!("{to_label}: {e}"))?;
-    let mut done: Vec<&String> = Vec::new();
-    for n in names {
-        if let Err(e) = rename_new(&from.join(n), &to.join(n)) {
-            let stuck: Vec<&str> = done
-                .iter()
-                .rev()
-                .filter(|m| rename_new(&to.join(m), &from.join(m)).is_err())
-                .map(|m| m.as_str())
-                .collect();
-            return Err(if stuck.is_empty() {
-                tr!("mods.not_moved", name = n, error = e)
-            } else {
-                tr!(
-                    "mods.not_moved_stuck",
-                    name = n,
-                    error = e,
-                    stuck = stuck.join(", "),
-                    folder = to_label
-                )
-            });
-        }
-        done.push(n);
-    }
-    Ok(())
-}
-
-/// The mod `name` in `at`, checked: not managed, there under exactly that name (not an alias), and its companion
-/// files the ones the page showed (`shown`), so nothing the player has not seen moves or goes. The names to act on.
-fn the_mod(at: &Path, name: &str, managed: &HashSet<String>, shown: &[String]) -> R<Vec<String>> {
-    check_name(name)?;
-    if managed.contains(&name.to_ascii_lowercase()) {
-        return Err(sixm_why());
-    }
-    if !mod_files(at).iter().any(|m| m == name) {
-        return Err(tr!("mods.gone", name = name));
-    }
-    let mut names = vec![name.to_owned()];
-    let mine = companions(at, name, managed);
-    let (mut a, mut b) = (mine.clone(), shown.to_vec());
-    a.sort();
-    b.sort();
-    if a != b {
-        return Err(tr!("mods.companions_changed", name = name));
-    }
-    names.extend(mine);
-    Ok(names)
-}
-
-/// Turns the mod `name` in `place` on (out of `disabled\`) or off (into it), with its companion files (`shown`: the
-/// ones the page showed).
-pub fn set_enabled(d: &Dirs, place: Place, name: &str, enable: bool, shown: &[String]) -> R<()> {
-    let from = folder_of(d, place, !enable)?;
-    let to = folder_of(d, place, enable)?;
-    let names = the_mod(&from, name, &managed_in(d, place), shown)?;
-    let label = if enable {
-        place.label().to_owned()
-    } else {
-        format!("{}\\{DISABLED}", place.label())
-    };
-    move_all(&from, &to, &names, &label)
-}
-
-/// Moves `paths` to the recycle bin (a test hands its own).
 pub type Trash<'a> = &'a dyn Fn(&[PathBuf]) -> R<()>;
-
-/// Moves the mod `name` and its companion files (`shown`: the ones the page showed and asked about) to the recycle
-/// bin; the names that went.
+pub fn set_enabled(d: &Dirs, place: Place, name: &str, enable: bool, shown: &[String]) -> R<()> {
+    manage(d, place, name, !enable, shown, None).map(drop)
+}
 pub fn remove(
     d: &Dirs,
     place: Place,
@@ -580,11 +617,120 @@ pub fn remove(
     shown: &[String],
     trash: Trash,
 ) -> R<Vec<String>> {
-    let at = folder_of(d, place, enabled)?;
-    let names = the_mod(&at, name, &managed_in(d, place), shown)?;
-    let paths: Vec<PathBuf> = names.iter().map(|n| at.join(n)).collect();
-    trash(&paths)?;
-    Ok(names)
+    manage(d, place, name, enabled, shown, Some(trash))
+}
+fn manage(
+    d: &Dirs,
+    place: Place,
+    name: &str,
+    on: bool,
+    shown: &[String],
+    trash: Option<Trash>,
+) -> R<Vec<String>> {
+    check_name(name)?;
+    if managed_in(d, place).contains(&name.to_ascii_lowercase()) {
+        return Err(sixm_why());
+    }
+    let from = folder_of(d, place, on)?;
+    let to = folder_of(d, place, !on)?;
+    if !mod_files(&from).iter().any(|m| m == name) {
+        return Err(tr!("mods.gone", name = name));
+    }
+    let root = &d.root;
+    let _lock = tx::lock(root)?;
+    (|| -> io::Result<Vec<String>> {
+        let old = tx::hash(&root.join(RECEIPT))?;
+        let mut r = receipts(root)?;
+        let package = if place == Place::Install {
+            owned(root, &r, name, on)?
+        } else {
+            None
+        };
+        let mut expected = shown.to_vec();
+        expected.push(name.into());
+        expected.sort();
+        let Some((id, names)) = package else {
+            #[cfg(not(test))]
+            if crate::game::running() {
+                return Err(io::Error::other(tr!(
+                    "transaction.close_the_game_and_retry"
+                )));
+            }
+            if trash.is_some() {
+                return Err(io::Error::other(tr!("mods.manual_mod_remove_it_in_its")));
+            }
+            if !shown.is_empty() {
+                return Err(io::Error::other(tr!("mods.package_changed_refresh_mods")));
+            }
+            fs::create_dir_all(&to)?;
+            rename_new(&from.join(name), &to.join(name))?;
+            return Ok(expected);
+        };
+        if names != expected {
+            return Err(io::Error::other(tr!(
+                "mods.companions_changed",
+                name = name
+            )));
+        }
+        let files = r.remove(&id).unwrap();
+        let mut changes = vec![];
+        let mut moved = Files::new();
+        for n in &names {
+            let src = format!("{}{n}", prefix(on));
+            let h = files[&src].clone();
+            if trash.is_none() {
+                let dst = format!("{}{n}", prefix(!on));
+                if !live(root, &dst)?.is_empty() {
+                    return Err(io::Error::other(tr!(
+                        "mods.destination_already_has_a_n",
+                        n = n
+                    )));
+                }
+                changes.push((
+                    Path::new("mods").join(&dst),
+                    String::new(),
+                    Some(tx::Source::Move(Path::new("mods").join(&src), h.clone())),
+                ));
+                moved.insert(dst, h.clone());
+            }
+            if trash.is_some() {
+                changes.push((Path::new("mods").join(src), h, None));
+            }
+        }
+        if trash.is_none() {
+            r.insert(id.clone(), moved);
+        }
+        changes.push((
+            RECEIPT.into(),
+            old,
+            Some(tx::Source::Bytes(serde_json::to_vec(&r)?)),
+        ));
+        let backup = tx::execute(
+            root,
+            changes,
+            if trash.is_some() { "remove" } else { "toggle" },
+            || Ok(()),
+        )?;
+        if let Some(bin) = trash {
+            let mut paths = vec![];
+            for (i, n) in names.iter().enumerate() {
+                let p = backup.join("removed").join(n);
+                fs::create_dir_all(p.parent().unwrap())?;
+                rename_new(&backup.join(format!("old{i}")), &p)?;
+                paths.push(p);
+            }
+            bin(&paths).map_err(|e| {
+                io::Error::other(tr!(
+                    "mods.removed_check_path_and_the",
+                    e = e,
+                    path = backup.display()
+                ))
+            })?;
+        }
+        let _ = tx::backups(root, false);
+        Ok(names)
+    })()
+    .map_err(|e| e.to_string())
 }
 
 // ---------- adding ----------
@@ -619,6 +765,7 @@ pub struct AddPlan {
     pub conflicts_on: Vec<String>,
     /// Items `mods\disabled\` already has (added turned off).
     pub conflicts_off: Vec<String>,
+    pub paths: Vec<String>,
 }
 
 /// A picked mod, copied (or unpacked) into a temporary folder: what is confirmed is what is put in place.
@@ -626,6 +773,8 @@ pub struct Staged {
     _tmp: TempDir,
     root: PathBuf,
     pub plan: AddPlan,
+    before: Files,
+    source: Files,
 }
 
 fn tree_size(p: &Path) -> (u64, u64) {
@@ -739,113 +888,161 @@ pub fn stage(src: &Path, d: &Dirs, token: &str) -> R<Staged> {
             product,
         });
     }
-    let mods = d.root.join("mods");
-    let clash = |dir: &Path| -> Vec<String> {
-        items
-            .iter()
-            .filter(|i| there(&dir.join(&i.name)))
-            .map(|i| i.name.clone())
+
+    let source = tree(&root).map_err(|e| e.to_string())?;
+    let before = snapshot(d, &source).map_err(|e| e.to_string())?;
+    let clash = |on| {
+        source
+            .keys()
+            .filter(|n| !before[&format!("{}{n}", prefix(on))].is_empty())
+            .cloned()
             .collect()
     };
     let plan = AddPlan {
-        token: token.to_owned(),
+        token: token.into(),
         source: file,
-        conflicts_on: clash(&mods),
-        conflicts_off: clash(&mods.join(DISABLED)),
         items,
+        paths: source.keys().cloned().collect(),
+        conflicts_on: clash(true),
+        conflicts_off: clash(false),
     };
     Ok(Staged {
         _tmp: tmp,
         root,
         plan,
+        before,
+        source,
     })
 }
 
-/// Copies the tree `from` to `to`, which must not exist yet (no file is written over).
-fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(from)?;
-    if m.is_dir() {
-        fs::create_dir(to)?;
-        for e in fs::read_dir(from)? {
-            let e = e?;
-            copy_new(&e.path(), &to.join(e.file_name()))?;
+pub(crate) fn tree(root: &Path) -> io::Result<Files> {
+    fn visit(root: &Path, dir: &Path, out: &mut Files) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let rel = path.strip_prefix(root).unwrap();
+            tx::checked(root, rel)?;
+            if path.is_dir() {
+                visit(root, &path, out)?
+            } else {
+                let n = rel
+                    .to_str()
+                    .ok_or_else(|| io::Error::other(tr!("mods.invalid_filename")))?
+                    .replace('\\', "/");
+                out.insert(n, tx::hash(&path)?);
+            }
         }
         Ok(())
-    } else if m.is_file() {
-        let mut src = fs::File::open(from)?;
-        let mut dst = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(to)?;
-        io::copy(&mut src, &mut dst)?;
-        dst.sync_all()
-    } else {
-        Err(io::Error::other(tr!("mods.not_file_or_folder")))
     }
+    let mut out = Files::new();
+    visit(root, root, &mut out)?;
+    Ok(out)
+}
+fn snapshot(d: &Dirs, source: &Files) -> io::Result<Files> {
+    let mut out = Files::new();
+    out.insert(String::new(), tx::hash(&d.root.join(RECEIPT))?);
+    for n in source.keys() {
+        for on in [true, false] {
+            let path = format!("{}{n}", prefix(on));
+            out.insert(path.clone(), live(&d.root, &path)?);
+        }
+    }
+    Ok(out)
 }
 
-/// Puts a staged mod into the install's `mods\` (`enable`) or `mods\disabled\`. A name already there refuses the
-/// add unless `replace`, and then only for the names the player was shown: those go to the recycle bin first.
-/// What it put in place, or why not (what it had put is taken away again).
-pub fn commit(st: &Staged, d: &Dirs, enable: bool, replace: bool, trash: Trash) -> R<Vec<String>> {
-    let to = folder_of(d, Place::Install, enable)?;
-    let shown = if enable {
-        &st.plan.conflicts_on
-    } else {
-        &st.plan.conflicts_off
-    };
-    let now: Vec<String> = st
-        .plan
-        .items
-        .iter()
-        .filter(|i| there(&to.join(&i.name)))
-        .map(|i| i.name.clone())
-        .collect();
-    if now.iter().any(|n| !shown.contains(n)) {
-        return Err(tr!("mods.folder_changed"));
-    }
-    if !now.is_empty() {
-        if !replace {
-            return Err(tr!("mods.folder_has", names = now.join(", ")));
+pub fn commit(st: &Staged, d: &Dirs, on: bool, replace: bool) -> R<Vec<String>> {
+    commit_with(st, d, on, replace, || Ok(()))
+}
+fn commit_with(
+    st: &Staged,
+    d: &Dirs,
+    on: bool,
+    replace: bool,
+    step: impl FnMut() -> io::Result<()>,
+) -> R<Vec<String>> {
+    let root = &d.root;
+    let _lock = tx::lock(root)?;
+    (|| -> io::Result<Vec<String>> {
+        if snapshot(d, &st.source)? != st.before || tree(&st.root)? != st.source {
+            return Err(io::Error::other(tr!(
+                "mods.files_changed_review_the_package_again"
+            )));
         }
-        trash(&now.iter().map(|n| to.join(n)).collect::<Vec<_>>())?;
-    }
-    fs::create_dir_all(&to).map_err(|e| e.to_string())?;
-    let mut done: Vec<String> = Vec::new();
-    for i in &st.plan.items {
-        let dest = to.join(&i.name);
-        // Looked at again right before: a name that turned up meanwhile is someone else's and stays as it is.
-        let ours = !there(&dest);
-        let r = if ours {
-            copy_new(&st.root.join(&i.name), &dest)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                tr!("mods.there_already"),
-            ))
-        };
-        if let Err(e) = r {
-            // Only what this add made is taken away: a name that turned up between the look and the copy (the copy
-            // then fails as "already exists") is someone else's and stays.
-            let ours = ours && e.kind() != io::ErrorKind::AlreadyExists;
-            let made = done.iter().chain(ours.then_some(&i.name));
-            for n in made {
-                let p = to.join(n);
-                let _ = if p.is_dir() {
-                    fs::remove_dir_all(&p)
-                } else {
-                    fs::remove_file(&p)
-                };
+        let mut packages = receipts(root)?;
+        let mut plugins = st
+            .plan
+            .items
+            .iter()
+            .filter(|i| i.is_mod)
+            .map(|i| i.name.clone())
+            .collect::<Vec<_>>();
+        plugins.sort();
+        for n in &plugins {
+            if !st.before[&format!("{}{n}", prefix(!on))].is_empty() {
+                return Err(io::Error::other(tr!("mods.n_exists_in_the_other", n = n)));
             }
-            return Err(if now.is_empty() {
-                tr!("mods.not_added", name = i.name, error = e)
-            } else {
-                tr!("mods.not_added_replaced", name = i.name, error = e)
-            });
+            if managed_names(root).contains(&n.to_ascii_lowercase()) {
+                return Err(io::Error::other(sixm_why()));
+            }
         }
-        done.push(i.name.clone());
-    }
-    Ok(done)
+        let id = plugins
+            .first()
+            .ok_or_else(|| io::Error::other(tr!("mods.no_native_mod")))?
+            .clone();
+        let mut files = packages.remove(&id).unwrap_or_default();
+        if files.keys().any(|n| n.starts_with("disabled/") == on) {
+            return Err(io::Error::other(tr!("mods.n_exists_in_the_other", n = id)));
+        }
+        let mut changes = vec![];
+        for (n, h) in &st.source {
+            let path = format!("{}{n}", prefix(on));
+            let old = &st.before[&path];
+            if !old.is_empty() && !replace {
+                return Err(io::Error::other(tr!(
+                    "mods.review_the_conflict_with_n",
+                    n = n
+                )));
+            }
+            let mut shared = false;
+            for f in packages.values_mut() {
+                if let Some(h) = f.get_mut(&path) {
+                    h.clear();
+                    shared = true;
+                }
+            }
+            let mut dest = Path::new("mods").join(&path);
+            let mut expected = old.clone();
+            if shared || (!old.is_empty() && files.get(&path) != Some(old)) {
+                if plugins.contains(n) {
+                    return Err(io::Error::other(tr!("mods.n_is_unowned_or_changed", n = n)));
+                }
+                files.insert(path.clone(), String::new());
+                dest = Path::new(".vicity-defaults").join(&id).join(h).join(n);
+                expected = tx::hash(&tx::checked(root, &dest)?)?;
+                if expected == *h {
+                    continue;
+                }
+                if !expected.is_empty() {
+                    return Err(io::Error::other(tr!("mods.saved_default_changed_n", n = n)));
+                }
+            } else {
+                files.insert(path, h.clone());
+            }
+            changes.push((
+                dest,
+                expected,
+                Some(tx::Source::Copy(st.root.join(n), h.clone())),
+            ));
+        }
+        packages.insert(id.clone(), files);
+        changes.push((
+            RECEIPT.into(),
+            st.before[""].clone(),
+            Some(tx::Source::Bytes(serde_json::to_vec(&packages)?)),
+        ));
+        tx::execute(root, changes, &id, step)?;
+        Ok(st.plan.paths.clone())
+    })()
+    .map_err(|e| e.to_string())
 }
 
 // ---------- Windows: the recycle bin and version resources ----------
@@ -1026,6 +1223,27 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn legacy_adoption() {
+        let t = crate::fetch::TempDir::new("legacy-mod").unwrap();
+        let d = Dirs {
+            root: t.0.clone(),
+            user: None,
+        };
+        let m = d.root.join("mods");
+        fs::create_dir_all(m.join("Foo")).unwrap();
+        for n in ["Foo.asi", "Foo.ini", "Foo/data"] {
+            fs::write(m.join(n), n).unwrap();
+        }
+        adopt(&d).unwrap();
+        let shown = list(&d).mods[0].companions.clone();
+        assert_eq!(shown.len(), 2);
+        set_enabled(&d, Place::Install, "Foo.asi", false, &shown).unwrap();
+        assert!(m.join("disabled/Foo/data").is_file());
+        remove(&d, Place::Install, "Foo.asi", false, &shown, &|_| Ok(())).unwrap();
+        assert!(!m.join("disabled/Foo.ini").exists());
+    }
+
+    #[test]
     fn discovery_opens_bundled_guides_only() {
         use crate::pcsetup::link_target;
         assert_eq!(
@@ -1188,9 +1406,9 @@ mod tests {
             ]
         );
         let get = |n: &str| l.mods.iter().find(|m| m.name == n).unwrap();
-        assert_eq!(get("Foo.asi").companions, ["Foo", "Foo.ini"]);
-        assert_eq!(get("Foo.Bar.asi").companions, ["Foo.Bar.ini"]);
-        assert_eq!(get("Old.dll").companions, ["Old.ini"]);
+        assert!(get("Foo.asi").companions.is_empty());
+        assert!(get("Foo.Bar.asi").companions.is_empty());
+        assert!(get("Old.dll").companions.is_empty());
         assert!(
             get("sixm_host.dll").managed.is_some() && get("sixm_host.dll").companions.is_empty()
         );
@@ -1222,14 +1440,14 @@ mod tests {
     }
 
     #[test]
-    fn two_mods_of_one_name_keep_their_companions_in_place() {
+    fn manual_toggle_leaves_unrecorded_neighbors_alone() {
         let t = TempDir::new("modtest-shared").unwrap();
         let d = install(&t);
         let mods = d.root.join("mods");
         put(&mods.join("Foo.asi"), "a");
         put(&mods.join("Foo.dll"), "b");
         put(&mods.join("Foo.ini"), "shared");
-        assert!(companions(&mods, "Foo.asi", &HashSet::new()).is_empty());
+        assert!(companions(&d, Place::Install, true, "Foo.asi", &Packages::new()).is_empty());
         set_enabled(&d, Place::Install, "Foo.asi", false, &[]).unwrap();
         assert!(mods.join("Foo.ini").is_file() && mods.join("Foo.dll").is_file());
         assert!(mods.join(DISABLED).join("Foo.asi").is_file());
@@ -1240,12 +1458,19 @@ mod tests {
         let t = TempDir::new("modtest-toggle").unwrap();
         let d = install(&t);
         let mods = d.root.join("mods");
-        put(&mods.join("Foo.asi"), "foo");
-        put(&mods.join("Foo.ini"), "ini");
-        put(&mods.join("Foo").join("data.txt"), "data");
+        let zip = t.join("foo.zip");
+        make_zip(
+            &zip,
+            &[
+                ("Foo.asi", b"foo"),
+                ("Foo.ini", b"ini"),
+                ("Foo/data.txt", b"data"),
+            ],
+        );
+        commit(&stage(&zip, &d, "1").unwrap(), &d, true, false).unwrap();
         put(&mods.join("sixm_host.dll"), "host");
 
-        let with = ["Foo.ini".to_owned(), "Foo".to_owned()];
+        let with = ["Foo.ini".to_owned(), "Foo/data.txt".to_owned()];
 
         // The page showed fewer files than go with it now: refused, nothing moves.
 
@@ -1259,7 +1484,7 @@ mod tests {
         let off = mods.join(DISABLED);
         assert!(off.join("Foo.asi").is_file() && off.join("Foo.ini").is_file());
         assert!(off.join("Foo").join("data.txt").is_file());
-        assert!(!mods.join("Foo.asi").exists() && !mods.join("Foo").exists());
+        assert!(!mods.join("Foo.asi").exists() && !mods.join("Foo/data.txt").exists());
         assert!(!engine_loads(&d).iter().any(|p| p.ends_with("Foo.asi")));
 
         // A newer copy put back by hand meanwhile: turning the old one on is refused and nothing moves.
@@ -1302,8 +1527,9 @@ mod tests {
         let t = TempDir::new("modtest-remove").unwrap();
         let d = install(&t);
         let mods = d.root.join("mods");
-        put(&mods.join("Foo.asi"), "foo");
-        put(&mods.join("Foo.ini"), "ini");
+        let zip = t.join("foo.zip");
+        make_zip(&zip, &[("Foo.asi", b"foo"), ("Foo.ini", b"ini")]);
+        commit(&stage(&zip, &d, "1").unwrap(), &d, true, false).unwrap();
         put(&mods.join("Other.asi"), "other");
         put(&mods.join("sixm_host.dll"), "host");
         let bin = t.join("bin");
@@ -1353,8 +1579,8 @@ mod tests {
         assert_eq!(st.plan.items[0].sha256, fetch::sha256(&src));
         // Changed after it was picked: what was shown is what goes in.
         put(&src, "changed");
-        let never = |_: &[PathBuf]| -> R<()> { panic!("nothing to replace") };
-        commit(&st, &d, false, false, &never).unwrap();
+
+        commit(&st, &d, false, false).unwrap();
         assert_eq!(
             fs::read_to_string(mods.join(DISABLED).join("New.asi")).unwrap(),
             "new"
@@ -1364,9 +1590,13 @@ mod tests {
         let st = stage(&src, &d, "2").unwrap();
         assert_eq!(st.plan.conflicts_off, ["New.asi"]);
         assert!(st.plan.conflicts_on.is_empty());
-        commit(&st, &d, true, false, &never).unwrap();
-        assert_eq!(fs::read_to_string(mods.join("New.asi")).unwrap(), "changed");
-
+        assert!(commit(&st, &d, true, true).is_err());
+        commit(&st, &d, false, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(mods.join("disabled/New.asi")).unwrap(),
+            "changed"
+        );
+        assert!(!mods.join("New.asi").exists());
         assert!(stage(&t.join("pick").join("none.dll"), &d, "3").is_err());
         let txt = t.join("pick").join("x.txt");
         put(&txt, "x");
@@ -1393,10 +1623,8 @@ mod tests {
         assert_eq!(names, ["Foo", "Foo.asi", "Foo.ini"]);
         assert!(st.plan.items[0].folder && st.plan.items[0].files == 1);
         assert_eq!(st.plan.conflicts_on, ["Foo.ini"]);
-        let bin = t.join("bin");
-        let trash = fake_bin(&bin);
         // Not ticked: refused, nothing written.
-        assert!(commit(&st, &d, true, false, &trash).is_err());
+        assert!(commit(&st, &d, true, false).is_err());
         assert_eq!(
             fs::read_to_string(mods.join("Foo.ini")).unwrap(),
             "my settings"
@@ -1404,17 +1632,14 @@ mod tests {
         assert!(!mods.join("Foo.asi").exists());
         // A clash that came after the player looked: refused even with Replace ticked.
         put(&mods.join("Foo.asi"), "someone else's");
-        assert!(commit(&st, &d, true, true, &trash).is_err());
+        assert!(commit(&st, &d, true, true).is_err());
         fs::remove_file(mods.join("Foo.asi")).unwrap();
-        commit(&st, &d, true, true, &trash).unwrap();
-        assert_eq!(
-            fs::read_to_string(bin.join("Foo.ini")).unwrap(),
-            "my settings"
-        );
+        commit(&st, &d, true, true).unwrap();
         assert_eq!(
             fs::read_to_string(mods.join("Foo.ini")).unwrap(),
-            "defaults"
+            "my settings"
         );
+        assert!(d.root.join(".vicity-defaults/Foo.asi").is_dir());
         assert!(mods.join("Foo").join("data.txt").is_file());
 
         // A zip of a mods folder; one that reaches outside; one with no mod; one with sixm's files.
@@ -1451,7 +1676,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_add_takes_back_only_its_own_files() {
+    fn refuses_replacing_a_manual_plugin() {
         let t = TempDir::new("modtest-addfail").unwrap();
         let d = install(&t);
         let mods = d.root.join("mods");
@@ -1460,18 +1685,70 @@ mod tests {
         make_zip(&zip, &[("A.asi", b"a"), ("B.asi", b"b")]);
         let st = stage(&zip, &d, "1").unwrap();
         assert_eq!(st.plan.conflicts_on, ["A.asi"]);
-        // While the old A goes to the bin, a folder named B.asi of someone else's turns up: B cannot be copied.
-        let bin = t.join("bin");
-        let trash = |paths: &[PathBuf]| -> R<()> {
-            fake_bin(&bin)(paths)?;
-            put(&mods.join("B.asi").join("theirs.txt"), "keep");
-            Ok(())
-        };
-        let e = commit(&st, &d, true, true, &trash).unwrap_err();
-        assert!(e.contains("B.asi") && e.contains("recycle bin"), "{e}");
-        assert!(mods.join("B.asi").join("theirs.txt").is_file());
-        assert!(!mods.join("A.asi").exists());
-        assert_eq!(fs::read_to_string(bin.join("A.asi")).unwrap(), "old a");
+        assert!(commit(&st, &d, true, true).is_err());
+        assert_eq!(fs::read_to_string(mods.join("A.asi")).unwrap(), "old a");
+        assert!(!mods.join("B.asi").exists());
+    }
+    #[test]
+    fn restart_recovers_complete_package_and_receipt() {
+        for stop in 1..=9 {
+            let t = TempDir::new("pkg-restart").unwrap();
+            let d = install(&t);
+            let m = d.root.join("mods");
+            let a = t.join("a.zip");
+            let b = t.join("b.zip");
+            make_zip(&a, &[("A.asi", b"old"), ("res/data", b"old data")]);
+            make_zip(&b, &[("A.asi", b"new"), ("res/data", b"new data")]);
+            commit(&stage(&a, &d, "a").unwrap(), &d, true, false).unwrap();
+            let receipt = fs::read(d.root.join(RECEIPT)).unwrap();
+            let st = stage(&b, &d, "b").unwrap();
+            put(&m.join("other.txt"), "unrelated");
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut i = 0;
+                    commit_with(&st, &d, true, true, || {
+                        i += 1;
+                        assert_ne!(i, stop);
+                        Ok(())
+                    })
+                })
+                .is_err()
+            );
+            for _ in 0..2 {
+                let _guard = tx::lock(&d.root).unwrap();
+                assert_eq!(fs::read(m.join("A.asi")).unwrap(), b"old");
+                assert_eq!(fs::read(m.join("res/data")).unwrap(), b"old data");
+                assert_eq!(fs::read(m.join("other.txt")).unwrap(), b"unrelated");
+                assert_eq!(fs::read(d.root.join(RECEIPT)).unwrap(), receipt);
+            }
+        }
+    }
+    #[test]
+    fn package_update_preserves_edits_and_shared_resources() {
+        let t = TempDir::new("pkg").unwrap();
+        let d = install(&t);
+        let m = d.root.join("mods");
+        let bin = t.join("trash");
+        let trash = fake_bin(&bin);
+        for (a, b) in [("A.dll", "old"), ("B.dll", "other"), ("A.dll", "new")] {
+            let zip = t.join(format!("{b}.zip"));
+            make_zip(
+                &zip,
+                &[
+                    (a, b.as_bytes()),
+                    ("data/shared", b"resource"),
+                    ("settings.ini", b"default"),
+                ],
+            );
+            commit(&stage(&zip, &d, b).unwrap(), &d, true, true).unwrap();
+            if b == "old" {
+                put(&m.join("settings.ini"), "edit");
+            }
+        }
+        assert_eq!(fs::read(m.join("A.dll")).unwrap(), b"new");
+        remove(&d, Place::Install, "A.dll", true, &[], &trash).unwrap();
+        assert_eq!(fs::read(m.join("data/shared")).unwrap(), b"resource");
+        assert_eq!(fs::read(m.join("settings.ini")).unwrap(), b"edit");
     }
 
     /// A version resource is read from a file that has one (a copy of Windows' kernel32.dll), and none from one without.

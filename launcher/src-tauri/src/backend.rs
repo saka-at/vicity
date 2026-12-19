@@ -24,6 +24,7 @@ mod start;
 #[path = "../../../crates/vicity-core/src/switches.rs"]
 mod switches;
 mod tools;
+mod transaction;
 mod tune;
 mod update;
 mod verify;
@@ -131,6 +132,9 @@ impl App {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Boot {
+    backup_budget: u64,
+    recovery_pending: bool,
+    restored: bool,
     root: String,
     root_ok: bool,
     root_problem: Option<String>,
@@ -171,7 +175,15 @@ fn boot(app: State<'_, App>) -> Boot {
 
 fn boot_of(app: &App) -> Boot {
     let root = app.root.clone().unwrap_or_default();
+    let mut restored = false;
     let (root_ok, root_problem) = match app.install() {
+        Ok(dir) if dir.join(".vicity-pending").exists() => match transaction::lock(dir) {
+            Ok(_) => {
+                restored = true;
+                (true, None)
+            }
+            Err(e) => (false, Some(e)),
+        },
         Ok(_) => (true, None),
         Err(e) => (false, Some(e)),
     };
@@ -191,6 +203,12 @@ fn boot_of(app: &App) -> Boot {
         .get("GameDir")
         .and_then(|d| game::read_title(Path::new(d)));
     Boot {
+        backup_budget: transaction::budget(),
+        recovery_pending: !root_ok
+            && app
+                .install()
+                .is_ok_and(|dir| dir.join(".vicity-pending").exists()),
+        restored,
         version: game::version(&root),
         root: root.display().to_string(),
         root_ok,
@@ -938,13 +956,46 @@ async fn mods_versions() -> Reply<HashMap<String, String>> {
         .map_err(|_| tr!("ui.discover.unavailable"))
 }
 
+#[tauri::command]
+async fn pending_files(handle: AppHandle) -> Reply<transaction::Review> {
+    with_mods(handle, |_, d| transaction::review(&d.root).map_err(err)).await
+}
+#[tauri::command]
+async fn resolve_files(handle: AppHandle, shown: transaction::Review, restore: bool) -> Reply<()> {
+    with_mods(handle, move |_, d| {
+        transaction::resolve(&d.root, shown, restore)
+    })
+    .await
+}
+#[tauri::command]
+async fn clean_backups(handle: AppHandle) -> Reply<()> {
+    with_mods(handle, |_, d| {
+        let _guard = transaction::lock(&d.root)?;
+        transaction::backups(&d.root, true).map(drop).map_err(err)
+    })
+    .await
+}
+
 /// Every mod in the folders the engine loads from, on and off.
 #[tauri::command]
 async fn mods_list(handle: AppHandle) -> Reply<mods::Listing> {
     let root = handle.state::<App>().install()?.to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || mods::list(&mods::Dirs::new(&root)))
-        .await
-        .map_err(err)
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = handle.state::<App>();
+        let d = mods::Dirs::new(&root);
+        if app.preparing.load(Ordering::SeqCst) {
+            return Err(tr!("main.mods.starting"));
+        }
+        let _lock = transaction::lock(&root)?;
+        if mods_free(&app).is_ok() {
+            mods::adopt(&d).map_err(err)?;
+        }
+        let mut list = mods::list(&d);
+        list.bytes = transaction::backups(&root, false).map_err(err)?;
+        Ok(list)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// Turns a mod on or off: moves it with its companion files (the ones the window showed) out of or into
@@ -1016,7 +1067,7 @@ async fn mods_add(
         let st = slot
             .take_if(|s| s.plan.token == token)
             .ok_or_else(|| tr!("main.mods.pick_again"))?;
-        let r = mods::commit(&st, d, enable, replace, &mods::to_recycle_bin);
+        let r = mods::commit(&st, d, enable, replace);
         // A refusal that may be answered (tick Replace) keeps the copy for a second try.
         if r.is_err() {
             *slot = Some(st);
@@ -2359,6 +2410,9 @@ fn main() {
             setup_open,
             setup_fix,
             mods_list,
+            pending_files,
+            resolve_files,
+            clean_backups,
             mods_versions,
             mods_set,
             mods_remove,

@@ -52,37 +52,25 @@ fn write_line(p: &Path, v: &str) -> std::io::Result<()> {
 
 // ---------- old mods ----------
 
-/// `Remove-OldMods`: Menyoo (the old mod menu) and the Sprint Everywhere
-/// script. Menyoo's dxgi.dll goes only where it is the launcher's copy.
-pub fn remove_old_mods(d: &Dirs) {
+/// Migrate only the marked proxy. The saved copy doubles as the one-time marker.
+pub fn remove_old_mods(d: &Dirs) -> R<()> {
     let dll = d.bin.join("dxgi.dll");
-    // Written by installs from before the rename to ViCity (its name stays).
-    let mark = d.bin.join("menyooStuff").join("jaxe-copy.txt");
-    let have = fetch::sha256(&dll);
-    let reference = if mark.is_file() {
-        read_trim(&mark)
-    } else {
-        fetch::sha256(&d.root.join("menyoo").join("dxgi.dll"))
-    };
-    if !have.is_empty() && !reference.is_empty() && have.eq_ignore_ascii_case(&reference) {
-        let _ = fs::remove_file(&dll);
-        let kept = d.bin.join("yours").join("dxgi.dll");
-        if kept.is_file() {
-            let _ = fs::rename(&kept, &dll);
-        }
+    let mark = d.bin.join("menyooStuff/jaxe-copy.txt");
+    let backup = d.bin.join("menyooStuff/legacy-dxgi.bak");
+    let kept = d.bin.join("yours/dxgi.dll");
+    let reference = read_trim(&mark);
+    if reference.len() != 64 {
+        return Ok(());
     }
-    for old in [
-        d.bin.join("menyooStuff"),
-        d.root.join("menyoo"),
-        d.bin.join("scripts").join("SprintEverywhere.luau"),
-        d.root.join("vise-scripts").join("SprintEverywhere.luau"),
-    ] {
-        if old.is_dir() {
-            let _ = fs::remove_dir_all(&old);
-        } else if old.is_file() {
-            let _ = fs::remove_file(&old);
-        }
+    if !backup.exists() && fetch::sha256(&dll).eq_ignore_ascii_case(&reference) {
+        crate::mods::rename_new(&dll, &backup)
+            .map_err(|e| tr!("addons.cannot_archive_menyoo_proxy_e", e = e))?;
     }
+    if !dll.exists() && kept.is_file() && fetch::sha256(&backup).eq_ignore_ascii_case(&reference) {
+        crate::mods::rename_new(&kept, &dll)
+            .map_err(|e| tr!("addons.cannot_restore_your_dxgi_dll", e = e))?;
+    }
+    Ok(())
 }
 
 // ---------- VISE (the mod menu) ----------
@@ -1061,6 +1049,23 @@ pub fn get_anr(d: &Dirs) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_preserves_mixed_files() {
+        let t = TempDir::new("legacy").unwrap();
+        let d = Dirs::new(&t.join("install"));
+        fs::create_dir_all(d.bin.join("menyooStuff")).unwrap();
+        let dll = d.bin.join("dxgi.dll");
+        fs::write(&dll, b"stock").unwrap();
+        fs::write(d.bin.join("menyooStuff/jaxe-copy.txt"), fetch::sha256(&dll)).unwrap();
+        fs::write(d.bin.join("menyooStuff/preset"), b"user").unwrap();
+        remove_old_mods(&d).unwrap();
+        assert!(!dll.exists());
+        fs::write(&dll, b"foreign").unwrap();
+        remove_old_mods(&d).unwrap();
+        assert_eq!(fs::read(dll).unwrap(), b"foreign");
+        assert_eq!(fs::read(d.bin.join("menyooStuff/preset")).unwrap(), b"user");
+    }
 
     #[test]
     fn vise_sample_trainer_and_reminder_are_not_put_in_scripts() {
