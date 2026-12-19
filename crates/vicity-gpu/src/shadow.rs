@@ -142,11 +142,42 @@ pub(crate) struct Shadow {
     slab: Option<crate::ownedslab::Placed>,
 }
 
-/// The host heap a copy's buffer is placed over, whole, and the buffers
-/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
+/// A line of a host heap: the step a buffer can be placed in it on.
+const LINE: u64 = 1 << 16;
+
+/// The lines of the fed heap's host heap below its copy's own buffer
+/// ([`Shadow::fed_copy`]): 65,536 mod 12 = 4, so with two, a buffer from
+/// line 0, 1 or 2 has every title byte on 4 bytes on an element of 12
+/// bytes, at every offset of the copy ([`Shadow::on_element`]).
+const LINES_BELOW: u64 = 2;
+
+/// For [`Shadow::on_element`]: in a host heap of `heap` bytes whose copy's
+/// buffer begins `below` lines into it and ends at its end, a line from
+/// which a buffer to the heap's end has the copy's byte `offset` a whole
+/// number of `element`s from its first byte: that line, the byte's offset
+/// in that buffer and the buffer's bytes. The copy's own (line `below`)
+/// where it has one, else the lowest. `None` for no element, or where no
+/// line within `element` of the copy's has one (65,536 mod `element`
+/// repeats within `element` lines).
+fn element_line(offset: u64, element: u64, below: u64, heap: u64) -> Option<(u64, u64, u64)> {
+    if element == 0 {
+        return None;
+    }
+    let at = (below * LINE).checked_add(offset)?;
+    let k = std::iter::once(below)
+        .chain(0..below + element)
+        .find(|&k| k * LINE <= at && (at - k * LINE).is_multiple_of(element))?;
+    let from = k * LINE;
+    (from < heap).then(|| (k, at - from, heap - from))
+}
+
+/// The host heap a copy's buffer is placed in, [`LINES_BELOW`] lines of
+/// 64 KiB from its start to its end, and the buffers placed in it from
+/// another line ([`Shadow::on_element`]).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// The heap's bytes: the lines below the copy's buffer and the copy's
+    /// buffer's.
     bytes: u64,
     /// By line: the buffer from that line to the heap's end. Made at the
     /// first view that needs the line and kept while the copy stands.
@@ -2048,8 +2079,9 @@ impl Shadow {
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
-    /// zeroed, that no CPU maps, placed over a host heap of its own
-    /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
+    /// zeroed, that no CPU maps, placed [`LINES_BELOW`] lines of 64 KiB
+    /// into a host heap of its own, which ends where it ends
+    /// ([`Shadow::on_element`] places more in it, from those lines too). Shaped as [`Shadow::owned_copy`]'s, so that
     /// everything that binds, views or keeps a copy works on it unchanged:
     /// nothing refreshes it, guards it, compares it or copies it back
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
@@ -2061,11 +2093,12 @@ impl Shadow {
     /// heap on any failure or when the switch is off.
     fn fed_copy(start: u64, len: u64) -> Option<(Shadow, Option<crate::heapfeed::Mapped>)> {
         use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE};
-        let size = len.next_multiple_of(1 << 16);
+        let size = len.next_multiple_of(LINE);
+        let below = LINES_BELOW * LINE;
         let host = host()?;
         let pool = crate::hostmem::Pool::FedHeap;
         let direct = if crate::heapfeed::direct_wanted(host.gpu_upload_supported()) {
-            host.uav_buffer_in_heap_of(pool, size, D3D12_HEAP_TYPE_GPU_UPLOAD)
+            host.uav_buffer_in_heap_of(pool, below, size, D3D12_HEAP_TYPE_GPU_UPLOAD)
                 .and_then(|(buffer, heap)| {
                     let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
                     // SAFETY: a live buffer in a CPU-mappable heap; an empty read
@@ -2093,7 +2126,7 @@ impl Shadow {
         let (buffer, heap, mapped) = match direct {
             Some((buffer, heap, m)) => (buffer, heap, Some(m)),
             None => {
-                let (buffer, heap) = host.uav_buffer_in_heap(pool, size)?;
+                let (buffer, heap) = host.uav_buffer_in_heap(pool, below, size)?;
                 (buffer, heap, None)
             }
         };
@@ -2104,7 +2137,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: below + size, made: Mutex::new(Vec::new()) });
         Some((shadow, mapped))
     }
 
@@ -2126,12 +2159,14 @@ impl Shadow {
     /// transient page on 16 bytes each frame) are so on an element of the
     /// copy's buffer one time in three, and the other two the view read
     /// nothing. A buffer placed in the same host heap 64 KiB further moves
-    /// the grid by 65,536 mod 12 = 4 bytes, so a buffer from the heap's 0th,
-    /// 1st or 2nd line has such a view on an element.
+    /// the grid by 65,536 mod 12 = 4 bytes, so of three buffers from
+    /// consecutive lines of the heap one has such a view on an element.
     ///
-    /// The fed heap's copy is placed over a heap of the layer's for this
-    /// ([`Shadow::fed_copy`]): the buffers from its later lines take no
-    /// memory and show the copy's bytes, which
+    /// The fed heap's copy is placed in a heap of the layer's for this,
+    /// [`LINES_BELOW`] lines from its start ([`Shadow::fed_copy`]): the
+    /// buffers from the lines below it and from its own later lines take no
+    /// memory and show the copy's bytes (from their line to the heap's end),
+    /// which
     /// reach the card through the copy's own buffer alone (the feed's
     /// copies, in submissions of their own ahead of the lists'; shaders'
     /// writes). No aliasing barrier is recorded between a list's write
@@ -2140,30 +2175,29 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// A view in the heap's first line (or its first two, where its bytes
-    /// lie 8 past an element) has no line below it to start from, and is
-    /// left null. Every other copy is a buffer of its own with no heap to
-    /// place in: its views off its elements are left null. Unordered views
-    /// off an element are not made here at all (`crate::descriptor::host`
-    /// `buffer_uav`).
+    /// With the two lines below the copy, every view of 12-byte elements on
+    /// 4 bytes is on an element of a buffer from line 0, 1 or 2 (the copy's
+    /// own), at any offset in the copy ([`element_line`]); before them, a
+    /// view in the copy's first 64 KiB (or its first 128 KiB, where its
+    /// bytes lie 8 past an element) had no line below it and was left null.
+    /// Nothing writes or views the heap's bytes below the copy: they stay
+    /// zero. Elements 65,536 divides (8, 16 bytes) have the same grid on
+    /// every line: their views off an element are left null still. Every
+    /// other copy is a buffer of its own with no heap to place in: its
+    /// views off its elements are left null. Unordered views off an element
+    /// are not made here at all (`crate::descriptor::host` `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
-        if element == 0 {
-            return None;
-        }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
-            return None;
+        let (k, at, bytes) = element_line(offset, element, LINES_BELOW, lines.bytes)?;
+        if k == LINES_BELOW {
+            // The copy's own buffer (asked for only off its elements).
+            return Some((self.buffer.clone(), at, bytes));
         }
-        let bytes = lines.bytes - from;
+        let from = k * LINE;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+            return Some((buffer.1.clone(), at, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2176,7 +2210,7 @@ impl Shadow {
             lines.bytes >> 20
         );
         made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        Some((buffer, at, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -5108,6 +5142,69 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 29 offsets of the fed heap's 12-byte views the r13 suite run of
+    /// 18 Dec 2026 left null ("no buffer of its bytes on the element's
+    /// grid"), in the order logged.
+    const R13_NULL_12: [u64; 29] = [
+        70688, 46064, 51328, 41072, 67856, 53920, 57088, 56336, 29632, 63920, 52448, 29104, 14176, 27184, 20288, 19264,
+        7696, 25024, 7040, 26128, 129680, 129776, 61984, 74768, 92000, 92336, 10192, 3952, 26560,
+    ];
+
+    #[test]
+    fn entity_boxes_on_an_element_at_every_offset() {
+        let size = 200_064u64.next_multiple_of(LINE);
+        let heap = LINES_BELOW * LINE + size;
+        for offset in (0..=200_000u64).step_by(4) {
+            let (k, at, bytes) =
+                element_line(offset, 12, LINES_BELOW, heap).unwrap_or_else(|| panic!("offset {offset}: no line"));
+            let from = k * LINE;
+            // Placed on a line of the heap, inside it, to its end.
+            assert!(from.is_multiple_of(LINE) && from < heap, "offset {offset}");
+            assert_eq!(from + bytes, heap, "offset {offset}");
+            // The same byte of the heap as the copy's: the same bytes,
+            // never one of the lines below the copy.
+            assert_eq!(from + at, LINES_BELOW * LINE + offset, "offset {offset}");
+            assert!(at.is_multiple_of(12), "offset {offset}");
+            // Every byte from the view's start to the copy's end inside.
+            assert!(bytes - at >= size - offset, "offset {offset}");
+            // Lines 0 and 1 alone are made; the copy's own buffer only on
+            // its own elements (never asked for there).
+            assert!(k <= LINES_BELOW, "offset {offset}");
+            assert_eq!(k == LINES_BELOW, offset.is_multiple_of(12), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn entity_boxes_left_null_before_the_lines_below() {
+        let size = 4 * LINE;
+        for offset in R13_NULL_12 {
+            assert_ne!(offset % 12, 0);
+            // The copy at its heap's start, as before: no line below.
+            assert_eq!(element_line(offset, 12, 0, size).map(|l| l.0), None, "offset {offset}");
+            let (k, at, _) = element_line(offset, 12, LINES_BELOW, LINES_BELOW * LINE + size).expect("a line");
+            assert!(k < LINES_BELOW && at.is_multiple_of(12), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn element_lines_change_nothing_else() {
+        let size = 4 * LINE;
+        let heap = LINES_BELOW * LINE + size;
+        assert_eq!(element_line(64, 0, LINES_BELOW, heap), None);
+        for element in [1u64, 2, 4, 8, 16] {
+            for offset in (0..size).step_by(4) {
+                let line = element_line(offset, element, LINES_BELOW, heap);
+                if offset.is_multiple_of(element) {
+                    // On its own elements: the copy's own buffer.
+                    assert_eq!(line, Some((LINES_BELOW, offset, size)), "element {element} offset {offset}");
+                } else {
+                    // 65,536 is a multiple: no line moves the grid.
+                    assert_eq!(line, None, "element {element} offset {offset}");
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "hardware regression test; requires D3D12"]

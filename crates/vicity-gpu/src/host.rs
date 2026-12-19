@@ -16826,15 +16826,16 @@ impl Host {
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
-    /// 64 KiB) placed over the whole of a heap of its own in the card's
-    /// memory, with the heap: the buffer's bytes are the heap's, so a
+    /// 64 KiB) placed `below` bytes (a multiple of 64 KiB) into a heap of
+    /// its own in the card's memory of `below + size` bytes, with the heap:
+    /// the buffer's bytes are the heap's from `below` to its end, so a
     /// further buffer placed in the heap shows the same bytes from another
     /// first byte ([`Host::uav_buffer_from`]). Zeroed, as a committed buffer
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
-        self.uav_buffer_in_heap_of(pool, size, D3D12_HEAP_TYPE_DEFAULT)
+    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, below: u64, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        self.uav_buffer_in_heap_of(pool, below, size, D3D12_HEAP_TYPE_DEFAULT)
     }
 
     /// [`Host::uav_buffer_in_heap`] in a caller-selected `heap_type`
@@ -16843,14 +16844,15 @@ impl Host {
     pub(crate) fn uav_buffer_in_heap_of(
         &self,
         pool: Pool,
+        below: u64,
         size: u64,
         heap_type: D3D12_HEAP_TYPE,
     ) -> Option<(ID3D12Resource, ID3D12Heap)> {
-        crate::made::at("card buffer", size);
+        crate::made::at("card buffer", below + size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
+        MADE[5].fetch_add(below + size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: (below + size).max(1),
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: heap_type,
                 ..Default::default()
@@ -16870,7 +16872,7 @@ impl Host {
         };
         crate::hostmem::heap(pool, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, below, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
