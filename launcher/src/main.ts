@@ -28,7 +28,7 @@ interface Auto { profile: string; upscaler: string; why: string[] }
 interface Pick { key: string; value: string; why: string }
 interface Recommendation { signature: string; picks: Pick[]; notes: string[] }
 interface Title { exe: string; titleId: string }
-interface Boot { detailPresets: Presets; root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
+interface Boot { restored?: boolean; detailPresets: Presets; root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
 interface CacheInfo { path: string; bytes: number; files: number; hasPipelines: boolean }
 /** The shader compile's progress (`compile-progress`): a step before it runs, then the count. */
 interface Step { say: string; done: number; total: number; secs: number }
@@ -2450,7 +2450,7 @@ interface Mod {
 interface ModFolder { place: string; label: string; path: string }
 interface ModList { mods: Mod[]; folders: ModFolder[] }
 interface AddItem { name: string; folder: boolean; size: number; files: number; isMod: boolean; sha256: string; version: string; product: string }
-interface AddPlan { token: string; source: string; items: AddItem[]; conflictsOn: string[]; conflictsOff: string[] }
+interface AddPlan { paths: string[]; token: string; source: string; items: AddItem[]; conflictsOn: string[]; conflictsOff: string[] }
 
 let modList: ModList | null = null;
 let modsErr = "";
@@ -2732,7 +2732,7 @@ async function modAdd(path: string) {
     icon: ICON_MOD,
     title: t("ui.mods.add_ask", { name: plan.source }),
     body: `<p>${esc(t("ui.mods.add_puts"))}</p>
-      <ul class="changes">${plan.items.map(item).join("")}</ul>
+      <ul class="changes">${plan.items.map(item).join("")}</ul><p class="fine">${esc(plan.paths.join(", "))}</p>
       <p class="warnbox">${esc(t("ui.mods.add_warn"))}</p>
       ${clashes ? `${clash(plan.conflictsOn, true)}${clash(plan.conflictsOff, false)}
         <label class="check"><input type="checkbox" id="m-replace"><i></i><span>${esc(t("ui.mods.replace"))}</span></label>` : ""}
@@ -4593,6 +4593,7 @@ async function start() {
   await benchSync(true);
   document.documentElement.classList.add("still");
   render();
+  if (boot.restored) toast(t("transaction.e_restored_previous_version", { e: "" }).trim());
   if (want === "detail") scrollSection("world");
   requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove("still")));
   rest();

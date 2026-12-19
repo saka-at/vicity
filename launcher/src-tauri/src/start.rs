@@ -574,6 +574,7 @@ pub fn start_observed(
     let hw = inp.hw;
     let mut d = Dirs::new(root);
     d.report = report;
+    let _install = crate::transaction::lock(root)?;
     let mut warnings: Vec<String> = Vec::new();
     let exe = engine_exe(&d, &mut warnings)?;
     let mut s = saved_settings(inp)?;
@@ -587,7 +588,7 @@ pub fn start_observed(
     let on = |k: &str| s.get(k).eq_ignore_ascii_case("On");
 
     say(&tr!("start.checking_mods"));
-    addons::remove_old_mods(&d);
+    addons::remove_old_mods(&d)?;
     // The mod menu and multiplayer together crashed at start: with multiplayer on the mod menu stays out.
     let vise_on = on("ModMenu") && !on("Multiplayer");
     if vise_on {
