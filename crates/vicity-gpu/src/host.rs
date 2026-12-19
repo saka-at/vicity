@@ -893,6 +893,8 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     trim_empty_heaps_over_budget(now);
+    // Heap creations and hand-overs of `crate::spareheap`, one line each.
+    crate::spareheap::say_events();
 }
 
 /// `VICITY_OVERBUDGET_RECLAIM=0` turns it off (on by default; ported from a fork of this layer,

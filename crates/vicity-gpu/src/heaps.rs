@@ -176,10 +176,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             }
             // Under half a heap free in the kind's heaps: the next take may
             // find no room, so a heap is made ahead (`crate::spareheap`,
-            // `VICITY_SPARE_HEAP`; asked with `POOLS` let go).
+            // `VICITY_SPARE_HEAP`; told with `POOLS` let go).
             let low = crate::spareheap::wants_room_news(kind)
                 && pool.heaps.iter().flatten().map(|h| h.free_bytes).sum::<u64>() < HEAP / 2;
             drop(pools);
+            crate::spareheap::cut(kind);
             if low {
                 crate::spareheap::room_low(kind);
             }
@@ -190,16 +191,20 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     }
     // A heap made ahead, off this thread (`crate::spareheap`), where one is
-    // ready: made as below, by the same description and set-up; else one
-    // is made here.
+    // ready: made as below, by the same description and set-up; else one is
+    // made here. Where that fails with spares on, the spares are taken back
+    // and it is tried once more before the kind is refused
+    // (`crate::spareheap::due`): a spare is never why a kind is refused.
     let heap = match crate::spareheap::hand_over(device, kind) {
         Some(heap) => heap,
         None => {
-            let mut heap: Option<ID3D12Heap> = None;
-            let began = std::time::Instant::now();
-            // SAFETY: plain creation.
-            let made = unsafe { device.CreateHeap(&desc(kind), &mut heap) };
-            let Some(heap) = made.ok().and(heap) else {
+            let create = || {
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation.
+                let made = unsafe { device.CreateHeap(&desc(kind), &mut heap) };
+                made.ok().and(heap)
+            };
+            let Some((heap, made_here)) = crate::spareheap::due(kind, create) else {
                 let mut pools = pools();
                 let pool = &mut pools[kind as usize];
                 if !pool.refused {
@@ -209,9 +214,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 }
                 return None;
             };
-            crate::spareheap::made_on_demand(kind, began.elapsed());
-            crate::made::at("heap of placed buffers", HEAP);
-            set_up(device, kind, &heap);
+            if made_here {
+                crate::made::at("heap of placed buffers", HEAP);
+                set_up(device, kind, &heap);
+            }
             heap
         }
     };
