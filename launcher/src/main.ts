@@ -1,4 +1,5 @@
 import { binding, keycap, mouse, mouseLegend, mouseNames, settingHelp, shortcuts } from "./inputs";
+import { persistence } from "./persistence";
 import { bindDepth, landscapes, ribbon } from "./depth";
 import { searchIndex, type SearchEntry } from "./search";
 import { options } from "./options";
@@ -28,7 +29,7 @@ interface Auto { profile: string; upscaler: string; why: string[] }
 interface Pick { key: string; value: string; why: string }
 interface Recommendation { signature: string; picks: Pick[]; notes: string[] }
 interface Title { exe: string; titleId: string }
-interface Boot { backupBudget?: number; recoveryPending?: boolean; restored?: boolean; detailPresets: Presets; root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
+interface Boot { backupBudget?: number; recoveryPending?: boolean; restored?: boolean; lastAddons?: string; detailPresets: Presets; root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
 interface CacheInfo { path: string; bytes: number; files: number; hasPipelines: boolean }
 /** The shader compile's progress (`compile-progress`): a step before it runs, then the count. */
 interface Step { say: string; done: number; total: number; secs: number }
@@ -303,11 +304,19 @@ function set(key: string, value: string) {
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(flush, 250);
 }
+const persist = persistence(pending, values => call<void>("save_settings", { values }));
+let unsaved = "";
 async function flush() {
-  const batch = { ...pending };
-  for (const k of Object.keys(batch)) delete pending[k];
-  if (!Object.keys(batch).length) return;
-  try { await call("save_settings", { values: batch }); } catch (e) { toast(String(e), true); }
+  try {
+    await persist();
+    if (unsaved) { unsaved = ""; render(); }
+    return true;
+  } catch (e) {
+    unsaved = t("ui.play.unsaved") + " " + String(e);
+    toast(unsaved, true);
+    render();
+    return false;
+  }
 }
 
 const ICON_OK = '<svg viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg>';
@@ -868,6 +877,8 @@ function hero(): string {
       <div class="statusline" role="status">${esc(headline)}</div>
       <h1 class="display" aria-label="ViCity">Vi<span>City</span></h1>
       ${lede ? `<p class="lede">${esc(lede)}</p>` : ""}
+      ${unsaved ? `<p role="alert">${esc(unsaved)}</p>` : ""}
+      ${boot.lastAddons ? `<details><summary>${esc(t("ui.play.addons"))}</summary><p>${esc(boot.lastAddons)}</p></details>` : ""}
       <div class="shortcuts">
         ${compiling ? `<div class="compile-action">${compRead()}
             <button type="button" class="compile-stop" data-stop-compile ${compiling.stopping ? "disabled" : ""} title="${esc(t("ui.common.stop"))}">${ICON_STOP}<span>${esc(t("ui.common.stop"))}</span></button>
@@ -2448,7 +2459,7 @@ interface Mod {
   managed: string | null; shadowed: string | null;
 }
 interface ModFolder { place: string; label: string; path: string }
-interface ModList { bytes?: number; mods: Mod[]; folders: ModFolder[] }
+interface ModList { recovered?: string[]; bytes?: number; mods: Mod[]; folders: ModFolder[] }
 interface AddItem { name: string; folder: boolean; size: number; files: number; isMod: boolean; sha256: string; version: string; product: string }
 interface AddPlan { paths: string[]; token: string; source: string; items: AddItem[]; conflictsOn: string[]; conflictsOff: string[] }
 
@@ -2476,7 +2487,9 @@ async function loadMods() {
   let next: ModList | null = null;
   let err = "";
   try { next = await call<ModList>("mods_list"); } catch (e) { err = String(e); }
+  const pending = !!err && !demo && await call<boolean>("recovery_pending").catch(() => false);
   if (gen !== modsGen) return;
+  boot.recoveryPending = pending;
   modList = next;
   modsErr = err;
   if (page === "mods") render();
@@ -2644,6 +2657,7 @@ function modsPage(): string {
       <span class="snote">${note || esc(t("ui.mods.drop_hint"))}</span>
     </div>
     <p class="snote">${esc(t("txn.budget", { limit: ((boot.backupBudget ?? 10 * 2**30) / 2**30).toLocaleString(undefined, { maximumFractionDigits: 6 }) }))}</p>
+    ${modList?.recovered?.length ? `<p class="snote">${esc(t("vise.restore"))}</p><ul>${modList.recovered.map(p => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
   </section>`;
   const list = !modList
     ? `<p class="desc">${esc(modsErr || t("ui.mods.reading"))}</p>${boot.recoveryPending ? `<button class="btn" data-mods="recover">${esc(t("txn.conflict"))}</button>` : ""}`
@@ -2977,7 +2991,9 @@ async function tuneStart() {
     },
   });
   if (go !== "go" || tuneProg || running || starting()) return;
-  await flush();
+  if (!await flush()) return;
+  const { Mods, ModMenu, Multiplayer } = values;
+  const selections = { Mods, ModMenu, Multiplayer };
   tuneCall = true;
   tuneStopping = false;
   tuneRep = null;
@@ -2985,7 +3001,7 @@ async function tuneStart() {
   tuneProg = { target, step: 0, steps: TUNE_STEPS.length, phase: "copying", secs: 0, runs: [] };
   render();
   try {
-    const r = demo ? demoTune("done") : await call<TuneReport>("tune_start", { target, save: save || null });
+    const r = demo ? demoTune("done") : await call<TuneReport>("tune_start", { selections, target, save: save || null });
     tuneRep = r;
     tuneView = true;
   } catch (e) {
@@ -3279,7 +3295,9 @@ async function benchStart() {
     buttons: [{ id: "cancel", label: t("ui.dlg.cancel") }, { id: "go", label: t("ui.bench.ask_start"), kind: "acc" }],
   });
   if (go !== "go" || benchProg || tuneProg || running || starting()) return;
-  await flush();
+  if (!await flush()) return;
+  const { Mods, ModMenu, Multiplayer } = values;
+  const selections = { Mods, ModMenu, Multiplayer };
   benchCall = true;
   benchStopping = false;
   benchRep = null;
@@ -3287,7 +3305,7 @@ async function benchStart() {
   benchProg = { pass: "standard", index: 0, passes: yours ? 2 : 1, attempt: 1, phase: "copying", secs: 0, measureS: 60 };
   render();
   try {
-    const r = demo ? demoBench() : await call<BenchReport>("bench_start", { yours });
+    const r = demo ? demoBench() : await call<BenchReport>("bench_start", { selections, yours });
     benchRep = r;
     benchView = true;
   } catch (e) {
@@ -4426,20 +4444,24 @@ async function doPlay() {
   progress = "";
   render();
   clearTimeout(saveTimer);
-  await flush();
   try {
+    const submit = async (force: boolean): Promise<Started | false> => {
+      if (!await flush()) return false;
+      const { Mods, ModMenu, Multiplayer } = values;
+      return call<Started>("play", { force, detailChoices: detailChoices(), selections: { Mods, ModMenu, Multiplayer } });
+    };
     // The backend checks the game files again: changed since the question above, it refuses ("game-files") and
     // the new set is asked about. False: not accepted.
     const play = async (f: boolean): Promise<Started | false> => {
       try {
-        return await call<Started>("play", { force: f, detailChoices: detailChoices() });
+        return await submit(f);
       } catch (e) {
         if (String(e) !== "game-files") throw e;
         asking = true;
         const go = await filesGate().finally(() => (asking = false));
         if (!go) return false;
         try {
-          return await call<Started>("play", { force: f, detailChoices: detailChoices() });
+          return await submit(f);
         } catch (e2) {
           throw String(e2) === "game-files" ? t("ui.playrun.files_changed") : e2;
         }
@@ -4470,6 +4492,7 @@ async function doPlay() {
   } catch (e) {
     toast(String(e), true);
   } finally {
+    boot.lastAddons = await call<string>("last_addons").catch(() => boot.lastAddons);
     launching = false;
     progress = "";
     transfer = null;

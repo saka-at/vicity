@@ -74,7 +74,11 @@ fn linked(m: &fs::Metadata) -> bool {
     }
 }
 pub fn checked(root: &Path, rel: &Path) -> io::Result<PathBuf> {
-    let mut p = root.to_owned();
+    let mut p = if rel.starts_with(".vicity-recovered") {
+        root.canonicalize().unwrap_or_else(|_| root.to_owned())
+    } else {
+        root.to_owned()
+    };
     for c in rel.components() {
         let std::path::Component::Normal(n) = c else {
             return Err(io::Error::other(tr!("transaction.unsafe_package_path")));
@@ -177,6 +181,12 @@ pub fn execute(
     group: &str,
     mut step: impl FnMut() -> io::Result<()>,
 ) -> io::Result<PathBuf> {
+    for (path, _, data) in &changes {
+        checked(root, path)?;
+        if let Some(Source::Move(from, _)) = data {
+            checked(root, from)?;
+        }
+    }
     let committed = unique(root);
     let tmp = committed.with_extension("stage");
     fs::create_dir(&tmp)?;
@@ -299,13 +309,17 @@ fn undo(root: &Path, mut step: impl FnMut() -> io::Result<()>) -> io::Result<()>
     let mut error = None;
     for (i, e) in entries.iter().enumerate().rev() {
         let mut undo = || -> io::Result<()> {
-            let p = checked(root, &e.path)?;
             let backup = dir.join(format!("old{i}"));
             let slot = if let Some(from) = &e.moved_from {
                 checked(root, from)?
             } else {
                 dir.join(format!("new{i}"))
             };
+            // Older launchers could publish a journal before checking the destination.
+            if !backup.try_exists()? && (slot.try_exists()? || e.new.is_empty()) {
+                return Ok(());
+            }
+            let p = checked(root, &e.path)?;
             // Forced restore moves the replacement to edited{i}, not new{i}.
             // A crash between restoring old{i} and closing the journal leaves
             // both numbered slots absent but the original bytes already live.
@@ -382,7 +396,14 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
     let mut used = 0;
     let cap = budget();
     for dir in dirs.into_iter().rev() {
+        let staging = dir.extension().is_some_and(|x| x == "stage");
         let journal = dir.join("undo.json");
+        if staging && !journal.try_exists()? {
+            if dir.is_dir() && fs::read_dir(&dir)?.next().is_none() {
+                fs::remove_dir(dir)?;
+            }
+            continue;
+        }
         let Some(entries) = fs::read(&journal)
             .ok()
             .and_then(|v| serde_json::from_slice::<Vec<Entry>>(&v).ok())
@@ -399,6 +420,16 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
             }
             for (kind, h) in [("old", &e.old), ("new", &e.new)] {
                 let p = dir.join(format!("{kind}{i}"));
+                if staging
+                    && kind == "new"
+                    && !h.is_empty()
+                    && e.moved_from.is_none()
+                    && fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && !linked(&m))
+                {
+                    // A private copy may be incomplete. No live bytes have moved yet.
+                    fs::remove_file(p)?;
+                    continue;
+                }
                 if !h.is_empty() && p.try_exists()? {
                     bytes += fs::symlink_metadata(&p)?.len();
                     slots.push((p, Some(h), &e.path));
@@ -408,12 +439,7 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
         let count = counts
             .entry(entries.first().map(|e| e.group.clone()).unwrap_or_default())
             .or_insert(0);
-        if dir.extension().is_some_and(|x| x == "stage")
-            || clear
-            || *count >= 3
-            || used + bytes > cap
-            || bytes == 0
-        {
+        if staging || clear || *count >= 3 || used + bytes > cap || bytes == 0 {
             for (p, h, original) in slots {
                 if h.is_some() && hash(&p).as_ref().ok() == h {
                     fs::remove_file(p)?;
@@ -426,7 +452,7 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
                         .join(name.as_ref())
                         .join(original);
                     // Canonicalization supplies the extended Windows prefix for recovery paths.
-                    let dest = checked(&root.canonicalize()?, &rel)?;
+                    let dest = checked(root, &rel)?;
                     fs::create_dir_all(dest.parent().unwrap())?;
                     rename_new(&p, &dest)?;
                 }
@@ -438,6 +464,91 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
         } else {
             *count += 1;
             used += bytes;
+        }
+    }
+    prune_cache(root, clear, used, cap)
+}
+
+pub const CACHE_INDEX: &str = ".vicity-cache.json";
+
+// Cache backups share the global byte limit and form one retention group.
+// Never discard live VISE recovery copies, unknown legacy bytes or later edits.
+fn cache_files(dir: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
+    let mut pending = vec![dir.to_owned()];
+    let mut files = vec![];
+    while let Some(folder) = pending.pop() {
+        for e in fs::read_dir(folder)? {
+            let path = e?.path();
+            let rel = path.strip_prefix(dir).unwrap();
+            let meta = fs::symlink_metadata(checked(dir, rel)?)?;
+            if meta.is_dir() {
+                pending.push(path)
+            } else if meta.is_file() && rel != Path::new(CACHE_INDEX) {
+                files.push((rel.to_owned(), meta.len()))
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn prune_cache(root: &Path, clear: bool, mut used: u64, cap: u64) -> io::Result<u64> {
+    let Ok(parent) = checked(root, Path::new(".vicity-recovered")) else {
+        return Ok(used);
+    };
+    if !parent.try_exists()? {
+        return Ok(used);
+    }
+    let mut dirs = vec![];
+    for e in fs::read_dir(&parent)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("cache-")
+            && e.file_type()?.is_dir()
+            && !linked(&fs::symlink_metadata(e.path())?)
+        {
+            dirs.push((e.metadata()?.modified()?, name, e.path()));
+        }
+    }
+    dirs.sort();
+    let mut count = 0;
+    for (_, name, dir) in dirs.into_iter().rev() {
+        let index = dir.join(CACHE_INDEX);
+        let Ok(files) = cache_files(&dir) else {
+            continue;
+        };
+        let bytes = files.iter().map(|(_, size)| size).sum::<u64>();
+        if !clear && bytes > 0 && count < 3 && bytes <= cap.saturating_sub(used) {
+            used += bytes;
+            count += 1;
+            continue;
+        }
+        let saved = checked(&dir, Path::new(CACHE_INDEX))
+            .ok()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|b| {
+                serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&b).ok()
+            });
+        if let Some(saved) = saved {
+            for (relative, _) in files {
+                let key = relative.to_string_lossy().replace('\\', "/");
+                let Some(h) = saved.get(&key) else { continue };
+                let p = checked(&dir, &relative)?;
+                if hash(&p)?.as_str() != h {
+                    continue;
+                }
+                fs::remove_file(&p)?;
+                for ancestor in p.ancestors().skip(1) {
+                    if ancestor == dir || fs::remove_dir(ancestor).is_err() {
+                        break;
+                    }
+                }
+            }
+            fs::remove_file(index)?;
+        }
+        if fs::read_dir(&dir)?.next().is_none() {
+            fs::remove_dir(dir)?;
+        } else {
+            rename_new(&dir, &parent.join(format!("saved-{name}")))?;
         }
     }
     Ok(used)
@@ -678,6 +789,96 @@ mod tests {
             .unwrap(),
             b"edited"
         );
+    }
+    #[test]
+    fn receipts_do_not_expire_binary_backups() {
+        let t = crate::fetch::TempDir::new("receipts").unwrap();
+        write(&t.join("binary"), b"old").unwrap();
+        let dir = execute(
+            &t.0,
+            vec![("binary".into(), digest(b"old"), None)],
+            "vise",
+            || Ok(()),
+        )
+        .unwrap();
+        for n in 0..6 {
+            apply(
+                &t.0,
+                vec![(
+                    "receipt".into(),
+                    hash(&t.join("receipt")).unwrap(),
+                    Some(vec![n]),
+                )],
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::read(dir.join("old0")).unwrap(), b"old");
+    }
+    #[test]
+    fn r6_cache_shares_byte_limit() {
+        let t = crate::fetch::TempDir::new("budget").unwrap();
+        let dir = t.join(".vicity-recovered/cache-10");
+        fs::create_dir_all(&dir).unwrap();
+        write(&dir.join("file"), b"1234").unwrap();
+        write(
+            &dir.join(CACHE_INDEX),
+            serde_json::to_string(&serde_json::json!({"file":digest(b"1234")}))
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(prune_cache(&t.0, false, 3, 7).unwrap(), 7);
+        assert_eq!(prune_cache(&t.0, false, 4, 7).unwrap(), 4);
+        assert!(!dir.exists());
+    }
+    #[test]
+    fn r5_stage_and_path() {
+        let t = crate::fetch::TempDir::new("stage").unwrap();
+        let root = &t.0;
+        let empty = t.join(".vicity-backup-1.stage");
+        fs::create_dir(&empty).unwrap();
+        let _ = run(
+            root,
+            vec![("a".into(), String::new(), Some(vec![1, 2]))],
+            || Err(io::Error::other("stop")),
+        );
+        let stage = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("new0").exists())
+            .unwrap();
+        fs::write(stage.join("new0"), [1]).unwrap();
+        backups(root, false).unwrap();
+        assert!(!empty.exists());
+        // Replay an old journal whose destination exceeded the Windows limit.
+        let pending = root.join(PENDING);
+        fs::create_dir(&pending).unwrap();
+        let entry = Entry {
+            path: "x".repeat(270).into(),
+            old: String::new(),
+            new: digest(b"x"),
+            moved_from: None,
+            group: "test".into(),
+        };
+        write(
+            &pending.join("undo.json"),
+            &serde_json::to_vec(&[entry]).unwrap(),
+        )
+        .unwrap();
+        write(&pending.join("new0"), b"x").unwrap();
+        drop(lock(root).unwrap());
+        assert!(!pending.exists());
+        assert!(!t.join(".vicity-recovered").exists());
+        assert!(
+            apply(
+                root,
+                vec![("a".repeat(270).into(), String::new(), Some(vec![1]))]
+            )
+            .is_err()
+        );
+        drop(lock(root).unwrap());
+        assert!(!t.join(PENDING).exists());
     }
     #[test]
     fn retention() {

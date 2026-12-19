@@ -74,9 +74,24 @@ pub fn save(path: &Path, updates: &BTreeMap<String, String>) -> io::Result<Entri
         text.push_str(v);
         text.push_str("\r\n");
     }
-    let tmp = path.with_extension("ini.tmp");
-    fs::write(&tmp, text.as_bytes())?;
-    fs::rename(&tmp, path)?;
+    use io::Write;
+    let tmp = path.with_extension(format!(
+        "ini.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut file = fs::File::create_new(&tmp)?;
+    let saved = file
+        .write_all(text.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = saved.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
     Ok(entries)
 }
 
@@ -175,6 +190,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn failed_rename_cleans_temp() {
+        let t = crate::fetch::TempDir::new("ini-fail").unwrap();
+        let p = t.join("vicity.ini");
+        fs::write(&p, "Mods=Off").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&p)
+                .unwrap();
+            assert!(save(&p, &BTreeMap::new()).is_err());
+            assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
+        }
+    }
     #[test]
     fn missing_file_is_empty() {
         assert!(

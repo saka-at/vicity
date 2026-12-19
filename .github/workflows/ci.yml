@@ -167,7 +167,7 @@ jobs:
         shell: powershell
         run: |
           $bad = 0
-          foreach ($f in 'release\vicity.ps1', 'tools\package\package.ps1', 'tools\gate\gate.ps1', 'tools\gate\cleanup.test.ps1', 'tools\gate\suite.ps1', 'tools\gate\suite.test.ps1', 'launcher\tools\parity.ps1', 'launcher\tools\e2e-play.ps1', 'launcher\tools\renamed.ps1', 'launcher\tools\pending.ps1', 'launcher\tools\preset.ps1', 'launcher\tools\card-defaults.ps1', 'tools\port\port.ps1', 'tools\port\test.ps1', 'tools\saves\make-manifest.ps1') {
+          foreach ($f in 'release\vicity.ps1', 'tools\package\package.ps1', 'tools\gate\gate.ps1', 'tools\gate\cleanup.test.ps1', 'tools\gate\suite.ps1', 'tools\gate\suite.test.ps1', 'launcher\tools\parity.ps1', 'launcher\tools\e2e-play.ps1', 'launcher\tools\renamed.ps1', 'launcher\tools\pending.ps1', 'launcher\tools\preset.ps1', 'launcher\tools\card-defaults.ps1', 'launcher\tools\vise-ownership.ps1', 'tools\port\port.ps1', 'tools\port\test.ps1', 'tools\saves\make-manifest.ps1') {
             $tokens = $null; $errors = $null
             [void][Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
             foreach ($e in $errors) { Write-Host "::error file=$f,line=$($e.Extent.StartLineNumber)::$($e.Message)"; $bad++ }
@@ -199,6 +199,8 @@ jobs:
       - name: Classic launcher's per-card defaults (card-defaults.ps1)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File launcher\tools\card-defaults.ps1
+      - name: Classic VISE ownership
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File launcher\tools\vise-ownership.ps1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26.15.0

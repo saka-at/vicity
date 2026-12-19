@@ -478,6 +478,7 @@ pub struct Folder {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
+    pub recovered: Vec<String>,
     pub bytes: u64,
     pub mods: Vec<Mod>,
     pub folders: Vec<Folder>,
@@ -551,6 +552,7 @@ pub fn list(d: &Dirs) -> Listing {
     Listing {
         mods,
         folders,
+        recovered: crate::addons::recovered(&d.root),
         bytes: 0,
     }
 }

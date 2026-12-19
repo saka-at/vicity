@@ -135,6 +135,7 @@ struct Boot {
     backup_budget: u64,
     recovery_pending: bool,
     restored: bool,
+    last_addons: String,
     root: String,
     root_ok: bool,
     root_problem: Option<String>,
@@ -211,6 +212,11 @@ fn boot_of(app: &App) -> Boot {
                 .install()
                 .is_ok_and(|dir| dir.join(".vicity-pending").exists()),
         restored,
+        last_addons: if root_ok {
+            addons::last(&root)
+        } else {
+            String::new()
+        },
         version: game::version(&root),
         root: root.display().to_string(),
         root_ok,
@@ -300,6 +306,11 @@ fn tune_quiet(app: &App) -> bool {
     })
 }
 
+#[tauri::command]
+fn last_addons(app: State<'_, App>) -> Reply<String> {
+    Ok(addons::last(app.install()?))
+}
+
 /// Play: prepares and starts the game (see `start`), telling the window each
 /// step (`play-progress`). The game already running: the answer is the error
 /// "running" unless `force`, which ends it first (as the classic launcher's
@@ -307,6 +318,7 @@ fn tune_quiet(app: &App) -> bool {
 #[tauri::command]
 async fn play(
     handle: AppHandle,
+    selections: BTreeMap<String, String>,
     force: bool,
     detail_choices: BTreeMap<String, Vec<String>>,
 ) -> Reply<start::Started> {
@@ -385,13 +397,19 @@ async fn play(
             hw: &app.hardware,
             detail_choices: &detail_choices,
             io: &app.io,
+            selections: None,
         };
         let report = |event: fetch::Progress| {
             let _ = h.emit("addon-progress", event);
         };
         let trial = update::Trial::begin(&root, &play_lock);
-        let (started, child) =
-            start::start_observed(&inp, &say, &start::Opts::default(), Some(&report))?;
+        let (started, child) = start::start_observed(
+            &inp,
+            &say,
+            &start::Opts::default(),
+            Some(&report),
+            Some(&selections),
+        )?;
         drop(play_lock);
         if let Some(trial) = trial {
             trial.watch(&child, true);
@@ -466,6 +484,7 @@ async fn compile_shaders(handle: AppHandle, fresh: bool) -> Reply<shaders::Compi
             hw: &app.hardware,
             detail_choices: &choices,
             io: &app.io,
+            selections: None,
         };
         let step = |s: shaders::Step| {
             let _ = h.emit("compile-progress", s);
@@ -973,6 +992,11 @@ async fn mods_versions() -> Reply<HashMap<String, String>> {
 }
 
 #[tauri::command]
+fn recovery_pending(app: State<'_, App>) -> bool {
+    app.install()
+        .is_ok_and(|dir| dir.join(".vicity-pending").exists())
+}
+#[tauri::command]
 async fn pending_files(handle: AppHandle) -> Reply<transaction::Review> {
     with_mods(handle, |_, d| transaction::review(&d.root).map_err(err)).await
 }
@@ -1006,8 +1030,9 @@ async fn mods_list(handle: AppHandle) -> Reply<mods::Listing> {
         if mods_free(&app).is_ok() {
             mods::adopt(&d).map_err(err)?;
         }
+        let bytes = transaction::backups(&root, false).map_err(err)?;
         let mut list = mods::list(&d);
-        list.bytes = transaction::backups(&root, false).map_err(err)?;
+        list.bytes = bytes;
         Ok(list)
     })
     .await
@@ -1559,7 +1584,12 @@ fn tune_state(app: State<'_, App>) -> TuneState {
 /// Tune for `target` fps: runs the game up to six times (`tune::run`), telling the window how far it is
 /// (`tune-progress`). Its answer names the settings to take; nothing is saved here.
 #[tauri::command]
-async fn tune_start(handle: AppHandle, target: u32, save: Option<String>) -> Reply<tune::Report> {
+async fn tune_start(
+    handle: AppHandle,
+    selections: BTreeMap<String, String>,
+    target: u32,
+    save: Option<String>,
+) -> Reply<tune::Report> {
     let app = handle.state::<App>();
     let root = app.install()?.to_path_buf();
     if app
@@ -1623,6 +1653,7 @@ async fn tune_start(handle: AppHandle, target: u32, save: Option<String>) -> Rep
         let _preparing = Preparing(&app.preparing);
         let _tuning = Preparing(&app.tuning);
         let cx = tune::Ctx {
+            selections: Some(&selections),
             root: &root,
             hw: &app.hardware,
             io: &app.io,
@@ -1694,6 +1725,7 @@ fn tune_cli(app: &App, root: &Path, args: &[String]) -> i32 {
     };
     let game = Mutex::new(None);
     let cx = tune::Ctx {
+        selections: None,
         root,
         hw: &app.hardware,
         io: &app.io,
@@ -1996,7 +2028,11 @@ async fn bench_state(handle: AppHandle) -> BenchState {
 /// The Benchmark: Standard, and Your settings with `yours` (`bench::run`), telling the window how far it is
 /// (`bench-progress`). Nothing is changed for good; the report is written to `%LOCALAPPDATA%\vicity\benchmark`.
 #[tauri::command]
-async fn bench_start(handle: AppHandle, yours: bool) -> Reply<bench::Report> {
+async fn bench_start(
+    handle: AppHandle,
+    selections: BTreeMap<String, String>,
+    yours: bool,
+) -> Reply<bench::Report> {
     let app = handle.state::<App>();
     let root = app.install()?.to_path_buf();
     if app
@@ -2064,6 +2100,7 @@ async fn bench_start(handle: AppHandle, yours: bool) -> Reply<bench::Report> {
         let _tuning = Preparing(&app.tuning);
         let _benching = Preparing(&app.benching);
         let cx = tune::Ctx {
+            selections: Some(&selections),
             root: &root,
             hw: &app.hardware,
             io: &app.io,
@@ -2163,6 +2200,7 @@ fn bench_cli(app: &App, root: &Path, args: &[String]) -> i32 {
     }
     let game = Mutex::new(None);
     let cx = tune::Ctx {
+        selections: None,
         root,
         hw: &app.hardware,
         io: &app.io,
@@ -2371,6 +2409,7 @@ fn main() {
             hw: &app.hardware,
             detail_choices: &choices,
             io: &app.io,
+            selections: None,
         };
         let Some(play_lock) = update::Lock::for_play(&root) else {
             eprintln!("{}", tr!("main.update.other_window"));
@@ -2402,12 +2441,15 @@ fn main() {
             // A small screen at a high display scale: the window inside its work area, Play above the taskbar.
             if let Some(w) = app.get_webview_window("main") {
                 winfit::apply(&w);
+                #[cfg(not(test))]
+                let _ = addons::DIALOG_PARENT.set(w);
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             boot,
             save_settings,
+            last_addons,
             set_language,
             check_game_dir,
             play,
@@ -2434,6 +2476,7 @@ fn main() {
             setup_open,
             setup_fix,
             mods_list,
+            recovery_pending,
             pending_files,
             resolve_files,
             clean_backups,

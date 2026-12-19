@@ -1843,6 +1843,7 @@ pub fn check(root: &Path, hw: &Hardware, io: &Mutex<()>) -> Check {
         hw,
         detail_choices: &choices,
         io,
+        selections: None,
     };
     // The save on its own: the window offers its download, and shows any other problem beside it.
     let save = scenario().ok().and_then(|s| s.save);
@@ -1883,6 +1884,7 @@ pub fn check(root: &Path, hw: &Hardware, io: &Mutex<()>) -> Check {
 /// Runs the Benchmark: Standard, and Your settings when `yours`. Nothing is changed for good: everything a start
 /// changes is put back before this returns (see [`Guard`]).
 pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
+    let _prompts = crate::addons::prompt_session();
     let root = cx.root;
     let sc = scenario()?;
     if game::running() {
@@ -1897,6 +1899,7 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
         hw: cx.hw,
         detail_choices: &choices,
         io: cx.io,
+        selections: cx.selections,
     };
     let saved = start::saved_settings(&inp)?;
     let game_dir = PathBuf::from(saved.get("GameDir"));
