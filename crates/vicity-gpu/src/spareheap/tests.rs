@@ -456,6 +456,14 @@ struct TestEnv<'a> {
     made: &'a AtomicUsize,
     let_go: &'a AtomicUsize,
     ended: &'a AtomicBool,
+    /// Memory short every other 3 ms: spares let go for memory, and none made meanwhile.
+    flap: bool,
+}
+
+impl TestEnv<'_> {
+    fn short(&self) -> bool {
+        self.flap && (self.now() / 3) % 2 == 1
+    }
 }
 
 impl Env<Token> for TestEnv<'_> {
@@ -466,11 +474,11 @@ impl Env<Token> for TestEnv<'_> {
         self.gone.load(SeqCst)
     }
     fn card_room(&self) -> (u64, Option<u64>) {
-        // A fresh look every millisecond, always roomy.
-        (self.now() + 1, Some(64 << 30))
+        // A fresh look every millisecond, roomy unless short.
+        (self.now() + 1, Some(if self.short() { 0 } else { 64 << 30 }))
     }
     fn ram_free(&self) -> Option<u64> {
-        Some(64 << 30)
+        Some(if self.short() { 0 } else { 64 << 30 })
     }
     fn free_bytes(&self, _: usize) -> Option<u64> {
         Some(0)
@@ -498,20 +506,29 @@ impl Env<Token> for TestEnv<'_> {
     }
 }
 
-/// Takers that each hold at most one heap at a time, with room for exactly that many (so main never
-/// fails), against the real thread loop making and letting go spares, then device removal. No take may be
-/// refused, no heap may reach two owners, and every heap ends released.
-fn stress(remove_device_after: Option<usize>, seed: u64) {
+/// Takers that each hold at most one heap at a time, with room for that many plus `extra` (so main never
+/// fails), against the real thread loop making and letting go spares (memory flapping where `flap`), then
+/// device removal. No take may be refused, no heap may reach two owners, and every heap ends released.
+/// Says the spares made, handed over and let go.
+fn stress(remove_device_after: Option<usize>, seed: u64, extra: i64, flap: bool) -> [usize; 3] {
     const TAKERS: usize = 4;
     const ROUNDS: usize = 1_500;
-    let alloc = Alloc::new(TAKERS as i64);
+    let alloc = Alloc::new(TAKERS as i64 + extra);
     let spares = Spares::<Token>::new();
     let (gone, quit, ended) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
     let (made, let_go) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let seen = Mutex::new(HashSet::new());
     let (handed, refused, rounds) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-    let env =
-        TestEnv { alloc: &alloc, start: Instant::now(), gone: &gone, quit: &quit, made: &made, let_go: &let_go, ended: &ended };
+    let env = TestEnv {
+        alloc: &alloc,
+        start: Instant::now(),
+        gone: &gone,
+        quit: &quit,
+        made: &made,
+        let_go: &let_go,
+        ended: &ended,
+        flap,
+    };
     std::thread::scope(|s| {
         s.spawn(|| run(&spares, &env, Duration::from_millis(1)));
         let mut takers = Vec::new();
@@ -540,6 +557,10 @@ fn stress(remove_device_after: Option<usize>, seed: u64) {
                             assert!(seen.lock().unwrap().insert(h.0), "heap {} reached two owners", h.0);
                             if x % 5 == 0 {
                                 std::thread::yield_now();
+                            }
+                            if x % 7 == 0 {
+                                // Time for the thread to refill and let go.
+                                std::thread::sleep(Duration::from_micros(200));
                             }
                             alloc.release(h);
                         }
@@ -572,17 +593,20 @@ fn stress(remove_device_after: Option<usize>, seed: u64) {
     assert_eq!(a.letting_go, 0);
     assert!(!a.in_flight());
     drop(a);
-    assert_eq!(alloc.room.load(SeqCst), TAKERS as i64, "every heap released once");
+    assert_eq!(alloc.room.load(SeqCst), TAKERS as i64 + extra, "every heap released once");
     if remove_device_after.is_some() {
         assert!(ended.load(SeqCst), "the thread ended on removal");
     }
+    let counts = [made.load(SeqCst), handed.load(SeqCst), let_go.load(SeqCst)];
     eprintln!(
-        "stress: spares made {}, handed over {}, let go {}, rounds {}",
-        made.load(SeqCst),
-        handed.load(SeqCst),
-        let_go.load(SeqCst),
+        "stress (extra {extra}, flap {flap}, removal {remove_device_after:?}, seed {seed}): spares made {}, handed over \
+         {}, let go {}, rounds {}",
+        counts[0],
+        counts[1],
+        counts[2],
         rounds.load(SeqCst)
     );
+    counts
 }
 
 /// Runs `f` on its own thread and fails if it takes longer than `limit` (a deadlock).
@@ -608,15 +632,30 @@ fn stress_hand_over_against_making_and_letting_go_never_refuses_or_doubles_a_hea
     let seeds = Arc::new([1u64, 0xDEAD_BEEF, 42]);
     within(Duration::from_secs(60), move || {
         for &seed in seeds.iter() {
-            stress(None, seed);
+            stress(None, seed, 0, false);
         }
+    });
+}
+
+#[test]
+fn stress_with_room_and_flapping_memory_makes_hands_over_and_lets_go_spares_all_at_once() {
+    within(Duration::from_secs(60), || {
+        let mut sum = [0; 3];
+        for seed in [3, 5, 9] {
+            let c = stress(None, seed, 6, true);
+            for i in 0..3 {
+                sum[i] += c[i];
+            }
+        }
+        assert!(sum[0] > 0, "the thread made spares");
+        stress(Some(2_000), 13, 6, true);
     });
 }
 
 #[test]
 fn stress_with_device_removal_midway_ends_the_thread_and_releases_everything() {
     within(Duration::from_secs(60), || {
-        stress(Some(1_000), 7);
-        stress(Some(10), 11);
+        stress(Some(1_000), 7, 0, false);
+        stress(Some(10), 11, 0, false);
     });
 }
