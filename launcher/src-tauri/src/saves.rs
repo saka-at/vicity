@@ -323,7 +323,7 @@ fn link_at(p: &Path) -> io::Error {
 
 /// The first reparse point on the way from `root` (the install; not itself) down to `p` (itself too); a missing
 /// folder ends the way (nothing there to follow). A `p` outside `root` counts as one.
-fn link_on_way(root: &Path, p: &Path) -> io::Result<Option<PathBuf>> {
+pub(crate) fn link_on_way(root: &Path, p: &Path) -> io::Result<Option<PathBuf>> {
     let Ok(rel) = p.strip_prefix(root) else {
         return Ok(Some(p.to_path_buf()));
     };

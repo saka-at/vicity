@@ -1320,6 +1320,10 @@ impl RunData {
     /// file is the same (that proves it a copy), the folder only once none is left. What stays is kept as a backup
     /// by the next recovery ([`keep_run`]).
     fn drop_copies(&self) {
+        // (Nothing goes through a reparse point on the way from the install: left for the recovery, which says so.)
+        if !matches!(crate::saves::link_on_way(&self.root, &self.dir), Ok(None)) {
+            return;
+        }
         let live = self.root.join("data").join(&self.title);
         let t = self.dir.join(&self.title);
         let mut clean = true;
@@ -1509,6 +1513,13 @@ fn with_saves_lock<T>(
 /// junction or a link ([`remove_no_follow`]). Anything that cannot be kept leaves the whole folder as it is, for the
 /// next recovery. The problems.
 fn keep_run(root: &Path, run: &Path, saves_held: Option<&str>) -> Vec<String> {
+    // A reparse point on the way from the install to the run folder (data, vicity-tune, the run folder itself):
+    // nothing there is moved or deleted (it is another place), and the player is told.
+    match crate::saves::link_on_way(root, run) {
+        Ok(None) => {}
+        Ok(Some(l)) => return vec![tr!("saves.linked", path = l.display())],
+        Err(e) => return vec![format!("{}: {e}", run.display())],
+    }
     let mut problems = Vec::new();
     let record: Option<RunRecord> = fs::read(run.join(RUN_RECORD))
         .ok()
@@ -3553,6 +3564,20 @@ mod tests {
         assert!(is_link(&b[0].join("link")));
         assert!(!b[0].join("vicity-manifest.json").exists());
         fs::remove_dir(b[0].join("link")).unwrap();
+        // A link on the way to the run folders (data\vicity-tune elsewhere): nothing there is deleted.
+        let rd = RunData::make(&root, "ABC", None).unwrap();
+        drop(rd);
+        let elsewhere = t.0.join("elsewhere");
+        fs::rename(work_dir(&root), &elsewhere).unwrap();
+        junction(&work_dir(&root), &elsewhere);
+        let there_before = files(&elsewhere);
+        assert!(!there_before.is_empty());
+        let problems = recover_if(&root, no_game).unwrap();
+        assert!(!problems.is_empty());
+        assert_eq!(files(&elsewhere), there_before);
+        // (The recovery may take the link itself away, never what it leads to.)
+        let _ = fs::remove_dir(work_dir(&root));
+        assert!(elsewhere.is_dir());
         // The remover alone: the link goes, never what it leads to.
         let d = t.0.join("d");
         fs::create_dir_all(&d).unwrap();
