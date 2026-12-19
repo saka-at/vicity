@@ -386,6 +386,7 @@ async fn play(
             hw: &app.hardware,
             detail_choices: &detail_choices,
             io: &app.io,
+            selections: None,
         };
         let report = |event: fetch::Progress| {
             let _ = h.emit("addon-progress", event);
@@ -469,6 +470,7 @@ async fn compile_shaders(handle: AppHandle, fresh: bool) -> Reply<shaders::Compi
             hw: &app.hardware,
             detail_choices: &choices,
             io: &app.io,
+            selections: None,
         };
         let step = |s: shaders::Step| {
             let _ = h.emit("compile-progress", s);
@@ -1551,7 +1553,12 @@ fn tune_state(app: State<'_, App>) -> TuneState {
 /// Tune for `target` fps: runs the game up to six times (`tune::run`), telling the window how far it is
 /// (`tune-progress`). Its answer names the settings to take; nothing is saved here.
 #[tauri::command]
-async fn tune_start(handle: AppHandle, target: u32, save: Option<String>) -> Reply<tune::Report> {
+async fn tune_start(
+    handle: AppHandle,
+    selections: BTreeMap<String, String>,
+    target: u32,
+    save: Option<String>,
+) -> Reply<tune::Report> {
     let app = handle.state::<App>();
     let root = app.install()?.to_path_buf();
     if app
@@ -1615,6 +1622,7 @@ async fn tune_start(handle: AppHandle, target: u32, save: Option<String>) -> Rep
         let _preparing = Preparing(&app.preparing);
         let _tuning = Preparing(&app.tuning);
         let cx = tune::Ctx {
+            selections: Some(&selections),
             root: &root,
             hw: &app.hardware,
             io: &app.io,
@@ -1686,6 +1694,7 @@ fn tune_cli(app: &App, root: &Path, args: &[String]) -> i32 {
     };
     let game = Mutex::new(None);
     let cx = tune::Ctx {
+        selections: None,
         root,
         hw: &app.hardware,
         io: &app.io,
@@ -1988,7 +1997,11 @@ async fn bench_state(handle: AppHandle) -> BenchState {
 /// The Benchmark: Standard, and Your settings with `yours` (`bench::run`), telling the window how far it is
 /// (`bench-progress`). Nothing is changed for good; the report is written to `%LOCALAPPDATA%\vicity\benchmark`.
 #[tauri::command]
-async fn bench_start(handle: AppHandle, yours: bool) -> Reply<bench::Report> {
+async fn bench_start(
+    handle: AppHandle,
+    selections: BTreeMap<String, String>,
+    yours: bool,
+) -> Reply<bench::Report> {
     let app = handle.state::<App>();
     let root = app.install()?.to_path_buf();
     if app
@@ -2056,6 +2069,7 @@ async fn bench_start(handle: AppHandle, yours: bool) -> Reply<bench::Report> {
         let _tuning = Preparing(&app.tuning);
         let _benching = Preparing(&app.benching);
         let cx = tune::Ctx {
+            selections: Some(&selections),
             root: &root,
             hw: &app.hardware,
             io: &app.io,
@@ -2155,6 +2169,7 @@ fn bench_cli(app: &App, root: &Path, args: &[String]) -> i32 {
     }
     let game = Mutex::new(None);
     let cx = tune::Ctx {
+        selections: None,
         root,
         hw: &app.hardware,
         io: &app.io,
@@ -2363,6 +2378,7 @@ fn main() {
             hw: &app.hardware,
             detail_choices: &choices,
             io: &app.io,
+            selections: None,
         };
         match start::start(&inp, &|m| eprintln!("{m}")) {
             Ok((started, _)) => {

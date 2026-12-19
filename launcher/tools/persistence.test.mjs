@@ -49,7 +49,8 @@ test("a refusal blocks Play and retry keeps newest edits", async () => {
 // Exercise the real handler without starting a webview, Tauri or the engine.
 test("double Play waits for one save and submits once", async () => {
   const source = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
-  const handler = source.slice(source.indexOf("async function doPlay()"), source.indexOf("function refreshCache()"));
+  const file = ts.createSourceFile("main.ts", source, ts.ScriptTarget.ES2022);
+  const handler = file.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === "doPlay").getText(file);
   const first = Promise.withResolvers();
   const values = { Mods: "Off", ModMenu: "On", Multiplayer: "Off" };
   const pending = { ...values };
@@ -78,3 +79,22 @@ test("double Play waits for one save and submits once", async () => {
   assert.equal(starts.length, 1);
   assert.deepEqual({ ...starts[0] }, values);
 });
+
+for (const name of ["benchStart", "tuneStart"]) {
+  test(name + " stops after a refused settings save", async () => {
+    const source = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+    const file = ts.createSourceFile("main.ts", source, ts.ScriptTarget.ES2022);
+    const handler = file.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === name).getText(file);
+    let saves = 0;
+    const context = {
+      ready: () => true, starting: () => false, compiling: false, running: false, modalOpen: false,
+      tuneProg: null, benchProg: null, benchCheck: null, benchYours: true, tuneTarget: "60",
+      tuneSaves: async () => [], boot: { hardware: {} }, t: k => k, esc: s => s,
+      demo: false, ICON_GAUGE: "", modal: async () => "go",
+      flush: async () => { saves++; return false; },
+      call: async cmd => { assert.equal(cmd, "bench_state"); return null; },
+    };
+    await runInNewContext(ts.transpile(handler, { target: ts.ScriptTarget.ES2022 }) + "\n" + name, context)();
+    assert.equal(saves, 1);
+  });
+}

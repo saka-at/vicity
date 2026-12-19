@@ -1239,6 +1239,7 @@ pub struct Report {
 
 /// What a run needs.
 pub struct Ctx<'a> {
+    pub selections: Option<&'a std::collections::BTreeMap<String, String>>,
     pub root: &'a Path,
     pub hw: &'a Hardware,
     /// The settings file's lock (`App::io`).
@@ -1269,6 +1270,7 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
         // None: a value changed in the game's F10 menu is not taken into the settings during a run.
         detail_choices: &choices,
         io: cx.io,
+        selections: cx.selections,
     };
     let saved = start::saved_settings(&inp)?;
     let game_dir = PathBuf::from(saved.get("GameDir"));

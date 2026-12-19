@@ -1843,6 +1843,7 @@ pub fn check(root: &Path, hw: &Hardware, io: &Mutex<()>) -> Check {
         hw,
         detail_choices: &choices,
         io,
+        selections: None,
     };
     // The save on its own: the window offers its download, and shows any other problem beside it.
     let save = scenario().ok().and_then(|s| s.save);
@@ -1897,6 +1898,7 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
         hw: cx.hw,
         detail_choices: &choices,
         io: cx.io,
+        selections: cx.selections,
     };
     let saved = start::saved_settings(&inp)?;
     let game_dir = PathBuf::from(saved.get("GameDir"));

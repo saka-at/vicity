@@ -2987,7 +2987,9 @@ async function tuneStart() {
     },
   });
   if (go !== "go" || tuneProg || running || starting()) return;
-  await flush();
+  if (!await flush()) return;
+  const { Mods, ModMenu, Multiplayer } = values;
+  const selections = { Mods, ModMenu, Multiplayer };
   tuneCall = true;
   tuneStopping = false;
   tuneRep = null;
@@ -2995,7 +2997,7 @@ async function tuneStart() {
   tuneProg = { target, step: 0, steps: TUNE_STEPS.length, phase: "copying", secs: 0, runs: [] };
   render();
   try {
-    const r = demo ? demoTune("done") : await call<TuneReport>("tune_start", { target, save: save || null });
+    const r = demo ? demoTune("done") : await call<TuneReport>("tune_start", { selections, target, save: save || null });
     tuneRep = r;
     tuneView = true;
   } catch (e) {
@@ -3289,7 +3291,9 @@ async function benchStart() {
     buttons: [{ id: "cancel", label: t("ui.dlg.cancel") }, { id: "go", label: t("ui.bench.ask_start"), kind: "acc" }],
   });
   if (go !== "go" || benchProg || tuneProg || running || starting()) return;
-  await flush();
+  if (!await flush()) return;
+  const { Mods, ModMenu, Multiplayer } = values;
+  const selections = { Mods, ModMenu, Multiplayer };
   benchCall = true;
   benchStopping = false;
   benchRep = null;
@@ -3297,7 +3301,7 @@ async function benchStart() {
   benchProg = { pass: "standard", index: 0, passes: yours ? 2 : 1, attempt: 1, phase: "copying", secs: 0, measureS: 60 };
   render();
   try {
-    const r = demo ? demoBench() : await call<BenchReport>("bench_start", { yours });
+    const r = demo ? demoBench() : await call<BenchReport>("bench_start", { selections, yours });
     benchRep = r;
     benchView = true;
   } catch (e) {

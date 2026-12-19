@@ -84,10 +84,14 @@ pub fn save(path: &Path, updates: &BTreeMap<String, String>) -> io::Result<Entri
             .as_nanos()
     ));
     let mut file = fs::File::create_new(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
+    let saved = file
+        .write_all(text.as_bytes())
+        .and_then(|_| file.sync_all());
     drop(file);
-    fs::rename(&tmp, path)?;
+    if let Err(e) = saved.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
     Ok(entries)
 }
 
@@ -186,6 +190,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn failed_rename_cleans_temp() {
+        let t = crate::fetch::TempDir::new("ini-fail").unwrap();
+        let p = t.join("vicity.ini");
+        fs::write(&p, "Mods=Off").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&p)
+                .unwrap();
+            assert!(save(&p, &BTreeMap::new()).is_err());
+            assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
+        }
+    }
     #[test]
     fn missing_file_is_empty() {
         assert!(

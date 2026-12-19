@@ -1169,7 +1169,18 @@ function Set-Vise($on) {
         # Not its sample trainer (quick actions on F4-F11 and Page Up/Down, keys the game and the engine use: F10
         # teleported to the waypoint) or its reminder (a log line a second); taken out where an earlier version put them.
         & robocopy (Join-Path $ViseDir 'scripts') (Join-Path $Bin 'scripts') /E /XD examples /XF vise_trainer.luau reminder.luau /XC /XN /XO /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
-        # Existing scripts may contain user edits.
+        # Known stock samples from the Windows Runner bundles. Keep edited scripts.
+        $stockSamples = @{
+            'vise_trainer.luau' = @('1934B83AC711B9FB6CD4CC74B04A3885798C7E887A3678AB2B0B9A1F99F3B203','FD58E7DB3490D0017C835348B0F4F38E64E0FFBCE59157DD17CC4908D50D57DF')
+            'reminder.luau' = @('518C2DFA0256722052F7AC10C5E9FCA42370EC9CB49CC644B72A8C57724D0580')
+        }
+        foreach ($sample in $stockSamples.Keys) {
+            $live = Join-Path $Bin "scripts\$sample"
+            if ((Test-Path -LiteralPath $live -PathType Leaf) -and $stockSamples[$sample] -contains (Get-Sha256 $live)) {
+                $saved = Join-Path $ViseDir "$sample.legacy"
+                if (-not (Test-Path -LiteralPath $saved)) { [IO.File]::Move($live, $saved) }
+            }
+        }
         # Bundled community Luau mods (vise-scripts\): copied without overwriting player edits.
         $bundled = Join-Path $Root 'vise-scripts'
         if (Test-Path -LiteralPath $bundled) {
