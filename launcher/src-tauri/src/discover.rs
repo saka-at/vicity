@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,12 +55,16 @@ pub fn releases() -> Releases {
 #[serde(rename_all = "camelCase")]
 pub struct Installed {
     pub found: bool,
-    /// The folder it is in, as the page names it.
+    /// The folder it is in, as the page names it (with `error`: the folder that could not be read).
     pub folder: String,
     /// In a folder its loader reads (not in `disabled\`).
     pub enabled: bool,
     /// From its version resource; "" when it has none (scripts never do): unknown.
     pub version: String,
+    /// Set when `folder` exists but could not be read before the file was found (the error, as the system words
+    /// it): whether the copy the loader takes is there is unknown, so this is never "not found". Left out when "".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 
 #[derive(Deserialize)]
@@ -82,13 +87,18 @@ fn cards() -> &'static [Card] {
 }
 
 /// The file named `name` (any case) directly in `dir`, as the engine's loader takes it (`apps/vicity/src/mods.rs`
-/// `load_mods`: `Path::is_file`, which follows a link to a file; a link that leads nowhere is no file).
-fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
-    fs::read_dir(dir)
-        .ok()?
+/// `load_mods`: `Path::is_file`, which follows a link to a file; a link that leads nowhere is no file). A folder
+/// that does not exist has none; one that exists but cannot be read is an error: what is in it is unknown.
+fn file_in(dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(entries
         .flatten()
         .find(|e| e.file_name().eq_ignore_ascii_case(name) && e.path().is_file())
-        .map(|e| e.path())
+        .map(|e| e.path()))
 }
 
 /// Where a loader reads its files, in its order, with the folder's name and whether a file there is on: every folder
@@ -138,25 +148,36 @@ fn installed_with(
     cards()
         .iter()
         .map(|c| {
-            let hit = places(d, &c.loader)
-                .into_iter()
-                .find_map(|(dir, folder, enabled)| {
-                    Some((file_in(&dir, &c.file)?, folder, enabled))
-                });
-            let found = match hit {
-                Some((path, folder, enabled)) => Installed {
-                    found: true,
-                    folder,
-                    enabled,
-                    version: if mods::is_mod_name(&c.file) {
-                        version(&path).0
-                    } else {
-                        String::new()
-                    },
-                },
-                None => Installed::default(),
-            };
-            (c.id.clone(), found)
+            // The folders in the loader's order: the first that has the file is the copy it takes, so a folder that
+            // cannot be read before that leaves which copy unknown (never "not found").
+            let mut got = Installed::default();
+            for (dir, folder, enabled) in places(d, &c.loader) {
+                match file_in(&dir, &c.file) {
+                    Ok(None) => continue,
+                    Ok(Some(path)) => {
+                        got = Installed {
+                            found: true,
+                            folder,
+                            enabled,
+                            version: if mods::is_mod_name(&c.file) {
+                                version(&path).0
+                            } else {
+                                String::new()
+                            },
+                            error: String::new(),
+                        };
+                    }
+                    Err(e) => {
+                        got = Installed {
+                            folder,
+                            error: e.to_string(),
+                            ..Installed::default()
+                        };
+                    }
+                }
+                break;
+            }
+            (c.id.clone(), got)
         })
         .collect()
 }
@@ -337,7 +358,13 @@ mod tests {
         #[cfg(not(windows))]
         let made = std::os::unix::fs::symlink(&real, &link);
         if let Err(e) = made {
-            eprintln!("skipped: no file link could be made here ({e})");
+            // Nothing was checked: say so where the runner shows it even without --nocapture (a write to the
+            // stderr handle itself is not captured), not as a quiet pass.
+            use std::io::Write;
+            let _ = writeln!(
+                io::stderr(),
+                "SKIPPED a_linked_copy_is_found_where_the_loader_finds_it: no file link could be made here ({e})"
+            );
             return;
         }
         let got = installed_with(&d, |p| {
@@ -351,6 +378,135 @@ mod tests {
             (p.display().to_string(), String::new(), String::new())
         });
         assert_eq!(got["fp-drivecam"].folder, "bin\\mods");
+    }
+
+    /// A `mods` folder that is a directory junction is read through, as the loader's `read_dir` reads it (a junction
+    /// needs no administrator).
+    #[cfg(windows)]
+    #[test]
+    fn a_mods_folder_that_is_a_junction_is_followed() {
+        let t = TempDir::new("discover-junction").unwrap();
+        let root = t.join("install");
+        let d = Dirs {
+            root: root.clone(),
+            user: None,
+        };
+        let real = t.join("elsewhere");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("fp_drivecam.dll"), b"x").unwrap();
+        fs::create_dir_all(root.join("bin").join("mods")).unwrap();
+        fs::write(root.join("bin").join("mods").join("fp_drivecam.dll"), b"x").unwrap();
+        let made = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(root.join("mods"))
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        {
+            use std::os::windows::fs::MetadataExt;
+            // A junction: a reparse point (FILE_ATTRIBUTE_REPARSE_POINT), not a folder of its own.
+            let meta = fs::symlink_metadata(root.join("mods")).unwrap();
+            assert!(meta.file_attributes() & 0x400 != 0, "{meta:?}");
+        }
+        let got = installed_with(&d, |p| {
+            (p.display().to_string(), String::new(), String::new())
+        });
+        let fp = &got["fp-drivecam"];
+        assert!(fp.found && fp.enabled && fp.error.is_empty(), "{fp:?}");
+        assert_eq!(fp.folder, "mods", "{fp:?}");
+        assert!(fp.version.ends_with("fp_drivecam.dll"), "{fp:?}");
+        // Removing the junction itself leaves its target alone.
+        fs::remove_dir(root.join("mods")).unwrap();
+        assert!(real.join("fp_drivecam.dll").is_file());
+    }
+
+    /// Opens `dir` with no sharing, so that nothing else can list it until the handle is dropped (Windows error 32).
+    #[cfg(windows)]
+    fn lock_dir(dir: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS: needed to open a directory at all.
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(0x0200_0000)
+            .open(dir)
+            .unwrap()
+    }
+
+    /// A folder that exists but cannot be read leaves unknown which copy the loader takes: never "not found", and
+    /// never a copy in a folder after it.
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_folder_is_reported_never_not_found() {
+        let t = TempDir::new("discover-locked").unwrap();
+        let root = t.join("install");
+        let user = t.join("local").join("vicity").join("mods");
+        let d = Dirs {
+            root: root.clone(),
+            user: Some(user.clone()),
+        };
+        let read = || {
+            installed_with(&d, |p| {
+                (p.display().to_string(), String::new(), String::new())
+            })
+        };
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::write(root.join("mods").join("fp_drivecam.dll"), b"x").unwrap();
+        assert!(read()["fp-drivecam"].found, "found while readable");
+
+        // The file is in the locked folder itself.
+        let lock = lock_dir(&root.join("mods"));
+        let fp = read()["fp-drivecam"].clone();
+        assert!(!fp.found && !fp.enabled && fp.version.is_empty(), "{fp:?}");
+        assert_eq!(fp.folder, "mods");
+        assert!(fp.error.contains("32"), "Windows error 32: {fp:?}");
+        let json = serde_json::to_value(&fp).unwrap();
+        assert_eq!(json["error"], fp.error.as_str(), "{json}");
+
+        // An earlier folder locked while a later one has the file: which copy the loader takes is unknown.
+        drop(lock);
+        fs::remove_file(root.join("mods").join("fp_drivecam.dll")).unwrap();
+        fs::create_dir_all(root.join("bin").join("mods")).unwrap();
+        fs::write(root.join("bin").join("mods").join("fp_drivecam.dll"), b"x").unwrap();
+        let lock = lock_dir(&root.join("mods"));
+        let fp = read()["fp-drivecam"].clone();
+        assert!(
+            !fp.found && fp.folder == "mods" && !fp.error.is_empty(),
+            "{fp:?}"
+        );
+        drop(lock);
+        assert_eq!(read()["fp-drivecam"].folder, "bin\\mods");
+
+        // A later folder locked when no earlier one has the file (one that does not exist is no error).
+        fs::remove_dir_all(root.join("mods")).unwrap();
+        fs::remove_file(root.join("bin").join("mods").join("fp_drivecam.dll")).unwrap();
+        fs::create_dir_all(&user).unwrap();
+        fs::write(user.join("fp_drivecam.dll"), b"x").unwrap();
+        let lock = lock_dir(&root.join("bin").join("mods"));
+        let fp = read()["fp-drivecam"].clone();
+        assert!(
+            !fp.found && fp.folder == "bin\\mods" && !fp.error.is_empty(),
+            "{fp:?}"
+        );
+        drop(lock);
+        let fp = read()["fp-drivecam"].clone();
+        assert!(fp.found && fp.error.is_empty(), "{fp:?}");
+        assert_eq!(fp.folder, "%LOCALAPPDATA%\\vicity\\mods");
+
+        // The copy in an earlier folder is the one taken: a later folder locked changes nothing.
+        fs::write(root.join("bin").join("mods").join("fp_drivecam.dll"), b"x").unwrap();
+        let lock = lock_dir(&user);
+        let fp = read()["fp-drivecam"].clone();
+        assert!(
+            fp.found && fp.folder == "bin\\mods" && fp.error.is_empty(),
+            "{fp:?}"
+        );
+        drop(lock);
+        // A card that is found does not say "error" to the page.
+        assert!(serde_json::to_value(&fp).unwrap().get("error").is_none());
     }
 
     #[test]

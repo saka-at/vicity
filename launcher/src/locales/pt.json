@@ -1846,5 +1846,6 @@
   "saves.linked": "{path} é um link para outro local. O launcher não altera saves guardados por meio de um link: nada foi alterado.",
   "ui.plan.origin.list_bad": "A lista de arquivos dele não pode ser lida ou contradiz o que há nele, então nada nele pode ser confirmado.",
   "ui.plan.ack.list_bad": "A lista de arquivos dele (vicity-manifest.json) não pode ser lida ou se contradiz: nada nele pode ser confirmado, e o armazenamento do jogo fica como está.",
-  "ui.discover.read_failed": "Não foi possível ler as pastas de mods da instalação"
+  "ui.discover.read_failed": "Não foi possível ler as pastas de mods da instalação",
+  "ui.discover.cannot_read": "Não é possível ler {folder}: {error}"
 }

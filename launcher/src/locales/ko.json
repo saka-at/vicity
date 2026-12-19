@@ -1846,5 +1846,6 @@
   "saves.linked": "{path}은(는) 다른 위치로 연결된 링크입니다. 런처는 링크를 통해 보관된 세이브를 바꾸지 않습니다. 아무것도 바뀌지 않았습니다.",
   "ui.plan.origin.list_bad": "파일 목록을 읽을 수 없거나 안의 내용과 맞지 않아서 그 안의 어떤 것도 확인할 수 없습니다.",
   "ui.plan.ack.list_bad": "파일 목록(vicity-manifest.json)을 읽을 수 없거나 내용이 서로 모순됩니다. 그 안의 어떤 것도 확인할 수 없으며, 게임 저장 공간은 그대로 둡니다.",
-  "ui.discover.read_failed": "설치본의 모드 폴더를 읽지 못했습니다"
+  "ui.discover.read_failed": "설치본의 모드 폴더를 읽지 못했습니다",
+  "ui.discover.cannot_read": "{folder} 읽기 실패: {error}"
 }

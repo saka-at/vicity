@@ -70,3 +70,30 @@ test("nothing is attributed to a test while the install is not read, or could no
   // Read, and surely not installed: what installing gives is what a test names.
   assert.equal(testedWith("fp-drivecam", testVersion({ found: false, folder: "", enabled: false, version: "" }, up), "2026.12.19.1", "native", records)?.result, "works");
 });
+
+test("a folder that could not be read: no test attributed, and the status says it cannot read it, never not found", async () => {
+  const { installKey, installState, testKey, testVersion, testedWith } = await import("../src/modstatus.ts");
+  const up = { version: "v1.3.0", source: "noted", noted: "2026-12-19", checked: 0 };
+  const records = [{ id: "fp-drivecam", version: "v1.3.0", vicity: "2026.12.19.1", loader: "native", date: "2026-12-19", result: "works" }];
+  const locked = { found: false, folder: "mods", enabled: false, version: "", error: "The process cannot access the file because it is being used by another process. (os error 32)" };
+  const state = installState(locked, up);
+  assert.equal(state, "unreadable");
+  assert.equal(testVersion(locked, up), "");
+  const rec = testedWith("fp-drivecam", testVersion(locked, up), "2026.12.19.1", "native", records);
+  assert.equal(rec, null, "the synthetic upstream test is not attributed");
+  for (const failed of [false, true]) {
+    assert.equal(installKey(state, failed), "ui.discover.cannot_read");
+    assert.equal(testKey(state, failed, rec), "ui.discover.cannot_read");
+    assert.notEqual(installKey(state, failed), "ui.discover.not_found");
+  }
+  // The text names the folder and the error, in every language.
+  for (const code of ["en", "de", "es", "fr", "ja", "ko", "pt", "ru", "tr", "zh-Hans", "zh-Hant"]) {
+    const text = JSON.parse(readFileSync(new URL(`../src/locales/${code}.json`, import.meta.url), "utf8"))["ui.discover.cannot_read"];
+    assert.ok(text?.includes("{folder}") && text.includes("{error}"), code);
+  }
+  // A card found or surely missing is unchanged (the field is left out then).
+  assert.equal(installState({ found: false, folder: "", enabled: false, version: "" }, up), "missing");
+  assert.equal(installKey("missing", false), "ui.discover.not_found");
+  assert.equal(testKey("unread", true, null), "ui.discover.read_failed");
+  assert.equal(testKey("missing", false, records[0]), "ui.discover.tested_works");
+});

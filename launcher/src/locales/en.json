@@ -1846,5 +1846,6 @@
   "saves.linked": "{path} is a link to another place. The launcher does not change saves kept through a link: nothing was changed.",
   "ui.plan.origin.list_bad": "Its list of files cannot be read, or contradicts what is in it, so nothing in it can be confirmed.",
   "ui.plan.ack.list_bad": "Its list of files (vicity-manifest.json) cannot be read or contradicts itself: nothing in it can be confirmed, and the game's storage is left as it is.",
-  "ui.discover.read_failed": "Could not read the install's mod folders"
+  "ui.discover.read_failed": "Could not read the install's mod folders",
+  "ui.discover.cannot_read": "Cannot read {folder}: {error}"
 }
