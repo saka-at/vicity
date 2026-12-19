@@ -15,7 +15,7 @@ $script = Join-Path $here '..\..\release\vicity.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "vicity.ps1 does not parse: $($errors[0].Message)" }
-foreach ($name in 'Import-SaveFrom', 'Test-SaveZipSize') {
+foreach ($name in 'Import-SaveFrom', 'Test-SaveZipSize', 'Enter-Saves', 'Exit-Saves', 'Enter-SavesLock', 'Exit-SavesLock', 'Test-SavesPending') {
     $f = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }.GetNewClosure(), $true)
     if (-not $f) { throw "vicity.ps1 has no $name" }
     . ([scriptblock]::Create($f.Extent.Text))

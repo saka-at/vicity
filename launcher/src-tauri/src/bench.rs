@@ -492,6 +492,7 @@ fn run_once(
     live: &Path,
     recorded: &Path,
     say: &dyn Fn(&'static str, u64),
+    saves: &crate::saves::Lock,
 ) -> Result<RunOut, Failed> {
     let root = cx.root;
     let fail = |e: String| (e.clone(), e);
@@ -551,6 +552,7 @@ fn run_once(
     let opts = start::Opts {
         adjust: Some(&adjust),
         tune: true,
+        saves: Some(saves),
     };
     // The report file is read by the developers: its line in English, the window's in the player's language.
     let (res, english) = crate::i18n::with_english(|| start::start_with(inp, &|_| {}, &opts));
@@ -1083,7 +1085,13 @@ fn limiting_component(rows: &[&perf::Row]) -> Option<&'static str> {
         }
     }
     let sustained = (rows.len() / 2 + 1).max(3);
-    if gpu >= sustained { Some("gpu") } else if cpu >= sustained { Some("cpu") } else { None }
+    if gpu >= sustained {
+        Some("gpu")
+    } else if cpu >= sustained {
+        Some("cpu")
+    } else {
+        None
+    }
 }
 
 /// The figures of a summary: the leaderboard figures of the measured segments, what bound the frame rate, memory
@@ -1103,7 +1111,11 @@ pub fn figures(s: &report::Summary, j: &Value) -> Option<Figures> {
     // Older builds can report 0% for every second, even while the GPU
     // renders continuously. That cannot support a CPU bottleneck verdict.
     let active = readings.iter().filter(|&&v| v > 0.0).count();
-    let gpu_3d = if active >= 3 && active > readings.len() / 2 { median(readings) } else { None };
+    let gpu_3d = if active >= 3 && active > readings.len() / 2 {
+        median(readings)
+    } else {
+        None
+    };
     // Display the adapter as context only. Its work can belong to
     // applications outside the game. Keep it out of limiting_component.
     let hardware: Vec<_> = rows.iter().filter_map(|r| r.adapter_load_pct).collect();
@@ -1146,7 +1158,11 @@ pub fn figures(s: &report::Summary, j: &Value) -> Option<Figures> {
         fps_median: r1(b.fps_median),
         low_1pct: r1(b.low_1pct),
         low_01pct: r1(b.low_01pct),
-        ms_p50: if b.fps_median > 0.0 { r1(1000.0 / b.fps_median) } else { 0.0 },
+        ms_p50: if b.fps_median > 0.0 {
+            r1(1000.0 / b.fps_median)
+        } else {
+            0.0
+        },
         ms_p95: r1(b.ms_p95),
         ms_p99: r1(b.ms_p99),
         within_60hz_pct: b.within_60hz_pct,
@@ -1764,9 +1780,16 @@ pub fn report_text(r: &Report, made: f64) -> String {
                 if let (Some(th), Some(pct)) = (&f.busiest_thread, f.busiest_thread_pct) {
                     t += &format!(" · busiest thread {pct:.0}% of a core ({th})");
                 }
-                t += &format!("\n  Frame time in ms · P50 {:.1} · P95 {:.1} · P99 {:.1}", f.ms_p50, f.ms_p95, f.ms_p99);
+                t += &format!(
+                    "\n  Frame time in ms · P50 {:.1} · P95 {:.1} · P99 {:.1}",
+                    f.ms_p50, f.ms_p95, f.ms_p99
+                );
                 if let Some(pct) = f.within_60hz_pct {
-                    let value = if (99.95..100.0).contains(&pct) { "<100".to_owned() } else { format!("{pct:.1}") };
+                    let value = if (99.95..100.0).contains(&pct) {
+                        "<100".to_owned()
+                    } else {
+                        format!("{pct:.1}")
+                    };
                     t += &format!(" · {value}% within 16.67 ms");
                 }
                 t += "\n";
@@ -1918,6 +1941,16 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
         return Err(tr!("bench.updating"));
     }
     let held = tune::lock(root).map_err(|_| tr!("bench.elsewhere"))?;
+    // The saves' lock (the Saves page, Play, the classic launcher take it too), held to the end: nothing else changes
+    // the saves while they are copied, played with and put back.
+    let saves_held = match crate::saves::lock(root, &title.title_id) {
+        Ok(l) => l,
+        Err(e) => {
+            drop(held);
+            let _ = tune::let_go(root);
+            return Err(e);
+        }
+    };
     if let Some(p) = tune::recover_held(root, game::running)
         && !p.is_empty()
     {
@@ -1942,6 +1975,13 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
             measure_s,
         });
     };
+    // A change of the saves cut short is finished or undone first: the guard copies the saves and puts that copy
+    // back afterwards (a half-done change would come back with it).
+    if let Err(e) = crate::saves::recover_under(&saves_held, root, &title.title_id) {
+        drop(held);
+        let _ = tune::let_go(root);
+        return Err(e);
+    }
     say(Pass::Standard, 0, 1, "copying", 0);
     let mut guard = match Guard::take(root, &tune::guarded(&title.title_id)) {
         Ok(g) => g,
@@ -1979,7 +2019,18 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
                 }
             };
             let r = run_once(
-                cx, &inp, pass, &sc, &title, &zip, &mut guard, &job, &live, &recorded, &say_run,
+                cx,
+                &inp,
+                pass,
+                &sc,
+                &title,
+                &zip,
+                &mut guard,
+                &job,
+                &live,
+                &recorded,
+                &say_run,
+                &saves_held,
             );
             let mut rep = PassReport {
                 pass,
@@ -2400,7 +2451,10 @@ mod tests {
     fn a_made_up_run_reads_as_the_gate_reads_it() {
         let log = made_up_log(17.5, &[]);
         let csv = made_up_perf(98.0, None)
-            .replace("card_busy_pct,presents_us", "card_busy_pct,gpu_3d_pct,presents_us")
+            .replace(
+                "card_busy_pct,presents_us",
+                "card_busy_pct,gpu_3d_pct,presents_us",
+            )
             .replace(",0,98,18182", ",0,98,96,18182");
         let s = summarise(&log, Some(&csv), 60.0);
         let j = summary_json(&s);
@@ -2436,11 +2490,16 @@ mod tests {
         let again = summarise(&log, Some(&csv), 60.0);
         assert_eq!(summary_json(&again), j);
         // No GPU reading or a low load alone cannot identify the limiter.
-        for data in [made_up_perf(100.0, None), csv.replace(",98,96,", ",100,61,")] {
+        for data in [
+            made_up_perf(100.0, None),
+            csv.replace(",98,96,", ",100,61,"),
+        ] {
             let s = summarise(&log, Some(&data), 60.0);
             assert!(figures(&s, &summary_json(&s)).unwrap().bound.is_none());
         }
-        let cpu = csv.replace(",98,96,", ",100,61,").replace("thread 4242,71,", "thread 4242,98,");
+        let cpu = csv
+            .replace(",98,96,", ",100,61,")
+            .replace("thread 4242,71,", "thread 4242,98,");
         let silent = summarise(&log, Some(&cpu.replace(",100,61,", ",100,0,")), 60.0);
         let missing = figures(&silent, &summary_json(&silent)).unwrap();
         assert_eq!(missing.gpu_3d_pct, None);
@@ -2845,8 +2904,14 @@ mod tests {
         let t = report_text(&r, made);
         assert!(t.starts_with("ViCity Benchmark 2026.12.11.2 (scenario bench, vicity-benchmark/1), 2026-12-11 12:00 UTC\n"), "{t}");
         assert!(t.contains("average 55.9 fps, median 55.6, 1% low 43.0, 0.1% low 38.2; longest frame 61.0 ms, 1 frames over 50 ms"), "{t}");
-        assert!(t.contains("GPU-bound (game GPU 3D 95%) · busiest thread 62% of a core (thread 1234)"), "{t}");
-        assert!(t.contains("P50 17.9 · P95 21.3 · P99 23.3 · 31.5% within 16.67 ms"), "{t}");
+        assert!(
+            t.contains("GPU-bound (game GPU 3D 95%) · busiest thread 62% of a core (thread 1234)"),
+            "{t}"
+        );
+        assert!(
+            t.contains("P50 17.9 · P95 21.3 · P99 23.3 · 31.5% within 16.67 ms"),
+            "{t}"
+        );
         assert!(
             t.contains("NOT COMPARABLE: shaders were still being compiled"),
             "{t}"

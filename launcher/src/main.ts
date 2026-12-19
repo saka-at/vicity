@@ -15,8 +15,11 @@ import { detailState, type Presets } from "./detail";
 import { noPickHeading, noPickReason, tuneRow, type TuneReport, type TuneRun } from "./tune";
 import { displayPlan, outputModes, outputPatch } from "./display";
 import { logo } from "./logo";
+import { ackParts, canApply, changing, modesFor, planRows, type PlanKind, type PlanRow, type PlanSlotInfo, type SaveMode, type SavePlan } from "./saveplan";
 import guides from "./guides.json";
 import catalog from "./discover.json";
+import compatData from "./compat.json";
+import { installState, refreshState, testedWith, testVersion, upstreamOf, type Compat, type Installed, type Releases } from "./modstatus";
 import { DEFAULTS, PAGES, PROFILES, STAR, choiceLists, findSetting, helpOf, labelOf, unstar, type Ctx, type Setting } from "./schema";
 import { escape as esc, languageCode, setLanguage, t, th, tn } from "./i18n";
 
@@ -96,6 +99,22 @@ const demoBoot = (): Boot => ({
   },
   support: new URLSearchParams(location.search).get("support") !== "0",
 });
+/** A made-up preview of a restore: one slot replaced, one added, the profile kept. */
+function demoPlan() {
+  const [auto, , imported, night] = demoSaves().slots;
+  const part = (name: string, action: string) => ({ name, action, filesBefore: 2, filesAfter: 2, sizeBefore: 41_000, sizeAfter: 41_000 });
+  return {
+    token: "demo", mode: "full", origin: "manifest", checked: 9, differ: 0, extra: 0, problems: [], listBad: false, ack: false, from: "",
+    slots: [
+      { slot: auto.slot, action: "replace", before: auto, after: { ...auto, percent: 6.1, saved: auto.saved - 7200 }, sizeBefore: 1_900_000, sizeAfter: 1_850_000 },
+      { slot: imported.slot, action: "same", before: imported, after: imported, sizeBefore: 2_100_000, sizeAfter: 2_100_000 },
+      { slot: night.slot, action: "add", before: null, after: night, sizeBefore: 0, sizeAfter: 1_700_000 },
+    ],
+    profiles: [part("Player", "same"), part("SettingsProfileSettings", "same")],
+    other: { ...part("other", "none"), filesBefore: 0, filesAfter: 0 }, storage: { ...part("storage", "none"), filesBefore: 0, filesAfter: 0 },
+    choices: [auto, imported, night], changes: 2, backup: true, warnings: [],
+  };
+}
 /** Made-up saves, dated from now. */
 function demoSaves() {
   const now = Math.floor(Date.now() / 1000);
@@ -200,12 +219,15 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     save_logs: "C:\\Users\\you\\Desktop\\vicity-logs-20261210-101500.zip",
     cache_info: { path: "C:\\Users\\you\\AppData\\Local\\vicity\\cache", bytes: demoState === "newcache" ? 0 : 2.3e9, files: demoState === "newcache" ? 0 : 41000, hasPipelines: demoState !== "newcache" },
     check_game_dir: { exe: "game.exe", titleId: "1A2B3C4D" },
-    list_saves: demoSaves(), backup_saves: "20261210-101500", restore_backup: null, delete_backup: null, import_saves: 3,
+    list_saves: demoSaves(), backup_saves: "20261210-101500", delete_backup: null,
+    saves_plan: demoPlan(), saves_apply: { backup: "20261210-101501", changes: 2 },
     export_saves: "C:\\Users\\you\\Desktop\\ViCity-saves-20261210-101500.zip",
     update_kept: demoState === "kept" ? { from: "2026.12.09.2", to: "2026.12.09.3", state: "started" } : null,
     update_page: null, update_install: null, update_go_back: null,
     setup_checks: demoChecks(), setup_open: null, setup_fix: t("pcsetup.fix.done", { file: "pagefile-before-20261210-101500.txt" }),
-    mods_versions: Object.fromEntries(catalog.map((mod) => [mod.id, mod.version])),
+    mods_versions: { answered: true, checked: Math.floor(Date.now() / 1000), versions: Object.fromEntries(catalog.slice(0, 7).map((mod) => [mod.id, mod.version])) },
+    mods_installed: Object.fromEntries(catalog.map((mod, i) => [mod.id, i % 3 ? { found: false, folder: "", enabled: false, version: "" }
+      : { found: true, folder: mod.loader === "native" ? "mods" : `bin\\${mod.loader}`, enabled: true, version: mod.loader === "scripts" ? "" : mod.version.replace(/^v/, "") }])),
     mods_list: demoState === "nomods" ? { mods: [], folders: demoMods().folders } : demoMods(), mods_set: null, mods_remove: [], mods_inspect: demoAdd, mods_add: [], mods_forget: null,
     verify_quick: demoCheck(), verify_full: demoCheck(), verify_stop: null, verify_ack: null,
     slots_list: [{ num: 1, saved: "2026-12-09T21:40:12", profile: "High" }, null, { num: 3, saved: "2026-11-30T18:02:55", profile: "Auto" }, null],
@@ -216,8 +238,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
       { file: "Prologue.zip", name: "Prologue", size: 1_850_000 }, { file: "Chapter 2.zip", name: "Chapter 2", size: 2_410_000 },
       { file: "70 Percent.zip", name: "70 Percent", size: 6_200_000 }, { file: "100 Percent.zip", name: "100 Percent", size: 7_900_000 },
     ],
-    load_preset: 3,
-    other_install: { from: "D:\\Games\\vicity-old\\data\\1A2B3C4D", slots: demoSaves().slots, storage: true }, import_other: "D:\\Games\\vicity-old\\data\\1A2B3C4D",
+    other_install: { from: "D:\\Games\\vicity-old\\data\\1A2B3C4D", slots: demoSaves().slots, storage: true },
     cache_move_plan: { from: "C:\\Users\\you\\AppData\\Local\\vicity\\cache", to: "D:\\Games\\vicity-cache", bytes: 2.3e9, files: 41000, same: false, existing: 0 },
     cache_move: "D:\\Games\\vicity-cache",
     downloads_state: demoDownloads, get_download: "",
@@ -1703,15 +1724,13 @@ async function loadPreset() {
         go.textContent = t("ui.presets.load_name", { name: list.find((p) => p.file === pick)?.name ?? "" });
       }));
     },
-    onAction: async (id, box) => {
+    onAction: (id, box) => {
       if (id !== "load" || !pick) return;
       if (savesLocked()) { modalError(box, t("ui.presets.running")); return false; }
-      try {
-        await savesDo(t("ui.presets.loading"), () => call<number>("load_preset", { file: pick }));
-      } catch (e) { modalError(box, String(e)); return false; }
     },
   });
-  if (r === "load") toast(t("ui.presets.loaded", { name: list.find((p) => p.file === pick)?.name ?? pick }));
+  if (r !== "load" || !pick) return;
+  await previewSaves({ from: "preset", file: pick }, "preset", list.find((p) => p.file === pick)?.name ?? pick);
 }
 
 async function importOtherInstall() {
@@ -1720,25 +1739,7 @@ async function importOtherInstall() {
   if (typeof path !== "string") return;
   let o: OtherSaves;
   try { o = await call<OtherSaves>("other_install", { path }); } catch (e) { toast(String(e), true); return; }
-  const top = newest(o.slots);
-  const what = o.slots.length
-    ? tn("ui.other.what", o.slots.length, { mission: mission(top!), pct: pctText(top!.percent) })
-    : t("ui.other.what_none");
-  const r = await modal({
-    icon: ICON_IN,
-    title: t("ui.other.title"),
-    body: `<p>${esc(o.storage ? t("ui.other.from_storage", { from: o.from, what }) : t("ui.other.from", { from: o.from, what }))}</p>
-      <p class="fine">${esc(o.storage ? t("ui.other.fine_storage") : t("ui.other.fine"))}</p><div class="err" role="alert"></div>`,
-    buttons: [{ id: "cancel", label: t("ui.other.cancel") }, { id: "import", label: t("ui.other.import"), kind: "acc" }],
-    onAction: async (id, box) => {
-      if (id !== "import") return;
-      if (savesLocked()) { modalError(box, t("ui.saves.running_import")); return false; }
-      try {
-        await savesDo(t("ui.saves.importing"), () => call<string>("import_other", { path, from: o.from }));
-      } catch (e) { modalError(box, String(e)); return false; }
-    },
-  });
-  if (r === "import") toast(t("ui.other.imported", { from: o.from }));
+  await previewSaves({ from: "other", path, expect: o.from }, "other");
 }
 
 // -- the Switches guide --
@@ -2236,6 +2237,8 @@ async function loadSaves() {
   if (JSON.stringify(next) === JSON.stringify(saves) && err === savesErr) return;
   saves = next;
   savesErr = err;
+  // An Undo whose backup is gone (deleted here or by hand) is not offered.
+  if (saveReceipt && next && !next.backups.some((b) => b.kind === "own" && b.id === saveReceipt!.backup)) saveReceipt = null;
   if (page === "saves") render();
 }
 
@@ -2311,6 +2314,7 @@ function savesPage(): string {
       <button class="btn" data-open="saves">${ICON_OPEN}${esc(t("ui.saves.open_folder"))}</button>
       <span class="snote">${note}</span>
     </div>
+    ${receiptHtml()}
   </section>`;
   const slots = saves.slots.length
     ? `<section class="card reveal" style="--i:2"><div class="ch"><div><h2>${esc(t("ui.saves.slots"))}</h2><p class="desc">${esc(t("ui.saves.slots_desc"))}</p></div></div>
@@ -2362,11 +2366,12 @@ async function savesAct(a: string) {
 }
 
 async function importSaves() {
+  let picked = "";
   const r = await modal({
     icon: ICON_IN,
     title: t("ui.saves.import_title"),
     body: `<p>${th("ui.saves.import_body", { sarc: "<b>SARC…~</b>", player: "<b>Player~…</b>" })}</p>
-      <p class="fine">${esc(t("ui.saves.replace_fine"))}</p>
+      <p class="fine">${esc(t("ui.plan.import_fine"))}</p>
       <p class="fine">${esc(t("ui.saves.import_other_fine"))}</p><div class="err" role="alert"></div>`,
     buttons: [{ id: "folder", label: t("ui.saves.import_folder"), kind: "lead" }, { id: "other", label: t("ui.saves.import_other") }, { id: "cancel", label: t("ui.saves.cancel") }, { id: "zip", label: t("ui.saves.import_zip"), kind: "acc" }],
     onAction: async (id, box) => {
@@ -2376,44 +2381,215 @@ async function importSaves() {
         : await openDialog(id === "zip" ? { title: t("ui.saves.pick_zip"), filters: [{ name: t("ui.saves.zip_filter"), extensions: ["zip"] }] } : { directory: true, title: t("ui.saves.pick_dir") });
       if (typeof path !== "string") return false;
       if (savesLocked()) { modalError(box, t("ui.saves.running_import")); return false; }
-      modalError(box, "");
-      try {
-        const n = await savesDo(t("ui.saves.importing"), () => call<number>("import_saves", { path }));
-        toast(tn("ui.saves.imported", n));
-      } catch (e) {
-        modalError(box, String(e));
-        return false;
-      }
+      picked = path;
     },
   });
   if (r === "other") await importOtherInstall();
+  else if (picked) await previewSaves({ from: "path", path: picked }, "import");
 }
 
 async function restoreBackup(kind: string, id: string) {
-  const b = saves?.backups.find((x) => x.kind === kind && x.id === id);
-  if (!b || savesLocked() || savesWork) return;
-  const top = newest(b.slots);
-  const at = ago(stampAt(b.stamp));
-  await modal({
-    icon: ICON_BACK,
-    title: t("ui.saves.restore_title"),
-    body: `<p>${top
-      ? th("ui.saves.restore_body_newest", { when: `<b>${esc(at)}</b>`, mission: `<b>${esc(mission(top))}</b>`, pct: esc(pctText(top.percent)) })
-      : th("ui.saves.restore_body", { when: `<b>${esc(at)}</b>` })}</p>
-      <p class="fine">${esc(t("ui.saves.restore_fine"))}</p><div class="err" role="alert"></div>`,
-    buttons: [{ id: "cancel", label: t("ui.saves.cancel") }, { id: "restore", label: t("ui.saves.restore"), kind: "acc" }],
-    onAction: async (a, box) => {
-      if (a !== "restore") return;
+  if (!saves?.backups.some((x) => x.kind === kind && x.id === id)) return;
+  await previewSaves({ from: "backup", kind, id }, "restore");
+}
+
+// -- restore and import: a preview of exactly what changes, then that same plan applied (saves::plan, apply) --
+
+type SaveSource = { from: "backup"; kind: string; id: string } | { from: "path"; path: string }
+  | { from: "other"; path: string; expect: string } | { from: "preset"; file: string };
+interface SaveApplied { backup: string | null; changes: number }
+/** The last change's Undo: the backup it made of what it replaced. */
+let saveReceipt: { text: string; backup: string } | null = null;
+
+function actionLabel(a: string): string {
+  switch (a) {
+    case "add": return t("ui.plan.act.add");
+    case "replace": return t("ui.plan.act.replace");
+    case "remove": return t("ui.plan.act.remove");
+    case "same": return t("ui.plan.act.same");
+    default: return t("ui.plan.act.keep");
+  }
+}
+
+function partName(name: string): string {
+  switch (name) {
+    case "Player": return t("ui.plan.part.player");
+    case "SettingsProfileSettings": return t("ui.plan.part.settings");
+    case "storage": return t("ui.plan.part.storage");
+    default: return t("ui.plan.part.rest");
+  }
+}
+
+function originText(p: SavePlan): string {
+  switch (p.origin) {
+    case "manifest": return tn("ui.plan.origin.manifest", p.checked);
+    case "damaged": return p.listBad ? t("ui.plan.origin.list_bad") : t("ui.plan.origin.damaged", { bad: p.differ, extra: p.extra, n: p.checked });
+    case "legacy": return t("ui.plan.origin.legacy");
+    case "install": return t("ui.plan.origin.install", { from: p.from });
+    default: return t("ui.plan.origin.found");
+  }
+}
+
+const slotLine = (s: PlanSlotInfo) => `${mission(s)} · ${pctText(s.percent)} · ${fullDate(savedAt(s))}`;
+const planFiles = (n: number, bytes: number) => (n ? tn("ui.plan.files", n, { size: size(bytes) }) : t("ui.plan.missing"));
+
+function planRow(r: PlanRow): string {
+  let name: string, was: string, now: string;
+  if (r.slot) {
+    const s = r.slot.after ?? r.slot.before;
+    name = s ? slotName(s) : r.slot.slot;
+    was = r.slot.before ? `${slotLine(r.slot.before)} · ${size(r.slot.sizeBefore)}` : t("ui.plan.missing");
+    now = r.slot.after ? `${slotLine(r.slot.after)} · ${size(r.slot.sizeAfter)}` : t("ui.plan.missing");
+  } else {
+    const p = r.part!;
+    name = partName(p.name);
+    was = planFiles(p.filesBefore, p.sizeBefore);
+    now = planFiles(p.filesAfter, p.sizeAfter);
+  }
+  const detail = r.action === "add" ? now : r.action === "remove" || r.action === "keep" || r.action === "same" ? was
+    : t("ui.plan.was_now", { was, now });
+  return `<div class="plan-row ${changing(r.action) ? "chg" : ""}"><span class="pa ${r.action}">${esc(actionLabel(r.action))}</span>
+    <b>${esc(name)}</b><small title="${esc(detail)}">${esc(detail)}</small></div>`;
+}
+
+function planBody(p: SavePlan | null, err: string, mode: SaveMode, slot: string, choices: PlanSlotInfo[]): string {
+  const pick = mode === "slot" && choices.length
+    ? `<label class="plan-pick">${esc(t("ui.plan.slot"))} <select data-plan-slot>${choices.map((c) =>
+      `<option value="${esc(c.slot)}" ${c.slot === slot ? "selected" : ""}>${esc(`${slotName(c)} · ${mission(c)}`)}</option>`).join("")}</select></label>`
+    : "";
+  if (!p) return `${pick}<p class="fine">${esc(err || t("ui.plan.reading"))}</p>`;
+  const notes = [p.changes ? tn("ui.plan.changes", p.changes) : t("ui.plan.nothing")];
+  if (p.changes) notes.push(p.backup ? t("ui.plan.backup") : t("ui.plan.no_backup"));
+  if (p.warnings.includes("no_profile")) notes.push(t("ui.plan.no_profile"));
+  return `${pick}<p class="fine ${p.origin === "manifest" || p.origin === "install" ? "" : "warn"}">${esc(originText(p))}</p>
+    <div class="plan-rows">${planRows(p).map(planRow).join("")}</div>
+    ${notes.map((n) => `<p class="fine">${esc(n)}</p>`).join("")}`;
+}
+
+/** Paths shown at once in the second confirmation; the rest open with one click. */
+const ACK_SHOWN = 20;
+
+/** The second confirmation of a source that cannot be confirmed complete: every path missing, changed or not listed
+ *  (the first ones shown, all of them a click away), before anything is used. */
+function ackHtml(p: SavePlan): string {
+  const { differ, extra } = ackParts(p);
+  const li = (paths: string[]) => paths.map((x) => `<li><code>${esc(x)}</code></li>`).join("");
+  const list = (key: string, paths: string[]) => !paths.length ? ""
+    : `<p>${esc(t(key))}</p><ul>${li(paths.slice(0, ACK_SHOWN))}</ul>${paths.length > ACK_SHOWN
+      ? `<details><summary>${esc(tn("ui.plan.ack.more", paths.length - ACK_SHOWN))}</summary><ul>${li(paths.slice(ACK_SHOWN))}</ul></details>` : ""}`;
+  return `<p><b>${esc(t("ui.plan.ack.lead"))}</b></p>
+    ${p.origin === "legacy" ? `<p>${esc(t("ui.plan.ack.legacy"))}</p>` : ""}
+    ${p.listBad ? `<p>${esc(t("ui.plan.ack.list_bad"))}</p>` : ""}
+    ${list("ui.plan.ack.differ", differ)}${list("ui.plan.ack.extra", extra)}
+    <p>${esc(t("ui.plan.ack.ask"))}</p>`;
+}
+
+/** Shows what a restore or an import would change, and applies exactly that when confirmed. Whether it did. */
+async function previewSaves(source: SaveSource, kind: PlanKind, label = ""): Promise<boolean> {
+  if (savesWork || modalOpen || savesLocked()) return false;
+  const modes = modesFor(kind);
+  let mode: SaveMode = modes[0];
+  let slot = "";
+  let plan = null as SavePlan | null;
+  let err = "";
+  let choices: PlanSlotInfo[] = [];
+  // The second confirmation (a source that cannot be confirmed complete) was asked for this plan.
+  let acked = false;
+  const fetchPlan = async () => {
+    plan = null;
+    acked = false;
+    try {
+      plan = await call<SavePlan>("saves_plan", { source, mode, slot: mode === "slot" ? slot || null : null });
+      err = "";
+      if (plan.choices.length) choices = plan.choices;
+    } catch (e) { err = String(e); }
+  };
+  await fetchPlan();
+  if (!plan && modes.length === 1) { toast(err, true); return false; }
+  const title = { restore: t("ui.plan.title.restore"), import: t("ui.plan.title.import"), other: t("ui.plan.title.import"), preset: t("ui.plan.title.preset"), undo: t("ui.plan.title.undo") }[kind];
+  const goLabel = kind === "import" || kind === "other" ? t("ui.plan.apply.import") : kind === "preset" ? t("ui.plan.apply.preset") : t("ui.plan.apply.restore");
+  const modeName = (m: SaveMode) => m === "full" ? [t("ui.plan.mode.full"), t("ui.plan.mode.full_fine")]
+    : m === "story" ? [t("ui.plan.mode.story"), t("ui.plan.mode.story_fine")] : [t("ui.plan.mode.slot"), t("ui.plan.mode.slot_fine")];
+  const modeButtons = modes.length > 1
+    ? `<div class="presets plan-modes" role="radiogroup">${modes.map((m) => `<button class="preset" role="radio" aria-checked="false" data-plan-mode="${m}"><b>${esc(modeName(m)[0])}</b><small>${esc(modeName(m)[1])}</small></button>`).join("")}</div>`
+    : "";
+  let applied = null as SaveApplied | null;
+  const draw = (box: HTMLElement) => {
+    box.querySelectorAll<HTMLButtonElement>("[data-plan-mode]").forEach((b) => {
+      const on = b.dataset.planMode === mode;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", String(on));
+    });
+    box.querySelector<HTMLElement>(".plan")!.innerHTML = planBody(plan, err, mode, slot, choices);
+    const ack = box.querySelector<HTMLElement>(".plan-ack")!;
+    ack.hidden = !(acked && plan);
+    ack.innerHTML = acked && plan ? ackHtml(plan) : "";
+    const go = box.querySelector<HTMLButtonElement>('[data-m="go"]')!;
+    go.disabled = !canApply(plan);
+    go.textContent = acked ? t("ui.plan.ack.go") : goLabel;
+    const sel = box.querySelector<HTMLSelectElement>("[data-plan-slot]");
+    if (sel) sel.onchange = async () => { slot = sel.value; await fetchPlan(); draw(box); };
+  };
+  const r = await modal({
+    icon: kind === "restore" || kind === "undo" ? ICON_BACK : ICON_IN,
+    wide: true,
+    title,
+    body: `${label ? `<p>${esc(label)}</p>` : ""}${modeButtons}<div class="plan" aria-live="polite"></div><div class="plan-ack" role="alert" hidden></div><div class="err" role="alert"></div>`,
+    buttons: [{ id: "cancel", label: t("ui.saves.cancel") }, { id: "go", label: goLabel, kind: "acc" }],
+    onOpen: (box) => {
+      box.querySelectorAll<HTMLButtonElement>("[data-plan-mode]").forEach((b) => (b.onclick = async () => {
+        mode = b.dataset.planMode as SaveMode;
+        if (mode === "slot" && !slot) slot = choices[0]?.slot ?? "";
+        modalError(box, "");
+        draw(box);
+        await fetchPlan();
+        draw(box);
+      }));
+      draw(box);
+    },
+    onAction: async (id, box) => {
+      if (id !== "go") return;
+      const p: SavePlan | null = plan;
+      if (!p || !canApply(p)) return false;
       if (savesLocked()) { modalError(box, t("ui.saves.running_restore")); return false; }
+      // Not confirmed complete: a second, separate confirmation that names what is missing or changed.
+      if (p.ack && !acked) {
+        acked = true;
+        modalError(box, "");
+        draw(box);
+        return false;
+      }
       try {
-        await savesDo(t("ui.saves.restoring"), () => call<string | null>("restore_backup", { kind, id }));
-        toast(t("ui.saves.restored", { when: at }));
+        applied = await savesDo(kind === "import" || kind === "other" ? t("ui.saves.importing") : t("ui.saves.restoring"),
+          () => call<SaveApplied>("saves_apply", { source, mode, slot: mode === "slot" ? slot || null : null, token: p.token, ack: p.ack && acked }));
       } catch (e) {
+        // (The saves or the source changed since the preview: the new preview is shown with the error.)
+        await fetchPlan();
+        draw(box);
         modalError(box, String(e));
         return false;
       }
     },
   });
+  if (r !== "go" || !applied) return false;
+  const done: SaveApplied = applied;
+  const text = kind === "import" || kind === "other" ? t("ui.plan.done.import") : kind === "preset" ? t("ui.plan.done.preset") : t("ui.plan.done.restore");
+  saveReceipt = done.backup ? { text, backup: done.backup } : null;
+  toast(text);
+  if (page === "saves") render();
+  return true;
+}
+
+function receiptHtml(): string {
+  if (!saveReceipt) return "";
+  const when = fullDate(stampAt(saveReceipt.backup));
+  return `<div class="receipt"><span>${esc(saveReceipt.text)} ${esc(t("ui.plan.receipt", { when }))}</span>
+    <button class="btn sm" data-undo="${esc(saveReceipt.backup)}" ${savesLocked() || savesWork ? "disabled" : ""}>${ICON_BACK}${esc(t("ui.plan.undo"))}</button></div>`;
+}
+
+/** Undo: the backup the last change made, restored whole (with its own preview). */
+async function undoSaves(id: string) {
+  await previewSaves({ from: "backup", kind: "own", id }, "undo", t("ui.plan.undo_lead"));
 }
 
 async function deleteBackup(id: string) {
@@ -2512,8 +2688,14 @@ function modRow(m: Mod): string {
 let discover = false;
 let modQuery = "";
 let modKind = "all";
-let versions: Record<string, string> = {};
-let releases: "updating" | "unavailable" | "current" | "" = "";
+/** The last refresh of the release tags (null: not asked yet), and each card's copy in the install (null: not read). */
+let releaseData: Releases | null = null;
+let releasesBusy = false;
+let installedMods: Record<string, Installed> | null = null;
+let installedReading = false;
+/** The last read of the install's mods failed: nothing is known of what is installed. */
+let installedFailed = false;
+const compat = compatData as Compat;
 const categories = ["all", "native", "plugins", "scripts"] as const;
 function categoryName(kind: string) {
   switch (kind) {
@@ -2525,38 +2707,109 @@ function categoryName(kind: string) {
 }
 
 async function checkReleases() {
-  if (releases === "updating") return;
-  releases = "updating";
+  if (releasesBusy) return;
+  releasesBusy = true;
   render();
   try {
-    versions = await call<Record<string, string>>("mods_versions");
+    releaseData = await call<Releases>("mods_versions");
   } catch {
-    versions = {};
+    releaseData = { answered: false, checked: Math.floor(Date.now() / 1000), versions: {} };
   }
-  releases = Object.keys(versions).length ? "current" : "unavailable";
+  releasesBusy = false;
   if (page === "mods" && discover) render();
+}
+
+/** Reads where each card's file is in the install (once per visit of the tab; Add mod and removals change it). */
+async function readInstalled() {
+  if (installedReading || !boot.rootOk) return;
+  installedReading = true;
+  try { installedMods = await call<Record<string, Installed>>("mods_installed"); installedFailed = false; } catch { installedMods = {}; installedFailed = true; }
+  installedReading = false;
+  if (page === "mods" && discover) render();
+}
+
+const timeText = (secs: number) => new Date(secs * 1000).toLocaleTimeString(dateLocale(), { hour: "2-digit", minute: "2-digit" });
+
+/** A card's four facts: bundled, upstream (with where and when), installed, tested here. */
+function cardStatus(item: (typeof catalog)[number]): string {
+  const up = upstreamOf(item.id, releaseData, compat);
+  const inst = installedMods?.[item.id];
+  const state = installState(inst, up);
+  const upText = !up ? t("ui.discover.unknown")
+    : up.source === "portwatch" ? t("ui.discover.up_portwatch", { version: up.version, time: timeText(up.checked) })
+      : t("ui.discover.up_noted", { version: up.version, date: up.noted });
+  const where = inst?.folder ?? "";
+  // Not read yet, or the read failed: nothing is said of the installed copy, nor of a test of it.
+  const unread = installedFailed ? t("ui.discover.read_failed") : t("ui.discover.reading");
+  const instText = state === "unread" ? unread
+    : state === "missing" ? t("ui.discover.not_found")
+      : state === "unknown" ? t("ui.discover.version_unknown", { folder: where })
+        : state === "matches" ? t("ui.discover.inst_matches", { version: inst!.version, folder: where })
+          : state === "differs" ? t("ui.discover.inst_differs", { version: inst!.version, folder: where })
+            : t("ui.discover.inst_known", { version: inst!.version, folder: where });
+  const rec = testedWith(item.id, testVersion(inst, up), boot.version ?? "", item.loader, compat.tested);
+  const testText = state === "unread" ? unread : !rec ? t("ui.discover.not_tested")
+    : rec.result === "works" ? t("ui.discover.tested_works", { vicity: rec.vicity, date: rec.date, version: rec.version })
+      : t("ui.discover.tested_fails", { vicity: rec.vicity, date: rec.date, version: rec.version });
+  const fact = (k: string, v: string) => `<div><dt>${esc(k)}</dt><dd title="${esc(v)}">${esc(v)}</dd></div>`;
+  return `<dl class="mod-facts">${fact(t("ui.discover.bundled"), item.version)}${fact(t("ui.discover.upstream"), upText)}${fact(t("ui.discover.installed"), instText)}${fact(t("ui.discover.tested"), testText)}</dl>`;
+}
+
+/** Candidates waiting for a test: links and what to check. Nothing here is installed or turned on. */
+function queueSection(): string {
+  const policy = (p: string) => p === "opt-in" ? t("ui.compat.policy.opt_in") : p === "manual" ? t("ui.compat.policy.manual") : t("ui.compat.policy.guide");
+  const check = (c: string) => {
+    switch (c) {
+      case "build": return t("ui.compat.check.build");
+      case "settings": return t("ui.compat.check.settings");
+      case "visual": return t("ui.compat.check.visual");
+      case "vise09": return t("ui.compat.check.vise09");
+      case "input": return t("ui.compat.check.input");
+      case "loader_asi": return t("ui.compat.check.loader_asi");
+      case "conflict_fp": return t("ui.compat.check.conflict_fp");
+      case "config": return t("ui.compat.check.config");
+      case "audio": return t("ui.compat.check.audio");
+      case "no_installer": return t("ui.compat.check.no_installer");
+      default: return t("ui.compat.check.backup_saves");
+    }
+  };
+  const rows = compat.queue.map((q) => {
+    const rec = testedWith(q.id, q.version, boot.version ?? "", q.loader, compat.tested);
+    return `<article><div class="mod-kind">${esc(policy(q.policy))}<span>${esc(rec ? (rec.result === "works" ? t("ui.discover.tested_works", { vicity: rec.vicity, date: rec.date, version: rec.version }) : t("ui.discover.tested_fails", { vicity: rec.vicity, date: rec.date, version: rec.version })) : t("ui.discover.not_tested"))}</span></div>
+      <h3>${esc(q.name)}</h3><div class="mod-by">${esc(q.repo.split("/")[0])} <span>${esc(q.version)}</span></div>
+      <ul class="mod-checks">${q.checks.map((c) => `<li>${esc(check(c))}</li>`).join("")}</ul>
+      <button class="btn sm" data-setup-link="queue:${esc(q.id)}">${esc(t("ui.discover.source"))}${ICON_OPEN}</button></article>`;
+  }).join("");
+  return `<div class="mod-queue"><h2>${esc(t("ui.compat.title"))}</h2><p class="desc">${esc(t("ui.compat.desc", { date: compat.noted }))}</p>
+    <div class="mod-grid">${rows}</div></div>`;
 }
 
 function discoverPage(): string {
   const vise = findSetting("ModMenu");
-  const present = new Set(modList?.mods.map((item) => item.name.toLowerCase()));
+  if (!installedMods) void readInstalled();
   const items = catalog.map((item, index) => {
     const native = item.loader === "native";
     const loader = native ? categoryName(item.loader) : `VISE · ${categoryName(item.loader)}`;
     const extra = item.requires ? t("ui.discover.needs", { loader: item.requires }) : "";
-    const match = native && present.has(item.file.toLowerCase());
+    const match = !!installedMods?.[item.id]?.found;
     return `<article data-catalog="${index}">
       <div class="mod-kind">${esc(loader)}${match ? `<span>${esc(t("ui.discover.match"))}</span>` : ""}</div>
       <h3>${esc(item.name)}</h3>
-      <div class="mod-by">${esc(item.repo.split("/")[0])} <span title="${esc(t("ui.discover.latest"))}">${esc(versions[item.id] ?? item.version)}</span></div>
+      <div class="mod-by">${esc(item.repo.split("/")[0])}</div>
       <div class="mod-file">${esc(item.file)}${extra ? ` · ${esc(extra)}` : ""}</div>
+      ${cardStatus(item)}
       <button class="btn sm" data-setup-link="mod:${esc(item.id)}">${esc(t("ui.discover.source"))}${ICON_OPEN}</button>
     </article>`;
   }).join("");
   const controls = categories.map((kind) =>
     `<button data-kind="${kind}" aria-pressed="${kind === modKind}">${esc(categoryName(kind))}</button>`).join("");
-  const status = releases === "current" ? t("ui.discover.current") : releases === "updating"
-    ? t("ui.discover.updating") : releases === "unavailable" ? t("ui.discover.unavailable") : "";
+  const answered = releaseData ? Object.keys(releaseData.versions).length : 0;
+  const status = releasesBusy ? t("ui.discover.updating") : {
+    none: t("ui.discover.not_checked"),
+    offline: t("ui.discover.unavailable"),
+    partial: t("ui.discover.partial", { n: answered, total: catalog.length, time: timeText(releaseData?.checked ?? 0) }),
+    full: t("ui.discover.current_at", { time: timeText(releaseData?.checked ?? 0) }),
+  }[refreshState(releaseData, catalog.length)];
   return `<section class="card catalog reveal" data-k="catalog" style="--i:1">
     <div class="ch"><p class="desc">${esc(t("ui.discover.description"))}</p>
       <button class="btn sm" data-setup-link="portwatch">${esc(t("ui.discover.portwatch"))}${ICON_OPEN}</button></div>
@@ -2572,15 +2825,17 @@ function discoverPage(): string {
         <div>${["scripts", "plugins"].map(folder => `<button class="btn sm" data-open="${folder}">${ICON_OPEN}${esc(t("ui.discover.open", { folder: "bin\\" + folder }))}</button>`).join("")}</div></div>
     </div>
     ${vise ? `<div class="rows" data-vise-toggle>${row(vise)}</div>` : ""}
-    <div class="mod-releases"><button class="btn sm" data-refresh-tags ${releases === "updating" ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.discover.refresh"))}</button>
+    <div class="mod-releases"><button class="btn sm" data-refresh-tags ${releasesBusy ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.discover.refresh"))}</button>
       <span role="status">${esc(status)}</span></div>
     <div class="mod-grid">${items}</div><p class="mod-empty" hidden>${esc(t("ui.discover.empty"))}</p>
+    ${queueSection()}
   </section>`;
 }
 
 function bindCatalog(host: HTMLElement) {
   host.querySelectorAll<HTMLButtonElement>("[data-library]").forEach(b => b.onclick = () => {
     discover = b.dataset.library === "discover";
+    if (discover) installedMods = null;
     render();
   });
   const root = host.querySelector<HTMLElement>(".catalog");
@@ -3935,6 +4190,7 @@ function wire(m: HTMLElement) {
     restoreBackup(kind, id.join(":"));
   }));
   m.querySelectorAll<HTMLButtonElement>("[data-delete]").forEach((b) => (b.onclick = () => deleteBackup(b.dataset.delete!)));
+  m.querySelectorAll<HTMLButtonElement>("[data-undo]").forEach((b) => (b.onclick = () => void undoSaves(b.dataset.undo!)));
   if (page === "mods") bindCatalog(m);
   m.querySelectorAll<HTMLButtonElement>("[data-mods]").forEach((b) => (b.onclick = () => modsAct(b.dataset.mods!)));
   m.querySelectorAll<HTMLButtonElement>("[data-mod-sw]").forEach((b) => (b.onclick = () => modToggle(b.dataset.modSw!)));

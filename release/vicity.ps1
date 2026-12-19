@@ -1558,8 +1558,60 @@ function Get-Anr {
     finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
+# The saves' lock: data\<title id>\vicity-saves.lock, open for one program alone. vicity.exe holds it while it
+# changes the saves (a restore, an import, Undo, a backup), while Tune or the Benchmark has them, and from Play's
+# bundled save to the game's start; this launcher holds it the same way. $null when another program holds it.
+function Enter-SavesLock {
+    $dir = Join-Path $Root "data\$TitleId"
+    try {
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        [IO.File]::Open((Join-Path $dir 'vicity-saves.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    } catch { $null }
+}
+function Exit-SavesLock($lock) {
+    if (-not $lock) { return }
+    $path = $lock.Name
+    $lock.Dispose()
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+}
+# A change of the saves vicity.exe was cut short in (its journal, or folders it set aside) and has not finished:
+# only vicity.exe finishes it, and nothing here touches the saves or starts the game until then.
+function Test-SavesPending {
+    $dir = Join-Path $Root "data\$TitleId"
+    foreach ($f in 'vicity-swap.json', 'vicity-swap.vicity-part') { if (Test-Path -LiteralPath (Join-Path $dir $f)) { return $true } }
+    foreach ($n in 'saves', 'storage') {
+        foreach ($w in 'new', 'old', 'undone') { if (Test-Path -LiteralPath (Join-Path $dir "$n.vicity-$w")) { return $true } }
+    }
+    $false
+}
+# Takes the saves' lock for this launcher ($script:SavesLock) unless it holds it already: $false, with why shown,
+# while vicity.exe holds it or a change it was cut short in waits.
+function Enter-Saves {
+    if ($script:SavesLock -or -not $TitleId) { return $true }
+    $lock = Enter-SavesLock
+    if (-not $lock) {
+        Show-Msg "vicity.exe is using the saves right now (a restore, an import, Tune or the Benchmark).`nWait until it is done, then try again." 'OK' 'Warning' | Out-Null
+        return $false
+    }
+    if (Test-SavesPending) {
+        Exit-SavesLock $lock
+        Show-Msg "A change of the saves in vicity.exe was cut short and is not finished yet. Nothing was changed.`nStart vicity.exe and open Saves once: it finishes the change. Then try again." 'OK' 'Warning' | Out-Null
+        return $false
+    }
+    $script:SavesLock = $lock
+    $true
+}
+function Exit-Saves { Exit-SavesLock $script:SavesLock; $script:SavesLock = $null }
+
+# Play: the saves' lock held from before the bundled save to the game's start (vicity.exe's Play holds it the same
+# way), so that neither launcher changes the saves while the other starts the game.
 function Start-Game($s, $hw) {
     if (-not (Test-Ready $s)) { return }
+    if (-not (Enter-Saves)) { return }
+    try { Start-GameHeld $s $hw } finally { Exit-Saves }
+}
+
+function Start-GameHeld($s, $hw) {
     # A newer build put beside the exe while the game ran (it cannot be replaced then) takes its place now.
     if (Test-Path -LiteralPath "$Exe.new") { Move-Item -LiteralPath "$Exe.new" $Exe -Force }
     Remove-OldMods
@@ -1703,6 +1755,15 @@ function Test-SaveZipSize($zip) {
 # $preset: a save preset (Load Save Preset), story slots only: unpacked within a save's size, and with no profile of
 # its own the player's (Player~, SettingsProfileSettings~) stays, else the game opens with its first-start screens.
 function Import-SaveFrom($file, $quiet, $preset) {
+    # Under the saves' lock (held already when Play puts its bundled save in place).
+    $ownLock = -not $script:SavesLock
+    if (-not (Enter-Saves)) { return }
+    # Not under Play: the game may run (started by vicity.exe), and saves as it likes.
+    if ($ownLock -and (Get-Process vicity-engine, jaxe -ErrorAction SilentlyContinue)) {
+        Show-Msg 'Close the game first, then import saves.' 'OK' 'Warning' | Out-Null
+        Exit-Saves
+        return
+    }
     $data = Join-Path $Root 'data'; $id = $TitleId
     $d = [pscustomobject]@{ FileName = $file }
     $here = Join-Path $data $id
@@ -1750,7 +1811,10 @@ function Import-SaveFrom($file, $quiet, $preset) {
         $kept = if (Test-Path -LiteralPath $backup) { "`nThe previous save was moved to $backup." } else { '' }
         if (-not $quiet) { Show-Msg "Imported $what.$kept" | Out-Null }
     } catch { if (-not $quiet) { Show-Msg "Import failed: $($_.Exception.Message)" 'OK' 'Error' | Out-Null } }
-    finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
+    finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($ownLock) { Exit-Saves }
+    }
 }
 
 function ConvertTo-Version($tag) { if ("$tag" -match '^v?(\d+(\.\d+){1,3})') { [version]$Matches[1] } }
