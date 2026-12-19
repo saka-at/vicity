@@ -45,9 +45,12 @@ The first two commands always exit 2 for this unvalidated schema.
 `vicity-diagnostic-result/2` reports tested 0, usable diagnostics out
 of seven, paired B minus A and individual reasons. No winner.
 Read the diagnostic table only after checking lab exit and restoration.
-The optional third command checks ordinary whole-run comparability and
-cannot name a winner for Full7. It refuses runs flagged with failed
-scenes. It cannot verify external images or the checkpoint cards.
+The optional third command also exits 2 for Full7. A matching pair keeps
+`comparable=true` and its diagnostic figures, with `refused=true` and no
+winner. Failed scenes prevent even that pooled comparison. Standalone
+compare cannot verify external images or the checkpoint cards.
+For ordinary admitted runs, exit 0 still allows a statistical no-verdict
+result, for example when there are too few pairs.
 
 The diagnostic reader requires the exact definition digest, normalized
 scenario input, native 1440p audit, consistent lane, observer and builds,
