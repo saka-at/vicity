@@ -40,6 +40,14 @@ mod destinations;
 mod stats;
 mod store;
 
+#[cfg(not(feature = "diagnostics"))]
+pub(super) fn report_identity() {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("VICITY_DSTORAGE_CACHE_STATS").is_some_and(|v| v == "1")) {
+        store::report_identity();
+    }
+}
+
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -770,9 +778,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         #[cfg(feature = "diagnostics")]
         vicity_gpu::on_report(stats::report);
         #[cfg(not(feature = "diagnostics"))]
-        if std::env::var_os("VICITY_DSTORAGE_CACHE_STATS").is_some_and(|v| v == "1") {
-            vicity_gpu::on_every_report(store::report_identity);
-        }
+        super::gameinput::register_reports();
     });
     Some(scheduler)
 }
@@ -1487,6 +1493,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let wanted = store::wanted(request, file, raw.as_deref());
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let Some(stored) = &stored && !store::check() {
+        if let Some(raw) = &raw {
+            store::identity_hit(raw.len());
+        }
         let bytes = stored.bytes();
         let n = bytes.len().min(size);
         stats::timed(Phase::Write, || {
