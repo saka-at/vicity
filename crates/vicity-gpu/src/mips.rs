@@ -371,6 +371,9 @@ struct Change<H = Hosted> {
     hosted: Option<Arc<H>>,
     /// Its buffers not yet landed and detiled.
     open: u32,
+    /// Its reads in all (diagnostics: [`FIRST_SPLIT`]).
+    #[cfg(feature = "diagnostics")]
+    reads: u32,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
     done: crate::host::FastSet<(u32, u32)>,
@@ -900,6 +903,8 @@ fn open_change<H: MipTexture>(store: &mut Store<H>, r: &mut Record<H>, first: u3
         shape,
         hosted,
         open: 0,
+        #[cfg(feature = "diagnostics")]
+        reads: 0,
         issued: false,
         done: Default::default(),
         cpu_slices: BTreeMap::new(),
@@ -1116,6 +1121,10 @@ fn read_into_as(handle: u64, offset: u64, len: u64, old: bool) -> *mut u8 {
                     }
                     Some(c) => {
                         c.open += 1;
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            c.reads += 1;
+                        }
                         Some(c.id)
                     }
                     None => {
@@ -2636,6 +2645,13 @@ fn complete<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>,
     }
     // (Counted once it is exchanged: review r3 of #83b, R4.)
     add(CARD_COPIES, subresources.len() as u64);
+    // A handle's first texture whose uploads more than one drain may have
+    // sent some of: more than one read, or a piece retried (review r5 of
+    // #83b, H1: it is not sent before the drain that takes its exchange).
+    #[cfg(feature = "diagnostics")]
+    if r.shown.is_none() && (c.reads > 1 || c.tries > 0) {
+        add(FIRST_SPLIT, 1);
+    }
     #[cfg(feature = "diagnostics")]
     add(CARD_BYTES, bytes);
     H::exchange(handle, r, c.first, shape.clone(), hosted.clone(), subresources);
@@ -3794,7 +3810,11 @@ const CANCELLED: usize = 51;
 const KEPT_GIVEN_UP: usize = 52;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] // (`VICITY_MIP_FAULT`, diagnostics builds)
 const NO_UPLOAD_FAULT: usize = 53;
-const COUNTS: usize = 54;
+/// Handles' first textures exchanged after more than one read, or with a
+/// piece retried (diagnostics builds; review r5 of #83b).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+const FIRST_SPLIT: usize = 54;
+const COUNTS: usize = 55;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3834,7 +3854,8 @@ pub(crate) fn line(frames: f64) {
                  {:.2}, slots listed to be made again by drains {:.1}; resource objects asked for at a handle {:.2}; retries of changes \
                  {:.2}, given up {:.2}, textures made before their change was shown {:.2}, changes cancelled by a \
                  newer one {:.2}, given up over the kept bytes' cap {:.2}, upload memory refused by \
-                 VICITY_MIP_FAULT {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
+                 VICITY_MIP_FAULT {:.2}; handles' first textures after more than one read or with a piece retried \
+                 {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
                 c[GROWN],
@@ -3862,6 +3883,7 @@ pub(crate) fn line(frames: f64) {
                 c[CANCELLED],
                 c[KEPT_GIVEN_UP],
                 c[NO_UPLOAD_FAULT],
+                c[FIRST_SPLIT],
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
