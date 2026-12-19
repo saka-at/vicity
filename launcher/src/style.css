@@ -1604,3 +1604,19 @@ input[type="range"]::-webkit-slider-thumb { width: 11px; height: 18px; border-ra
 .find-scopes button:hover { color: var(--ink); background: var(--edge); }
 .find-scopes button[aria-pressed="true"] { background: var(--grad); color: var(--on-acc); }
 .find-help { flex: none; }
+
+/* Saves: the preview of a restore or an import (what changes, before anything does), and the Undo receipt. */
+.plan-modes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.plan-pick { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 13px; color: var(--sub); }
+.plan-pick select { flex: 1; min-width: 0; padding: 6px 8px; border-radius: 8px; background: var(--field); color: var(--ink); border: 1px solid var(--edge); }
+.plan-rows { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 10px; max-height: 280px; overflow-y: auto; }
+.plan-row { display: grid; grid-template-columns: 74px 150px minmax(0, 1fr); align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px; background: var(--well); border: 1px solid var(--edge); }
+.plan-row.chg { border-color: var(--edge-hi); }
+.plan-row b { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-row small { font-size: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-row .pa { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--dim); }
+.plan-row .pa.add { color: var(--good); }
+.plan-row .pa.replace { color: var(--amber); }
+.plan-row .pa.remove { color: var(--bad); }
+.modal p.fine.warn { color: var(--amber); }
+.receipt { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 9px 12px; border-radius: 10px; background: var(--well); border: 1px solid var(--edge); font-size: 12.5px; color: var(--sub); }

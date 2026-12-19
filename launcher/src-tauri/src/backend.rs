@@ -618,6 +618,23 @@ async fn with_saves<T: Send + 'static>(
 /// The story slots and every backup.
 #[tauri::command]
 async fn list_saves(handle: AppHandle) -> Reply<saves::Saves> {
+    // A change of the saves cut short (the launcher closed in it) is finished or undone first, when nothing else
+    // uses the saves.
+    let h = handle.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let app = h.state::<App>();
+        let (root, tid) = save_place(&app)?;
+        if saves::interrupted(&root, &tid) {
+            // (Looked at again under the lock: a change running now leaves the same signs until it ends.)
+            let _lock = app.saves_io.lock();
+            saves_free(&app)?;
+            if saves::interrupted(&root, &tid) {
+                saves::recover(&root.join("data").join(&tid));
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await;
     with_saves(handle, SaveUse::Look, |r, t| Ok(saves::list(r, t))).await
 }
 
@@ -626,10 +643,48 @@ async fn backup_saves(handle: AppHandle) -> Reply<String> {
     with_saves(handle, SaveUse::Saves, saves::make_backup).await
 }
 
+/// What a restore or an import would change (read only: nothing but temporary copies is written). One at a time
+/// with the save actions, so that it never reads a change half done.
 #[tauri::command]
-async fn restore_backup(handle: AppHandle, kind: String, id: String) -> Reply<Option<String>> {
+async fn saves_plan(
+    handle: AppHandle,
+    source: saves::Source,
+    mode: saves::Mode,
+    slot: Option<String>,
+) -> Reply<saves::Plan> {
+    with_saves(handle, SaveUse::Backups, move |r, t| {
+        saves::plan(
+            r,
+            t,
+            &source,
+            mode,
+            slot.as_deref(),
+            saves::local_appdata().as_deref(),
+        )
+    })
+    .await
+}
+
+/// Applies the plan the window showed (`token`): refused when the saves or the source changed since. The saves
+/// there now are kept as a backup first; its id is the Undo.
+#[tauri::command]
+async fn saves_apply(
+    handle: AppHandle,
+    source: saves::Source,
+    mode: saves::Mode,
+    slot: Option<String>,
+    token: String,
+) -> Reply<saves::Applied> {
     with_saves(handle, SaveUse::Saves, move |r, t| {
-        saves::restore(r, t, &kind, &id)
+        saves::apply(
+            r,
+            t,
+            &source,
+            mode,
+            slot.as_deref(),
+            &token,
+            saves::local_appdata().as_deref(),
+        )
     })
     .await
 }
@@ -638,15 +693,6 @@ async fn restore_backup(handle: AppHandle, kind: String, id: String) -> Reply<Op
 async fn delete_backup(handle: AppHandle, id: String) -> Reply<()> {
     with_saves(handle, SaveUse::Backups, move |r, t| {
         saves::delete_backup(r, t, &id)
-    })
-    .await
-}
-
-/// Imports a save zip or folder; the number of save folders taken.
-#[tauri::command]
-async fn import_saves(handle: AppHandle, path: String) -> Reply<usize> {
-    with_saves(handle, SaveUse::Saves, move |r, t| {
-        saves::import(r, t, Path::new(&path)).map(|(n, _)| n)
     })
     .await
 }
@@ -1132,30 +1178,11 @@ async fn list_presets(handle: AppHandle) -> Reply<Vec<saves::Preset>> {
     with_saves(handle, SaveUse::Look, |r, _| Ok(saves::presets(r))).await
 }
 
-/// Load Save Preset: the preset `file` in place of the saves (kept as a backup first); the number of save folders.
-#[tauri::command]
-async fn load_preset(handle: AppHandle, file: String) -> Reply<usize> {
-    with_saves(handle, SaveUse::Saves, move |r, t| {
-        saves::load_preset(r, t, &file).map(|(n, _)| n)
-    })
-    .await
-}
-
 /// What another install (its folder, or its vicity-engine.exe) holds for this game.
 #[tauri::command]
 async fn other_install(handle: AppHandle, path: String) -> Reply<saves::Other> {
     with_saves(handle, SaveUse::Look, move |r, t| {
         saves::other_install(r, t, Path::new(&path))
-    })
-    .await
-}
-
-/// Import Save from another install: its saves in place of these (kept as a backup first). `from` is the folder
-/// the window showed.
-#[tauri::command]
-async fn import_other(handle: AppHandle, path: String, from: String) -> Reply<String> {
-    with_saves(handle, SaveUse::Saves, move |r, t| {
-        saves::import_other(r, t, Path::new(&path), &from)
     })
     .await
 }
@@ -2345,9 +2372,9 @@ fn main() {
             save_logs,
             list_saves,
             backup_saves,
-            restore_backup,
+            saves_plan,
+            saves_apply,
             delete_backup,
-            import_saves,
             export_saves,
             open_folder,
             update_check,
@@ -2370,9 +2397,7 @@ fn main() {
             verify_stop,
             verify_ack,
             list_presets,
-            load_preset,
             other_install,
-            import_other,
             reset_game_settings,
             reset_all_settings,
             export_settings,
