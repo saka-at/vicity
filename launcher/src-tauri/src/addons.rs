@@ -79,7 +79,6 @@ const VISE_URL: &str = "https://github.com/letilav0/VISE/releases/download/v0.3.
 const VISE_SHA: &str = "22FF9FFBA72709A61097597B82C5112A81E2294E123D322492BD9913B0493031";
 const VISE_REPO: &str = "letilav0/VISE";
 static NAMED_CHECKED: AtomicBool = AtomicBool::new(false);
-static LATEST_TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static VISE_CHECKED: AtomicBool = AtomicBool::new(false);
 
 /// Copies the folder that has `vise_core.dll` in the unpacked zip into vise\.
@@ -218,9 +217,6 @@ fn download_release(d: &Dirs, release: &str) {
         let tag = r["tag_name"].as_str().unwrap_or_default();
         if tag.is_empty() {
             return Ok(());
-        }
-        if release == "latest" {
-            let _ = LATEST_TAG.set(tag.to_owned());
         }
         if read_trim(&vise.join("version.txt")) == tag && complete_cache(d) {
             return Ok(());
@@ -669,9 +665,7 @@ fn replace_unmanaged(
     if download {
         update_vise(d);
     }
-    if !complete_cache(d)
-        || (download && LATEST_TAG.get() != Some(&read_trim(&d.root.join("vise/version.txt"))))
-    {
+    if !complete_cache(d) {
         return Ok(Some(tr!("vise.replace_failed")));
     }
     install_vise(d, true, false, Some(files))

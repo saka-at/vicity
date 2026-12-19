@@ -133,17 +133,38 @@ try {
     if (!(Test-Path $core) -or [IO.File]::ReadAllText($data) -ne 'newer') { throw 'JSON blocked repair' }
     Set-Vise $false | Out-Null
     [IO.File]::WriteAllText($core, 'orphan')
+    # Run the real gate message handler only in this scope and private fixture.
+    & {
+        $NoGui = $true
+        $oldGate = $env:VICITY_GATE_SETTINGS
+        $env:VICITY_GATE_SETTINGS = Join-Path $Root 'gate.ini'
+        try {
+            [IO.File]::WriteAllText($env:VICITY_GATE_SETTINGS, 'ModMenu=On')
+            $msg = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-Msg' }, $true)
+            . ([scriptblock]::Create($msg.Extent.Text))
+            if (!(Initialize-Vise $true)) { throw 'Gate start blocked by unmanaged VISE' }
+            $notice = [IO.File]::ReadAllText("$env:VICITY_GATE_SETTINGS.messages")
+            if ($notice -notlike '*vise_core.dll*' -or [IO.File]::ReadAllText($core) -ne 'orphan') { throw 'Gate must warn and keep the original' }
+        } finally { $env:VICITY_GATE_SETTINGS = $oldGate }
+    }
+    & {
+        function Test-ViseLink($base, $name) { return $base -eq $Bin -and $name -like 'plugins/*' }
+        $script:notice = ''
+        Set-Vise $true | Out-Null
+        if ($script:notice -notlike '*vise_core.dll*') { throw 'Linked plugins hid the unmanaged core warning' }
+    }
     Set-Vise $true | Out-Null
-    if ($script:notice -notlike '*Replace with the current version*' -or [IO.File]::ReadAllText($core) -ne 'orphan') { throw 'No replacement choice' }
+    if ($script:notice -notlike '*Replace with the newest version this launcher has*' -or [IO.File]::ReadAllText($core) -ne 'orphan') { throw 'No replacement choice' }
     $script:answer = 'Yes'
-    Set-Vise $true | Out-Null
-    if ([IO.File]::ReadAllText($core) -ne 'orphan') { throw 'Replaced without a verified current release' }
-    $script:viseLatestTag = 'v9.1.0'
     Set-Vise $true | Out-Null
     if ([IO.File]::ReadAllText($core) -ne 'newer') { throw 'Replacement failed' }
     if (!(Get-ChildItem (Join-Path $Root '.vicity-recovered') -Filter 'vise_core.dll' -Recurse | Where-Object { [IO.File]::ReadAllText($_.FullName) -eq 'orphan' })) { throw 'Original not kept' }
     Set-Vise $false | Out-Null
     [IO.File]::Delete($cached)
+    [IO.File]::WriteAllText($core, 'orphan')
+    Set-Vise $true | Out-Null
+    if ($script:notice -notlike '*restart*' -or [IO.File]::ReadAllText($core) -ne 'orphan') { throw 'Missing cache must preserve the file and explain how to retry' }
+    [IO.File]::Delete($core)
     $script:viseNamedChecked = $false
     $script:namedCalls = 0
     foreach ($attempt in 1..3) { Set-Vise $false | Out-Null }

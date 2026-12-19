@@ -1222,7 +1222,6 @@ function Update-Vise($release = 'latest') {
         $h = @{ 'User-Agent' = 'vicity-launcher' }
         $r = Invoke-RestMethod "https://api.github.com/repos/$ViseRepo/releases/$release" -Headers $h -TimeoutSec 15
         $have = "$(Get-Content -LiteralPath (Join-Path $ViseDir 'version.txt') -Raw -ErrorAction SilentlyContinue)".Trim()
-        if ($release -eq 'latest') { $script:viseLatestTag = $r.tag_name }
         if ($have -eq $r.tag_name -and (Test-ViseCache)) { return }
         $zipA = @($r.assets | Where-Object { $_.name -like 'VISE-Runner-Bundle-*-windows-x64.zip' }) | Select-Object -First 1
         $sumA = @($r.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' }) | Select-Object -First 1
@@ -1394,12 +1393,17 @@ function Set-Vise($on) {
     }
     if ($unknown.Count) {
         $names = $unknown.Keys -join ', '
-        if ($on -and $blocked.Count) { return $true }
+        if ($on -and ($blocked.Count -or $NoGui)) {
+            $warning = (Vise-Text 'vise.foreign' 'Unrecognized files left unchanged in bin. They may still load') + " - $names"
+            if ($NoGui -and !$env:VICITY_GATE_SETTINGS) { Write-Warning $warning }
+            else { Show-Msg $warning 'OK' 'Warning' | Out-Null }
+            return $true
+        }
         $risk = Vise-Text 'vise.risk' 'These files will load and may cause conflicts or crashes in multiplayer. Move them to .vicity-recovered?'
         $move = Vise-Text 'vise.move' 'Move aside'
         if ($on) {
-            $risk = Vise-Text 'vise.replace_hint' 'VISE cannot be updated. Replace these files? The originals will be saved in .vicity-recovered.'
-            $move = Vise-Text 'vise.replace' 'Replace with the current version'
+            $risk = Vise-Text 'vise.replace_hint' 'VISE cannot update these files. Replace them and save the originals in .vicity-recovered?'
+            $move = Vise-Text 'vise.replace' 'Replace with the newest version this launcher has'
         }
         $start = Vise-Text 'vise.anyway' 'Start anyway'
         if ($NoGui -and $env:VICITY_GATE_SETTINGS) { throw "$risk $names" }
@@ -1410,8 +1414,8 @@ function Set-Vise($on) {
         if ($choice -eq 'Yes') {
             if ($on) {
                 Update-Vise
-                if (!(Test-ViseCache) -or !$script:viseLatestTag -or $script:viseLatestTag -ne [IO.File]::ReadAllText((Join-Path $ViseDir 'version.txt')).Trim()) {
-                    Show-Msg (Vise-Text 'vise.replace_failed' 'No verified update is available. The files are unchanged.') 'OK' 'Warning' | Out-Null
+                if (!(Test-ViseCache)) {
+                    Show-Msg (Vise-Text 'vise.replace_failed' 'No verified copy is available. The files are unchanged. Connect to the internet and restart the launcher to retry.') 'OK' 'Warning' | Out-Null
                     return $true
                 }
             }
@@ -7042,39 +7046,39 @@ $i18n[$LangKo]['vise.incomplete'] = [regex]::Unescape('VISE\ub97c \uc5c5\ub370\u
 $i18n[$LangTr]['vise.incomplete'] = [regex]::Unescape('VISE g\u00fcncellenemedi. Y\u00fckl\u00fc s\u00fcr\u00fcm kullan\u0131lacak.')
 $i18n[$LangZhS]['vise.incomplete'] = [regex]::Unescape('\u65e0\u6cd5\u66f4\u65b0 VISE\u3002\u5c06\u4f7f\u7528\u5df2\u5b89\u88c5\u7684\u7248\u672c\u3002')
 $i18n[$LangZhT]['vise.incomplete'] = [regex]::Unescape('\u7121\u6cd5\u66f4\u65b0 VISE\u3002\u5c07\u4f7f\u7528\u5df2\u5b89\u88dd\u7684\u7248\u672c\u3002')
-$i18n['English']['vise.replace'] = [regex]::Unescape('Replace with the current version')
+$i18n['English']['vise.replace'] = [regex]::Unescape('Replace with the newest version this launcher has')
 $i18n['English']['vise.replace_hint'] = [regex]::Unescape('VISE cannot update these files. Replace them and save the originals in .vicity-recovered?')
-$i18n['English']['vise.replace_failed'] = [regex]::Unescape('No verified update is available. The files are unchanged.')
-$i18n[$LangDe]['vise.replace'] = [regex]::Unescape('Durch aktuelle Version ersetzen')
+$i18n['English']['vise.replace_failed'] = [regex]::Unescape('No verified copy is available. The files are unchanged. Connect to the internet and restart the launcher to retry.')
+$i18n[$LangDe]['vise.replace'] = [regex]::Unescape('Durch die neueste im Launcher verf\u00fcgbare Version ersetzen')
 $i18n[$LangDe]['vise.replace_hint'] = [regex]::Unescape('VISE kann diese Dateien nicht aktualisieren. Ersetzen und die Originale in .vicity-recovered sichern?')
-$i18n[$LangDe]['vise.replace_failed'] = [regex]::Unescape('Kein gepr\u00fcftes Update verf\u00fcgbar. Die Dateien bleiben unver\u00e4ndert.')
-$i18n[$LangEs]['vise.replace'] = [regex]::Unescape('Reemplazar por la versi\u00f3n actual')
+$i18n[$LangDe]['vise.replace_failed'] = [regex]::Unescape('Keine gepr\u00fcfte Kopie verf\u00fcgbar. Die Dateien bleiben unver\u00e4ndert. Stelle eine Internetverbindung her und starte den Launcher erneut.')
+$i18n[$LangEs]['vise.replace'] = [regex]::Unescape('Reemplazar por la versi\u00f3n m\u00e1s reciente que tiene este lanzador')
 $i18n[$LangEs]['vise.replace_hint'] = [regex]::Unescape('VISE no puede actualizar estos archivos. \u00bfReemplazarlos y guardar los originales en .vicity-recovered?')
-$i18n[$LangEs]['vise.replace_failed'] = [regex]::Unescape('No hay actualizaci\u00f3n verificada. Los archivos no han cambiado.')
-$i18n[$LangFr]['vise.replace'] = [regex]::Unescape('Remplacer par la version actuelle')
+$i18n[$LangEs]['vise.replace_failed'] = [regex]::Unescape('No hay una copia verificada. Los archivos no han cambiado. Con\u00e9ctate a internet y reinicia el lanzador para volver a intentarlo.')
+$i18n[$LangFr]['vise.replace'] = [regex]::Unescape('Remplacer par la derni\u00e8re version dont dispose ce lanceur')
 $i18n[$LangFr]['vise.replace_hint'] = [regex]::Unescape('VISE ne peut pas mettre \u00e0 jour ces fichiers. Les remplacer et sauvegarder les originaux dans .vicity-recovered ?')
-$i18n[$LangFr]['vise.replace_failed'] = [regex]::Unescape('Aucune mise \u00e0 jour v\u00e9rifi\u00e9e disponible. Fichiers inchang\u00e9s.')
-$i18n[$LangPt]['vise.replace'] = [regex]::Unescape('Substituir pela vers\u00e3o atual')
+$i18n[$LangFr]['vise.replace_failed'] = [regex]::Unescape('Aucune copie v\u00e9rifi\u00e9e disponible. Les fichiers restent inchang\u00e9s. Connectez-vous \u00e0 Internet et red\u00e9marrez le lanceur pour r\u00e9essayer.')
+$i18n[$LangPt]['vise.replace'] = [regex]::Unescape('Substituir pela vers\u00e3o mais recente que este inicializador tem')
 $i18n[$LangPt]['vise.replace_hint'] = [regex]::Unescape('O VISE n\u00e3o pode atualizar estes arquivos. Substituir e salvar os originais em .vicity-recovered?')
-$i18n[$LangPt]['vise.replace_failed'] = [regex]::Unescape('N\u00e3o h\u00e1 atualiza\u00e7\u00e3o verificada dispon\u00edvel. Os arquivos n\u00e3o foram alterados.')
-$i18n[$LangRu]['vise.replace'] = [regex]::Unescape('\u0417\u0430\u043c\u0435\u043d\u0438\u0442\u044c \u0442\u0435\u043a\u0443\u0449\u0435\u0439 \u0432\u0435\u0440\u0441\u0438\u0435\u0439')
+$i18n[$LangPt]['vise.replace_failed'] = [regex]::Unescape('Nenhuma c\u00f3pia verificada dispon\u00edvel. Os arquivos n\u00e3o foram alterados. Conecte-se \u00e0 internet e reinicie o inicializador para tentar novamente.')
+$i18n[$LangRu]['vise.replace'] = [regex]::Unescape('\u0417\u0430\u043c\u0435\u043d\u0438\u0442\u044c \u043d\u043e\u0432\u0435\u0439\u0448\u0435\u0439 \u0432\u0435\u0440\u0441\u0438\u0435\u0439, \u0438\u043c\u0435\u044e\u0449\u0435\u0439\u0441\u044f \u0432 \u043b\u0430\u0443\u043d\u0447\u0435\u0440\u0435')
 $i18n[$LangRu]['vise.replace_hint'] = [regex]::Unescape('VISE \u043d\u0435 \u043c\u043e\u0436\u0435\u0442 \u043e\u0431\u043d\u043e\u0432\u0438\u0442\u044c \u044d\u0442\u0438 \u0444\u0430\u0439\u043b\u044b. \u0417\u0430\u043c\u0435\u043d\u0438\u0442\u044c \u0438\u0445 \u0438 \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u044b \u0432 .vicity-recovered?')
-$i18n[$LangRu]['vise.replace_failed'] = [regex]::Unescape('\u041d\u0435\u0442 \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u043d\u043e\u0433\u043e \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f. \u0424\u0430\u0439\u043b\u044b \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u044b.')
-$i18n[$LangTr]['vise.replace'] = [regex]::Unescape('G\u00fcncel s\u00fcr\u00fcmle de\u011fi\u015ftir')
+$i18n[$LangRu]['vise.replace_failed'] = [regex]::Unescape('\u041d\u0435\u0442 \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u043d\u043e\u0439 \u043a\u043e\u043f\u0438\u0438. \u0424\u0430\u0439\u043b\u044b \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u044b. \u041f\u043e\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0435\u0441\u044c \u043a \u0438\u043d\u0442\u0435\u0440\u043d\u0435\u0442\u0443 \u0438 \u043f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u043b\u0430\u0443\u043d\u0447\u0435\u0440, \u0447\u0442\u043e\u0431\u044b \u043f\u043e\u0432\u0442\u043e\u0440\u0438\u0442\u044c \u043f\u043e\u043f\u044b\u0442\u043a\u0443.')
+$i18n[$LangTr]['vise.replace'] = [regex]::Unescape('Bu ba\u015flat\u0131c\u0131daki en yeni s\u00fcr\u00fcmle de\u011fi\u015ftir')
 $i18n[$LangTr]['vise.replace_hint'] = [regex]::Unescape('VISE bu dosyalar\u0131 g\u00fcncelleyemiyor. De\u011fi\u015ftirip as\u0131llar\u0131n\u0131 .vicity-recovered i\u00e7ine kaydetmek ister misiniz?')
-$i18n[$LangTr]['vise.replace_failed'] = [regex]::Unescape('Do\u011frulanm\u0131\u015f g\u00fcncelleme yok. Dosyalar de\u011fi\u015fmedi.')
-$i18n[$LangJa]['vise.replace'] = [regex]::Unescape('\u73fe\u884c\u7248\u306b\u7f6e\u304d\u63db\u3048\u308b')
+$i18n[$LangTr]['vise.replace_failed'] = [regex]::Unescape('Do\u011frulanm\u0131\u015f kopya yok. Dosyalar de\u011fi\u015fmedi. Tekrar denemek i\u00e7in internete ba\u011flan\u0131p ba\u015flat\u0131c\u0131y\u0131 yeniden ba\u015flat\u0131n.')
+$i18n[$LangJa]['vise.replace'] = [regex]::Unescape('\u3053\u306e\u30e9\u30f3\u30c1\u30e3\u30fc\u306b\u3042\u308b\u6700\u65b0\u306e\u30d0\u30fc\u30b8\u30e7\u30f3\u306b\u7f6e\u304d\u63db\u3048\u308b')
 $i18n[$LangJa]['vise.replace_hint'] = [regex]::Unescape('VISE \u306f\u3053\u308c\u3089\u306e\u30d5\u30a1\u30a4\u30eb\u3092\u66f4\u65b0\u3067\u304d\u307e\u305b\u3093\u3002\u7f6e\u304d\u63db\u3048\u3066\u5143\u306e\u30d5\u30a1\u30a4\u30eb\u3092 .vicity-recovered \u306b\u4fdd\u5b58\u3057\u307e\u3059\u304b\uff1f')
-$i18n[$LangJa]['vise.replace_failed'] = [regex]::Unescape('\u78ba\u8a8d\u6e08\u307f\u306e\u66f4\u65b0\u304c\u3042\u308a\u307e\u305b\u3093\u3002\u30d5\u30a1\u30a4\u30eb\u306f\u5909\u66f4\u3055\u308c\u3066\u3044\u307e\u305b\u3093\u3002')
-$i18n[$LangKo]['vise.replace'] = [regex]::Unescape('\ud604\uc7ac \ubc84\uc804\uc73c\ub85c \uad50\uccb4')
+$i18n[$LangJa]['vise.replace_failed'] = [regex]::Unescape('\u78ba\u8a8d\u6e08\u307f\u306e\u30b3\u30d4\u30fc\u304c\u3042\u308a\u307e\u305b\u3093\u3002\u30d5\u30a1\u30a4\u30eb\u306f\u5909\u66f4\u3055\u308c\u3066\u3044\u307e\u305b\u3093\u3002\u30a4\u30f3\u30bf\u30fc\u30cd\u30c3\u30c8\u306b\u63a5\u7d9a\u3057\u3001\u30e9\u30f3\u30c1\u30e3\u30fc\u3092\u518d\u8d77\u52d5\u3057\u3066\u518d\u8a66\u884c\u3057\u3066\u304f\u3060\u3055\u3044\u3002')
+$i18n[$LangKo]['vise.replace'] = [regex]::Unescape('\uc774 \ub7f0\ucc98\uc5d0 \uc788\ub294 \ucd5c\uc2e0 \ubc84\uc804\uc73c\ub85c \uad50\uccb4')
 $i18n[$LangKo]['vise.replace_hint'] = [regex]::Unescape('VISE\uac00 \uc774 \ud30c\uc77c\uc744 \uc5c5\ub370\uc774\ud2b8\ud560 \uc218 \uc5c6\uc2b5\ub2c8\ub2e4. \uad50\uccb4\ud558\uace0 \uc6d0\ubcf8\uc744 .vicity-recovered\uc5d0 \uc800\uc7a5\ud560\uae4c\uc694?')
-$i18n[$LangKo]['vise.replace_failed'] = [regex]::Unescape('\uac80\uc99d\ub41c \uc5c5\ub370\uc774\ud2b8\uac00 \uc5c6\uc2b5\ub2c8\ub2e4. \ud30c\uc77c\uc744 \ubcc0\uacbd\ud558\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4.')
-$i18n[$LangZhS]['vise.replace'] = [regex]::Unescape('\u66ff\u6362\u4e3a\u5f53\u524d\u7248\u672c')
+$i18n[$LangKo]['vise.replace_failed'] = [regex]::Unescape('\uac80\uc99d\ub41c \uc0ac\ubcf8\uc774 \uc5c6\uc2b5\ub2c8\ub2e4. \ud30c\uc77c\uc740 \ubcc0\uacbd\ub418\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4. \uc778\ud130\ub137\uc5d0 \uc5f0\uacb0\ud558\uace0 \ub7f0\ucc98\ub97c \ub2e4\uc2dc \uc2dc\uc791\ud55c \ud6c4 \ub2e4\uc2dc \uc2dc\ub3c4\ud558\uc138\uc694.')
+$i18n[$LangZhS]['vise.replace'] = [regex]::Unescape('\u66ff\u6362\u4e3a\u6b64\u542f\u52a8\u5668\u5df2\u6709\u7684\u6700\u65b0\u7248\u672c')
 $i18n[$LangZhS]['vise.replace_hint'] = [regex]::Unescape('VISE \u65e0\u6cd5\u66f4\u65b0\u8fd9\u4e9b\u6587\u4ef6\u3002\u8981\u66ff\u6362\u5e76\u5c06\u539f\u6587\u4ef6\u4fdd\u5b58\u5230 .vicity-recovered \u5417\uff1f')
-$i18n[$LangZhS]['vise.replace_failed'] = [regex]::Unescape('\u6ca1\u6709\u53ef\u7528\u7684\u5df2\u9a8c\u8bc1\u66f4\u65b0\u3002\u6587\u4ef6\u672a\u66f4\u6539\u3002')
-$i18n[$LangZhT]['vise.replace'] = [regex]::Unescape('\u66ff\u63db\u70ba\u76ee\u524d\u7248\u672c')
+$i18n[$LangZhS]['vise.replace_failed'] = [regex]::Unescape('\u6ca1\u6709\u7ecf\u8fc7\u9a8c\u8bc1\u7684\u526f\u672c\u3002\u6587\u4ef6\u672a\u66f4\u6539\u3002\u8bf7\u8fde\u63a5\u4e92\u8054\u7f51\u5e76\u91cd\u542f\u542f\u52a8\u5668\u540e\u91cd\u8bd5\u3002')
+$i18n[$LangZhT]['vise.replace'] = [regex]::Unescape('\u66ff\u63db\u70ba\u6b64\u555f\u52d5\u5668\u5df2\u6709\u7684\u6700\u65b0\u7248\u672c')
 $i18n[$LangZhT]['vise.replace_hint'] = [regex]::Unescape('VISE \u7121\u6cd5\u66f4\u65b0\u9019\u4e9b\u6a94\u6848\u3002\u8981\u66ff\u63db\u4e26\u5c07\u539f\u59cb\u6a94\u6848\u5132\u5b58\u5230 .vicity-recovered \u55ce\uff1f')
-$i18n[$LangZhT]['vise.replace_failed'] = [regex]::Unescape('\u6c92\u6709\u53ef\u7528\u7684\u5df2\u9a57\u8b49\u66f4\u65b0\u3002\u6a94\u6848\u672a\u8b8a\u66f4\u3002')
+$i18n[$LangZhT]['vise.replace_failed'] = [regex]::Unescape('\u6c92\u6709\u7d93\u904e\u9a57\u8b49\u7684\u526f\u672c\u3002\u6a94\u6848\u672a\u8b8a\u66f4\u3002\u8acb\u9023\u4e0a\u7db2\u969b\u7db2\u8def\u4e26\u91cd\u65b0\u555f\u52d5\u555f\u52d5\u5668\u5f8c\u518d\u8a66\u4e00\u6b21\u3002')
 function T($key) {
     $lang = ([string]$s.Language -replace '\s*\([^)]+\)$', '')
     $d = $script:i18n[$lang]
