@@ -201,6 +201,10 @@ pub fn sha256(path: &Path) -> String {
 pub fn unzip(zip: &Path, to: &Path) -> R<()> {
     let f = fs::File::open(zip).map_err(|e| e.to_string())?;
     let mut a = zip::ZipArchive::new(f).map_err(|e| format!("{}: {e}", zip.display()))?;
+    for i in 0..a.len() {
+        let entry = a.by_index_raw(i).map_err(|e| e.to_string())?;
+        crate::update::entry_path(entry.name())?;
+    }
     a.extract(to).map_err(|e| format!("{}: {e}", zip.display()))
 }
 
@@ -236,6 +240,7 @@ pub fn unzip_capped(zip: &Path, to: &Path, max_bytes: u64, max_entries: usize) -
     let mut left = max_bytes;
     for i in 0..a.len() {
         let mut e = a.by_index(i).map_err(|e| bad(&e))?;
+        crate::update::entry_path(e.name())?;
         let Some(rel) = e.enclosed_name() else {
             return Err(bad(&format!("{}: outside the folder", e.name())));
         };
@@ -352,6 +357,19 @@ pub fn unblock(dir: &Path) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_devices_before_extraction() {
+        let t = TempDir::new("device-names").unwrap();
+        for name in ["dir/CON.txt", "COM1", "NUL", "folder./x", "file "] {
+            let p = t.join("unsafe.zip");
+            let mut z = zip::ZipWriter::new(fs::File::create(&p).unwrap());
+            z.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.finish().unwrap();
+            assert!(unzip(&p, &t.join("out")).is_err());
+            assert!(!t.join("out").exists());
+        }
+    }
     #[test]
     fn byte_progress_and_length_checks() {
         let payload = vec![42; 256 * 1024 + 19];

@@ -966,13 +966,41 @@ async fn mods_versions() -> Reply<HashMap<String, String>> {
         .map_err(|_| tr!("ui.discover.unavailable"))
 }
 
+#[tauri::command]
+fn pending_files(app: State<'_, App>) -> Reply<transaction::Review> {
+    transaction::review(app.install()?).map_err(err)
+}
+#[tauri::command]
+fn resolve_files(app: State<'_, App>, shown: transaction::Review, restore: bool) -> Reply<()> {
+    mods_free(&app)?;
+    transaction::resolve(app.install()?, shown, restore)
+}
+#[tauri::command]
+async fn clean_backups(handle: AppHandle) -> Reply<()> {
+    with_mods(handle, |_, d| {
+        let _guard = transaction::lock(&d.root)?;
+        transaction::backups(&d.root, true).map(drop).map_err(err)
+    })
+    .await
+}
+
 /// Every mod in the folders the engine loads from, on and off.
 #[tauri::command]
 async fn mods_list(handle: AppHandle) -> Reply<mods::Listing> {
     let root = handle.state::<App>().install()?.to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
+        let app = handle.state::<App>();
+        let d = mods::Dirs::new(&root);
+        if app.preparing.load(Ordering::SeqCst) {
+            return Err(tr!("main.mods.starting"));
+        }
         let _lock = transaction::lock(&root)?;
-        Ok(mods::list(&mods::Dirs::new(&root)))
+        if mods_free(&app).is_ok() {
+            mods::adopt(&d).map_err(err)?;
+        }
+        let mut list = mods::list(&d);
+        list.bytes = transaction::backups(&root, false).map_err(err)?;
+        Ok(list)
     })
     .await
     .map_err(err)?
@@ -2391,6 +2419,9 @@ fn main() {
             setup_open,
             setup_fix,
             mods_list,
+            pending_files,
+            resolve_files,
+            clean_backups,
             mods_versions,
             mods_set,
             mods_remove,

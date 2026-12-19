@@ -10,7 +10,7 @@ use std::{
 };
 const PENDING: &str = ".vicity-pending";
 
-pub fn lock(root: &Path) -> Result<File, String> {
+fn exclusive(root: &Path) -> Result<File, String> {
     let f = File::options()
         .create(true)
         .truncate(false)
@@ -19,7 +19,12 @@ pub fn lock(root: &Path) -> Result<File, String> {
         .map_err(|e| e.to_string())?;
     f.try_lock()
         .map_err(|e| tr!("transaction.close_other_launchers_and_retry", e = e))?;
+    Ok(f)
+}
+pub fn lock(root: &Path) -> Result<File, String> {
+    let f = exclusive(root)?;
     if root.join(PENDING).try_exists().map_err(|e| e.to_string())? {
+        #[cfg(not(test))]
         if crate::game::running() {
             return Err(tr!("transaction.close_the_game_to_restore_the"));
         }
@@ -74,10 +79,14 @@ pub fn checked(root: &Path, rel: &Path) -> io::Result<PathBuf> {
         let std::path::Component::Normal(n) = c else {
             return Err(io::Error::other(tr!("transaction.unsafe_package_path")));
         };
-        if n.to_string_lossy().contains(':') {
+        if crate::update::entry_path(&n.to_string_lossy()).is_err() {
             return Err(io::Error::other(tr!("transaction.invalid_package_name")));
         }
         p.push(n);
+        #[cfg(windows)]
+        if p.as_os_str().len() >= 248 && !p.starts_with(r"\\?\") {
+            return Err(io::Error::other(tr!("txn.long", path = p.display())));
+        }
         match fs::symlink_metadata(&p) {
             Ok(m) if linked(&m) => {
                 return Err(io::Error::other(tr!(
@@ -96,7 +105,17 @@ struct Entry {
     path: PathBuf,
     old: String,
     new: String,
+    #[serde(default)]
+    moved_from: Option<PathBuf>,
+    #[serde(default)]
+    group: String,
 }
+pub enum Source {
+    Bytes(Vec<u8>),
+    Copy(PathBuf, String),
+    Move(PathBuf, String),
+}
+pub type Operation = (PathBuf, String, Option<Source>);
 pub type Change = (PathBuf, String, Option<Vec<u8>>);
 fn write(p: &Path, b: &[u8]) -> io::Result<()> {
     let mut f = File::create_new(p)?;
@@ -127,22 +146,61 @@ pub fn apply(root: &Path, changes: Vec<Change>) -> io::Result<PathBuf> {
 pub(crate) fn run(
     root: &Path,
     changes: Vec<Change>,
+    step: impl FnMut() -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let ops = changes
+        .into_iter()
+        .map(|(p, h, b)| (p, h, b.map(Source::Bytes)))
+        .collect();
+    execute(root, ops, "vise", step)
+}
+pub fn execute(
+    root: &Path,
+    changes: Vec<Operation>,
+    group: &str,
     mut step: impl FnMut() -> io::Result<()>,
 ) -> io::Result<PathBuf> {
     let tmp = unique(root);
     fs::create_dir(&tmp)?;
-    let mut entries = vec![];
-    for (i, (path, old, data)) in changes.into_iter().enumerate() {
-        let new = if let Some(b) = data {
-            let slot = tmp.join(format!("new{i}"));
-            write(&slot, &b)?;
-            hash(&slot)?
-        } else {
-            String::new()
-        };
-        entries.push(Entry { path, old, new });
-    }
+    // Describe every slot before streaming. A complete staged file from
+    // an interrupted copy can be identified by the same retention pass.
+    let entries: Vec<_> = changes
+        .iter()
+        .map(|(path, old, data)| {
+            let (new, moved_from) = match data {
+                Some(Source::Move(from, h)) => (h.clone(), Some(from.clone())),
+                Some(Source::Copy(_, h)) => (h.clone(), None),
+                Some(Source::Bytes(b)) => (digest(b), None),
+                None => (String::new(), None),
+            };
+            Entry {
+                path: path.clone(),
+                old: old.clone(),
+                new,
+                moved_from,
+                group: group.into(),
+            }
+        })
+        .collect();
     write(&tmp.join("undo.json"), &serde_json::to_vec(&entries)?)?;
+    for (i, (_, _, data)) in changes.into_iter().enumerate() {
+        let slot = tmp.join(format!("new{i}"));
+        match data {
+            Some(Source::Copy(from, h)) => {
+                let mut out = File::create_new(&slot)?;
+                let copied =
+                    io::copy(&mut File::open(from)?, &mut out).and_then(|_| out.sync_all());
+                drop(out);
+                if let Err(e) = copied {
+                    let _ = fs::remove_file(slot);
+                    return Err(e);
+                }
+                verify(&slot, &h)?;
+            }
+            Some(Source::Bytes(b)) => write(&slot, &b)?,
+            _ => (),
+        }
+    }
     step()?;
     let dir = root.join(PENDING);
     rename_new(&tmp, &dir)?;
@@ -171,7 +229,14 @@ pub(crate) fn run(
             }
             if !e.new.is_empty() {
                 fs::create_dir_all(p.parent().unwrap())?;
-                rename_new(&dir.join(format!("new{i}")), &p).map_err(|err| {
+                let source = if let Some(rel) = &e.moved_from {
+                    let from = checked(root, rel)?;
+                    verify(&from, &e.new)?;
+                    from
+                } else {
+                    dir.join(format!("new{i}"))
+                };
+                rename_new(&source, &p).map_err(|err| {
                     io::Error::other(tr!(
                         "transaction.cannot_install_path_err",
                         err = err,
@@ -186,6 +251,9 @@ pub(crate) fn run(
         }
         step()?;
         rename_new(&dir, &tmp)?;
+        if group != "remove" {
+            let _ = backups(root, false);
+        }
         Ok(tmp)
     })();
     result.map_err(|e| match recover(root) {
@@ -198,6 +266,9 @@ pub(crate) fn run(
     })
 }
 fn recover(root: &Path) -> io::Result<()> {
+    undo(root, || Ok(()))
+}
+fn undo(root: &Path, mut step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let dir = checked(root, Path::new(PENDING))?;
     if !dir.try_exists()? {
         return Ok(());
@@ -205,13 +276,18 @@ fn recover(root: &Path) -> io::Result<()> {
     let entries: Vec<Entry> = serde_json::from_slice(&fs::read(dir.join("undo.json"))?)?;
     let mut error = None;
     for (i, e) in entries.iter().enumerate().rev() {
-        let undo = || -> io::Result<()> {
+        let mut undo = || -> io::Result<()> {
             let p = checked(root, &e.path)?;
             let backup = dir.join(format!("old{i}"));
-            let slot = dir.join(format!("new{i}"));
+            let slot = if let Some(from) = &e.moved_from {
+                checked(root, from)?
+            } else {
+                dir.join(format!("new{i}"))
+            };
             if !e.new.is_empty() && !slot.try_exists()? && p.try_exists()? {
                 verify(&p, &e.new)?;
                 rename_new(&p, &slot)?;
+                step()?;
             }
             if backup.try_exists()? {
                 verify(&backup, &e.old)?;
@@ -222,6 +298,7 @@ fn recover(root: &Path) -> io::Result<()> {
                         path = p.display()
                     ))
                 })?;
+                step()?;
             }
             Ok(())
         };
@@ -235,9 +312,208 @@ fn recover(root: &Path) -> io::Result<()> {
     rename_new(&dir, &unique(root))
 }
 
+/// Only journaled slots still matching the recorded bytes are disposable.
+/// User-resolved journals are kept separately and never aged out.
+pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
+    let mut dirs = vec![];
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        if item
+            .file_name()
+            .to_string_lossy()
+            .strip_prefix(".vicity-backup-")
+            .is_some_and(|s| s.parse::<u128>().is_ok())
+            && !linked(&fs::symlink_metadata(item.path())?)
+        {
+            dirs.push(item.path());
+        }
+    }
+    dirs.sort();
+    let mut counts = std::collections::HashMap::new();
+    let mut used = 0;
+    let cap = std::env::var("VICITY_MOD_BACKUP_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(10240)
+        .saturating_mul(1 << 20);
+    for dir in dirs.into_iter().rev() {
+        let journal = dir.join("undo.json");
+        let Some(entries) = fs::read(&journal)
+            .ok()
+            .and_then(|v| serde_json::from_slice::<Vec<Entry>>(&v).ok())
+        else {
+            continue;
+        };
+        let mut slots = vec![];
+        let mut bytes = 0;
+        for (i, e) in entries.iter().enumerate() {
+            if e.path.starts_with(".vicity-defaults") && !e.new.is_empty() {
+                let p = checked(root, &e.path)?;
+                if p.try_exists()? && hash(&p)? == e.new {
+                    bytes += fs::metadata(&p)?.len();
+                    slots.push((p, &e.new));
+                }
+            }
+            for (kind, h) in [("old", &e.old), ("new", &e.new)] {
+                let p = dir.join(format!("{kind}{i}"));
+                if !h.is_empty() && p.try_exists()? {
+                    bytes += fs::symlink_metadata(&p)?.len();
+                    slots.push((p, h));
+                }
+            }
+        }
+        let count = counts
+            .entry(entries.first().map(|e| e.group.clone()).unwrap_or_default())
+            .or_insert(0);
+        if clear || *count >= 3 || used + bytes > cap || bytes == 0 {
+            for (p, h) in slots {
+                if hash(&p).as_ref().ok() == Some(h) {
+                    fs::remove_file(p)?;
+                } else {
+                    used += fs::symlink_metadata(p)?.len();
+                }
+            }
+            if journal.is_file() && fs::read_dir(&dir)?.count() == 1 {
+                fs::remove_file(journal)?;
+                fs::remove_dir(dir)?;
+            }
+        } else {
+            *count += 1;
+            used += bytes;
+        }
+    }
+    Ok(used)
+}
+
+pub type Review = std::collections::BTreeMap<PathBuf, String>;
+pub fn review(root: &Path) -> io::Result<Review> {
+    let dir = checked(root, Path::new(PENDING))?;
+    let mut files = Review::new();
+    if !dir.try_exists()? {
+        return Ok(files);
+    }
+    let entries: Vec<Entry> = serde_json::from_slice(&fs::read(dir.join("undo.json"))?)?;
+    for (i, e) in entries.into_iter().enumerate() {
+        let changed = if let Some(source) = &e.moved_from {
+            !checked(root, source)?.try_exists()?
+        } else {
+            dir.join(format!("old{i}")).try_exists()?
+                || (e.old.is_empty()
+                    && !e.new.is_empty()
+                    && !dir.join(format!("new{i}")).try_exists()?)
+        };
+        if !changed {
+            continue;
+        }
+        for rel in std::iter::once(e.path).chain(e.moved_from) {
+            let h = hash(&checked(root, &rel)?)?;
+            files.insert(rel, h);
+        }
+    }
+    Ok(files)
+}
+pub fn resolve(root: &Path, shown: Review, restore: bool) -> Result<(), String> {
+    let _guard = exclusive(root)?;
+    #[cfg(not(test))]
+    if crate::game::running() {
+        return Err(tr!("transaction.close_the_game_and_retry"));
+    }
+    (|| -> io::Result<()> {
+        let dir = checked(root, Path::new(PENDING))?;
+        if shown.is_empty() || shown != review(root)? {
+            return Err(io::Error::other(tr!(
+                "mods.files_changed_review_the_package_again"
+            )));
+        }
+        if restore {
+            let entries: Vec<Entry> = serde_json::from_slice(&fs::read(dir.join("undo.json"))?)?;
+            for (i, e) in entries.iter().enumerate().rev() {
+                let dest = checked(root, &e.path)?;
+                let backup = dir.join(format!("old{i}"));
+                let slot = dir.join(format!("new{i}"));
+                let displaced = dir.join(format!("edited{i}"));
+                if let Some(from) = &e.moved_from {
+                    let original = checked(root, from)?;
+                    if !original.try_exists()? && dest.try_exists()? {
+                        let h = shown.get(&e.path).ok_or_else(|| {
+                            io::Error::other(tr!("mods.files_changed_review_the_package_again"))
+                        })?;
+                        verify(&dest, h)?;
+                        rename_new(&dest, &original)?;
+                    }
+                    continue;
+                }
+                if backup.try_exists()?
+                    || (!e.new.is_empty() && !slot.try_exists()? && e.old.is_empty())
+                {
+                    if dest.try_exists()? {
+                        let h = shown.get(&e.path).ok_or_else(|| {
+                            io::Error::other(tr!("mods.files_changed_review_the_package_again"))
+                        })?;
+                        verify(&dest, h)?;
+                        rename_new(&dest, &displaced)?;
+                    }
+                    if backup.try_exists()? {
+                        verify(&backup, &e.old)?;
+                        rename_new(&backup, &dest)?;
+                    }
+                }
+            }
+        }
+        rename_new(&dir, &unique(root).with_extension("kept"))
+    })()
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resolve_edited_and_restart_during_undo() {
+        for mode in 0..3 {
+            let t = crate::fetch::TempDir::new("undo-choice").unwrap();
+            let root = &t.0;
+            let p = root.join("A.ini");
+            write(&p, b"old").unwrap();
+            let changes = vec![("A.ini".into(), hash(&p).unwrap(), Some(b"new".to_vec()))];
+            let crash = std::panic::catch_unwind(|| {
+                let mut i = 0;
+                run(root, changes, || {
+                    i += 1;
+                    assert_ne!(i, 4);
+                    Ok(())
+                })
+            });
+            assert!(crash.is_err());
+            if mode == 0 {
+                assert!(std::panic::catch_unwind(|| undo(root, || panic!())).is_err());
+                recover(root).unwrap();
+            } else {
+                fs::write(&p, b"edit").unwrap();
+                assert!(recover(root).is_err());
+                let shown = review(root).unwrap();
+                fs::write(&p, b"later").unwrap();
+                assert!(resolve(root, shown, true).is_err());
+                resolve(root, review(root).unwrap(), mode == 2).unwrap();
+            }
+            let _lock = lock(root).unwrap();
+            assert_eq!(
+                fs::read(&p).unwrap(),
+                if mode == 1 { &b"later"[..] } else { b"old" }
+            );
+        }
+    }
+    #[test]
+    fn retention() {
+        let t = crate::fetch::TempDir::new("retention").unwrap();
+        let p = t.join("A");
+        for i in 0..6 {
+            apply(&t.0, vec![("A".into(), hash(&p).unwrap(), Some(vec![i]))]).unwrap();
+        }
+        assert_eq!(backups(&t.0, false).unwrap(), 3);
+        assert_eq!(backups(&t.0, true).unwrap(), 0);
+        assert_eq!(fs::read(p).unwrap(), [5]);
+    }
     #[test]
     fn failed_second_write_and_external_edit() {
         for edit in [false, true] {
