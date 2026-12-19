@@ -6338,7 +6338,8 @@ mod handle_publish_tests {
                         }
                     }
                     let _ = number;
-                    std::thread::yield_now();
+                    // (A frame's gap between drains: exchanges come in it.)
+                    std::thread::sleep(Duration::from_micros(500));
                 }
             });
             // The title's writes, each slot of its own handle.
