@@ -6384,7 +6384,7 @@ mod handle_publish_tests {
                         q.push((h, hosted));
                     }
                     round += 1;
-                    if round % 3 == 0 {
+                    if round.is_multiple_of(3) {
                         // (Its ops stay queued: the drain sends a texture
                         // of a released handle, as the host's does.)
                         for &h in &handles {
