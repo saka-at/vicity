@@ -86,7 +86,9 @@ pub fn checked(root: &Path, rel: &Path) -> io::Result<PathBuf> {
         #[cfg(windows)]
         use std::os::windows::ffi::OsStrExt;
         #[cfg(windows)]
-        if p.as_os_str().encode_wide().count() >= 248 && !p.starts_with(r"\\?\") {
+        if p.as_os_str().encode_wide().count() >= 248
+            && !matches!(p.components().next(),Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim())
+        {
             return Err(io::Error::other(tr!("txn.long", path = p.display())));
         }
         match fs::symlink_metadata(&p) {
@@ -142,6 +144,13 @@ fn verify(p: &Path, h: &str) -> io::Result<()> {
     }
     Ok(())
 }
+pub fn budget() -> u64 {
+    std::env::var("VICITY_MOD_BACKUP_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(10240)
+        .saturating_mul(1 << 20)
+}
 pub fn apply(root: &Path, changes: Vec<Change>) -> io::Result<PathBuf> {
     run(root, changes, || Ok(()))
 }
@@ -150,11 +159,17 @@ pub(crate) fn run(
     changes: Vec<Change>,
     step: impl FnMut() -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    let ops = changes
+    let ops: Vec<_> = changes
         .into_iter()
         .map(|(p, h, b)| (p, h, b.map(Source::Bytes)))
         .collect();
-    execute(root, ops, "vise", step)
+    let group = ops_group(&ops);
+    execute(root, ops, &group, step)
+}
+fn ops_group(ops: &[Operation]) -> String {
+    ops.first()
+        .map(|o| format!("receipt:{}", o.0.display()))
+        .unwrap_or_default()
 }
 pub fn execute(
     root: &Path,
@@ -162,7 +177,8 @@ pub fn execute(
     group: &str,
     mut step: impl FnMut() -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    let tmp = unique(root);
+    let committed = unique(root);
+    let tmp = committed.with_extension("stage");
     fs::create_dir(&tmp)?;
     // Describe every slot before streaming. A complete staged file from
     // an interrupted copy can be identified by the same retention pass.
@@ -256,11 +272,11 @@ pub fn execute(
             verify(&checked(root, &e.path)?, &e.new)?;
         }
         step()?;
-        rename_new(&dir, &tmp)?;
+        rename_new(&dir, &committed)?;
         if group != "remove" {
             let _ = backups(root, false);
         }
-        Ok(tmp)
+        Ok(committed)
     })();
     result.map_err(|e| match recover(root) {
         Ok(()) => io::Error::other(tr!("transaction.e_restored_previous_version", e = e)),
@@ -349,7 +365,13 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
             .file_name()
             .to_string_lossy()
             .strip_prefix(".vicity-backup-")
-            .is_some_and(|s| s.strip_suffix(".kept").unwrap_or(s).parse::<u128>().is_ok())
+            .is_some_and(|s| {
+                s.strip_suffix(".kept")
+                    .or_else(|| s.strip_suffix(".stage"))
+                    .unwrap_or(s)
+                    .parse::<u128>()
+                    .is_ok()
+            })
             && !linked(&fs::symlink_metadata(item.path())?)
         {
             dirs.push(item.path());
@@ -358,11 +380,7 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
     dirs.sort();
     let mut counts = std::collections::HashMap::new();
     let mut used = 0;
-    let cap = std::env::var("VICITY_MOD_BACKUP_MB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(10240)
-        .saturating_mul(1 << 20);
+    let cap = budget();
     for dir in dirs.into_iter().rev() {
         let journal = dir.join("undo.json");
         let Some(entries) = fs::read(&journal)
@@ -390,7 +408,12 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
         let count = counts
             .entry(entries.first().map(|e| e.group.clone()).unwrap_or_default())
             .or_insert(0);
-        if clear || *count >= 3 || used + bytes > cap || bytes == 0 {
+        if dir.extension().is_some_and(|x| x == "stage")
+            || clear
+            || *count >= 3
+            || used + bytes > cap
+            || bytes == 0
+        {
             for (p, h, original) in slots {
                 if h.is_some() && hash(&p).as_ref().ok() == h {
                     fs::remove_file(p)?;
@@ -402,7 +425,8 @@ pub fn backups(root: &Path, clear: bool) -> io::Result<u64> {
                         .join(dir.file_name().unwrap())
                         .join(name.as_ref())
                         .join(original);
-                    let dest = checked(root, &rel)?;
+                    // Canonicalization supplies the extended Windows prefix for recovery paths.
+                    let dest = checked(&root.canonicalize()?, &rel)?;
                     fs::create_dir_all(dest.parent().unwrap())?;
                     rename_new(&p, &dest)?;
                 }
@@ -610,6 +634,50 @@ mod tests {
         let t = crate::fetch::TempDir::new("paths").unwrap();
         assert!(checked(&t.0, Path::new(&"界".repeat(90))).is_ok());
         assert!(checked(&t.0, Path::new(&"😀".repeat(124))).is_err());
+    }
+    #[test]
+    fn recovery_with_long_original_and_failed_stage() {
+        let t = crate::fetch::TempDir::new("long").unwrap();
+        let root = &t.0;
+        let n = "a".repeat(231 - root.to_string_lossy().len());
+        let p = t.join(&n);
+        write(&p, b"old").unwrap();
+        let dir = apply(
+            root,
+            vec![(n.clone().into(), hash(&p).unwrap(), Some(b"new".to_vec()))],
+        )
+        .unwrap();
+        write(&dir.join("edited0"), b"edited").unwrap();
+        assert!(
+            execute(
+                root,
+                vec![
+                    ("B".into(), String::new(), Some(Source::Bytes(vec![1]))),
+                    (
+                        "C".into(),
+                        String::new(),
+                        Some(Source::Copy(t.join("missing"), "bad".into()))
+                    )
+                ],
+                "group",
+                || Ok(())
+            )
+            .is_err()
+        );
+        assert_eq!(backups(root, false).unwrap(), 9);
+        assert_eq!(backups(root, true).unwrap(), 0);
+        assert_eq!(
+            fs::read(
+                root.canonicalize()
+                    .unwrap()
+                    .join(".vicity-recovered")
+                    .join(dir.file_name().unwrap())
+                    .join("edited0")
+                    .join(n)
+            )
+            .unwrap(),
+            b"edited"
+        );
     }
     #[test]
     fn retention() {

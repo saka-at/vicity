@@ -28,7 +28,7 @@ interface Auto { profile: string; upscaler: string; why: string[] }
 interface Pick { key: string; value: string; why: string }
 interface Recommendation { signature: string; picks: Pick[]; notes: string[] }
 interface Title { exe: string; titleId: string }
-interface Boot { recoveryPending?: boolean; restored?: boolean; detailPresets: Presets; root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
+interface Boot { backupBudget?: number; recoveryPending?: boolean; restored?: boolean; detailPresets: Presets; root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
 interface CacheInfo { path: string; bytes: number; files: number; hasPipelines: boolean }
 /** The shader compile's progress (`compile-progress`): a step before it runs, then the count. */
 interface Step { say: string; done: number; total: number; secs: number }
@@ -2643,10 +2643,10 @@ function modsPage(): string {
       <button class="btn" data-open="mods">${ICON_OPEN}${esc(t("ui.mods.open_folder"))}</button>
       <span class="snote">${note || esc(t("ui.mods.drop_hint"))}</span>
     </div>
-    <p class="snote">${esc(t("txn.budget"))}</p>
+    <p class="snote">${esc(t("txn.budget", { limit: ((boot.backupBudget ?? 10 * 2**30) / 2**30).toLocaleString(undefined, { maximumFractionDigits: 6 }) }))}</p>
   </section>`;
   const list = !modList
-    ? `<p class="desc">${esc(modsErr || t("ui.mods.reading"))}</p>${modsErr ? `<button class="btn" data-mods="recover">${esc(t("txn.conflict"))}</button>` : ""}`
+    ? `<p class="desc">${esc(modsErr || t("ui.mods.reading"))}</p>${boot.recoveryPending ? `<button class="btn" data-mods="recover">${esc(t("txn.conflict"))}</button>` : ""}`
     : all.length
       ? `<div class="mods">${all.map(modRow).join("")}</div>`
       : `<p class="desc">${th("ui.mods.empty", { add: `<b>${esc(t("ui.mods.add"))}</b>` })}</p>`;

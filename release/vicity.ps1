@@ -1169,7 +1169,7 @@ function Set-Vise($on) {
         # Not its sample trainer (quick actions on F4-F11 and Page Up/Down, keys the game and the engine use: F10
         # teleported to the waypoint) or its reminder (a log line a second); taken out where an earlier version put them.
         & robocopy (Join-Path $ViseDir 'scripts') (Join-Path $Bin 'scripts') /E /XD examples /XF vise_trainer.luau reminder.luau /XC /XN /XO /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
-        # Existing scripts may contain user edits.
+        foreach ($old in 'vise_trainer.luau', 'reminder.luau') { Remove-Item -LiteralPath (Join-Path $Bin "scripts\$old") -Force -ErrorAction SilentlyContinue }
         # Bundled community Luau mods (vise-scripts\): copied without overwriting player edits.
         $bundled = Join-Path $Root 'vise-scripts'
         if (Test-Path -LiteralPath $bundled) {
