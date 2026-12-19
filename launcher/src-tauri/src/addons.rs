@@ -279,20 +279,20 @@ fn adopt_live(d: &Dirs, on: bool) -> io::Result<(Installed, Vec<String>)> {
         if let Some(h) = live.get(n) {
             if prior.get(n) == Some(h) || source.get(n) == Some(h) || stock(n, h) {
                 managed.insert(n.into(), h.clone());
-            } else if !prior.contains_key(n) {
-                unknown.push(n.to_owned());
             } else {
-                return Err(io::Error::other(tr!(
-                    "addons.vise_file_missing_or_unrecognized",
-                    n = n
-                )));
+                unknown.push(n.to_owned());
             }
-        } else if prior.contains_key(n) && !off && on {
-            return Err(io::Error::other(tr!(
-                "addons.vise_file_missing_or_unrecognized",
-                n = n
-            )));
         }
+    }
+    if unknown.is_empty()
+        && !off
+        && on
+        && let Some(n) = prior.keys().find(|n| !live.contains_key(*n))
+    {
+        return Err(io::Error::other(tr!(
+            "addons.vise_file_missing_or_unrecognized",
+            n = n
+        )));
     }
     if managed != prior {
         tx::apply(
@@ -364,7 +364,11 @@ fn defaults(d: &Dirs, changes: &mut Vec<tx::Operation>) -> io::Result<()> {
 fn configure_vise(d: &Dirs, on: bool, fetch: bool) -> io::Result<String> {
     let (previous, unknown) = adopt_live(d, on)?;
     let old = tx::hash(&d.root.join(INSTALLED))?;
-    let on = on && unknown.is_empty();
+    // A mixed install may depend on the recognized components too.
+    // Leave the entire live set alone when the player requested it.
+    if on && !unknown.is_empty() {
+        return Ok(tr!("vise.foreign", files = unknown.join(", ")));
+    }
     let mut changes = vec![];
     let mut next = Installed::new();
     if on {
@@ -457,13 +461,13 @@ fn prepare_with(d: &Dirs, mods: &str, menu: bool, multi: bool, download: bool) -
         .map_err(|e| tr!("addons.vise_preparation_failed_close_the", e = e));
     // Missing optional menu is safe only once any recognized loader has been
     // taken out. A failed deactivation still stops a conflicting launch.
-    if result.is_err()
+    if let Err(why) = &result
         && on
         && !d.root.join(".vicity-pending").exists()
         && let Ok(off) = configure_vise(d, false, false)
     {
         warnings.push(tr!("start.vise_failed"));
-        result = Ok(off);
+        result = Ok(format!("{off}. {why}"));
     }
     if let Ok(status) = &result
         && snapshot(d).is_ok_and(|v| v.len() > installed(d).map_or(0, |m| m.len()))
@@ -1445,6 +1449,48 @@ mod tests {
     }
 
     #[test]
+    fn r3_unknown_replacement_warns_in_every_mode() {
+        for (menu, multi) in [(true, false), (false, false), (true, true)] {
+            let t = TempDir::new("unknown").unwrap();
+            let d = Dirs::new(&t.0);
+            fs::create_dir_all(&d.bin).unwrap();
+            let n = ACTIVE[0];
+            fs::write(
+                d.root.join(INSTALLED),
+                serde_json::to_vec(&Installed::from([(n.to_owned(), digest(b"stock"))])).unwrap(),
+            )
+            .unwrap();
+            fs::write(d.bin.join(n), b"custom").unwrap();
+            for _ in 0..2 {
+                let state = prepare_with(&d, "On", menu, multi, false).unwrap();
+                check_prepared(&d, &state).unwrap();
+                assert!(state.warnings.iter().any(|w| w.contains(n)));
+                assert!(!installed(&d).unwrap().contains_key(n));
+                assert_eq!(fs::read(d.bin.join(n)).unwrap(), b"custom");
+            }
+        }
+    }
+    #[test]
+    fn r3_mixed_on_preserves_neighbors() {
+        let t = TempDir::new("mixed").unwrap();
+        let d = Dirs::new(&t.0);
+        let mut prior = Installed::new();
+        for n in ACTIVE {
+            let p = d.bin.join(n);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, n).unwrap();
+            if n != ACTIVE[1] {
+                prior.insert(n.into(), digest(n.as_bytes()));
+            }
+        }
+        fs::write(d.root.join(INSTALLED), serde_json::to_vec(&prior).unwrap()).unwrap();
+        let before = snapshot(&d).unwrap();
+        let state = prepare_with(&d, "On", true, false, false).unwrap();
+        assert_eq!(state.live, before);
+        assert!(state.warnings[0].contains(ACTIVE[1]));
+        assert_eq!(installed(&d).unwrap(), prior);
+    }
+    #[test]
     fn unavailable_and_unmanaged_do_not_gate_play() {
         let t = TempDir::new("optional").unwrap();
         let d = Dirs::new(&t.0);
@@ -1478,12 +1524,15 @@ mod tests {
         let p = d.bin.join("vise_core.dll");
         fs::write(&p, "foreign").unwrap();
         assert!(check_prepared(&d, &prepared).is_err());
-        assert!(prepare(&d, "Off", true, true).is_err());
+        let state = prepare(&d, "Off", true, true).unwrap();
+        assert!(state.warnings[0].contains("vise_core.dll"));
         assert!(last(&d.root).contains("suppressed for multiplayer"));
         assert_eq!(fs::read(&p).unwrap(), b"foreign");
         fs::remove_file(&p).unwrap();
         assert!(configure_vise(&d, true, false).is_err());
-        fs::write(&p, "vise_core.dll").unwrap();
+        fs::rename(d.root.join("offline"), d.root.join("vise")).unwrap();
+        configure_vise(&d, true, false).unwrap();
+        fs::rename(d.root.join("vise"), d.root.join("offline")).unwrap();
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
