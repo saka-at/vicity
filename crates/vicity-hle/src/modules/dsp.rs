@@ -80,6 +80,8 @@ pub struct Stream {
 pub mod conv {
     use std::sync::OnceLock;
 
+    pub(super) mod layout;
+
     /// Frames in one block.
     pub const BLOCK: usize = 1024;
     /// The transform's size, and the floats in one impulse response
@@ -292,6 +294,15 @@ pub extern "system" fn XDspActivate(
     status: *mut *const Status,
     stream: *mut *mut Stream,
 ) -> HRESULT {
+    activate::<false>(dsp, desc, status, stream)
+}
+
+extern "system" fn activate<const PROBE: bool>(
+    dsp: *mut Dsp,
+    desc: *const StreamDesc,
+    status: *mut *const Status,
+    stream: *mut *mut Stream,
+) -> HRESULT {
     if status.is_null() || stream.is_null() {
         return E_POINTER;
     }
@@ -330,6 +341,9 @@ pub extern "system" fn XDspActivate(
     } else {
         None
     };
+    if PROBE && let Some(c) = &conv {
+        conv::layout::capture(c);
+    }
     let new = Box::new(Stream {
         dsp,
         conv,
@@ -409,13 +423,20 @@ pub extern "system" fn XDspSubmitCommand(
 }
 
 pub(crate) fn module() -> HleModule {
+    // Choose once at registration. No switch or worker on the normal audio path.
+    let mut activation = hle_export!(XDspActivate);
+    if std::env::var_os("VICITY_DSP_LAYOUT_PROBE").is_some_and(|v| v == "1")
+        && conv::layout::start()
+    {
+        activation.address = activate::<true> as *const () as usize;
+    }
     HleModule {
         name: "dsp",
         dlls: &["chad.dll"],
         exports: vec![
             hle_export!(XDspConnectWithMaximumStreamLimit),
             hle_export!(XDspDisconnect),
-            hle_export!(XDspActivate),
+            activation,
             hle_export!(XDspDeactivate),
             hle_export!(XDspSubmitCommand),
         ],
