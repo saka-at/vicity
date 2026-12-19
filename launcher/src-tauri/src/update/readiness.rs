@@ -1,6 +1,7 @@
 //! Play holds the install lock through spawn. The observer reacquires it
 //! to commit, so a later Play can supersede an earlier trial.
 use super::{Journal, Lock, clean_committed, engine, read_journal, write_journal};
+use crate::i18n::tr;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
@@ -51,10 +52,15 @@ impl Trial {
 
     fn failure_notice(&self) -> Option<String> {
         let _lock = Lock::take(&self.root)?;
-        self.matches_build().then(|| format!(
-            "The new engine closed before showing a picture, so you can restore {} with Tools > Go Back.",
-            self.journal.from
-        ))
+        self.matches_build().then(|| {
+            tr!(
+                "update.closed_before_frames",
+                version = self.journal.from,
+                tools = tr!("ui.tools.title"),
+                updates = tr!("ui.upd.title"),
+                back = tr!("ui.upd.go_back")
+            )
+        })
     }
 
     #[cfg(windows)]
@@ -267,7 +273,7 @@ mod tests {
             |_| false,
             timeout(false),
         );
-        assert!(notice.unwrap().contains("Go Back"));
+        assert!(notice.unwrap().contains(&tr!("ui.upd.go_back")));
         assert!(fs::read(engine(&root)).unwrap() == stub);
         assert!(read_journal(&root).is_some());
         assert_eq!(timeout(false), Duration::from_secs(15));
@@ -280,9 +286,10 @@ mod tests {
             .spawn()
             .unwrap();
         let killed_trial = Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap();
+        let lock = Lock::for_play(&root).unwrap();
         killed.kill().unwrap();
         killed.wait().unwrap();
-        let lock = Lock::take(&root).unwrap();
+        assert!(killed_trial.failure_notice().is_none());
         assert!(Lock::take(&root).is_none());
         let next = Trial::begin(&root, &lock).unwrap();
         drop(lock);
@@ -337,6 +344,45 @@ mod tests {
             "ViCity | Series X | Cap 60 fps | 2 fps (frame generation on)"
         ));
         assert!(measured_frames("Game | ViCity 55 fps 18.2 ms/frame"));
+    }
+
+    #[test]
+    fn play_waits_for_observer_and_supersedes_trial() {
+        let t = TempDir::new("trial-lock").unwrap();
+        let root = install_fixture(&t, b"new");
+        let trial = Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap();
+        let observer = Lock::take(&root).unwrap();
+        let other = root.clone();
+        let play = std::thread::spawn(move || {
+            let lock = Lock::for_play(&other).unwrap();
+            Trial::begin(&other, &lock).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        drop(observer);
+        assert!(play.join().unwrap().matches_build());
+        assert!(trial.failure_notice().is_none());
+    }
+
+    #[test]
+    fn sharing_violation_does_not_quarantine_recovery() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = TempDir::new("trial-sharing").unwrap();
+        let root = install_fixture(&t, b"new");
+        let mut j = read_journal(&root).unwrap();
+        j.state = "rolling-back".into();
+        write_journal(&root, &j).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(work(&root).join("journal.json"))
+            .unwrap();
+        tidy(&root);
+        assert!(engine(&j.previous(&root)).is_file());
+        assert_eq!(fs::read(engine(&root)).unwrap(), b"new");
+        drop(lock);
+        tidy(&root);
+        assert_eq!(fs::read(engine(&root)).unwrap(), b"good");
+        assert!(read_journal(&root).is_none());
     }
 
     #[test]
@@ -409,23 +455,26 @@ mod tests {
         package(&pkg, "3", b"latest");
         apply(&root, &pkg, &mut j).unwrap();
         mark_started(&root);
-        assert!(!old.exists());
-        assert_eq!(fs::read(engine(&j.previous(&root))).unwrap(), b"new");
+        assert_eq!(fs::read(&old).unwrap(), b"good");
+        assert!(!j.previous(&root).exists());
+        fs::write(root.join("extra.dll"), b"original").unwrap();
+        fs::write(pkg.join("extra.dll"), b"changed").unwrap();
+        fs::write(pkg.join("added.dll"), b"added").unwrap();
         package(&pkg, "4", b"fourth");
         let mut fourth = plan(&pkg, &root, "3", "4").unwrap();
         apply(&root, &pkg, &mut fourth).unwrap();
         mark_started(&root);
         assert!(!j.previous(&root).exists());
         assert!(read_journal(&root).unwrap().prior.is_none());
-        assert_eq!(
-            fs::read(engine(&fourth.previous(&root))).unwrap(),
-            b"latest"
-        );
-        let trial = Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap();
-        trial.commit();
-        assert!(!old.exists());
-        assert!(!j.previous(&root).exists());
-        assert_eq!(fs::read(engine(&root)).unwrap(), b"fourth");
+        assert!(!fourth.previous(&root).exists());
+        let kept = read_journal(&root).unwrap();
+        assert_eq!(kept.from, "1");
+        assert_eq!(kept.to, "4");
+        assert_eq!(fs::read(&old).unwrap(), b"good");
+        crate::update::rollback(&root).unwrap();
+        assert_eq!(fs::read(engine(&root)).unwrap(), b"good");
+        assert_eq!(fs::read(root.join("extra.dll")).unwrap(), b"original");
+        assert!(!root.join("added.dll").exists());
     }
 
     #[test]

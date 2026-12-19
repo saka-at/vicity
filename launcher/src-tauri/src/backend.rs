@@ -348,6 +348,8 @@ async fn play(
         {
             return Err("game-files".to_owned());
         }
+        let play_lock =
+            update::Lock::for_play(&root).ok_or_else(|| tr!("main.update.other_window"))?;
         if game::running() {
             if !force {
                 return Err("running".to_owned());
@@ -367,7 +369,6 @@ async fn play(
         let report = |event: fetch::Progress| {
             let _ = h.emit("addon-progress", event);
         };
-        let play_lock = update::Lock::take(&root).ok_or_else(|| tr!("main.update.other_window"))?;
         let trial = update::Trial::begin(&root, &play_lock);
         let (started, child) =
             start::start_observed(&inp, &say, &start::Opts::default(), Some(&report))?;
@@ -823,11 +824,11 @@ async fn update_install(handle: AppHandle) -> Reply<String> {
             done: 1,
             total: 1,
         });
-        let back = |why: String| -> String {
-            match update::rollback(&root) {
-                Ok(()) => tr!("main.update.back", why = why, current = current),
-                Err(e) => tr!("main.update.back_failed", why = why, error = e),
-            }
+        // A complete install with a failed launcher handoff still belongs
+        // to the player. Expose Go Back in the existing window.
+        let failed = |why: String| {
+            update::mark_started(&root);
+            why
         };
         let own = if update::replaced_launcher(&j) {
             None
@@ -835,11 +836,11 @@ async fn update_install(handle: AppHandle) -> Reply<String> {
             own
         };
         let Some(exe) = launcher_after(&root, own) else {
-            return Err(back(tr!("main.update.no_launcher")));
+            return Err(failed(tr!("main.update.no_launcher")));
         };
         let mut child = match std::process::Command::new(&exe).current_dir(&root).spawn() {
             Ok(c) => c,
-            Err(e) => return Err(back(tr!("main.update.launcher_failed", error = e))),
+            Err(e) => return Err(failed(tr!("main.update.launcher_failed", error = e))),
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
@@ -852,7 +853,7 @@ async fn update_install(handle: AppHandle) -> Reply<String> {
             if ended || std::time::Instant::now() > deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(back(tr!(
+                return Err(failed(tr!(
                     "main.update.not_started",
                     version = release.version
                 )));
@@ -2312,7 +2313,7 @@ fn main() {
             detail_choices: &choices,
             io: &app.io,
         };
-        let Some(play_lock) = update::Lock::take(&root) else {
+        let Some(play_lock) = update::Lock::for_play(&root) else {
             eprintln!("{}", tr!("main.update.other_window"));
             std::process::exit(1);
         };
