@@ -497,7 +497,7 @@ pub(crate) struct FileId {
 }
 
 fn journal_revision(file: &std::fs::File) -> Option<(u64, u64)> {
-    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_FILE_USN_DATA};
     fn query(file: &std::fs::File, code: u32, buf: &mut [u8]) -> Option<usize> {
@@ -509,10 +509,8 @@ fn journal_revision(file: &std::fs::File) -> Option<(u64, u64)> {
         };
         (ok != 0).then_some(n as usize)
     }
-    let path = super::volume_path(file)?;
-    let name = std::ffi::OsString::from_wide(&path[..path.len() - 1]);
-    let volume = OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(name).ok()?;
+    // Query the same open file for both values. A zero-access volume
+    // handle can reach the device directly and bypass NTFS.
     let mut buf = [0u8; 512];
     // USN_RECORD_V2 and V3 differ in the width of both file references.
     let len = query(file, FSCTL_READ_FILE_USN_DATA, &mut buf)?;
@@ -522,7 +520,7 @@ fn journal_revision(file: &std::fs::File) -> Option<(u64, u64)> {
         _ => return None,
     };
     let usn = u64::from_le_bytes(buf[at..at + 8].try_into().ok()?);
-    if usn == 0 || query(&volume, FSCTL_QUERY_USN_JOURNAL, &mut buf)? < 56 {
+    if usn == 0 || query(file, FSCTL_QUERY_USN_JOURNAL, &mut buf)? < 56 {
         return None;
     }
     let journal = u64::from_le_bytes(buf[..8].try_into().ok()?);
@@ -616,6 +614,12 @@ pub(crate) struct Wanted<'a> {
     file: &'a FileId,
 }
 
+/// Count only extra source reads. On a miss, during load or in compare
+/// mode the decoder consumes that same buffer anyway.
+pub(super) fn identity_hit(bytes: usize) {
+    ID_BYTES.fetch_add(bytes as u64, Relaxed);
+}
+
 pub(super) fn needs_range(request: &Request, file: Option<&FileId>) -> bool {
     request.options & BCPACK != 0 && file.is_some_and(|f| f.revision.is_none())
         && matches!(STATE.load(Acquire), LOADING | READY)
@@ -644,7 +648,6 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>, source: Op
     let source = if file.revision.is_none() {
         let bytes = source.filter(|s| s.len() == request.source_size as usize)?;
         FALLBACKS.fetch_add(1, Relaxed);
-        ID_BYTES.fetch_add(bytes.len() as u64, Relaxed);
         bytes
     } else { &[] };
     Some(Wanted {
@@ -874,7 +877,7 @@ impl Wanted<'_> {
 pub(super) fn report_identity() {
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     tracing::info!(
-        "dstorage store: hits {}, misses {}, revision opens {}, range opens {}, identity fallbacks {}, identity bytes {}",
+        "dstorage store: hits {}, misses {}, revision opens {}, range opens {}, range hashes {}, extra identity bytes on hits {}",
         take(&HITS), take(&MISSES), take(&REVISIONS), take(&RANGE_FILES), take(&FALLBACKS), take(&ID_BYTES),
     );
 }
@@ -896,7 +899,7 @@ pub(crate) fn report() {
         "dstorage store ({state}): BCPack requests hits {} ({:.1} MB), misses {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
-         {:.2} GB; checked {}, different {}; revision opens {}, range opens {}, identity fallbacks {}, identity bytes {}",
+         {:.2} GB; checked {}, different {}; revision opens {}, range opens {}, range hashes {}, extra identity bytes on hits {}",
         take(&HITS),
         mb(take(&HIT_BYTES)),
         take(&MISSES),
@@ -985,6 +988,44 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn active_journal_requires_revision_and_a_source_free_hit() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::FSCTL_QUERY_USN_JOURNAL;
+        let dir = TempDir::new("journal");
+        let path = dir.0.join("pack");
+        std::fs::write(&path, [3; 128]).unwrap();
+        let handle = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        let mut buf = [0u8; 512];
+        let mut n = 0;
+        // SAFETY: synchronous query with a live handle and a writable buffer.
+        let ok = unsafe {
+            DeviceIoControl(handle.as_raw_handle(), FSCTL_QUERY_USN_JOURNAL, std::ptr::null(), 0,
+                buf.as_mut_ptr().cast(), buf.len() as u32, &mut n, std::ptr::null_mut())
+        };
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            assert!(matches!(error.raw_os_error(), Some(1 | 50 | 1179)), "{error}");
+            eprintln!("SKIP: temporary volume has no usable change journal: {error}");
+            return;
+        }
+        let file = FileId::of("textures", &handle).unwrap();
+        assert!(file.revision.is_some(), "journal available but using range hashes");
+        eprintln!("NTFS revision engaged (journal query returned {n} bytes)");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).unwrap();
+        let entry = make_entry(&file, 0, vec![7; 256]);
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
+        drop(handle);
+        let reopened = std::fs::File::open(&path).unwrap();
+        let file = FileId::of("alias", &reopened).unwrap();
+        drop(reopened);
+        std::fs::remove_file(&path).unwrap();
+        let key = fake_key(&file, 0, 256);
+        assert_eq!(Wanted { key, file: &file }.get_from(&store).unwrap().bytes(), &[7; 256]);
     }
 
     #[test]

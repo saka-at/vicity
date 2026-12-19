@@ -38,6 +38,17 @@ mod script;
 mod sdl;
 mod stats;
 
+/// The GPU has one every-report slot. Both subsystems register the same
+/// dispatcher so initialization order cannot suppress either report.
+pub(super) fn register_reports() {
+    fn report() {
+        stats::report();
+        #[cfg(not(feature = "diagnostics"))]
+        super::dstorage::report_identity();
+    }
+    vicity_gpu::on_every_report(report);
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
@@ -773,7 +784,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
-        vicity_gpu::on_every_report(stats::report);
+        register_reports();
         vicity_gpu::queue::on_present(stats::presented);
         hub.poll();
         std::thread::spawn(move || {
