@@ -1557,6 +1557,7 @@
   "update.damaged_file": "zip이 손상되었습니다({file}): {error}",
   "update.too_big": "zip의 압축을 풀면 16 GB를 넘습니다.",
   "update.not_release": "패키지가 이 빌드의 릴리스가 아닙니다(vicity.ps1이 없음).",
+  "update.backup_copy_failed": "이전 버전으로 돌아가기 위한 {file} 백업을 만들지 못했습니다 ({error}).",
   "update.journal_not_written": "업데이트 기록(저널)을 쓰지 못했습니다: {error}",
   "update.name_not_allowed": "패키지에 허용되지 않는 이름이 있습니다: {name}",
   "update.link_in_install": "설치본의 {path}에 링크(정션)가 있습니다. 업데이트는 링크를 대체하지 않습니다.",

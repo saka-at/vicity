@@ -55,7 +55,7 @@ impl Trial {
         self.matches_build().then(|| {
             tr!(
                 "update.closed_before_frames",
-                version = self.journal.from,
+                version = self.journal.proven_version(),
                 tools = tr!("ui.tools.title"),
                 updates = tr!("ui.upd.title"),
                 back = tr!("ui.upd.go_back")
@@ -417,6 +417,82 @@ mod tests {
         (root, j)
     }
 
+    fn lock_image(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[test]
+    fn handoff_locked_parent_allows_child_ack_and_later_cleanup() {
+        use crate::update::{LAUNCHER, finish_handoff, go_back};
+        let t = TempDir::new("parent-image").unwrap();
+        let root = t.join("root");
+        let pkg = t.join("package");
+        package(&root, "1", b"good");
+        fs::write(root.join(LAUNCHER), b"first").unwrap();
+        package(&pkg, "2", b"second");
+        fs::write(pkg.join(LAUNCHER), b"parent").unwrap();
+        let mut j = plan(&pkg, &root, "1", "2").unwrap();
+        apply(&root, &pkg, &mut j).unwrap();
+        mark_started(&root).unwrap();
+
+        let lock = Lock::take(&root).unwrap();
+        package(&pkg, "3", b"third");
+        fs::write(pkg.join(LAUNCHER), b"child").unwrap();
+        let mut j = plan(&pkg, &root, "2", "3").unwrap();
+        apply(&root, &pkg, &mut j).unwrap();
+        let temporary = j.previous(&root);
+        let image = lock_image(&temporary.join(LAUNCHER));
+        finish_handoff(&root, j, false).unwrap();
+        let parent = lock.handoff();
+        assert_eq!(read_journal(&root).unwrap().state, "waiting");
+        mark_started(&root).unwrap();
+        assert_eq!(read_journal(&root).unwrap().state, "started");
+        assert!(temporary.exists());
+        drop(image);
+        drop(parent);
+        tidy(&root);
+        assert!(!temporary.exists());
+        go_back(&root, &Lock::take(&root).unwrap()).unwrap();
+        assert_eq!(fs::read(root.join(LAUNCHER)).unwrap(), b"first");
+        assert_eq!(fs::read(engine(&root)).unwrap(), b"good");
+    }
+
+    #[test]
+    fn handoff_locked_obsolete_does_not_fail_completed_go_back() {
+        let t = TempDir::new("old-image").unwrap();
+        let (root, j) = waiting_update(&t);
+        let stale = j.previous(&root);
+        mark_started(&root).unwrap();
+        fs::create_dir(&stale).unwrap();
+        let image = stale.join(crate::update::LAUNCHER);
+        fs::write(&image, b"busy").unwrap();
+        let _hold = lock_image(&image);
+        crate::update::go_back(&root, &Lock::take(&root).unwrap()).unwrap();
+        assert_eq!(fs::read(engine(&root)).unwrap(), b"good");
+        assert!(read_journal(&root).is_none());
+    }
+
+    #[test]
+    fn handoff_failure_notice_names_proven_version() {
+        let t = TempDir::new("notice").unwrap();
+        let (root, _) = waiting_update(&t);
+        let trial = Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap();
+        let notice = trial.failure_notice().unwrap();
+        assert!(notice.contains('1') && !notice.contains('2'), "{notice}");
+    }
+
+    #[test]
+    fn handoff_copy_failure_identifies_the_file() {
+        let t = TempDir::new("copy").unwrap();
+        let (root, mut j) = waiting_update(&t);
+        j.replaced.push("missing.dll".into());
+        write_journal(&root, &j).unwrap();
+        let message = mark_started(&root).unwrap_err();
+        assert!(message.contains("missing.dll"), "{message}");
+        assert_eq!(read_journal(&root).unwrap(), j);
+    }
+
     #[test]
     fn handoff_readonly_original_is_recoverable() {
         let t = TempDir::new("readonly").unwrap();
@@ -433,6 +509,7 @@ mod tests {
         assert_eq!(read_journal(&root).unwrap().state, "started");
         crate::update::go_back(&root, &Lock::take(&root).unwrap()).unwrap();
         assert_eq!(fs::read(root.join("readme.txt")).unwrap(), b"original");
+        assert!(root.join("readme.txt").metadata().unwrap().permissions().readonly());
     }
 
     #[test]
@@ -465,6 +542,7 @@ mod tests {
         let (root, j) = waiting_update(&t);
         let lock = Lock::take(&root).unwrap();
         crate::update::finish_handoff(&root, j, false).unwrap();
+        assert_eq!(read_journal(&root).unwrap().state, "waiting");
         let parent = lock.handoff();
         assert!(Lock::take(&root).is_none());
         mark_started(&root).unwrap();

@@ -1557,6 +1557,7 @@
   "update.damaged_file": "zip 已損壞 ({file})：{error}",
   "update.too_big": "zip 解壓縮後超過 16 GB。",
   "update.not_release": "套件不是此版本的發布檔案（其中沒有 vicity.ps1）。",
+  "update.backup_copy_failed": "無法備份 {file} 以退回上一個版本（{error}）。",
   "update.journal_not_written": "無法寫入更新日誌檔：{error}",
   "update.name_not_allowed": "套件中有不允許的名稱：{name}",
   "update.link_in_install": "安裝中的 {path} 是一個連結（junction）；更新不會取代連結。",

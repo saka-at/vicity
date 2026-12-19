@@ -1557,6 +1557,7 @@
   "update.damaged_file": "zip が破損しています ({file}): {error}",
   "update.too_big": "zip の展開後のサイズが 16 GB を超えます。",
   "update.not_release": "パッケージはこのビルドのリリースではありません（vicity.ps1 が含まれていません）。",
+  "update.backup_copy_failed": "以前のバージョンに戻すための {file} のバックアップを作成できませんでした ({error})。",
   "update.journal_not_written": "アップデートのジャーナルを書き込めませんでした: {error}",
   "update.name_not_allowed": "パッケージに許可されていない名前があります: {name}",
   "update.link_in_install": "インストールの {path} にリンク（ジャンクション）があります。アップデートはリンクを置き換えません。",

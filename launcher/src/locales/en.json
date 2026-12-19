@@ -1557,6 +1557,7 @@
   "update.damaged_file": "The zip is damaged ({file}): {error}",
   "update.too_big": "The zip unpacks to more than 16 GB.",
   "update.not_release": "The package is not a release of this build (no vicity.ps1 in it).",
+  "update.backup_copy_failed": "Could not back up {file} for Go Back ({error}).",
   "update.journal_not_written": "The update's journal could not be written: {error}",
   "update.name_not_allowed": "The package has a name that is not allowed: {name}",
   "update.link_in_install": "The install has a link (junction) at {path}; the update does not replace links.",
