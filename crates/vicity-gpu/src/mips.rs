@@ -68,6 +68,14 @@
 //! call, so a change is complete, and its copies queued, before the title's
 //! poll can see its reads done.
 //!
+//! **Retries.** A piece whose bytes all landed but which did not reach an
+//! upload (no texture, no upload memory, a slice not detiled) is detiled
+//! again from the same bytes on the retry thread, a bounded number of times
+//! ([`RETRY_TRIES`]), while its change waits at the front of the handle's
+//! changes and the texture shown before stays in use; then it is given up.
+//! A change with nothing to upload has its texture made there before it is
+//! shown (#83b; the section "Retries" below).
+//!
 //! **Order.** The uploads, card copies and exchanges are one list in the
 //! order they were queued (`Host::texture_send`, ahead of the submission's
 //! lists): a change's uploads come before its completion, which comes after
@@ -373,6 +381,18 @@ struct Change<H = Hosted> {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// The buffers (memory, offset in the range's image) of its reads
+    /// whose bytes all landed but whose pieces did not all reach an upload:
+    /// no texture, no upload memory, a slice not detiled. Kept for a retry
+    /// (module comment, "Retries").
+    retained: Vec<(Arc<Memory>, u64)>,
+    /// Retries made of it so far ([`RETRY_TRIES`] at most).
+    tries: u32,
+    /// When its next retry (or its texture's making) is due
+    /// (`crate::host::now_us`); none while none is asked.
+    due_us: Option<u64>,
+    /// A retry of it was taken ([`take_retry`]) and is not applied yet.
+    out: bool,
 }
 
 /// A handle's record.
@@ -883,6 +903,10 @@ fn open_change<H: MipTexture>(store: &mut Store<H>, r: &mut Record<H>, first: u3
         found,
         found_hashes,
         hashes: Hashes::new(),
+        retained: Vec::new(),
+        tries: 0,
+        due_us: None,
+        out: false,
     });
 }
 
@@ -968,7 +992,8 @@ fn free(m: &mut Mips, handle: u64) {
 /// Only shown is committed. While recovering, accept reads all the way
 /// to the committed range even if a pending growth also expects them.
 /// The title derives reads from its own cur/held. We cannot make it
-/// reissue omitted reads here (#83b), only accept them and refuse gaps.
+/// reissue omitted reads here, only accept them and refuse gaps; pieces
+/// whose bytes did land are retried from them ("Retries", #83b).
 fn before_change<H>(r: &Record<H>) -> u32 {
     let pending = r.changes.back().map(|c| c.first);
     if !r.retry && let Some(first) = pending {
@@ -1420,6 +1445,10 @@ pub fn landed(into: Destination, ok: bool) {
             )
         });
     }
+    // A piece whose bytes are here but did not reach an upload (no texture,
+    // no upload memory, a slice not detiled) is tried again from these
+    // bytes ("Retries"): they are kept with the change.
+    let keep = d.retry.then(|| (b.memory.clone(), b.offset));
     // The buffer goes here, its bytes in upload memory: the map's reference
     // to its memory with it, which the memory outlives while a request still
     // holds it.
@@ -1434,6 +1463,7 @@ pub fn landed(into: Destination, ok: bool) {
         c.cpu_slices.extend(d.cpu);
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
+        c.retained.extend(keep);
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
@@ -1457,6 +1487,10 @@ struct Detiled<U> {
     /// Asked for ([`kept_check`]): a hash of each piece detiled, (level,
     /// slice).
     hashes: Vec<((u32, u32), u64)>,
+    /// A piece it holds did not reach an upload for a cause that may pass
+    /// (no texture, no upload memory, a slice not detiled): worth a retry
+    /// from the same bytes. Not for a piece the layout misplaces.
+    retry: bool,
 }
 
 /// A hash of a piece detiled into upload memory at `data` (its footprint's
@@ -1582,6 +1616,24 @@ fn detile<H: MipTexture>(
     count: usize,
     hashes: bool,
 ) -> Detiled<H::Upload> {
+    detile_but(shape, hosted, new, offset, bytes, cpu, image, count, hashes, &[])
+}
+
+/// [`detile`], but for the pieces in `skip` (a retry's: those its change
+/// has uploaded already).
+#[allow(clippy::too_many_arguments)]
+fn detile_but<H: MipTexture>(
+    shape: &Shape,
+    hosted: &Arc<H>,
+    new: (u32, u32),
+    offset: u64,
+    bytes: &[u8],
+    cpu: bool,
+    image: Option<&(vicity_formats::texture::Layout, u32)>,
+    count: usize,
+    hashes: bool,
+    skip: &[(u32, u32)],
+) -> Detiled<H::Upload> {
     let _zone = vicity_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
@@ -1590,6 +1642,7 @@ fn detile<H: MipTexture>(
         misplaced: false,
         cpu: Vec::new(),
         hashes: Vec::new(),
+        retry: false,
     };
     let (layout, shift) = match image {
         Some((layout, shift)) => (layout, *shift),
@@ -1608,11 +1661,16 @@ fn detile<H: MipTexture>(
     for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
         for slice in 0..slices {
             if whole {
-                pieces.push((level, slice));
+                if !skip.contains(&(level, slice)) {
+                    pieces.push((level, slice));
+                }
                 continue;
             }
             let (a, b) = place(layout, level - shift, slice);
             if a >= offset && b <= end {
+                if skip.contains(&(level, slice)) {
+                    continue;
+                }
                 pieces.push((level, slice));
             } else if a < end && b > offset {
                 d.misplaced = true;
@@ -1620,7 +1678,8 @@ fn detile<H: MipTexture>(
         }
     }
     if pieces.is_empty() {
-        d.misplaced = true;
+        // (A retry whose pieces were all uploaded since: nothing misplaced.)
+        d.misplaced = skip.is_empty();
         return d;
     }
     // Each piece's footprint in the upload memory, from its start.
@@ -1646,10 +1705,12 @@ fn detile<H: MipTexture>(
     // Create the host D3D12 texture on the worker thread (free-threaded) so
     // `Host::texture_send` doesn't stall the submission thread on `CreatePlacedResource`.
     if !hosted.make_resource() {
+        d.retry = true;
         return d;
     }
     let Some((buffer, at, data)) = hosted.upload_memory(total) else {
         add(NO_UPLOAD, 1);
+        d.retry = true;
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
@@ -1674,6 +1735,7 @@ fn detile<H: MipTexture>(
             .collect();
         if !hosted.detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
+            d.retry = true;
             continue;
         }
         for &&(level, slice, sub, f, rows, row_bytes) in &these {
@@ -1745,7 +1807,13 @@ trait MipTexture: Sized {
     fn for_handle(shape: &Shape) -> Option<Arc<Self>>;
     fn desc(&self) -> &D3D12_RESOURCE_DESC;
     fn unmade(&self) -> bool;
+    /// Its texture was made ([`MipTexture::make_resource`] answered yes).
+    fn is_made(&self) -> bool;
     fn bytes(&self) -> Option<u64>;
+    /// A change of `handle` asks for a retry, or its texture's making, from
+    /// `due_us` on ([`advance`]): the retry thread's to do ([`retry_wake`]);
+    /// tests drive [`take_retry`] themselves. False: no one will.
+    fn schedule(handle: u64, due_us: u64) -> bool;
     fn exchange(
         handle: u64, r: &Record<Self>, first: u32, shape: Arc<Shape>, hosted: Arc<Self>, copies: Vec<(u32, u32)>,
     );
@@ -1779,8 +1847,16 @@ impl MipTexture for Hosted {
         Hosted::unmade(self)
     }
 
+    fn is_made(&self) -> bool {
+        Hosted::made(self).is_some()
+    }
+
     fn bytes(&self) -> Option<u64> {
         Hosted::bytes(self)
+    }
+
+    fn schedule(handle: u64, due_us: u64) -> bool {
+        retry_wake(handle, due_us)
     }
 
     fn exchange(
@@ -1810,7 +1886,10 @@ fn has_upload_target<H>(c: &Change<H>) -> bool {
 /// further reads and check what actually arrived when it completes.
 /// Queued uploads retain their own buffer and destination until drained.
 fn advance<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>) {
-    while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
+    while r.changes.front().is_some_and(|c| c.issued && c.open == 0 && !c.out) {
+        if waits_for_retry(handle, r) {
+            break;
+        }
         let Some(c) = r.changes.pop_front() else { break };
         let first = c.first;
         let target = has_upload_target(&c);
@@ -1831,6 +1910,321 @@ fn advance<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>) 
             next.new.1 = before.max(next.first);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Retries (#83b).
+//
+// A change is shown only once every piece of its new levels reached an
+// upload into its texture and its texture is made ([`complete`]): a slot
+// never samples a level not written. A piece can miss its upload for a
+// cause that may pass, with its bytes all landed: no texture (the card's
+// memory short), no upload memory, a slice not detiled. The change then
+// keeps those bytes ([`Change::retained`]) and waits at the front of its
+// handle's changes, the texture shown before it staying in use, while the
+// retry thread detiles them again into its texture (a new one where the
+// host could not make the first) after [`RETRY_AFTER_US`]: at most
+// [`RETRY_TRIES`] times, then it is given up as before (the shown texture
+// stays, `Record::retry`). Changes opened after it wait behind it, as they
+// wait for its reads. A change with nothing to upload (a drop, a level set
+// whose new levels all come from copies) has its texture made on the retry
+// thread before it is shown, not by the drain, which, short of memory,
+// would show a texture its copies never reached. The success path is the
+// same as before: a change whose pieces all reached their uploads is shown
+// where it completes, with no wait.
+
+/// Retries of a change at most.
+const RETRY_TRIES: u32 = 3;
+/// How long after its failure (or after its last retry) each retry is due:
+/// about a frame, then longer while the memory stays short.
+const RETRY_AFTER_US: [u64; RETRY_TRIES as usize] = [16_000, 100_000, 500_000];
+
+/// What the front change still needs before it can complete ([`needs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    /// Nothing more: it completes now (shown, or given up).
+    Nothing,
+    /// Its texture made (no try is spent).
+    Make,
+    /// A retry of the pieces that missed their uploads (or of its texture,
+    /// which the host could not make).
+    Retry,
+}
+
+/// The pieces of the levels `[c.first, before)` (those the change brings
+/// over the texture shown, which shows from `before`) that did not reach an
+/// upload.
+fn missing<H>(c: &Change<H>, shape: &Shape, before: u32) -> usize {
+    let slices = piece_slices(shape);
+    (c.first..before).flat_map(|level| (0..slices).map(move |slice| (level, slice))).filter(|p| !c.done.contains(p)).count()
+}
+
+/// What `c` needs before [`complete`] can show it, the texture shown from
+/// `shown` (whole: `whole`).
+fn needs<H: MipTexture>(c: &Change<H>, shown: Option<u32>, whole: bool) -> Need {
+    if c.found || !has_upload_target(c) {
+        return Need::Nothing;
+    }
+    let (Some(shape), Some(hosted)) = (&c.shape, &c.hosted) else { return Need::Nothing };
+    let before = shown.unwrap_or(shape.layout().desc.mips);
+    // (Nothing to show: it completes on the texture shown.)
+    if before == c.first && whole {
+        return Need::Nothing;
+    }
+    let missing = missing(c, shape, before);
+    // Pieces missing whose bytes are not kept (a failed read, a misplaced
+    // one) no retry brings.
+    if missing > 0 && c.retained.is_empty() {
+        return Need::Nothing;
+    }
+    if missing > 0 || hosted.unmade() {
+        Need::Retry
+    } else if hosted.is_made() {
+        Need::Nothing
+    } else {
+        Need::Make
+    }
+}
+
+/// Whether `r`'s front change (issued, its reads all landed) waits for a
+/// retry or its texture's making: asked here if it was not
+/// ([`MipTexture::schedule`]). One whose retries are spent completes (and
+/// fails), its kept bytes let go.
+fn waits_for_retry<H: MipTexture>(handle: u64, r: &mut Record<H>) -> bool {
+    let (shown, whole) = (r.shown.as_ref().map(|s| s.0), r.shown_whole);
+    let Some(c) = r.changes.front_mut() else { return false };
+    if c.due_us.is_some() {
+        return true;
+    }
+    let due = match needs(c, shown, whole) {
+        Need::Nothing => None,
+        Need::Make => Some(crate::host::now_us()),
+        Need::Retry if c.tries < RETRY_TRIES => Some(crate::host::now_us() + RETRY_AFTER_US[c.tries as usize]),
+        Need::Retry => {
+            add(RETRIES_GIVEN_UP, 1);
+            None
+        }
+    };
+    match due {
+        Some(due) if H::schedule(handle, due) => {
+            c.due_us = Some(due);
+            true
+        }
+        // (No retry thread: as before, a change is given up at once, and a
+        // texture still to make is the drain's.)
+        _ => {
+            c.retained = Vec::new();
+            false
+        }
+    }
+}
+
+/// A retry taken from a change ([`take_retry`]) to run with no lock
+/// ([`run_retry`]).
+struct Retry<H> {
+    id: u64,
+    shape: Arc<Shape>,
+    hosted: Arc<H>,
+    new: (u32, u32),
+    retained: Vec<(Arc<Memory>, u64)>,
+    /// The pieces its change has uploaded already.
+    skip: Vec<(u32, u32)>,
+    cpu: bool,
+    /// The layout the range's bytes are in where it is not the texture's
+    /// own ([`Range::shifted`]), with the title level its level 0 is.
+    image: Option<(vicity_formats::texture::Layout, u32)>,
+    origin: (Kind, bool),
+}
+
+/// What a retry made.
+struct Retried<U> {
+    uploads: Vec<U>,
+    done: Vec<(u32, u32)>,
+    cpu: Vec<(u32, Vec<u8>)>,
+    hashes: Vec<((u32, u32), u64)>,
+}
+
+/// The retry (or making) of `r`'s front change if it is due at `now_us`:
+/// `Err(Some(due))` when it is due later, `Err(None)` when none is asked.
+/// A texture the host could not make is replaced by a new one of `fresh`'s
+/// (none: the old one, whose making fails again). Counted a try where it
+/// retries pieces or a texture.
+fn take_retry<H: MipTexture>(
+    r: &mut Record<H>, now_us: u64, fresh: impl FnOnce(&Shape) -> Option<Arc<H>>,
+) -> Result<Retry<H>, Option<u64>> {
+    let (key, cpu, origin) = (r.key, r.range.cpu_read, (r.range.kind, r.range.shifted));
+    let c = r.changes.front_mut().filter(|c| !c.out).ok_or(None)?;
+    let due = c.due_us.ok_or(None)?;
+    if due > now_us {
+        return Err(Some(due));
+    }
+    c.due_us = None;
+    let (Some(shape), Some(hosted)) = (c.shape.clone(), c.hosted.clone()) else { return Err(None) };
+    if hosted.unmade() || !c.retained.is_empty() {
+        c.tries += 1;
+        add(RETRIES, 1);
+    } else {
+        add(MADE_AHEAD, 1);
+    }
+    if hosted.unmade()
+        && let Some(new) = fresh(&shape)
+    {
+        // (Nothing reached the old one: it was never made.)
+        c.hosted = Some(new);
+        c.done.clear();
+        c.cpu_slices.clear();
+        c.hashes.clear();
+    }
+    c.out = true;
+    let image = (r.range.shifted && c.first > 0).then(|| shifted_layout(&key, c.first).map(|l| (l, c.first))).flatten();
+    Ok(Retry {
+        id: c.id,
+        shape,
+        hosted: c.hosted.clone().expect("a change's texture"),
+        new: c.new,
+        retained: c.retained.clone(),
+        skip: c.done.iter().copied().collect(),
+        cpu,
+        image,
+        origin,
+    })
+}
+
+/// Runs a retry, with no lock: the texture made, and the kept bytes'
+/// pieces not uploaded yet detiled into upload memory.
+fn run_retry<H: MipTexture>(job: &Retry<H>) -> Retried<H::Upload> {
+    let _zone = vicity_tracy::zone!("mips: a retry");
+    let mut got = Retried { uploads: Vec::new(), done: Vec::new(), cpu: Vec::new(), hashes: Vec::new() };
+    if !job.hosted.make_resource() {
+        return got;
+    }
+    let mut skip = job.skip.clone();
+    for (memory, offset) in &job.retained {
+        // SAFETY: kept once every byte of it had landed.
+        let bytes = unsafe { memory.bytes() };
+        let d = detile_but(
+            &job.shape,
+            &job.hosted,
+            job.new,
+            *offset,
+            bytes,
+            job.cpu,
+            job.image.as_ref(),
+            DETILED_BYTES,
+            kept_check(),
+            &skip,
+        );
+        skip.extend(&d.done);
+        got.done.extend(d.done);
+        got.uploads.extend(d.upload);
+        got.cpu.extend(d.cpu);
+        got.hashes.extend(d.hashes);
+    }
+    got
+}
+
+/// A retry of change `job.id` of `r` ran: its uploads go to `queue` (under
+/// the handles' lock, before the completion they allow) where the change
+/// still has that texture, and the handle's changes go on. A retry of a
+/// change no longer there (the handle released, its slot used again) is
+/// dropped.
+fn apply_retry<H: MipTexture>(
+    store: &mut Store<H>, handle: u64, r: &mut Record<H>, job: &Retry<H>, got: Retried<H::Upload>,
+    mut queue: impl FnMut(H::Upload),
+) {
+    let Some(c) = r.changes.front_mut().filter(|c| c.id == job.id && c.out) else { return };
+    c.out = false;
+    if c.hosted.as_ref().is_some_and(|h| Arc::ptr_eq(h, &job.hosted)) {
+        for upload in got.uploads {
+            queue(upload);
+        }
+        c.done.extend(got.done);
+        c.cpu_slices.extend(got.cpu);
+        let origin = job.origin;
+        c.hashes.extend(got.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
+    }
+    advance(store, handle, r);
+}
+
+/// The handles whose front change asked for a retry, with when it is due.
+static RETRY_DUE: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+static RETRY_ASKED: std::sync::Condvar = std::sync::Condvar::new();
+/// The retry thread was started.
+static RETRY_THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// [`MipTexture::schedule`] for the host's textures: the retry thread
+/// (started at the first) wakes for `handle` at `due_us`. False where it
+/// could not be started.
+fn retry_wake(handle: u64, due_us: u64) -> bool {
+    let started = *RETRY_THREAD.get_or_init(|| {
+        let made = std::thread::Builder::new().name("vicity-mip-retry".into()).spawn(retry_thread);
+        if let Err(e) = &made {
+            tracing::warn!("mip handles: no retry thread ({e}): an incomplete change is given up at once");
+        }
+        made.is_ok()
+    });
+    if started {
+        let mut due = RETRY_DUE.lock().unwrap_or_else(|e| e.into_inner());
+        let at = due.entry(handle).or_insert(due_us);
+        *at = (*at).min(due_us);
+        drop(due);
+        RETRY_ASKED.notify_one();
+    }
+    started
+}
+
+/// The retry thread: the retries and makings due, each with the handles'
+/// lock only to take it and to apply it.
+fn retry_thread() {
+    loop {
+        let ready: Vec<u64> = {
+            let mut due = RETRY_DUE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let now = crate::host::now_us();
+                let ready: Vec<u64> = due.iter().filter(|&(_, &at)| at <= now).map(|(&h, _)| h).collect();
+                if !ready.is_empty() {
+                    for h in &ready {
+                        due.remove(h);
+                    }
+                    break ready;
+                }
+                let wait = due.values().min().map_or(std::time::Duration::from_secs(1), |&at| {
+                    std::time::Duration::from_micros(at.saturating_sub(now).max(1000))
+                });
+                due = RETRY_ASKED.wait_timeout(due, wait).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        };
+        for handle in ready {
+            retry_one(handle);
+        }
+    }
+}
+
+/// The retry of `handle`'s front change, if one is due.
+fn retry_one(handle: u64) {
+    let job = with_mips(|m| {
+        // (A handle released since, or of another kind: nothing to retry,
+        // and no premise said for it.)
+        mip_record(m, handle).ok()?;
+        let r = record_in(&mut m.slots, handle).ok()?;
+        match take_retry(r, crate::host::now_us(), Hosted::for_handle) {
+            Ok(job) => Some(job),
+            Err(Some(due)) => {
+                retry_wake(handle, due);
+                None
+            }
+            Err(None) => {
+                advance(&mut m.store, handle, r);
+                None
+            }
+        }
+    });
+    let Some(job) = job else { return };
+    let got = run_retry(&job);
+    with_mips(|m| {
+        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        apply_retry(&mut m.store, handle, r, &job, got, |upload| queue([upload]));
+    });
 }
 
 /// Only a whole store hit or a complete set of uploads and proven copies
@@ -3058,7 +3452,10 @@ const BUFFERS_PAGES: usize = 44;
 const BUFFERS_HEAP: usize = 45;
 const BUFFER_NS: usize = 46;
 const PAGES_BACK_NS: usize = 47;
-const COUNTS: usize = 48;
+const RETRIES: usize = 48;
+const RETRIES_GIVEN_UP: usize = 49;
+const MADE_AHEAD: usize = 50;
+const COUNTS: usize = 51;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3092,7 +3489,8 @@ pub(crate) fn line(frames: f64) {
                  their own, {:.2} blocks of the heap's, {:.3} ms having it, {:.3} ms giving regions back); detiled \
                  {:.2} MB (reads with no upload memory {:.2}, slices not detiled {:.2}); card copies {:.1} \
                  subresources, {:.2} MB; views of handles {:.1}, through device 0x230 {:.2}; textures exchanged \
-                 {:.2}, slots made again {:.1}; resource objects asked for at a handle {:.2}; now {live} handles, \
+                 {:.2}, slots made again {:.1}; resource objects asked for at a handle {:.2}; retries of changes \
+                 {:.2}, given up {:.2}, textures made before their change was shown {:.2}; now {live} handles, \
                  {buffers} buffers waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
@@ -3115,6 +3513,9 @@ pub(crate) fn line(frames: f64) {
                 c[EXCHANGED],
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
+                c[RETRIES],
+                c[RETRIES_GIVEN_UP],
+                c[MADE_AHEAD],
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
@@ -3224,12 +3625,15 @@ mod coverage_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    #[derive(Default)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
     enum Failure {
         #[default]
         None,
         Staging,
         Detile(u32),
+        /// The host makes no texture (its memory short, or the device
+        /// lost): it never will for this one.
+        Make,
     }
 
     // No host in unit tests. Use the real console layout and detiler,
@@ -3238,8 +3642,9 @@ mod coverage_tests {
     struct Fake {
         desc: D3D12_RESOURCE_DESC,
         footprints: Vec<(u32, u32, u32)>,
-        fail: Failure,
+        fail: Cell<Failure>,
         made: Cell<bool>,
+        unmade: Cell<bool>,
         shows: Cell<u32>,
         publication: Cell<Option<(Option<u32>, u32)>>,
         replaced: Cell<bool>,
@@ -3267,11 +3672,19 @@ mod coverage_tests {
         }
 
         fn unmade(&self) -> bool {
-            false
+            self.unmade.get()
+        }
+
+        fn is_made(&self) -> bool {
+            self.made.get()
         }
 
         fn bytes(&self) -> Option<u64> {
             None
+        }
+
+        fn schedule(_: u64, _: u64) -> bool {
+            true
         }
 
         fn footprint(&self, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
@@ -3283,13 +3696,17 @@ mod coverage_tests {
         }
 
         fn make_resource(&self) -> bool {
-            self.made.set(true);
-            true
+            // (Made once or never, as `Hosted::texture`.)
+            if !self.made.get() && !self.unmade.get() {
+                self.made.set(self.fail.get() != Failure::Make);
+                self.unmade.set(!self.made.get());
+            }
+            self.made.get()
         }
 
         fn upload_memory(&self, len: u64) -> Option<(Vec<u8>, u64, *mut u8)> {
             assert!(self.made.get());
-            if matches!(self.fail, Failure::Staging) {
+            if matches!(self.fail.get(), Failure::Staging) {
                 return None;
             }
             let mut buffer = vec![0; len as usize];
@@ -3300,7 +3717,7 @@ mod coverage_tests {
         fn detile_into(
             &self, layout: &vicity_formats::texture::Layout, bytes: &[u8], data: *mut u8, parts: &[crate::texture::Part],
         ) -> bool {
-            !matches!(self.fail, Failure::Detile(slice) if parts[0].slice == slice)
+            !matches!(self.fail.get(), Failure::Detile(slice) if parts[0].slice == slice)
                 && crate::texture::detile_into(layout, bytes, data, parts)
         }
 
@@ -3311,6 +3728,8 @@ mod coverage_tests {
         fn exchange(
             _: u64, r: &Record<Self>, first: u32, _: Arc<Shape>, hosted: Arc<Self>, copies: Vec<(u32, u32)>,
         ) {
+            // The drain must never be the one to make a shown texture.
+            assert!(hosted.made.get(), "a texture shown before it was made");
             hosted.publication.set(Some((r.shown.as_ref().map(|s| s.0), first)));
             if let Some((_, _, old)) = &r.shown {
                 old.replaced.set(true);
@@ -3337,7 +3756,7 @@ mod coverage_tests {
     fn read(c: &mut Change<Fake>, fail: Failure, cpu: bool) -> Option<<Fake as MipTexture>::Upload> {
         let shape = c.shape.as_ref().unwrap();
         let hosted = c.hosted.as_mut().unwrap();
-        Arc::get_mut(hosted).unwrap().fail = fail;
+        hosted.fail.set(fail);
         let bytes = vec![0x5a; shape.layout().size as usize];
         let d = detile(shape, hosted, c.new, 0, &bytes, cpu, None, DETILED_BYTES, false);
         assert!(hosted.made.get());
@@ -3345,6 +3764,15 @@ mod coverage_tests {
         c.cpu_slices.extend(d.cpu);
         c.issued = true;
         d.upload
+    }
+
+    /// [`advance`], and the retry thread's work due (a drop's texture
+    /// made before it is shown, [`waits_for_retry`]).
+    fn settle(store: &mut Store<Fake>, r: &mut Record<Fake>) {
+        advance(store, 1, r);
+        while let Some(due) = r.changes.front().and_then(|c| c.due_us) {
+            let _ = retries(store, r, due, &fresh_ok);
+        }
     }
 
     fn initial(store: &mut Store<Fake>, slices: u32) -> Record<Fake> {
@@ -3493,12 +3921,12 @@ mod coverage_tests {
         let c = &mut r.changes[0];
         Arc::get_mut(c.hosted.as_mut().unwrap()).unwrap().desc.DepthOrArraySize = 5;
         c.issued = true;
-        advance(&mut store, 1, &mut r);
+        settle(&mut store, &mut r);
         assert!(r.retry && !old.replaced.get());
         assert_eq!(store.by_name.len(), 1);
         request_levels(&mut store, &mut r, 3);
         r.changes[0].issued = true;
-        advance(&mut store, 1, &mut r);
+        settle(&mut store, &mut r);
         let (first, _, new) = r.shown.unwrap();
         assert_eq!(first, 3);
         assert_eq!(*new.copies.borrow(), [(1, 0), (3, 1), (5, 2), (7, 3), (9, 4), (11, 5)]);
@@ -3523,7 +3951,7 @@ mod coverage_tests {
         assert_eq!(image.len(), 256 * 256 * 4 * 6);
         request_levels(&mut store, &mut r, 2);
         r.changes[0].issued = true;
-        advance(&mut store, 1, &mut r);
+        settle(&mut store, &mut r);
         request_levels(&mut store, &mut r, 0);
         let _partial = read(&mut r.changes[0], Failure::Detile(4), true).unwrap();
         advance(&mut store, 1, &mut r);
@@ -3662,7 +4090,7 @@ mod coverage_tests {
         let image = (shifted_layout(&r.key, 2).unwrap(), 2);
         let bytes = vec![0; image.0.size as usize];
         let h = c.hosted.as_mut().unwrap();
-        Arc::get_mut(h).unwrap().fail = Failure::Detile(4);
+        h.fail.set(Failure::Detile(4));
         let d = detile(shape, h, c.new, 0, &bytes, false, Some(&image), DETILED_BYTES, false);
         let upload = d.upload.unwrap();
         assert_eq!(upload.2.len(), 10);
@@ -3711,8 +4139,8 @@ mod coverage_tests {
         let shape = crate::texevents::handle_shape(&range(6).desc, 0).unwrap();
         let bytes = vec![0; shape.layout().size as usize];
         for failure in [Failure::Staging, Failure::Detile(3)] {
-            let mut h = Fake::for_handle(&shape).unwrap();
-            Arc::get_mut(&mut h).unwrap().fail = failure;
+            let h = Fake::for_handle(&shape).unwrap();
+            h.fail.set(failure);
             assert!(loaded_upload(&shape, &h, &bytes).is_none());
             assert!(h.made.get());
         }
@@ -3734,6 +4162,376 @@ mod coverage_tests {
         let bytes = vec![0; shape.layout().size as usize];
         let (upload, _) = loaded_upload(&shape, &h, &bytes).unwrap();
         assert_eq!(upload.2, [0, 1, 2, 3]);
+    }
+
+    // --- Retries (#83b) ---------------------------------------------------
+
+    type Upload = <Fake as MipTexture>::Upload;
+
+    /// The reads of levels `[from, to)` of a one-slice texture as the
+    /// title's in-place growth makes them: one buffer per place (a packed
+    /// tail's levels share one), `(offset, len)` in the range's image.
+    fn level_reads(shape: &Shape, from: u32, to: u32) -> Vec<(u64, u64)> {
+        let layout = shape.layout();
+        let mut reads: Vec<(u64, u64)> = Vec::new();
+        for level in from..to {
+            let (a, b) = place(layout, level, 0);
+            if !reads.iter().any(|&(o, l)| o == a && l == b - a) {
+                reads.push((a, b - a));
+            }
+        }
+        reads
+    }
+
+    /// `landed` for one read of `c` into a buffer of its own at `offset`,
+    /// its texture failing as `fail`: its pieces uploaded, and its bytes
+    /// kept where a piece missed its upload for a cause that may pass.
+    fn land(c: &mut Change<Fake>, offset: u64, len: u64, fail: Failure) -> (Option<Upload>, std::sync::Weak<Memory>) {
+        let shape = c.shape.clone().unwrap();
+        let hosted = c.hosted.clone().unwrap();
+        hosted.fail.set(fail);
+        let memory = Memory::heap(len as usize);
+        // SAFETY: a heap block of `len` zeroed bytes, all "landed".
+        let bytes = unsafe { memory.bytes() };
+        let d = detile(&shape, &hosted, c.new, offset, bytes, false, None, DETILED_BYTES, false);
+        assert!(!d.misplaced);
+        c.done.extend(d.done);
+        if d.retry {
+            c.retained.push((memory.clone(), offset));
+        }
+        (d.upload, Arc::downgrade(&memory))
+    }
+
+    /// Lands every read of `c` (levels `c.new`), the `failing`-th with
+    /// `fail`, and issues it: the uploads queued.
+    fn land_all(c: &mut Change<Fake>, failing: usize, fail: Failure) -> (Vec<Upload>, Vec<std::sync::Weak<Memory>>) {
+        let shape = c.shape.clone().unwrap();
+        let (mut uploads, mut kept) = (Vec::new(), Vec::new());
+        for (i, (offset, len)) in level_reads(&shape, c.new.0, c.new.1).into_iter().enumerate() {
+            let (upload, memory) = land(c, offset, len, if i == failing { fail } else { Failure::None });
+            uploads.extend(upload);
+            kept.push(memory);
+        }
+        c.issued = true;
+        (uploads, kept)
+    }
+
+    /// The retry thread's work, done here: every retry or making due by
+    /// `now_us` (the retries one after another, each at its time), with
+    /// `fresh` for a texture the host could not make. The uploads queued.
+    fn retries(store: &mut Store<Fake>, r: &mut Record<Fake>, now_us: u64, fresh: &dyn Fn(&Shape) -> Option<Arc<Fake>>) -> Vec<Upload> {
+        let mut uploads = Vec::new();
+        while let Ok(job) = take_retry(r, now_us, fresh) {
+            let got = run_retry(&job);
+            apply_retry(store, 1, r, &job, got, |u| uploads.push(u));
+        }
+        uploads
+    }
+
+    fn fresh_ok(shape: &Shape) -> Option<Arc<Fake>> {
+        Fake::for_handle(shape)
+    }
+
+    fn fresh_lost(shape: &Shape) -> Option<Arc<Fake>> {
+        let f = Fake::for_handle(shape)?;
+        f.fail.set(Failure::Make);
+        Some(f)
+    }
+
+    /// The subresources of uploads, each once (a piece uploaded twice is
+    /// a failure of the test).
+    fn uploaded<'a>(uploads: impl IntoIterator<Item = &'a Upload>, into: &Arc<Fake>) -> BTreeSet<u32> {
+        let mut all = BTreeSet::new();
+        for (_, _, subs) in uploads.into_iter().filter(|u| Arc::ptr_eq(&u.0, into)) {
+            for &s in subs {
+                assert!(all.insert(s), "subresource {s} uploaded twice");
+            }
+        }
+        all
+    }
+
+    const FAILURES: [Failure; 3] = [Failure::Staging, Failure::Detile(0), Failure::Make];
+
+    /// Shown [2, 4); a growth to level 0 whose read of one level fails
+    /// (each read, each cause): nothing is shown and the old texture stays
+    /// while the change waits for its retry; the retry uploads only what
+    /// was missing and the change is shown then, once, with all levels.
+    #[test]
+    fn a_failed_level_is_retried_then_shown_whole() {
+        let shape = crate::texevents::handle_shape(&range(1).desc, 0).unwrap();
+        let reads = level_reads(&shape, 0, 2).len();
+        assert_eq!(reads, 2, "levels 0 and 1 are read apart");
+        for fail in FAILURES {
+            // (A texture the host refuses is refused to every read after.)
+            let failings = if fail == Failure::Make { 1 } else { reads };
+            for failing in 0..failings {
+                let mut store = Store::default();
+                let mut r = initial(&mut store, 1);
+                let old = r.shown.as_ref().unwrap().2.clone();
+                request_levels(&mut store, &mut r, 0);
+                let first_texture = r.changes[0].hosted.clone().unwrap();
+                let (landed_uploads, kept) = land_all(&mut r.changes[0], failing, fail);
+                advance(&mut store, 1, &mut r);
+                // Waiting: the old texture in use, nothing shown or indexed.
+                assert_eq!(r.changes.len(), 1, "{fail:?} {failing}");
+                assert!(r.changes[0].due_us.is_some() && !r.changes[0].retained.is_empty());
+                assert_eq!(first_texture.shows.get(), 0);
+                assert!(!old.replaced.get() && !r.retry);
+                assert_eq!(r.shown.as_ref().unwrap().0, 2);
+                assert!(Arc::ptr_eq(&old, &r.shown.as_ref().unwrap().2));
+                // Not due yet: nothing runs.
+                assert!(matches!(take_retry(&mut r, 0, fresh_ok), Err(Some(_))));
+                // The cause passes.
+                first_texture.fail.set(Failure::None);
+                let retried = retries(&mut store, &mut r, u64::MAX, &fresh_ok);
+                assert!(r.changes.is_empty() && !r.retry, "{fail:?} {failing}");
+                let (first, _, shown) = r.shown.clone().unwrap();
+                assert_eq!(first, 0);
+                assert!(old.replaced.get());
+                assert_eq!(shown.shows.get(), 1);
+                assert_eq!(shown.publication.get(), Some((Some(2), 0)));
+                assert_eq!(*shown.copies.borrow(), [(0, 2), (1, 3)]);
+                let all = uploaded(landed_uploads.iter().chain(&retried), &shown);
+                assert_eq!(all, BTreeSet::from([0, 1]), "{fail:?} {failing}");
+                if fail == Failure::Make {
+                    // A new texture: the one the host refused never shows.
+                    assert!(!Arc::ptr_eq(&shown, &first_texture) && first_texture.unmade.get());
+                } else {
+                    assert!(Arc::ptr_eq(&shown, &first_texture));
+                    assert_eq!(uploaded(&retried, &shown).len(), 1, "only the missing level is uploaded again");
+                }
+                // The kept bytes go once the change is done.
+                assert!(kept.iter().all(|m| m.upgrade().is_none()));
+            }
+        }
+    }
+
+    /// The same failures, never passing: [`RETRY_TRIES`] retries, each
+    /// due later than the last, then the change is given up as before
+    /// (83a): the old texture stays shown, nothing half written is shown,
+    /// and the kept bytes go.
+    #[test]
+    fn retries_are_bounded_and_keep_the_shown_texture() {
+        for fail in FAILURES {
+            let mut store = Store::default();
+            let mut r = initial(&mut store, 1);
+            let old = r.shown.as_ref().unwrap().2.clone();
+            let name = r.shown_name.unwrap();
+            request_levels(&mut store, &mut r, 0);
+            let first_texture = r.changes[0].hosted.clone().unwrap();
+            let (_, kept) = land_all(&mut r.changes[0], if fail == Failure::Make { 0 } else { 1 }, fail);
+            advance(&mut store, 1, &mut r);
+            let fresh = if fail == Failure::Make { fresh_lost } else { fresh_ok };
+            let mut last_due = 0;
+            let mut waits = Vec::new();
+            for tries in 1..=RETRY_TRIES {
+                let due = r.changes[0].due_us.unwrap();
+                assert!(due > last_due);
+                waits.push(due);
+                last_due = due;
+                let _ = retries(&mut store, &mut r, due, &fresh);
+                assert_eq!(r.shown.as_ref().unwrap().0, 2, "{fail:?} try {tries}");
+                if tries < RETRY_TRIES {
+                    assert_eq!(r.changes[0].tries, tries);
+                }
+            }
+            assert!(r.changes.is_empty() && r.retry, "{fail:?}: given up after {RETRY_TRIES} tries");
+            assert!(!old.replaced.get() && first_texture.shows.get() == 0);
+            assert!(Arc::ptr_eq(&old, &r.shown.as_ref().unwrap().2));
+            assert_eq!(store.by_name.len(), 1);
+            assert_eq!(store.by_name[&name].users, 1);
+            assert!(kept.iter().all(|m| m.upgrade().is_none()));
+            // The title's next growth can still bring it (83a's retry).
+            request_levels(&mut store, &mut r, 0);
+            assert_eq!(r.changes[0].new, (0, 2));
+        }
+    }
+
+    /// The issue's case: level 1 fails, level 0 is queued behind it with its
+    /// read landed. Level 0 is not shown on its own while level 1 retries;
+    /// a retry that succeeds shows 1 then 0, in order. Given up, level 0
+    /// cannot assume level 1 and is not shown either.
+    #[test]
+    fn a_queued_growth_waits_for_its_predecessors_retry() {
+        for passes in [true, false] {
+            let mut store = Store::default();
+            let mut r = initial(&mut store, 1);
+            let old = r.shown.as_ref().unwrap().2.clone();
+            request_levels(&mut store, &mut r, 1);
+            request_levels(&mut store, &mut r, 0);
+            assert_eq!(r.changes[1].new, (0, 1));
+            let one = r.changes[0].hosted.clone().unwrap();
+            let zero = r.changes[1].hosted.clone().unwrap();
+            // Level 0 lands first and whole.
+            let (zero_uploads, _) = land_all(&mut r.changes[1], usize::MAX, Failure::None);
+            advance(&mut store, 1, &mut r);
+            let (_, _) = land_all(&mut r.changes[0], 0, Failure::Staging);
+            advance(&mut store, 1, &mut r);
+            assert_eq!(r.changes.len(), 2);
+            assert_eq!([one.shows.get(), zero.shows.get()], [0, 0]);
+            assert!(!old.replaced.get());
+            if passes {
+                one.fail.set(Failure::None);
+            }
+            let fresh = fresh_ok;
+            while let Some(due) = r.changes.front().and_then(|c| c.due_us) {
+                let _ = retries(&mut store, &mut r, due, &fresh);
+            }
+            if passes {
+                assert_eq!(one.publication.get(), Some((Some(2), 1)));
+                assert_eq!(zero.publication.get(), Some((Some(1), 0)));
+                assert_eq!(r.shown.as_ref().unwrap().0, 0);
+                assert_eq!(uploaded(&zero_uploads, &zero), BTreeSet::from([0]));
+                assert_eq!(*zero.copies.borrow(), [(0, 1), (1, 2), (2, 3)]);
+            } else {
+                assert_eq!([one.shows.get(), zero.shows.get()], [0, 0]);
+                assert!(r.retry && r.changes.is_empty() && !old.replaced.get());
+                assert_eq!(r.shown.as_ref().unwrap().0, 2);
+            }
+        }
+    }
+
+    /// A first load whose read of one level fails stays unavailable (no
+    /// texture shown) until its retry brings every level.
+    #[test]
+    fn a_first_load_is_shown_only_whole() {
+        let shape = crate::texevents::handle_shape(&range(1).desc, 0).unwrap();
+        let reads = level_reads(&shape, 0, 4).len();
+        for passes in [true, false] {
+            for failing in 0..reads {
+                let mut store = Store::<Fake>::default();
+                let mut r = Record::new(Range { first: 0, ..range(1) });
+                request_levels(&mut store, &mut r, 0);
+                let texture = r.changes[0].hosted.clone().unwrap();
+                let (landed_uploads, _) = land_all(&mut r.changes[0], failing, Failure::Staging);
+                advance(&mut store, 1, &mut r);
+                assert!(r.shown.is_none() && texture.shows.get() == 0, "{failing}");
+                texture.fail.set(if passes { Failure::None } else { Failure::Staging });
+                let mut retried = Vec::new();
+                while let Some(due) = r.changes.front().and_then(|c| c.due_us) {
+                    retried.extend(retries(&mut store, &mut r, due, &fresh_ok));
+                }
+                if passes {
+                    assert_eq!(texture.publication.get(), Some((None, 0)));
+                    let all = uploaded(landed_uploads.iter().chain(&retried), &texture);
+                    assert_eq!(all, BTreeSet::from([0, 1, 2, 3]), "{failing}");
+                    assert_eq!(r.shown.as_ref().unwrap().0, 0);
+                } else {
+                    assert!(r.shown.is_none() && texture.shows.get() == 0 && r.retry);
+                    assert!(store.by_name.is_empty());
+                }
+            }
+        }
+    }
+
+    /// The device lost during a growth's uploads: one level's upload went
+    /// out, then the upload memory and every new texture are refused.
+    /// The retries end, and the half-written texture is never shown.
+    #[test]
+    fn device_loss_during_upload_never_shows_the_half_written_texture() {
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        let old = r.shown.as_ref().unwrap().2.clone();
+        request_levels(&mut store, &mut r, 0);
+        let texture = r.changes[0].hosted.clone().unwrap();
+        // Level 0's read uploads; level 1's finds the device gone.
+        let (uploads, _) = land_all(&mut r.changes[0], 1, Failure::Staging);
+        assert_eq!(uploaded(&uploads, &texture), BTreeSet::from([0]));
+        advance(&mut store, 1, &mut r);
+        let asked = Cell::new(0);
+        let lost = |shape: &Shape| {
+            asked.set(asked.get() + 1);
+            fresh_lost(shape)
+        };
+        let mut tries = 0;
+        while let Some(due) = r.changes.front().and_then(|c| c.due_us) {
+            tries += 1;
+            assert!(retries(&mut store, &mut r, due, &lost).is_empty());
+            assert!(tries <= RETRY_TRIES);
+        }
+        assert_eq!(tries, RETRY_TRIES);
+        // (Its texture was made: no new one is asked for.)
+        assert_eq!(asked.get(), 0);
+        assert_eq!(texture.shows.get(), 0);
+        assert!(r.retry && r.changes.is_empty() && !old.replaced.get());
+        assert!(Arc::ptr_eq(&old, &r.shown.as_ref().unwrap().2));
+
+        // Lost before the texture is made: every new one is refused too.
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        request_levels(&mut store, &mut r, 1);
+        let _ = land_all(&mut r.changes[0], 0, Failure::Make);
+        advance(&mut store, 1, &mut r);
+        while let Some(due) = r.changes.front().and_then(|c| c.due_us) {
+            let _ = retries(&mut store, &mut r, due, &lost);
+        }
+        assert_eq!(asked.get(), RETRY_TRIES);
+        assert!(r.retry && r.changes.is_empty());
+        assert_eq!(r.shown.as_ref().unwrap().0, 2);
+    }
+
+    /// A drop brings no level and uploads nothing: its texture is made
+    /// before it is shown (the drain never makes a shown texture: the
+    /// fake's exchange checks it), at once, with no try spent; a host
+    /// that cannot make it keeps the old texture, then a new one is made.
+    #[test]
+    fn a_drop_is_made_before_it_is_shown() {
+        for refused in [false, true] {
+            let mut store = Store::default();
+            let mut r = initial(&mut store, 1);
+            let old = r.shown.as_ref().unwrap().2.clone();
+            request_levels(&mut store, &mut r, 3);
+            let texture = r.changes[0].hosted.clone().unwrap();
+            if refused {
+                texture.fail.set(Failure::Make);
+            }
+            r.changes[0].issued = true;
+            advance(&mut store, 1, &mut r);
+            assert!(!texture.made.get() && texture.shows.get() == 0 && !old.replaced.get());
+            let due = r.changes[0].due_us.unwrap();
+            let _ = retries(&mut store, &mut r, due, &fresh_ok);
+            if refused {
+                assert!(texture.unmade.get() && !old.replaced.get());
+                assert_eq!(r.changes[0].tries, 0, "the making is no retry");
+                let due = r.changes[0].due_us.unwrap();
+                let _ = retries(&mut store, &mut r, due, &fresh_ok);
+                assert_eq!(texture.shows.get(), 0);
+            }
+            assert!(r.changes.is_empty() && !r.retry);
+            let (first, _, shown) = r.shown.clone().unwrap();
+            assert_eq!(first, 3);
+            assert_eq!(Arc::ptr_eq(&shown, &texture), !refused);
+            assert!(shown.made.get() && old.replaced.get());
+            assert_eq!(*shown.copies.borrow(), [(1, 0)]);
+        }
+    }
+
+    /// A retry taken from a change that is gone when it comes back (the
+    /// handle released and its slot used again, or the change superseded)
+    /// queues nothing and touches nothing.
+    #[test]
+    fn a_retry_of_a_change_no_longer_there_is_dropped() {
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        request_levels(&mut store, &mut r, 0);
+        let _ = land_all(&mut r.changes[0], 0, Failure::Staging);
+        advance(&mut store, 1, &mut r);
+        r.changes[0].hosted.as_ref().unwrap().fail.set(Failure::None);
+        let job = take_retry(&mut r, u64::MAX, fresh_ok).ok().unwrap();
+        assert!(r.changes[0].out);
+        // Taken out: no second retry of it, and nothing completes it.
+        assert!(matches!(take_retry(&mut r, u64::MAX, fresh_ok), Err(None)));
+        advance(&mut store, 1, &mut r);
+        assert_eq!(r.changes.len(), 1);
+        let got = run_retry(&job);
+        assert!(!got.uploads.is_empty());
+        let mut store = Store::default();
+        let mut other = initial(&mut store, 1);
+        request_levels(&mut store, &mut other, 0);
+        let mut queued = 0;
+        apply_retry(&mut store, 1, &mut other, &job, got, |_| queued += 1);
+        assert_eq!(queued, 0);
+        assert!(!other.changes[0].out && other.changes[0].done.is_empty());
     }
 }
 
