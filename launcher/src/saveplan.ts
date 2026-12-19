@@ -1,8 +1,8 @@
-// The preview a restore or an import shows before anything changes (saves::plan): which slots are added,
-// replaced or removed, the two profile families, other files and the game's storage. Pure: main.ts draws it.
+// The preview a restore or an import shows before anything changes (saves::plan): which slots are added or
+// replaced and which stay as they are (nothing is ever taken away), the two profile families, other files and the game's storage. Pure: main.ts draws it.
 
 export interface PlanSlotInfo { slot: string; index: number; autosave: boolean; title: string; percent: number; saved: number }
-export interface PlanPart { name: string; action: string; filesBefore: number; filesAfter: number; sizeBefore: number; sizeAfter: number }
+export interface PlanPart { name: string; action: string; filesBefore: number; filesAfter: number; sizeBefore: number; sizeAfter: number; stays?: number }
 export interface PlanSlot { slot: string; action: string; before: PlanSlotInfo | null; after: PlanSlotInfo | null; sizeBefore: number; sizeAfter: number }
 export type SaveMode = "full" | "story" | "slot";
 export interface SavePlan {
@@ -13,6 +13,8 @@ export interface SavePlan {
   listBad: boolean;
   slots: PlanSlot[]; profiles: PlanPart[]; other: PlanPart; storage: PlanPart; choices: PlanSlotInfo[];
   changes: number; backup: boolean; warnings: string[];
+  /** Slots and parts there now that the source does not have: they stay as they are (nothing is taken away). */
+  stays?: number;
 }
 /** What the second confirmation names: the list itself when it cannot be trusted, then every path missing or
  *  changed, then every path not on the list. All of them: the window shows each before anything is used. */
@@ -38,7 +40,7 @@ export function modesFor(kind: PlanKind): SaveMode[] {
   }
 }
 
-export const changing = (action: string) => action === "add" || action === "replace" || action === "remove";
+export const changing = (action: string) => action === "add" || action === "replace";
 
 export interface PlanRow { key: string; action: string; slot?: PlanSlot; part?: PlanPart }
 

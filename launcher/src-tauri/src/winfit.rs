@@ -125,10 +125,7 @@ mod tests {
     fn a_window_that_fits_is_left_alone() {
         // 1920x1080 at 100%, the taskbar 48 high; the window centred.
         let work = R(0, 0, 1920, 1032);
-        assert_eq!(
-            fit(R(280, 74, 1360, 884), (860, 580), work),
-            Fit::default()
-        );
+        assert_eq!(fit(R(280, 74, 1360, 884), (860, 580), work), Fit::default());
     }
 
     #[test]

@@ -1465,7 +1465,10 @@ mod tests {
             monitor_height: h,
             ..Default::default()
         };
-        assert_eq!(at(rdna4, &fsr("Monitor", "Native"), &monitor(3840, 2160)), None);
+        assert_eq!(
+            at(rdna4, &fsr("Monitor", "Native"), &monitor(3840, 2160)),
+            None
+        );
         let uw = [
             ("Resolution", "1440p"),
             ("Ultrawide", "Auto (this monitor)"),
@@ -2245,7 +2248,10 @@ mod tests {
     #[test]
     fn overrides_follow_low_vram_defaults_too() {
         let low = hw("AMD Radeon RX 7600", "RDNA3", false, 8, 32, 12);
-        let s = settings(&[("Extra", "stream_auto=0;stream_floor_mb=2200;JAXE_STREAM_FLOOR_MB=2400;COOP=1")]);
+        let s = settings(&[(
+            "Extra",
+            "stream_auto=0;stream_floor_mb=2200;JAXE_STREAM_FLOOR_MB=2400;COOP=1",
+        )]);
         let p = plan(&low, &s, &Ctx::default());
         assert_eq!(p.env.get("VICITY_STREAM_AUTO"), Some("0"));
         assert_eq!(p.env.get("VICITY_STREAM_FLOOR_MB"), Some("2400"));
@@ -2401,9 +2407,16 @@ mod tests {
     #[test]
     fn generation_keeps_the_selected_game_rate_unless_explicitly_limited() {
         let gpu = hw("AMD Radeon RX 9070 XT", "RDNA4", false, 16, 32, 16);
-        let ctx = Ctx { monitor_hz: 60, ..Default::default() };
+        let ctx = Ctx {
+            monitor_hz: 60,
+            ..Default::default()
+        };
         for fg in ["FSR 2x", "XeSS 2x", "ANR 4x (OptiScaler)"] {
-            let p = plan(&gpu, &settings(&[("FrameGen", fg), ("FrameRate", "Uncapped")]), &ctx);
+            let p = plan(
+                &gpu,
+                &settings(&[("FrameGen", fg), ("FrameRate", "Uncapped")]),
+                &ctx,
+            );
             assert_eq!(p.env.get("VICITY_FG_REFRESH_CAP"), Some("0"));
             assert_eq!(p.env.get("VICITY_FRAME_RATE"), Some("0"));
         }
@@ -2411,7 +2424,11 @@ mod tests {
         assert_eq!(off.env.get("VICITY_FG_REFRESH_CAP"), None);
         let held = plan(
             &gpu,
-            &settings(&[("FrameGen", "FSR 2x"), ("FrameRate", "60"), ("Extra", "VICITY_FG_REFRESH_CAP=1")]),
+            &settings(&[
+                ("FrameGen", "FSR 2x"),
+                ("FrameRate", "60"),
+                ("Extra", "VICITY_FG_REFRESH_CAP=1"),
+            ]),
             &ctx,
         );
         assert_eq!(held.env.get("VICITY_FG_REFRESH_CAP"), Some("1"));

@@ -419,7 +419,11 @@ mod tests {
 
     fn lock_image(path: &Path) -> fs::File {
         use std::os::windows::fs::OpenOptionsExt;
-        fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
     }
 
     #[test]
@@ -509,7 +513,13 @@ mod tests {
         assert_eq!(read_journal(&root).unwrap().state, "started");
         crate::update::go_back(&root, &Lock::take(&root).unwrap()).unwrap();
         assert_eq!(fs::read(root.join("readme.txt")).unwrap(), b"original");
-        assert!(root.join("readme.txt").metadata().unwrap().permissions().readonly());
+        assert!(
+            root.join("readme.txt")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
     }
 
     #[test]
@@ -563,7 +573,11 @@ mod tests {
         // Force a retry at the boundary between the two undo plans.
         use std::os::windows::fs::OpenOptionsExt;
         let old = engine(&j.prior.as_ref().unwrap().previous(&root));
-        let hold = fs::OpenOptions::new().read(true).share_mode(0).open(old).unwrap();
+        let hold = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(old)
+            .unwrap();
         assert!(crate::update::go_back(&root, &Lock::take(&root).unwrap()).is_err());
         assert_eq!(read_journal(&root).unwrap().state, "rolling-back");
         drop(hold);

@@ -8,7 +8,7 @@ const plan = (over = {}) => ({
   token: "t", mode: "story", origin: "manifest", checked: 5, differ: 0, from: "",
   slots: [
     {slot: "SARC0015", action: "replace", before: slot("SARC0015", "A"), after: slot("SARC0015", "B"), sizeBefore: 1, sizeAfter: 2},
-    {slot: "SARC0007", action: "remove", before: slot("SARC0007", "C"), after: null, sizeBefore: 1, sizeAfter: 0},
+    {slot: "SARC0007", action: "stays", before: slot("SARC0007", "C"), after: slot("SARC0007", "C"), sizeBefore: 1, sizeAfter: 1},
   ],
   profiles: [part("Player", "keep"), part("SettingsProfileSettings", "keep")],
   other: part("other", "none", 0), storage: part("storage", "keep"),
@@ -18,7 +18,7 @@ const plan = (over = {}) => ({
 test("the preview lists every slot and both profile families, and hides parts neither side has", () => {
   const rows = planRows(plan());
   assert.deepEqual(rows.map((r) => [r.key, r.action]), [
-    ["SARC0015", "replace"], ["SARC0007", "remove"],
+    ["SARC0015", "replace"], ["SARC0007", "stays"],
     ["Player", "keep"], ["SettingsProfileSettings", "keep"], ["storage", "keep"],
   ]);
   // Profiles are listed even when neither side has one (the player sees that nothing of theirs is touched).
@@ -30,7 +30,8 @@ test("confirm applies only a plan that changes something", () => {
   assert.equal(canApply(null), false);
   assert.equal(canApply(plan({changes: 0})), false);
   assert.equal(canApply(plan()), true);
-  assert.deepEqual(["add", "replace", "remove", "same", "keep", "none"].map(changing), [true, true, true, false, false, false]);
+  // Nothing is ever taken away: a slot the source does not have stays.
+  assert.deepEqual(["add", "replace", "stays", "same", "keep", "none"].map(changing), [true, true, false, false, false, false]);
 });
 
 test("a zip or folder defaults to story progress; own backups and installs to everything", () => {

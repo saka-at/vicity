@@ -2183,7 +2183,7 @@ async function goBack() {
 /** One story slot as the game's load menu shows it (the files' unencrypted header). */
 interface Slot { slot: string; index: number; autosave: boolean; title: string; percent: number; saved: number }
 interface Backup { id: string; kind: "play" | "own"; note: string; stamp: string; slots: Slot[] }
-interface Saves { slots: Slot[]; backups: Backup[] }
+interface Saves { slots: Slot[]; backups: Backup[]; leftovers?: { path: string; backup: string }[]; interrupted?: boolean }
 
 let saves: Saves | null = null;
 let savesErr = "";
@@ -2329,7 +2329,14 @@ function savesPage(): string {
       ? group(t("ui.saves.your_backups"), t("ui.saves.your_backups_desc"), own) + group(t("ui.saves.before_play"), t("ui.saves.before_play_desc"), play)
       : `<p class="desc">${esc(t("ui.saves.backups_none"))}</p>`}
   </section>`;
-  return `${head}${overview}${catCard(2)}${slots}${backups}`;
+  // What an earlier launcher left beside the saves, or a change not finished: Play waits until it is dealt with.
+  const left = saves.leftovers ?? [];
+  const waits = left.length || saves.interrupted
+    ? `<section class="card reveal" style="--i:1"><div class="ch"><div><h2><span class="dot warn"></span>${esc(t("ui.saves.play_waits"))}</h2>
+      ${left.map((l) => `<p class="desc">${esc(t("ui.saves.leftover", { path: l.path, backup: l.backup || "-" }))}</p>`).join("")}
+      ${saves.interrupted ? `<p class="desc">${esc(t("ui.saves.unfinished"))}</p>` : ""}</div></div></section>`
+    : "";
+  return `${head}${waits}${overview}${catCard(2)}${slots}${backups}`;
 }
 
 /** Runs a save action: its buttons wait meanwhile, the page is read again after. */
@@ -2405,7 +2412,7 @@ function actionLabel(a: string): string {
   switch (a) {
     case "add": return t("ui.plan.act.add");
     case "replace": return t("ui.plan.act.replace");
-    case "remove": return t("ui.plan.act.remove");
+    case "stays": return t("ui.plan.act.stays");
     case "same": return t("ui.plan.act.same");
     default: return t("ui.plan.act.keep");
   }
@@ -2446,7 +2453,7 @@ function planRow(r: PlanRow): string {
     was = planFiles(p.filesBefore, p.sizeBefore);
     now = planFiles(p.filesAfter, p.sizeAfter);
   }
-  const detail = r.action === "add" ? now : r.action === "remove" || r.action === "keep" || r.action === "same" ? was
+  const detail = r.action === "add" ? now : r.action === "stays" || r.action === "keep" || r.action === "same" ? was
     : t("ui.plan.was_now", { was, now });
   return `<div class="plan-row ${changing(r.action) ? "chg" : ""}"><span class="pa ${r.action}">${esc(actionLabel(r.action))}</span>
     <b>${esc(name)}</b><small title="${esc(detail)}">${esc(detail)}</small></div>`;
@@ -2460,6 +2467,7 @@ function planBody(p: SavePlan | null, err: string, mode: SaveMode, slot: string,
   if (!p) return `${pick}<p class="fine">${esc(err || t("ui.plan.reading"))}</p>`;
   const notes = [p.changes ? tn("ui.plan.changes", p.changes) : t("ui.plan.nothing")];
   if (p.changes) notes.push(p.backup ? t("ui.plan.backup") : t("ui.plan.no_backup"));
+  if (p.stays) notes.push(tn("ui.plan.stays", p.stays));
   if (p.warnings.includes("no_profile")) notes.push(t("ui.plan.no_profile"));
   return `${pick}<p class="fine ${p.origin === "manifest" || p.origin === "install" ? "" : "warn"}">${esc(originText(p))}</p>
     <div class="plan-rows">${planRows(p).map(planRow).join("")}</div>

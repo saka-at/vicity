@@ -218,19 +218,6 @@ fn engine_names(bytes: &[u8]) -> Option<Vec<String>> {
     (out.len() >= 2).then_some(out)
 }
 
-/// A container's newest version (`v<N>`, the highest N), the one the engine reads; it removes the older ones.
-fn newest_version(dir: &Path) -> Option<PathBuf> {
-    fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            let n: u64 = e.file_name().to_str()?.strip_prefix('v')?.parse().ok()?;
-            Some((n, e.path()))
-        })
-        .max_by_key(|v| v.0)
-        .map(|v| v.1)
-}
-
 fn is_slot_dir(name: &str) -> bool {
     name.split_once('~')
         .is_some_and(|(n, h)| is_slot_name(n) && plain_suffix(h))
@@ -550,7 +537,7 @@ const BESIDE: [&str; 9] = [
     "vicity-change.vicity-part",
 ];
 /// Held open while the saves are changed (see [`lock`]).
-const LOCK: &str = "vicity-saves.lock";
+pub(crate) const LOCK: &str = "vicity-saves.lock";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Entry {
@@ -605,9 +592,11 @@ fn sha_of(p: &Path) -> io::Result<(u64, String)> {
 /// and nothing is left out unsaid.
 fn files_of(dir: &Path, skip: &[&str]) -> io::Result<Files> {
     fn go(base: &Path, dir: &Path, skip: &[&str], top: bool, out: &mut Files) -> io::Result<()> {
+        // (A file or folder gone while it is read, as the game renames `v{n}.new`, is not there.)
+        let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
         let rd = match fs::read_dir(dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && top => return Ok(()),
+            Err(e) if gone(&e) => return Ok(()),
             Err(e) => return Err(e),
         };
         for e in rd {
@@ -616,7 +605,10 @@ fn files_of(dir: &Path, skip: &[&str]) -> io::Result<Files> {
             if top && skip.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                 continue;
             }
-            let m = fs::symlink_metadata(e.path())?;
+            let m = match fs::symlink_metadata(e.path()) {
+                Err(e) if gone(&e) => continue,
+                r => r?,
+            };
             if is_reparse(&m) || !(m.is_dir() || m.is_file()) {
                 return Err(link_at(&e.path()));
             }
@@ -629,7 +621,12 @@ fn files_of(dir: &Path, skip: &[&str]) -> io::Result<Files> {
                     .map_err(io::Error::other)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                out.insert(rel, sha_of(&e.path())?);
+                match sha_of(&e.path()) {
+                    Err(e) if gone(&e) => {}
+                    r => {
+                        out.insert(rel, r?);
+                    }
+                }
             }
         }
         Ok(())
@@ -766,13 +763,17 @@ fn verify(dir: &Path, m: &Manifest) -> R<(usize, Vec<String>, Vec<String>)> {
 
 // ---------- changes on disk, a step at a time, never through a link ----------
 
+/// Tests: what runs before each step.
+#[cfg(test)]
+type StepHook = Option<Box<dyn Fn(usize)>>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests: (steps taken, the step that fails, whether that is a crash: then every later step fails, gone).
     static CUT: std::cell::Cell<(usize, Option<usize>, bool, bool)> =
         const { std::cell::Cell::new((0, None, false, false)) };
     /// Tests: run before each step (the game saving at any moment).
-    pub(crate) static AT_STEP: std::cell::RefCell<Option<Box<dyn Fn(usize)>>> =
+    pub(crate) static AT_STEP: std::cell::RefCell<StepHook> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1128,10 +1129,14 @@ pub fn delete_backup(root: &Path, title_id: &str, id: &str) -> R<()> {
     let p = backup_dir(root, title_id, "own", id)?;
     let m = match read_manifest(&p) {
         Ok(Some(m)) => m,
+        // A deletion cut short after its list went holds only empty folders: those go (no file is deleted).
+        Ok(None) if unlinked(root, &p).is_ok() && files_of(&p, &[]).is_ok_and(|f| f.is_empty()) => {
+            remove_empty_dirs(&p).map_err(|e| tr!("saves.backup_not_deleted", error = e))?;
+            return Ok(());
+        }
         _ => return Err(tr!("saves.backup_unproven", path = p.display())),
     };
-    let kept =
-        delete_own(root, &p, &m).map_err(|e| tr!("saves.backup_not_deleted", error = e))?;
+    let kept = delete_own(root, &p, &m).map_err(|e| tr!("saves.backup_not_deleted", error = e))?;
     if kept.is_empty() {
         Ok(())
     } else {
@@ -1183,11 +1188,7 @@ pub(crate) fn auto_backup(_lock: &Lock, root: &Path, title_id: &str) -> Vec<Stri
                 kept.len(),
                 path = p.display()
             )),
-            Err(e) => said.push(tr!(
-                "saves.auto_not_pruned",
-                path = p.display(),
-                error = e
-            )),
+            Err(e) => said.push(tr!("saves.auto_not_pruned", path = p.display(), error = e)),
         }
     }
     said
@@ -1432,8 +1433,8 @@ fn change(
                         if let Some(p) = r.parent() {
                             mkdirs(&to, p).map_err(|e| e.to_string())?;
                         }
-                        let got = copy_new(&from.join(&r), &to.join(&r))
-                            .map_err(|e| e.to_string())?;
+                        let got =
+                            copy_new(&from.join(&r), &to.join(&r)).map_err(|e| e.to_string())?;
                         if &got != want {
                             return Err(tr!("saves.plan_stale"));
                         }
@@ -1528,18 +1529,48 @@ fn note_kept(b: &Path, j: &mut Change, rel: &str) -> io::Result<()> {
     write_change(b, j)
 }
 
-/// A copy of what the game wrote to the container `container` after the backup `b` was made (its newest version,
-/// when the backup does not hold it as it is), kept in the backup before the change's version goes in.
-fn keep_late(b: &Path, j: &mut Change, t: &Path, container: &str) -> io::Result<()> {
+/// Copies of what the game wrote to the container `container` after the backup `b` was made: every version
+/// below `below` (the change's own) that the backup does not hold as it is, kept in the backup. The engine deletes
+/// the older versions the next time it reads the container; the launcher deletes none, so they are all still
+/// there to copy after the change's version went in.
+fn keep_late(b: &Path, j: &mut Change, t: &Path, container: &str, below: u64) -> io::Result<()> {
     let cont = path_of(t, container)?;
-    let (_, Some(vname)) = top_version(&cont)? else {
-        return Ok(());
+    let rd = match fs::read_dir(&cont) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
     };
-    let live = files_of(&cont.join(&vname), &[])?;
-    let in_saves = container.strip_prefix("saves/").unwrap_or(container);
-    if files_of(&path_of(b, in_saves)?.join(&vname), &[]).is_ok_and(|f| f == live) {
-        return Ok(());
+    let mut names = Vec::new();
+    for e in rd {
+        let n = e?.file_name().to_string_lossy().into_owned();
+        if version_number(&n).is_some_and(|v| v < below) {
+            names.push(n);
+        }
     }
+    names.sort();
+    let in_saves = container.strip_prefix("saves/").unwrap_or(container);
+    for vname in names {
+        let live = match files_of(&cont.join(&vname), &[]) {
+            Ok(f) if !f.is_empty() => f,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if files_of(&path_of(b, in_saves)?.join(&vname), &[]).is_ok_and(|f| f == live) {
+            continue;
+        }
+        keep_version(b, j, &cont, container, &vname, &live)?;
+    }
+    Ok(())
+}
+
+fn keep_version(
+    b: &Path,
+    j: &mut Change,
+    cont: &Path,
+    container: &str,
+    vname: &str,
+    live: &Files,
+) -> io::Result<()> {
     for k in 1..100 {
         let rel = if k == 1 {
             format!("{LATE}/{container}/{vname}")
@@ -1548,7 +1579,7 @@ fn keep_late(b: &Path, j: &mut Change, t: &Path, container: &str) -> io::Result<
         };
         let to = path_of(b, &rel)?;
         if there(&to) {
-            if files_of(&to, &[]).is_ok_and(|f| f == live) {
+            if files_of(&to, &[]).is_ok_and(|f| f == *live) {
                 for f in live.keys() {
                     note_kept(b, j, &format!("{rel}/{f}"))?;
                 }
@@ -1563,12 +1594,34 @@ fn keep_late(b: &Path, j: &mut Change, t: &Path, container: &str) -> io::Result<
             if let Some(p) = r.parent() {
                 mkdirs(&to, p)?;
             }
-            copy_new(&cont.join(&vname).join(&r), &to.join(&r))?;
+            copy_new(&cont.join(vname).join(&r), &to.join(&r))?;
             note_kept(b, j, &format!("{rel}/{f}"))?;
         }
         return Ok(());
     }
     Err(io::Error::other(tr!("saves.unclear", name = container)))
+}
+
+/// The version in the container that holds exactly `files`, the highest first.
+fn version_holding(cont: &Path, files: &[Entry]) -> io::Result<Option<u64>> {
+    let mut found = Vec::new();
+    match fs::read_dir(cont) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        rd => {
+            for e in rd? {
+                let n = e?.file_name().to_string_lossy().into_owned();
+                if let Some(v) = version_number(&n)
+                    && n == format!("v{v}")
+                {
+                    found.push(v);
+                }
+            }
+        }
+    }
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(found
+        .into_iter()
+        .find(|v| holds(&cont.join(format!("v{v}")), files)))
 }
 
 fn switch_one(root: &Path, t: &Path, b: &Path, j: &mut Change, i: usize) -> io::Result<()> {
@@ -1582,41 +1635,24 @@ fn switch_one(root: &Path, t: &Path, b: &Path, j: &mut Change, i: usize) -> io::
             let cont = path_of(t, &container)?;
             let staged = path_of(b, &stage)?;
             if !there(&staged) {
-                // Switched already: the version it became holds exactly its files.
-                return if holds(&cont.join(format!("v{number}")), &files) {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(tr!("saves.unclear", name = container)))
+                // Switched already: the version it became holds exactly its files (its number written down after
+                // it went in, so looked for), and what the game wrote before it is kept.
+                let Some(n) = version_holding(&cont, &files)? else {
+                    return Err(io::Error::other(tr!("saves.unclear", name = container)));
                 };
+                return placed(b, j, t, i, &container, n);
             }
             if let Some(l) = link_on_way(root, &cont)? {
                 return Err(link_at(&l));
             }
             mkdirs(t, Path::new(&container))?;
-            for _ in 0..8 {
-                let top = top_version(&cont)?.0;
-                if let Err(e) = keep_late(b, j, t, &container) {
-                    // (The game moved on meanwhile: what it wrote is looked at again.)
-                    if top_version(&cont)?.0 != top {
-                        continue;
-                    }
-                    return Err(e);
-                }
-                let mut n = number;
-                if let Op::Version { number, .. } = &j.ops[i] {
-                    n = *number;
-                }
-                if n <= top {
-                    // The game saved meanwhile (kept above): the change's version goes after it.
-                    n = top + 1;
-                    if let Op::Version { number, .. } = &mut j.ops[i] {
-                        *number = n;
-                    }
-                    write_change(b, j)?;
-                }
+            // The version goes in after the newest there at that moment, with nothing written between the look
+            // and the move: when the game took that number meanwhile, the move is refused and tried again after it.
+            for _ in 0..64 {
+                let n = number.max(top_version(&cont)?.0 + 1);
                 let to = cont.join(format!("v{n}"));
                 match place(&staged, &to) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return placed(b, j, t, i, &container, n),
                     Err(_) if there(&to) && there(&staged) => {}
                     Err(e) => return Err(e),
                 }
@@ -1681,6 +1717,17 @@ fn switch_one(root: &Path, t: &Path, b: &Path, j: &mut Change, i: usize) -> io::
             Err(io::Error::other(tr!("saves.unclear", name = path)))
         }
     }
+}
+
+/// After a version went in as `v{n}`: its number written down, and every version the game wrote before it kept.
+fn placed(b: &Path, j: &mut Change, t: &Path, i: usize, container: &str, n: u64) -> io::Result<()> {
+    if let Op::Version { number, .. } = &mut j.ops[i]
+        && *number != n
+    {
+        *number = n;
+        write_change(b, j)?;
+    }
+    keep_late(b, j, t, container, n)
 }
 
 /// A change done: the journal says so, and the backup's list names it and every file the change kept (so that
@@ -1907,7 +1954,11 @@ fn leftover_note(p: &Path) -> String {
 
 /// What a copy of the leftover `p` holds, by path in a backup.
 fn leftover_files(p: &Path) -> io::Result<Files> {
-    let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let n = p
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     if fs::symlink_metadata(p)?.is_dir() {
         let storage = n.starts_with("storage");
         Ok(files_of(p, &[])?
@@ -1946,7 +1997,11 @@ fn keep_leftovers(root: &Path, title_id: &str) {
             let id = free_id(&dir);
             let part = dir.join(format!("{id}.vicity-part"));
             mkdir_new(&part)?;
-            let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let n = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             if fs::symlink_metadata(&p)?.is_dir() {
                 let into = if n.starts_with("storage") {
                     mkdir_new(&part.join("storage"))?;
@@ -2262,7 +2317,8 @@ fn one_set(dirs: &[PathBuf], inp: &Path) -> R<()> {
             b = shown(b, inp)
         ));
     }
-    dirs.iter().try_for_each(|d| source_version(d, inp).map(drop))
+    dirs.iter()
+        .try_for_each(|d| source_version(d, inp).map(drop))
 }
 
 /// The storage folder that goes with saves found in `place`: none, or exactly one beside them.
@@ -2412,7 +2468,9 @@ fn laid_out(dir: &Path, layout: &str, out: &Path) -> R<Option<PathBuf>> {
         fs::create_dir_all(out).and_then(|()| {
             for e in fs::read_dir(dir)?.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if n.eq_ignore_ascii_case("storage") || BESIDE.iter().any(|b| b.eq_ignore_ascii_case(&n)) {
+                if n.eq_ignore_ascii_case("storage")
+                    || BESIDE.iter().any(|b| b.eq_ignore_ascii_case(&n))
+                {
                     continue;
                 }
                 if e.file_type()?.is_dir() {
@@ -2587,11 +2645,7 @@ fn other_files(saves: &Path, std: &Path, conts: &BTreeMap<String, PathBuf>) -> R
     Ok(files_of(saves, &[])
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|(k, _)| {
-            !conts
-                .keys()
-                .any(|c| k.starts_with(&format!("{base}/{c}/")))
-        })
+        .filter(|(k, _)| !conts.keys().any(|c| k.starts_with(&format!("{base}/{c}/"))))
         .collect())
 }
 
@@ -2820,7 +2874,11 @@ fn prepare(
     for p in PROFILES {
         let found = rows.iter().find(|(f, _)| part_of(f) == Some(p));
         let (before, after, action) = match found {
-            Some((_, r)) => (r.before.clone().unwrap_or_default(), r.after.clone().unwrap_or_default(), r.action),
+            Some((_, r)) => (
+                r.before.clone().unwrap_or_default(),
+                r.after.clone().unwrap_or_default(),
+                r.action,
+            ),
             None => (Files::new(), Files::new(), "none"),
         };
         let ((files_before, size_before), (files_after, size_after)) = (sum(&before), sum(&after));
@@ -2893,7 +2951,9 @@ fn prepare(
                     target, size, sha, ..
                 } => (
                     rel_of(&t, target),
-                    [(String::new(), (*size, sha.clone()))].into_iter().collect(),
+                    [(String::new(), (*size, sha.clone()))]
+                        .into_iter()
+                        .collect(),
                 ),
             })
             .collect();
@@ -3203,10 +3263,7 @@ fn other_data(
         let mut found: Vec<PathBuf> = Vec::new();
         for c in cands.into_iter().filter(|c| ok(c)) {
             let canon = fs::canonicalize(&c).ok();
-            if !found
-                .iter()
-                .any(|f| fs::canonicalize(f).ok() == canon)
-            {
+            if !found.iter().any(|f| fs::canonicalize(f).ok() == canon) {
                 found.push(c);
             }
         }
@@ -3374,7 +3431,9 @@ mod tests {
 
     /// Version `v` of the container `name` where the engine reads it, with one blob.
     fn put(saves: &Path, name: &str, v: u64, raw: &[u8]) {
-        let d = std_dir(saves).join(engine_folder(name)).join(format!("v{v}"));
+        let d = std_dir(saves)
+            .join(engine_folder(name))
+            .join(format!("v{v}"));
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("0"), raw).unwrap();
         fs::write(d.join(ENGINE_MANIFEST), eman_n(name, &["data"])).unwrap();
@@ -3382,7 +3441,13 @@ mod tests {
 
     fn slot_save(slot: &str, tag: &str) -> Vec<u8> {
         let n: u32 = slot[4..].parse().unwrap();
-        header(slot, n, &format!("{tag} {slot}"), n as f32, 100 + u64::from(n))
+        header(
+            slot,
+            n,
+            &format!("{tag} {slot}"),
+            n as f32,
+            100 + u64::from(n),
+        )
     }
 
     /// Three story slots and both profile families, each with its own sentinel.
@@ -3454,19 +3519,40 @@ mod tests {
         out
     }
 
+    /// What each hash a test waits for was (for the message when one is lost).
+    static NAMES: std::sync::Mutex<BTreeMap<String, String>> =
+        std::sync::Mutex::new(BTreeMap::new());
+
+    fn named(h: &str, what: impl Into<String>) {
+        NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(h.to_owned())
+            .or_insert_with(|| what.into());
+    }
+
     /// Every file of the saves and storage now: each must stay somewhere under the title's folder.
     fn originals(root: &Path) -> BTreeSet<String> {
         live_files(&title(root))
             .unwrap()
-            .into_values()
-            .map(|v| v.1)
+            .into_iter()
+            .map(|(k, v)| {
+                named(&v.1, format!("{k} (in the saves)"));
+                v.1
+            })
             .collect()
     }
 
     fn kept_all(root: &Path, want: &BTreeSet<String>) {
         let have = hashes(&title(root));
         let lost: Vec<&String> = want.iter().filter(|h| !have.contains(*h)).collect();
-        assert!(lost.is_empty(), "lost {} file(s)", lost.len());
+        let what: Vec<String> = {
+            let names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+            lost.iter()
+                .map(|h| names.get(*h).cloned().unwrap_or_default())
+                .collect()
+        };
+        assert!(lost.is_empty(), "lost {} file(s): {what:?}", lost.len());
     }
 
     fn sha_bytes(b: &[u8]) -> String {
@@ -3650,7 +3736,12 @@ mod tests {
         mine(&root);
         let before = originals(&root);
         let src = t.join("src");
-        put(&src.join("saves"), "SARC0001", 4, &slot_save("SARC0001", "B"));
+        put(
+            &src.join("saves"),
+            "SARC0001",
+            4,
+            &slot_save("SARC0001", "B"),
+        );
         let zip = t.join("b.zip");
         zip_dir(&src, "pack/", &zip);
         let (p, a) = run(&root, &path_src(&zip), Mode::Story, None).unwrap();
@@ -3665,7 +3756,10 @@ mod tests {
         assert_eq!(newest(&root, "SARC0001"), slot_save("SARC0001", "B"));
         assert_eq!(newest(&root, "SARC0002"), slot_save("SARC0002", "A"));
         assert_eq!(newest(&root, "Player"), b"player A");
-        assert_eq!(fs::read(title(&root).join("storage/s.bin")).unwrap(), b"my storage");
+        assert_eq!(
+            fs::read(title(&root).join("storage/s.bin")).unwrap(),
+            b"my storage"
+        );
         kept_all(&root, &before);
     }
 
@@ -3684,14 +3778,31 @@ mod tests {
         assert_eq!(p.storage.action, "replace");
         assert_eq!(p.other.action, "stays");
         assert_eq!(newest(&root, "SARC0002"), slot_save("SARC0002", "B"));
-        assert_eq!(fs::read(title(&root).join("storage/s.bin")).unwrap(), b"their storage");
-        assert_eq!(fs::read(saves_of(&root).join("notes.bin")).unwrap(), b"my notes");
+        assert_eq!(
+            fs::read(title(&root).join("storage/s.bin")).unwrap(),
+            b"their storage"
+        );
+        assert_eq!(
+            fs::read(saves_of(&root).join("notes.bin")).unwrap(),
+            b"my notes"
+        );
         kept_all(&root, &before);
         // The storage file it replaced, kept as it was.
-        let b = title(&root).join("backups").join(a.backup.as_ref().unwrap());
-        assert_eq!(fs::read(b.join(REPLACED).join("storage/s.bin")).unwrap(), b"my storage");
+        let b = title(&root)
+            .join("backups")
+            .join(a.backup.as_ref().unwrap());
+        assert_eq!(
+            fs::read(b.join(REPLACED).join("storage/s.bin")).unwrap(),
+            b"my storage"
+        );
         let after = originals(&root);
-        let (_, u) = run(&root, &backup_src(a.backup.as_ref().unwrap()), Mode::Full, None).unwrap();
+        let (_, u) = run(
+            &root,
+            &backup_src(a.backup.as_ref().unwrap()),
+            Mode::Full,
+            None,
+        )
+        .unwrap();
         assert!(u.backup.is_some());
         assert_eq!(view(&root), mine_view);
         kept_all(&root, &after);
@@ -3725,12 +3836,21 @@ mod tests {
         sealed_backup(
             &root,
             "20260101-000001",
-            &[("notes.bin", b"old notes"), ("storage/s.bin", b"old storage")],
+            &[
+                ("notes.bin", b"old notes"),
+                ("storage/s.bin", b"old storage"),
+            ],
         );
         let (p, _) = run(&root, &backup_src("20260101-000001"), Mode::Full, None).unwrap();
         assert_eq!(p.changes, 2);
-        assert_eq!(fs::read(saves_of(&root).join("notes.bin")).unwrap(), b"old notes");
-        assert_eq!(fs::read(title(&root).join("storage/s.bin")).unwrap(), b"old storage");
+        assert_eq!(
+            fs::read(saves_of(&root).join("notes.bin")).unwrap(),
+            b"old notes"
+        );
+        assert_eq!(
+            fs::read(title(&root).join("storage/s.bin")).unwrap(),
+            b"old storage"
+        );
         assert_eq!(newest(&root, "SARC0001"), slot_save("SARC0001", "A"));
     }
 
@@ -3745,7 +3865,12 @@ mod tests {
         let before = all();
         let p = plan(&root, TID, &path_src(&zip), Mode::Full, None, None).unwrap();
         assert_eq!(all(), before);
-        put(&saves_of(&root), "SARC0001", 7, &slot_save("SARC0001", "late"));
+        put(
+            &saves_of(&root),
+            "SARC0001",
+            7,
+            &slot_save("SARC0001", "late"),
+        );
         let e = apply_t(&root, &path_src(&zip), Mode::Full, None, &p.token, false).unwrap_err();
         assert_eq!(e, tr!("saves.plan_stale"));
         assert_eq!(newest(&root, "SARC0001"), slot_save("SARC0001", "late"));
@@ -3758,7 +3883,8 @@ mod tests {
         let t = TempDir::new("r4-lists").unwrap();
         let root = t.join("root");
         mine(&root);
-        let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+        type Change = Box<dyn Fn(&mut serde_json::Value)>;
+        let cases: Vec<(&str, Change)> = vec![
             (
                 "case",
                 Box::new(|m| {
@@ -3783,11 +3909,7 @@ mod tests {
         ];
         for (i, (what, f)) in cases.iter().enumerate() {
             let id = format!("20260101-00000{i}");
-            let b = sealed_backup(
-                &root,
-                &id,
-                &[("storage/s.bin", b"st"), ("notes.bin", b"n")],
-            );
+            let b = sealed_backup(&root, &id, &[("storage/s.bin", b"st"), ("notes.bin", b"n")]);
             let mut m: serde_json::Value =
                 serde_json::from_slice(&fs::read(b.join(MANIFEST)).unwrap()).unwrap();
             f(&mut m);
@@ -3808,12 +3930,16 @@ mod tests {
         // An empty storage folder in a backup takes nothing away.
         let b = sealed_backup(&root, "20260101-000009", &[("notes.bin", b"x")]);
         fs::create_dir_all(b.join("storage")).unwrap();
-        let (p, _) = run(&root, &backup_src("20260101-000009"), Mode::Full, None).unwrap_or_else(|e| {
-            // (Sealed before the empty folder: its list says absent, which an empty folder agrees with.)
-            panic!("{e}")
-        });
+        let (p, _) =
+            run(&root, &backup_src("20260101-000009"), Mode::Full, None).unwrap_or_else(|e| {
+                // (Sealed before the empty folder: its list says absent, which an empty folder agrees with.)
+                panic!("{e}")
+            });
         assert_eq!(p.storage.action, "stays");
-        assert_eq!(fs::read(title(&root).join("storage/s.bin")).unwrap(), b"my storage");
+        assert_eq!(
+            fs::read(title(&root).join("storage/s.bin")).unwrap(),
+            b"my storage"
+        );
     }
 
     /// A source with a save the engine would not read as it is (or would read another way) is refused.
@@ -3823,37 +3949,44 @@ mod tests {
         let root = t.join("root");
         mine(&root);
         let v = view(&root);
-        let good = slot_save("SARC0001", "B");
-        let cont = |s: &Path| std_dir(s).join(engine_folder("SARC0001"));
+        fn good() -> Vec<u8> {
+            slot_save("SARC0001", "B")
+        }
+        fn cont(s: &Path) -> PathBuf {
+            std_dir(s).join(engine_folder("SARC0001"))
+        }
         type Case = Box<dyn Fn(&Path)>;
         let cases: Vec<(&str, Case)> = vec![
             (
                 "v02",
                 Box::new(|s| {
-                    put(s, "SARC0001", 2, &good);
+                    put(s, "SARC0001", 2, &good());
                     fs::rename(cont(s).join("v2"), cont(s).join("v02")).unwrap();
                 }),
             ),
             (
                 "v2 and v02",
                 Box::new(|s| {
-                    put(s, "SARC0001", 2, &good);
-                    put(s, "SARC0001", 3, &good);
+                    put(s, "SARC0001", 2, &good());
+                    put(s, "SARC0001", 3, &good());
                     fs::rename(cont(s).join("v3"), cont(s).join("v02")).unwrap();
                 }),
             ),
             (
                 "no blob",
                 Box::new(|s| {
-                    put(s, "SARC0001", 1, &good);
-                    fs::write(cont(s).join("v1").join(ENGINE_MANIFEST), eman_n("SARC0001", &[]))
-                        .unwrap();
+                    put(s, "SARC0001", 1, &good());
+                    fs::write(
+                        cont(s).join("v1").join(ENGINE_MANIFEST),
+                        eman_n("SARC0001", &[]),
+                    )
+                    .unwrap();
                 }),
             ),
             (
                 "second blob missing",
                 Box::new(|s| {
-                    put(s, "SARC0001", 1, &good);
+                    put(s, "SARC0001", 1, &good());
                     fs::write(
                         cont(s).join("v1").join(ENGINE_MANIFEST),
                         eman_n("SARC0001", &["data", "more"]),
@@ -3864,7 +3997,7 @@ mod tests {
             (
                 "profile without blob 0",
                 Box::new(|s| {
-                    put(s, "SARC0001", 1, &good);
+                    put(s, "SARC0001", 1, &good());
                     put(s, "Player", 1, b"p");
                     fs::remove_file(std_dir(s).join(engine_folder("Player")).join("v1/0")).unwrap();
                 }),
@@ -3872,7 +4005,7 @@ mod tests {
             (
                 "stray file",
                 Box::new(|s| {
-                    put(s, "SARC0001", 1, &good);
+                    put(s, "SARC0001", 1, &good());
                     fs::write(cont(s).join("stray"), b"?").unwrap();
                 }),
             ),
@@ -3889,8 +4022,11 @@ mod tests {
         }
         // An export (with its list) whose saves are not where the engine reads them.
         let a = t.join("wrong-user");
-        put(&a.join("saves"), "SARC0001", 1, &good);
-        let (from, to) = (a.join("saves").join(USER), a.join("saves").join("0009000000000002"));
+        put(&a.join("saves"), "SARC0001", 1, &good());
+        let (from, to) = (
+            a.join("saves").join(USER),
+            a.join("saves").join("0009000000000002"),
+        );
         fs::rename(from, to).unwrap();
         let mut files = Files::new();
         for (k, v) in files_of(&a.join("saves"), &[]).unwrap() {
@@ -3918,7 +4054,11 @@ mod tests {
         // One install, its saves under another user's folder: nothing the engine reads there.
         let one = t.join("y");
         put(&saves_of(&one), "SARC0001", 1, &slot_save("SARC0001", "Y"));
-        fs::rename(saves_of(&one).join(USER), saves_of(&one).join("0009000000000002")).unwrap();
+        fs::rename(
+            saves_of(&one).join(USER),
+            saves_of(&one).join("0009000000000002"),
+        )
+        .unwrap();
         let o = other_in(&root, TID, &one, None).unwrap();
         let src = Source::Other {
             path: one.display().to_string(),
@@ -3933,7 +4073,7 @@ mod tests {
         let root = t.join("root");
         mine(&root);
         // No list (an earlier launcher's): never deleted.
-        let legacy = title(&root).join("backups/20250101-000000");
+        let legacy = title(&root).join("backups").join("20250101-000000");
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("x"), b"x").unwrap();
         let e = delete_backup(&root, TID, "20250101-000000").unwrap_err();
@@ -4002,12 +4142,12 @@ mod tests {
                 "backup" => {
                     fake(&o);
                     fs::create_dir_all(title(&root).join("backups")).unwrap();
-                    junction(&title(&root).join("backups/20260101-000000"), &o);
+                    junction(&title(&root).join("backups").join("20260101-000000"), &o);
                 }
                 "inside" => {
                     fs::create_dir_all(&o).unwrap();
                     fs::write(o.join("precious"), b"outside").unwrap();
-                    let b = title(&root).join("backups/20260101-000000");
+                    let b = title(&root).join("backups").join("20260101-000000");
                     fs::create_dir_all(&b).unwrap();
                     junction(&b.join("sub"), &o);
                     // Its list names the outside file, as a crafted list would.
@@ -4018,13 +4158,17 @@ mod tests {
                 }
                 "data" | "title" => {
                     let real = t.join(format!("real-{at}"));
-                    let from = if at == "data" { root.join("data") } else { title(&root) };
+                    let from = if at == "data" {
+                        root.join("data")
+                    } else {
+                        title(&root)
+                    };
                     fs::rename(&from, &real).unwrap();
                     junction(&from, &real);
                     let b = if at == "data" {
-                        real.join(TID).join("backups/20260101-000000")
+                        real.join(TID).join("backups").join("20260101-000000")
                     } else {
-                        real.join("backups/20260101-000000")
+                        real.join("backups").join("20260101-000000")
                     };
                     fake(&b);
                 }
@@ -4036,7 +4180,10 @@ mod tests {
                 o.clone()
             };
             let before = snap(&watch);
-            assert!(delete_backup(&root, TID, "20260101-000000").is_err(), "{at}");
+            assert!(
+                delete_backup(&root, TID, "20260101-000000").is_err(),
+                "{at}"
+            );
             assert_eq!(snap(&watch), before, "{at}");
             // On the way to the saves or their backups: no backup, rolling backup, import or export either.
             if matches!(at, "backups" | "data" | "title") {
@@ -4046,10 +4193,16 @@ mod tests {
                     assert!(!auto_backup(h, &root, TID).is_empty(), "{at}");
                 }
                 drop(held);
-                assert!(export_to(&root, TID, &t.join(format!("{at}.zip"))).is_err(), "{at}");
+                assert!(
+                    export_to(&root, TID, &t.join(format!("{at}.zip"))).is_err(),
+                    "{at}"
+                );
                 let zip = t.join(format!("{at}-in.zip"));
                 theirs(&t.join(format!("{at}-in")), &zip);
-                assert!(plan(&root, TID, &path_src(&zip), Mode::Full, None, None).is_err(), "{at}");
+                assert!(
+                    plan(&root, TID, &path_src(&zip), Mode::Full, None, None).is_err(),
+                    "{at}"
+                );
             }
             assert_eq!(snap(&watch), before, "{at}");
         }
@@ -4059,7 +4212,9 @@ mod tests {
         let o = outside.join("roll");
         fs::create_dir_all(&o).unwrap();
         fs::write(o.join("precious"), b"outside").unwrap();
-        let old = title(&root).join("auto-backups/save-20240101-000000");
+        let old = title(&root)
+            .join("auto-backups")
+            .join("save-20240101-000000");
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("a"), b"a").unwrap();
         seal(&old).unwrap();
@@ -4071,7 +4226,9 @@ mod tests {
         }
         assert!(!said.is_empty());
         assert!(old.join("a").is_file());
-        let n = fs::read_dir(title(&root).join("auto-backups")).unwrap().count();
+        let n = fs::read_dir(title(&root).join("auto-backups"))
+            .unwrap()
+            .count();
         assert_eq!(n, 4);
         assert_eq!(fs::read(o.join("precious")).unwrap(), b"outside");
         // A junction at the next backup's part name: never written through.
@@ -4104,26 +4261,42 @@ mod tests {
             let (written, last_storage, tt) = (written.clone(), last_storage.clone(), tt.clone());
             AT_STEP.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move |n| {
-                    let w = std_dir(&tt.join("saves")).join("w");
-                    let _ = fs::create_dir_all(&w);
-                    let body = format!("game wrote {n} {:?}", std::time::Instant::now());
-                    if fs::write(w.join(format!("{n}-{}.bin", written.borrow().len())), &body).is_ok() {
-                        written.borrow_mut().push(sha_bytes(body.as_bytes()));
+                    // At every step its storage file again; a new file or a new version of a save at about one
+                    // step in six or eight, at no fixed rhythm. (One in lockstep with a retry would win every
+                    // time, which no game does; a new file at every step makes each copy write more than it
+                    // copies, without end.)
+                    let mix = (n as u64 ^ 0x9e37_79b9).wrapping_mul(0x2545_f491_4f6c_dd1d) >> 58;
+                    if mix % 6 == 1 {
+                        let w = std_dir(&tt.join("saves")).join("w");
+                        let _ = fs::create_dir_all(&w);
+                        let body = format!("game wrote {n} {:?}", std::time::Instant::now());
+                        if fs::write(w.join(format!("{n}-{}.bin", written.borrow().len())), &body)
+                            .is_ok()
+                        {
+                            named(
+                                &sha_bytes(body.as_bytes()),
+                                format!("loose file at step {n}"),
+                            );
+                            written.borrow_mut().push(sha_bytes(body.as_bytes()));
+                        }
                     }
-                    if n % 3 == 0 {
+                    if mix % 8 == 0 {
                         let c = std_dir(&tt.join("saves")).join(engine_folder("SARC0001"));
                         let top = top_version(&c).map(|v| v.0).unwrap_or(0) + 1;
                         let tmp = c.join(format!("v{top}.new"));
                         let save = slot_save("SARC0001", &format!("game {n}"));
                         let made = fs::create_dir_all(&tmp)
                             .and_then(|()| fs::write(tmp.join("0"), &save))
-                            .and_then(|()| fs::write(tmp.join(ENGINE_MANIFEST), eman_n("SARC0001", &["data"])))
+                            .and_then(|()| {
+                                fs::write(tmp.join(ENGINE_MANIFEST), eman_n("SARC0001", &["data"]))
+                            })
                             .and_then(|()| fs::rename(&tmp, c.join(format!("v{top}"))));
                         if made.is_ok() {
+                            named(&sha_bytes(&save), format!("v{top} at step {n}"));
                             written.borrow_mut().push(sha_bytes(&save));
                         }
                     }
-                    if n % 2 == 0 {
+                    {
                         let s = format!("storage at {n}");
                         if fs::write(tt.join("storage/s.bin"), &s).is_ok() {
                             *last_storage.borrow_mut() = sha_bytes(s.as_bytes());
@@ -4132,21 +4305,34 @@ mod tests {
                 }));
             });
         }
-        let mut before = originals(&root);
+        // (Its storage file the game writes over at every step: the last it wrote is what must stay.)
+        let but_storage = |root: &Path| {
+            let s = sha_of(&title(root).join("storage/s.bin")).map(|v| v.1).ok();
+            let mut o = originals(root);
+            o.retain(|h| Some(h) != s.as_ref());
+            o
+        };
+        let mut before = but_storage(&root);
         let first = make_backup(&root, TID).unwrap();
-        before.extend(originals(&root));
+        before.extend(but_storage(&root));
         // (Each time: planned and applied with nothing between, as the window does.)
         let (_, a) = run(&root, &path_src(&zip), Mode::Full, None).unwrap();
-        before.extend(originals(&root));
-        let (_, _) = run(&root, &backup_src(a.backup.as_ref().unwrap()), Mode::Full, None).unwrap();
-        before.extend(originals(&root));
+        before.extend(but_storage(&root));
+        let (_, _) = run(
+            &root,
+            &backup_src(a.backup.as_ref().unwrap()),
+            Mode::Full,
+            None,
+        )
+        .unwrap();
+        before.extend(but_storage(&root));
         let _ = delete_backup(&root, TID, &first);
         let held = lock(&root, TID).unwrap();
         for _ in 0..5 {
             auto_backup(&held, &root, TID);
         }
         drop(held);
-        before.extend(originals(&root));
+        before.extend(but_storage(&root));
         // Cut short in the middle, and finished.
         let p = plan(&root, TID, &path_src(&zip), Mode::Full, None, None).unwrap();
         cut(Some(40), true);
@@ -4173,18 +4359,24 @@ mod tests {
         let zip = t.join("b.zip");
         theirs(&t.join("b"), &zip);
         let stop = Arc::new(AtomicBool::new(false));
+        // (Held while the test looks at the saves: the game writes nothing meanwhile, so no file half written is
+        // counted as a save.)
+        let gate = Arc::new(Mutex::new(()));
         let written = Arc::new(Mutex::new(Vec::<String>::new()));
         let tt = title(&root);
         let game = {
-            let (stop, written, tt) = (stop.clone(), written.clone(), tt.clone());
+            let (stop, written, tt, gate) =
+                (stop.clone(), written.clone(), tt.clone(), gate.clone());
             std::thread::spawn(move || {
                 let mut n = 0u64;
                 while !stop.load(Ordering::Relaxed) {
+                    let held = gate.lock().unwrap();
                     n += 1;
                     let w = std_dir(&tt.join("saves")).join("w");
                     let _ = fs::create_dir_all(&w);
                     let body = format!("thread wrote {n}");
                     if fs::write(w.join(format!("{n}.bin")), &body).is_ok() {
+                        named(&sha_bytes(body.as_bytes()), format!("thread file {n}"));
                         written.lock().unwrap().push(sha_bytes(body.as_bytes()));
                     }
                     let c = std_dir(&tt.join("saves")).join(engine_folder("SARC0002"));
@@ -4193,33 +4385,56 @@ mod tests {
                     let save = slot_save("SARC0002", &format!("thread {n}"));
                     let made = fs::create_dir_all(&tmp)
                         .and_then(|()| fs::write(tmp.join("0"), &save))
-                        .and_then(|()| fs::write(tmp.join(ENGINE_MANIFEST), eman_n("SARC0002", &["data"])))
+                        .and_then(|()| {
+                            fs::write(tmp.join(ENGINE_MANIFEST), eman_n("SARC0002", &["data"]))
+                        })
                         .and_then(|()| fs::rename(&tmp, c.join(format!("v{top}"))));
                     if made.is_ok() {
+                        named(&sha_bytes(&save), format!("thread v{top} ({n})"));
                         written.lock().unwrap().push(sha_bytes(&save));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    // (A save every few milliseconds: far more often than the game, which saves at checkpoints.)
+                    drop(held);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             })
         };
-        let mut before = originals(&root);
+        let snap = || {
+            let _g = gate.lock().unwrap();
+            originals(&root)
+        };
+        let mut before = snap();
         // (Worked out and put in place at once: the preview's token would never match while the game writes.)
         let now = |src: &Source| {
             let held = lock(&root, TID).unwrap();
             let p = prepare(&root, TID, src, Mode::Full, None, None).unwrap();
             change(&held, &root, TID, &p.wants, p.note, &|| Ok(())).unwrap()
         };
-        let _ = make_backup(&root, TID);
+        // A backup, an import, its Undo, the backup deleted, rolling backups pruned, and an import cut short then
+        // finished by the next start: all while the game writes.
+        let first = make_backup(&root, TID).unwrap();
         let id = now(&path_src(&zip));
-        before.extend(originals(&root));
+        before.extend(snap());
         now(&backup_src(&id));
+        before.extend(snap());
+        let _ = delete_backup(&root, TID, &first);
         let held = lock(&root, TID).unwrap();
         for _ in 0..4 {
             auto_backup(&held, &root, TID);
         }
         drop(held);
+        before.extend(snap());
+        {
+            let held = lock(&root, TID).unwrap();
+            let p = prepare(&root, TID, &path_src(&zip), Mode::Full, None, None).unwrap();
+            cut(Some(40), true);
+            let _ = change(&held, &root, TID, &p.wants, p.note, &|| Ok(()));
+            cut(None, false);
+        }
+        recover_title(&root, TID).unwrap();
         stop.store(true, Ordering::Relaxed);
         game.join().unwrap();
+        assert!(!incomplete(&tt));
         let mut want: BTreeSet<String> = written.lock().unwrap().iter().cloned().collect();
         assert!(want.len() > 10);
         want.extend(before);
@@ -4286,7 +4501,8 @@ mod tests {
                     break;
                 }
                 let held = lock(&root, TID).unwrap();
-                ready_for_play(&held, &root, TID).unwrap_or_else(|e| panic!("step {k} crash {crash}: {e}"));
+                ready_for_play(&held, &root, TID)
+                    .unwrap_or_else(|e| panic!("step {k} crash {crash}: {e}"));
                 drop(held);
                 assert!(!incomplete(&title(&root)), "step {k}");
                 let v = view(&root);
@@ -4296,7 +4512,10 @@ mod tests {
                     run(&o, &path_src(&zip), Mode::Full, None).unwrap();
                     view(&o)
                 };
-                assert!(v == before_view || v == after_view, "step {k} crash {crash}");
+                assert!(
+                    v == before_view || v == after_view,
+                    "step {k} crash {crash}"
+                );
                 kept_all(&root, &before);
                 k += 1;
             }
@@ -4323,7 +4542,9 @@ mod tests {
                 r.unwrap();
                 break;
             }
-            delete_backup(&root, TID, &id).unwrap();
+            if title(&root).join("backups").join(&id).exists() {
+                delete_backup(&root, TID, &id).unwrap_or_else(|e| panic!("step {k}: {e}"));
+            }
             assert!(!title(&root).join("backups").join(&id).exists());
             k += 1;
         }
@@ -4364,7 +4585,7 @@ mod tests {
         let (b, _) = changes_in(&title(&root)).unwrap().pop().unwrap();
         fs::write(b.join(CHANGE), b"{").unwrap();
         let v = view(&root);
-        let e = crate::start::saves_for_play(&root, TID).unwrap_err();
+        let e = crate::start::saves_for_play(&root, TID).err().unwrap();
         assert!(e.contains(CHANGE), "{e}");
         assert_eq!(view(&root), v);
         assert!(list(&root, TID).interrupted);
@@ -4373,21 +4594,20 @@ mod tests {
         mine(&root2);
         let old = title(&root2).join("saves.vicity-old");
         fixture(&old, "OLD");
-        let e = crate::start::saves_for_play(&root2, TID).unwrap_err();
+        let e = crate::start::saves_for_play(&root2, TID).err().unwrap();
         assert!(e.contains("saves.vicity-old"), "{e}");
         let l = list(&root2, TID);
         assert_eq!(l.leftovers.len(), 1);
         let copy = &l.leftovers[0].backup;
         assert!(!copy.is_empty());
-        assert_eq!(
-            hashes(&title(&root2).join("backups").join(copy))
-                .is_superset(&hashes(&old)),
-            true
-        );
+        assert!(hashes(&title(&root2).join("backups").join(copy)).is_superset(&hashes(&old)));
         assert!(old.is_dir());
         // Only one copy, however often Play is tried.
         let _ = crate::start::saves_for_play(&root2, TID);
-        assert_eq!(fs::read_dir(title(&root2).join("backups")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(title(&root2).join("backups")).unwrap().count(),
+            1
+        );
     }
 
     #[cfg(windows)]
@@ -4460,12 +4680,35 @@ mod tests {
         fs::create_dir_all(root.join("saves/presets")).unwrap();
         let pz = root.join("saves/presets/Mission.zip");
         let src = t.join("p");
-        put(&src.join("saves"), "SARC0003", 1, &slot_save("SARC0003", "P"));
+        put(
+            &src.join("saves"),
+            "SARC0003",
+            1,
+            &slot_save("SARC0003", "P"),
+        );
         zip_dir(&src, "", &pz);
-        let (p, _) = run(&root, &Source::Preset { file: "Mission.zip".into() }, Mode::Full, None).unwrap();
+        let (p, _) = run(
+            &root,
+            &Source::Preset {
+                file: "Mission.zip".into(),
+            },
+            Mode::Full,
+            None,
+        )
+        .unwrap();
         assert_eq!(p.mode, Mode::Story);
         assert_eq!(act(&p, "SARC0003"), "add");
         assert_eq!(newest(&root, "Player"), b"player A");
-        assert!(run(&root, &Source::Preset { file: "../x.zip".into() }, Mode::Full, None).is_err());
+        assert!(
+            run(
+                &root,
+                &Source::Preset {
+                    file: "../x.zip".into()
+                },
+                Mode::Full,
+                None
+            )
+            .is_err()
+        );
     }
 }

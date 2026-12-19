@@ -852,7 +852,9 @@ fn rollback(root: &Path) -> R<()> {
     // From here the previous files are what counts: nothing may drop them until they are back.
     // A player can request Go Back before the handoff merged both plans.
     // Persist that intent across a cut between the two undo operations.
-    if j.state == "waiting" && let Some(base) = &mut j.prior {
+    if j.state == "waiting"
+        && let Some(base) = &mut j.prior
+    {
         base.state = "rolling-back".into();
     }
     if j.state != "rolling-back" {
@@ -1064,7 +1066,8 @@ pub fn mark_started(root: &Path) -> R<()> {
     if read_journal(root).is_none_or(|j| j.state != "waiting") {
         return Ok(());
     }
-    let _journal = Lock::exclusive(root, "journal.lock").ok_or_else(|| tr!("main.update.other_window"))?;
+    let _journal =
+        Lock::exclusive(root, "journal.lock").ok_or_else(|| tr!("main.update.other_window"))?;
     if let Some(j) = load_journal(root).map_err(|e| e.to_string())?
         && j.state == "waiting"
     {

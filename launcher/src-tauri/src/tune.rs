@@ -772,13 +772,21 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    copy_dir_but(from, to, &|_| false)
+}
+
+/// [`copy_dir`] without the folders `skip` names (at any depth).
+fn copy_dir_but(from: &Path, to: &Path, skip: &dyn Fn(&str) -> bool) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for e in fs::read_dir(from)? {
         let e = e?;
         let ft = e.file_type()?;
         let dest = to.join(e.file_name());
         if ft.is_dir() {
-            copy_dir(&e.path(), &dest)?;
+            if skip(&e.file_name().to_string_lossy()) {
+                continue;
+            }
+            copy_dir_but(&e.path(), &dest, skip)?;
         } else if ft.is_file() {
             copy_file(&e.path(), &dest)?;
         }
@@ -1321,7 +1329,11 @@ impl RunData {
                 return Err(tr!("tune.link_missing", path = src.display()));
             }
             if fs::metadata(&src).is_ok_and(|m| m.is_dir()) {
-                copy_dir(&src, &t.join(n)).map_err(|e| at(&src, e))?;
+                // With a save preset its story slots take the place of the player's, so those are not copied
+                // (and nothing in the copy is deleted for it).
+                let skip =
+                    |d: &str| n == "saves" && preset.is_some() && crate::bench::is_story_slot(d);
+                copy_dir_but(&src, &t.join(n), &skip).map_err(|e| at(&src, e))?;
             }
         }
         fs::create_dir_all(t.join("saves")).map_err(|e| at(&t, e))?;
@@ -3298,8 +3310,9 @@ mod tests {
         let problems = recover_if(&root, no_game).expect("there was something to do");
         assert!(problems.is_empty(), "{problems:?}");
         // The import is there, nothing of the live data folder changed but the new backup beside it.
+        // (The saves' lock file stays once made: the launcher no longer deletes it.)
         let mut live_after = files(&live);
-        live_after.retain(|k, _| !k.starts_with("auto-backups"));
+        live_after.retain(|k, _| !k.starts_with("auto-backups") && k != crate::saves::LOCK);
         assert_eq!(live_after, live_before);
         let b = backups(&root, "auto-backups");
         assert_eq!(b.len(), 1);

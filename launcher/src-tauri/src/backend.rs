@@ -864,7 +864,12 @@ fn launcher_after(root: &Path, own: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 fn handoff_error(error: String) -> String {
-    format!("{error}\n{} > {} > {}", tr!("ui.tools.title"), tr!("ui.upd.title"), tr!("ui.upd.go_back"))
+    format!(
+        "{error}\n{} > {} > {}",
+        tr!("ui.tools.title"),
+        tr!("ui.upd.title"),
+        tr!("ui.upd.go_back")
+    )
 }
 
 /// Downloads the release the window showed, checks its SHA-256, puts it in place (`update-progress` says how
@@ -911,11 +916,9 @@ async fn update_install(handle: AppHandle) -> Reply<String> {
         });
         // A complete install with a failed launcher handoff still belongs
         // to the player. Expose Go Back in the existing window.
-        let failed = |why: String| {
-            match update::mark_started(&root) {
-                Ok(()) => handoff_error(why),
-                Err(error) => handoff_error(format!("{why}\n{error}")),
-            }
+        let failed = |why: String| match update::mark_started(&root) {
+            Ok(()) => handoff_error(why),
+            Err(error) => handoff_error(format!("{why}\n{error}")),
         };
         let own = if update::replaced_launcher(&j) {
             None
@@ -1781,7 +1784,9 @@ fn saves_cli(root: &Path, args: &[String]) -> i32 {
     };
     let mode = saves::Mode::Full;
     if has("--saves-plan") {
-        return match busy().and_then(|()| saves::plan(root, &tid, &source, mode, None, local.as_deref())) {
+        return match busy()
+            .and_then(|()| saves::plan(root, &tid, &source, mode, None, local.as_deref()))
+        {
             Ok(p) => out(
                 serde_json::json!({
                     "ok": true,
@@ -2467,10 +2472,12 @@ fn main() {
         }
     }
     let args: Vec<String> = std::env::args().collect();
-    if args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--saves-play" | "--saves-plan" | "--saves-apply"))
-    {
+    if args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--saves-play" | "--saves-plan" | "--saves-apply"
+        )
+    }) {
         let root = match app.install() {
             Ok(r) => r.to_path_buf(),
             Err(e) => {

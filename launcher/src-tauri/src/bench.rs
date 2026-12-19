@@ -353,11 +353,9 @@ pub fn install_preset(data: &Path, title_id: &str, zip: &Path) -> R<()> {
     if slots.is_empty() {
         return Err(tr!("bench.preset_empty", path = zip.display()));
     }
-    for n in dir_names(&sl) {
-        if is_story_slot(&n) {
-            fs::remove_dir_all(sl.join(&n))
-                .map_err(|e| format!("{}: {e}", sl.join(&n).display()))?;
-        }
+    // Nothing is deleted for the preset: into a copy without story slots only (the run's, made without them).
+    if let Some(n) = dir_names(&sl).into_iter().find(|n| is_story_slot(n)) {
+        return Err(tr!("bench.preset_over_slots", path = sl.join(n).display()));
     }
     fs::create_dir_all(&sl).map_err(|e| format!("{}: {e}", sl.display()))?;
     for d in slots {
@@ -2353,6 +2351,16 @@ mod tests {
         write(&sl.join("SARC0000~old").join("0"), "old story");
         write(&sl.join("SARC0015~old").join("0"), "old story 15");
         assert!(has_profile(&root, "7952987A"));
+        // Story slots there: refused, nothing deleted (the runs' copy is made without them).
+        let early = t.join("early.zip");
+        zip_of(&early, &[("saves/SARC0000~new/v1/0", "preset story")]);
+        assert!(install_preset(&root.join("data"), "7952987A", &early).is_err());
+        assert_eq!(
+            fs::read_to_string(sl.join("SARC0000~old").join("0")).unwrap(),
+            "old story"
+        );
+        fs::remove_dir_all(sl.join("SARC0000~old")).unwrap();
+        fs::remove_dir_all(sl.join("SARC0015~old")).unwrap();
         let zip = t.join("chapter-3-car-service.zip");
         zip_of(
             &zip,

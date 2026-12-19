@@ -222,38 +222,38 @@ fn saves_ready(lock: &crate::saves::Lock, root: &Path, title_id: &str) -> R<()> 
     Ok(())
 }
 
-fn is_slot(name: &str) -> bool {
-    let Some((head, _)) = name.split_once('~') else {
-        return false;
-    };
-    let head = head.to_ascii_uppercase();
-    head == "PLAYER"
-        || head
-            .strip_prefix("SARC")
-            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Every folder under `dir`, parents before their children.
-fn all_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut subs: Vec<PathBuf> = rd
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect();
-    subs.sort();
-    for d in subs {
-        out.push(d.clone());
-        all_dirs(&d, out);
-    }
-}
-
-fn name_of(p: &Path) -> String {
-    p.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
+fn is_slot(name: &str) -> bool {
+    let Some((head, _)) = name.split_once('~') else {
+        return false;
+    };
+    let head = head.to_ascii_uppercase();
+    head == "PLAYER"
+        || head
+            .strip_prefix("SARC")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Every folder under `dir`, parents before their children.
+fn all_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut subs: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    subs.sort();
+    for d in subs {
+        out.push(d.clone());
+        all_dirs(&d, out);
+    }
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// The title's own container in a saves folder (where the bundled slots go).
 fn container(saves: &Path, title_id: &str) -> PathBuf {
     saves.join("0009000000000001").join(format!(
@@ -316,11 +316,6 @@ fn bundled_unpacked(
     Ok(Some((slots, storage)))
 }
 
-fn copy_dir(from: &Path, to: &Path) -> R<()> {
-    crate::fetch::copy_tree(from, to, crate::fetch::Existing::Replace, &[])
-        .map_err(|e| e.to_string())
-}
-
 /// Play's bundled save for the runs' own data folder `data` (Tune, the Benchmark: a copy the launcher made there,
 /// before any run): put in place in it as Play puts it in the install's, when that copy has no save. Nothing of the
 /// install's own data is read or written but the zip.
@@ -335,15 +330,16 @@ pub(crate) fn bundled_into(root: &Path, data: &Path, title_id: &str) -> R<()> {
         return Ok(());
     };
     let part = container(&saves, title_id);
-    // (The launcher's own copy, made for the runs a moment ago: no run has written there yet.)
-    crate::tune::remove_no_follow(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+    // Added only where nothing is (as Play adds it): nothing in the copy is replaced or deleted.
+    let add = |from: &Path, to: &Path| {
+        crate::fetch::copy_tree(from, to, crate::fetch::Existing::Keep, &[])
+            .map_err(|e| format!("{}: {e}", to.display()))
+    };
     for d in &slots {
-        copy_dir(d, &part.join(name_of(d)))?;
+        add(d, &part.join(name_of(d)))?;
     }
     if let Some(st) = storage {
-        let to = here.join("storage");
-        crate::tune::remove_no_follow(&to).map_err(|e| format!("{}: {e}", to.display()))?;
-        copy_dir(&st, &to)?;
+        add(&st, &here.join("storage"))?;
     }
     Ok(())
 }
@@ -1184,7 +1180,11 @@ mod tests {
             fs::read_to_string(run.join("1A2B/storage/s.bin")).unwrap(),
             "st"
         );
-        assert!(!run.join("1A2B/storage/old").exists());
+        // (Added beside what the copy has: nothing in it is deleted.)
+        assert_eq!(
+            fs::read_to_string(run.join("1A2B/storage/old")).unwrap(),
+            "copy"
+        );
         // The install's data folder is not touched: no saves, no backup.
         assert!(!root.join("data").join("1A2B").exists());
         // With a save there, nothing changes.
