@@ -1,21 +1,19 @@
-//! One trial per Play. Keep the update lock from before spawn through the
-//! decision. An exited launcher drops it without certifying anything.
-use super::{Journal, Lock, clean_committed, engine, read_journal, rollback, write_journal};
+//! Play holds the install lock through spawn. The observer reacquires it
+//! to commit, so a later Play can supersede an earlier trial.
+use super::{Journal, Lock, clean_committed, engine, read_journal, write_journal};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
 pub struct Trial {
     root: PathBuf,
     journal: Journal,
-    _lock: Lock,
 }
 
 impl Trial {
-    pub fn begin(root: &Path) -> Option<Self> {
+    pub fn begin(root: &Path, _lock: &Lock) -> Option<Self> {
         if !super::work(root).is_dir() {
             return None;
         }
-        let lock = Lock::take(root)?;
         let mut journal = read_journal(root)?;
         // A shortcut can be the first launch, before a GUI boot.
         if !matches!(journal.state.as_str(), "started" | "waiting")
@@ -29,7 +27,6 @@ impl Trial {
         Some(Self {
             root: root.into(),
             journal,
-            _lock: lock,
         })
     }
 
@@ -39,19 +36,25 @@ impl Trial {
             && crate::fetch::sha256(&engine(&self.root)) == self.journal.engine_sha
     }
 
-    fn settle(mut self, ready: bool) {
+    fn commit(mut self) {
+        let Some(_lock) = Lock::take(&self.root) else {
+            return;
+        };
         if !self.matches_build() {
             return;
         }
-        if ready {
-            self.journal.state = "committed".into();
-            if write_journal(&self.root, &self.journal).is_ok() {
-                let _ = clean_committed(&self.root, &self.journal);
-            }
-        } else if engine(&self.journal.previous(&self.root)).is_file() && !crate::game::running() {
-            // A nonzero exit before frames. Interrupted restores resume in tidy.
-            let _ = rollback(&self.root);
+        self.journal.state = "committed".into();
+        if write_journal(&self.root, &self.journal).is_ok() {
+            let _ = clean_committed(&self.root, &self.journal);
         }
+    }
+
+    fn failure_notice(&self) -> Option<String> {
+        let _lock = Lock::take(&self.root)?;
+        self.matches_build().then(|| format!(
+            "The new engine closed before showing a picture, so you can restore {} with Tools > Go Back.",
+            self.journal.from
+        ))
     }
 
     #[cfg(windows)]
@@ -64,12 +67,13 @@ impl Trial {
         };
         let pid = child.id();
         let observe = move || {
-            self.observe(
-                handle,
-                pid,
-                showing_frames,
-                std::time::Duration::from_secs(180),
-            )
+            if let Some(message) = self.observe(handle, pid, showing_frames, timeout(background)) {
+                if background {
+                    crate::game::message("ViCity", &message);
+                } else {
+                    eprintln!("{message}");
+                }
+            }
         };
         if background {
             let _ = std::thread::Builder::new().spawn(observe);
@@ -89,7 +93,7 @@ impl Trial {
         pid: u32,
         frames: impl Fn(u32) -> bool,
         timeout: std::time::Duration,
-    ) {
+    ) -> Option<String> {
         use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
         use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows::Win32::System::Threading::{
@@ -101,7 +105,7 @@ impl Trial {
         let h = HANDLE(handle.as_raw_handle());
         // SAFETY: the duplicated Child handle lives throughout the wait.
         if unsafe { GetProcessId(h) } != pid || !self.matches_build() {
-            return;
+            return None;
         }
         // Windows can no longer report an image path once a child exits.
         // The Play-owned handle still proves its exit. Require a live image
@@ -129,9 +133,9 @@ impl Trial {
                 WAIT_OBJECT_0 => {
                     let mut code = 0;
                     if unsafe { GetExitCodeProcess(h, &mut code) }.is_ok() && code != 0 {
-                        self.settle(false);
+                        return self.failure_notice();
                     }
-                    return;
+                    return None;
                 }
                 WAIT_TIMEOUT => {
                     // Check liveness on both sides of window enumeration.
@@ -139,28 +143,42 @@ impl Trial {
                         && matching_image() == Some(true)
                         && unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT
                     {
-                        self.settle(true);
-                        return;
+                        self.commit();
+                        return None;
                     }
                 }
-                _ => return,
+                _ => return None,
             }
         }
+        None
     }
+}
+
+#[cfg(windows)]
+fn timeout(background: bool) -> std::time::Duration {
+    std::time::Duration::from_secs(if background { 180 } else { 15 })
 }
 
 /// Both caption forms in vicity-gpu publish the measured title frame rate.
 /// Caption off, zero frames, clean exit or timeout leave Go Back available.
 #[cfg(windows)]
 fn measured_frames(text: &str) -> bool {
-    let Some((prefix, _)) = text.split_once(" fps") else {
+    // Notes precede the measured field. Never accept a rate embedded
+    // in the note, or fall back to it when the real rate is zero.
+    let Some((prefix, suffix)) = text.rsplit_once(" fps") else {
         return false;
     };
-    (prefix.starts_with("ViCity | ") || prefix.contains(" | ViCity "))
-        && prefix
-            .split_whitespace()
-            .next_back()
-            .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n > 0))
+    let number = if prefix.starts_with("ViCity | ") {
+        prefix.rsplit_once(" | ").map(|(_, rate)| rate)
+    } else {
+        prefix.rsplit_once(" | ViCity ").map(|(_, rate)| rate)
+    };
+    (suffix.is_empty() || suffix.starts_with(' '))
+        && number.is_some_and(|s| {
+            !s.is_empty()
+                && s.bytes().all(|c| c.is_ascii_digit())
+                && s.parse::<u32>().is_ok_and(|n| n > 0)
+        })
 }
 
 #[cfg(windows)]
@@ -228,13 +246,13 @@ mod tests {
     }
 
     #[test]
-    fn owned_child_requires_frames_and_failed_start_restores() {
+    fn owned_child_requires_frames_and_failed_start_keeps_go_back() {
         // A temporary copy of the command interpreter, never the game.
         let stub = fs::read(std::env::var_os("ComSpec").unwrap()).unwrap();
         let t = TempDir::new("trial").unwrap();
         let root = install_fixture(&t, &stub);
         let backup = engine(&work(&root).join("previous"));
-        let trial = Trial::begin(&root).unwrap();
+        let trial = Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap();
         let mut child = Command::new(engine(&root))
             .args(["/d", "/c", "exit", "7"])
             .current_dir(&root)
@@ -243,15 +261,45 @@ mod tests {
         assert_eq!(child.wait().unwrap().code(), Some(7));
         assert!(trial.matches_build());
         assert!(!crate::game::running());
-        trial.watch(&child, false);
-        assert!(
-            fs::read(engine(&root)).unwrap() == b"good",
-            "{:?}",
-            read_journal(&root)
+        let notice = trial.observe(
+            child.as_handle().try_clone_to_owned().unwrap(),
+            child.id(),
+            |_| false,
+            timeout(false),
         );
-        assert!(read_journal(&root).is_none());
+        assert!(notice.unwrap().contains("Go Back"));
+        assert!(fs::read(engine(&root)).unwrap() == stub);
+        assert!(read_journal(&root).is_some());
+        assert_eq!(timeout(false), Duration::from_secs(15));
 
-        let root = install_fixture(&t, &stub);
+        let mut killed = Command::new(engine(&root))
+            .args(["/d", "/q", "/k"])
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let killed_trial = Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap();
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        let lock = Lock::take(&root).unwrap();
+        assert!(Lock::take(&root).is_none());
+        let next = Trial::begin(&root, &lock).unwrap();
+        drop(lock);
+        assert!(
+            killed_trial
+                .observe(
+                    killed.as_handle().try_clone_to_owned().unwrap(),
+                    killed.id(),
+                    |_| false,
+                    timeout(false)
+                )
+                .is_none()
+        );
+        assert!(next.matches_build());
+        assert!(fs::read(engine(&root)).unwrap() == stub);
+        assert_eq!(fs::read(&backup).unwrap(), b"good");
+
         let mut child = Command::new(engine(&root))
             .args(["/d", "/q", "/k"])
             .current_dir(&root)
@@ -261,9 +309,9 @@ mod tests {
             .unwrap();
         let pid = child.id();
         let run = |who, timeout| {
-            let trial = Trial::begin(&root).unwrap();
+            let trial = Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap();
             let handle = child.as_handle().try_clone_to_owned().unwrap();
-            trial.observe(
+            let _ = trial.observe(
                 handle,
                 who,
                 |p| p == pid && measured_frames("ViCity | Series X | 30 fps | 1920x1080"),
@@ -281,6 +329,13 @@ mod tests {
         assert!(fs::read(engine(&root)).unwrap() == stub);
         assert!(!measured_frames("ViCity | Series X | 0 fps"));
         assert!(!measured_frames("30 fps"));
+        assert!(!measured_frames(
+            "ViCity | Series X | Cap 60 fps | 0 fps | 1920x1080"
+        ));
+        assert!(!measured_frames("ViCity | Series X | Cap 60 fps"));
+        assert!(measured_frames(
+            "ViCity | Series X | Cap 60 fps | 2 fps (frame generation on)"
+        ));
         assert!(measured_frames("Game | ViCity 55 fps 18.2 ms/frame"));
     }
 
@@ -289,10 +344,10 @@ mod tests {
         let t = TempDir::new("trial-stale").unwrap();
         let root = install_fixture(&t, b"new");
         let backup = engine(&work(&root).join("previous"));
-        drop(Trial::begin(&root).unwrap());
+        drop(Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap());
         tidy(&root);
         for change in 0..4 {
-            let trial = Trial::begin(&root).unwrap();
+            let trial = Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap();
             let mut j = read_journal(&root).unwrap();
             match change {
                 0 => j.attempt += 1,
@@ -301,7 +356,7 @@ mod tests {
                 _ => package(&root, "2", b"other"),
             }
             write_journal(&root, &j).unwrap();
-            trial.settle(true);
+            trial.commit();
             assert_eq!(fs::read(&backup).unwrap(), b"good");
             assert_eq!(read_journal(&root).unwrap(), j);
         }
@@ -354,12 +409,23 @@ mod tests {
         package(&pkg, "3", b"latest");
         apply(&root, &pkg, &mut j).unwrap();
         mark_started(&root);
-        assert_eq!(fs::read(&old).unwrap(), b"good");
+        assert!(!old.exists());
         assert_eq!(fs::read(engine(&j.previous(&root))).unwrap(), b"new");
-        Trial::begin(&root).unwrap().settle(true);
+        package(&pkg, "4", b"fourth");
+        let mut fourth = plan(&pkg, &root, "3", "4").unwrap();
+        apply(&root, &pkg, &mut fourth).unwrap();
+        mark_started(&root);
+        assert!(!j.previous(&root).exists());
+        assert!(read_journal(&root).unwrap().prior.is_none());
+        assert_eq!(
+            fs::read(engine(&fourth.previous(&root))).unwrap(),
+            b"latest"
+        );
+        let trial = Trial::begin(&root, &Lock::take(&root).unwrap()).unwrap();
+        trial.commit();
         assert!(!old.exists());
         assert!(!j.previous(&root).exists());
-        assert_eq!(fs::read(engine(&root)).unwrap(), b"latest");
+        assert_eq!(fs::read(engine(&root)).unwrap(), b"fourth");
     }
 
     #[test]
@@ -371,8 +437,44 @@ mod tests {
         write_journal(&root, &j).unwrap();
         fs::remove_file(engine(&root)).unwrap();
         tidy(&root);
-        assert_eq!(fs::read(engine(&j.previous(&root))).unwrap(), b"good");
-        assert_eq!(read_journal(&root).unwrap(), j);
+        assert_quarantined(&root);
+    }
+
+    fn assert_quarantined(root: &Path) {
+        assert!(read_journal(root).is_none());
+        let dir = fs::read_dir(work(root))
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("quarantine-"))
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(engine(&dir.join("previous"))).unwrap(), b"good");
+    }
+
+    #[test]
+    fn changed_committed_or_corrupt_journal_allows_another_update() {
+        for corrupt in [false, true] {
+            let t = TempDir::new("trial-stale-cleanup").unwrap();
+            let root = install_fixture(&t, b"new");
+            if corrupt {
+                fs::write(work(&root).join("journal.json"), b"{").unwrap();
+            } else {
+                let mut j = read_journal(&root).unwrap();
+                j.state = "committed".into();
+                write_journal(&root, &j).unwrap();
+            }
+            fs::write(engine(&root), b"changed").unwrap();
+            tidy(&root);
+            assert_quarantined(&root);
+            assert_eq!(fs::read(engine(&root)).unwrap(), b"changed");
+            let pkg = t.join("next");
+            package(&pkg, "3", b"next");
+            assert!(crate::update::validate_release(&pkg, &pkg, "wrong").is_err());
+            assert!(!pkg.exists());
+            package(&pkg, "3", b"next");
+            let mut j = plan(&pkg, &root, "2", "3").unwrap();
+            apply(&root, &pkg, &mut j).unwrap();
+        }
     }
 
     #[test]
