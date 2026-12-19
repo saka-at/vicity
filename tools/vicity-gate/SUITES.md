@@ -1,4 +1,94 @@
-# Offline benchmark suites (v1)
+# Offline benchmark suites
+
+## Diagnostic Full7 v2 (Step A)
+
+**Diagnostic only, validated=false, tested 0 of 7.** Six fixed camera
+scenes and one camera flight. No real drives and no boat.
+
+Six timed launches started with the same r10 build on one RX 9070 XT
+on one day. Two were set aside, one for frames up to 1.25 s and one
+for a gate rejection due to outside CPU. In the remaining four launches,
+median FPS was 46.7 for metro, 35.8 for mixer, 47.2 underwater,
+45.6 indoors and 36.9 for low-flyover. Across these five scenes the FPS
+range was 0.3-1.9% of each median and p99 range was about 0.95-3.7%.
+Wet-street lost rain in all six. One yard window originally failed
+duration. The extra wet visit makes metro the third rain request
+instead of the second. Keep metro results from different orders separate.
+
+Use the [revision 13 definition](../gate/scenarios/suite-v2/routes.json) with
+the matching [gate scenario](../gate/scenarios/suite-v2/full7.scenario).
+Each argument is one intact seven-segment run directory. Keep the original
+summary, log, perf.csv, background-cpu.json, cards and frames.
+Run the gate definition check with the private lane, then rehearse once
+with the scenario name changed to s93-v2-full7-dry. Inspect all pictures
+and releases before the timed runs with the original name. Use the same
+native 1440p Ultra RT lane, generation off, captures on, overlay off.
+In a small set of launches the first rain request lost rain after
+43-50 s. The dry spell varied in length and included brief flickers.
+The cause is unknown. An unscored wet-street visit waits up to 120 s
+for ten seconds of positive readings, a zero and ten seconds of rain
+again. Wet-street and metro each need a fresh ten seconds of rain
+within 60 s of their own request and positive rain throughout the
+scored window. A timeout withholds the scene for weather. Check
+`rainTrace` for transitions, the positive lead and both marker times
+relative to the first request. Rain is never forced.
+
+From the staged tools run
+
+```text
+vicity-gate suite check routes.json RUN_A --json check.json
+vicity-gate suite compare routes.json RUN_A RUN_B --json pair.json
+vicity-gate compare RUN_A/summary.json RUN_B/summary.json --json pooled.json
+```
+
+The first two commands always exit 2 for this unvalidated schema.
+`vicity-diagnostic-result/2` reports tested 0, usable diagnostics out
+of seven, paired B minus A and individual reasons. No winner.
+Read the diagnostic table only after checking lab exit and restoration.
+The optional third command checks ordinary whole-run comparability and
+cannot name a winner for Full7. It refuses runs flagged with failed
+scenes. It cannot verify external images or the checkpoint cards.
+
+The diagnostic reader requires the exact definition digest, normalized
+scenario input, native 1440p audit, consistent lane, observer and builds,
+ordinary comparison admission and reconstruction from the log and CSV.
+It checks each gate-pinned card and both PNG digests. The gate checks
+the sampled properties and picture association. Checkpoint receipt times
+must land inside kept intervals with the same half-open boundary rule as
+v1. Require 29,998 <= marker duration < 30,500 ms. The gate times 30 s
+on a monotonic clock. Each wall-clock marker can be off by about 1 ms,
+which accounts for the 2 ms allowance. Require at least
+27 s of exact presents and no excluded rows. Never count an early row.
+
+Keep both picture requests at +10 and +20 s. Their frames can add
+about 3-5 ms apiece and set a calm scene's `max_ms`. The companion
+`max_ms_excluding_picture_frames` omits both requested frames and every
+automatic picture at a power-of-two frame number. Frame N maps to
+zero-based interval N-2 in the complete
+process-order presents_us stream (the first present starts the clock).
+All other figures include capture. Neither maximum establishes a winner.
+
+Read the reasons on each failed scene. No figures for either side of
+that pair. The strict row proof is rebuilt per segment with all original
+perf rows and shared clocks. Bad properties, guard timing, checkpoint
+or picture faults, interval mismatch, incomplete presents, early rows
+and stalls over 1,500 ms withhold the affected scene. A stall or row
+evidence fault marks the other windows as single-launch diagnostics
+(`single_launch_only=true`). Keep them out of spreads and pairs.
+A gate rejection excludes all seven, including for outside CPU over 12%
+for three continuous seconds. Bad provenance, missing segments, broken
+clocks, incomplete logs and failed Present results also block all seven.
+Standalone compare retains whole-run admission. Use the original r10
+definition for replay. Only a duration-only card within the new tolerance
+can be reconsidered. Never mix revisions or substitute a new definition.
+See the [gate notes](../gate/README.md#full7-v2-issue-93-step-a-revision-13).
+
+This AMD-only diagnostic trusts the producer and has no independent
+clock correlation, input acknowledgements, mode-change coverage,
+triangle proof or vehicle routes. It cannot be promoted by flipping
+validated. The strict v1 contract below remains separate.
+
+## Strict v1
 
 No routes have been validated. [Smoke3](tests/fixtures/smoke3-v1.json) and
 [Full7](tests/fixtures/full7-v1.json) contain invented coordinates, hashes,

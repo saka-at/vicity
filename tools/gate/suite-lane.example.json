@@ -1,0 +1,15 @@
+{
+  "install": "<LAB>\\bench",
+  "preset": "progress-70",
+  "more": {
+    "VICITY_RENDER_AUDIT": "1",
+    "VICITY_SUBRENDER_WORKERS": "5",
+    "VICITY_ANISOTROPY": "16",
+    "VICITY_THEME_ACCENT": "#FF802B",
+    "VICITY_THEME_BG": "#101013",
+    "VICITY_SHADER_OPT": "1011967",
+    "VICITY_ALIAS_SHARE": "0"
+  },
+  "replacement_rule": "beside-exe",
+  "replacement_sha256": "514f19feb6bb5822d7eda032e88ac4b5dfb573a2b7bb349fa2822f9359056c73"
+}

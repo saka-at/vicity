@@ -1,0 +1,29 @@
+name s93-v1-low-flyover
+save progress-70
+set Intro=Skip
+set Controls=Controller only
+set Profile=Ultra
+set DetailPreset=Ultra
+set Console=Series X
+set RayTracing=Profile
+set Resolution=1440p
+set Upscaler=Off
+set UpscaleQuality=Native
+set FrameRate=Uncapped
+set FrameGen=Off
+set Compile=Complete
+set Overlay=Off
+set Mods=Off
+set Multiplayer=Off
+set FirstPerson=Off
+set DepthOfField=On
+set Vignette=On
+set Extra=
+warmup 10
+segment low-flyover 30
+time 12 0
+weather CLEAR
+route 4
+point -1100 700 48
+point -1100 900 48
+settle 10

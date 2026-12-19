@@ -1,4 +1,5 @@
-//! Offline, one gate run per scene. See SUITES.md for the two v1 contracts.
+//! Offline suites. Strict v1 uses one run per scene. Full7 v2 is diagnostic only.
+mod diagnostic;
 mod sha256;
 
 use crate::{board, compare, json::Json, perf, report};
@@ -236,6 +237,9 @@ pub struct Suite {
 impl Suite {
     pub fn parse(text: &str) -> Result<Self> {
         let spec = parse(text)?;
+        if spec.get("schema").and_then(Json::str) == Some("vicity-diagnostic/2") {
+            return diagnostic::definition(spec, sha256::digest(text.as_bytes()));
+        }
         expect(&spec, "schema", "vicity-suite/1")?;
         let n = match string(&spec, "suite")? {
             "smoke3-v1" => 3,
@@ -508,30 +512,9 @@ impl Scene {
             skip_s: number(thresholds, "skip_s")?,
             ..Default::default()
         };
-        let mut run = report::summarise("vicity.log", &log, &t);
-        if run.gate.killed.is_some() {
-            return Err("log reports killed process".into());
-        }
-        if run.exit_code != Some(0) {
-            return Err("log missing zero exit code".into());
-        }
+        let run = rebuild(dir, summary, &log, &t)?;
         if run.verdict != report::Verdict::Pass {
             return Err("log does not confirm PASS".into());
-        }
-        run.perf = perf::parse(&read_lossy(dir, "perf.csv")?)?;
-        let regenerated = run.to_json();
-        for key in [
-            "identity",
-            "adapter",
-            "settings",
-            "person_input",
-            "segments",
-            "gameplay",
-            "board",
-        ] {
-            if field(summary, key)? != field(&regenerated, key)? {
-                return Err(format!("{key} differs from log/perf.csv"));
-            }
         }
         let b = run
             .board_measured()
@@ -541,18 +524,48 @@ impl Scene {
         let [seg] = run.gate.segments.as_slice() else {
             return Err("expected one segment".into());
         };
-        let rows = board::inside(&run.perf, &[(seg.start, seg.end.ok_or("unfinished segment")?)]);
-        if board::eligibility(rows, t.min_draws).any(|(row, keep)| keep && row.draws.is_none_or(|d| d < minimum)) {
+        let rows = board::inside(
+            &run.perf,
+            &[(seg.start, seg.end.ok_or("unfinished segment")?)],
+        );
+        if board::eligibility(rows, t.min_draws)
+            .any(|(row, keep)| keep && row.draws.is_none_or(|d| d < minimum))
+        {
             return Err("insufficient draws".into());
         }
-        Ok(Metrics([
-            b.fps_average,
-            b.ms_p99,
-            b.per_minute(b.over_50),
-            b.per_minute(b.over_100),
-            b.longest_ms,
-        ]))
+        Ok(Metrics::from_board(&b))
     }
+}
+
+fn rebuild(
+    dir: &Path,
+    summary: &Json,
+    log: &str,
+    t: &report::Thresholds,
+) -> Result<report::Summary> {
+    let mut run = report::summarise("vicity.log", log, t);
+    if run.gate.killed.is_some() {
+        return Err("log reports killed process".into());
+    }
+    if run.exit_code != Some(0) {
+        return Err("log missing zero exit code".into());
+    }
+    run.perf = perf::parse(&read_lossy(dir, "perf.csv")?)?;
+    let regenerated = run.to_json();
+    for key in [
+        "identity",
+        "adapter",
+        "settings",
+        "person_input",
+        "segments",
+        "gameplay",
+        "board",
+    ] {
+        if field(summary, key)? != field(&regenerated, key)? {
+            return Err(format!("{key} differs from log/perf.csv"));
+        }
+    }
+    Ok(run)
 }
 
 fn read_lossy(dir: &Path, name: &str) -> Result<String> {
@@ -576,6 +589,15 @@ const METRICS: [&str; 5] = [
 struct Metrics([f64; 5]);
 
 impl Metrics {
+    fn from_board(b: &board::Board) -> Self {
+        Self([
+            b.fps_average,
+            b.ms_p99,
+            b.per_minute(b.over_50),
+            b.per_minute(b.over_100),
+            b.longest_ms,
+        ])
+    }
     fn json(&self) -> Json {
         METRICS.iter().zip(self.0).fold(Json::obj(), |j, (k, v)| j.with(k, v))
     }
@@ -614,6 +636,9 @@ impl Suite {
     /// Check a set, or compare the matched scenes of two sets. A single
     /// observation per side gives descriptive changes, never a statistical win.
     pub fn evaluate(&self, a: &Path, b: Option<&Path>) -> compare::Outcome {
+        if self.spec.get("schema").and_then(Json::str) == Some("vicity-diagnostic/2") {
+            return diagnostic::evaluate(self, a, b);
+        }
         let mut scenes = Vec::new();
         let mut tested = 0;
         let mut details = String::new();

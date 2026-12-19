@@ -420,4 +420,4 @@ $check = [IO.Compression.ZipFile]::OpenRead($zipPath)
 try { if ($check.Entries.Count -ne $files.Count) { throw "The zip has $($check.Entries.Count) entries, the package $($files.Count) files." } } finally { $check.Dispose() }
 $zipSha = Get-Sha $zipPath
 [IO.File]::WriteAllText($sumsPath, "$zipSha  $name.zip`n", (New-Object Text.ASCIIEncoding))
-Write-Host ("  {0}.zip: {1} files, {2:N1} MB, SHA-256 {3}" -f $name, $files.Count, ((Get-Item -LiteralPath $zipPath).Length / 1MB), $zipSha)
+Write-Host ("  {0}.zip: {1} files, {2} MB, SHA-256 {3}" -f $name, $files.Count, ((Get-Item -LiteralPath $zipPath).Length / 1MB).ToString('F1', [cultureinfo]::InvariantCulture), $zipSha)
