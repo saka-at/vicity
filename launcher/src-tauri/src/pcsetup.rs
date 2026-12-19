@@ -864,6 +864,9 @@ pub fn link_target(id: &str) -> Option<&'static str> {
     if let Some(key) = id.strip_prefix("mod:") {
         return crate::mods::guide(key);
     }
+    if let Some(key) = id.strip_prefix("queue:") {
+        return crate::discover::queue_link(key);
+    }
     Some(match id {
         "download:xess" => "https://github.com/intel/xess/releases/tag/v3.0.2",
         "download:dlss" => {

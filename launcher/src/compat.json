@@ -1,0 +1,24 @@
+{
+  "noted": "2026-12-19",
+  "upstream": {
+    "simple-camera": "0.5.1",
+    "open-all-interiors": "v1",
+    "fp-drivecam": "0.6.0",
+    "modmee-character-editor": "0.40.1",
+    "lightbar": "1.3.0",
+    "gta-vi-achievements": "3.2.0",
+    "quicksilvervi": "0.2",
+    "flyingcarsgtavi": "v1.1.0",
+    "gta-vi-spotify-radio": "0.3.2",
+    "vimenu": "1.2.1"
+  },
+  "tested": [],
+  "queue": [
+    { "id": "nofilter", "name": "No Filter", "repo": "keiranross/nofilter", "version": "1.2.0", "loader": "scripts", "policy": "opt-in", "checks": ["build", "settings", "visual"] },
+    { "id": "lightbar", "name": "Lightbar", "repo": "keiranross/lightbar", "version": "1.3.0", "loader": "scripts", "policy": "opt-in", "checks": ["vise09", "settings"] },
+    { "id": "simple-camera", "name": "Simple Camera", "repo": "crxhvrd/simplecameraVI", "version": "0.5.1", "loader": "plugins", "policy": "guide", "checks": ["input", "loader_asi"] },
+    { "id": "villain-fps", "name": "Villain FPS", "repo": "Villain-GH/Villain-FPS", "version": "1.2.12", "loader": "", "policy": "guide", "checks": ["conflict_fp", "config"] },
+    { "id": "custom-radio", "name": "Custom Radio", "repo": "kunaiss/GTA-6-Custom-Radio-Station", "version": "1.9.2", "loader": "", "policy": "manual", "checks": ["audio", "no_installer"] },
+    { "id": "modmee-character-editor", "name": "Modmee Character Editor", "repo": "Modmee/modmee-character-editor", "version": "0.40.1", "loader": "plugins", "policy": "manual", "checks": ["no_installer", "backup_saves"] }
+  ]
+}

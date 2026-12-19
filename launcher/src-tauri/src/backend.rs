@@ -1,5 +1,6 @@
 mod addons;
 mod bench;
+mod discover;
 mod fetch;
 mod game;
 mod hardware;
@@ -982,11 +983,11 @@ async fn with_mods<T: Send + 'static>(
     .map_err(err)?
 }
 
-/// Refresh the bundled catalogue's version badges on request. The window
-/// keeps its bundled versions and shows a localized notice on failure.
+/// The release tags PortWatch lists for the bundled cards, asked on request, and whether it answered. The window
+/// keeps the bundled and noted versions apart from these (see `discover`).
 #[tauri::command]
-async fn mods_versions() -> Reply<HashMap<String, String>> {
-    tauri::async_runtime::spawn_blocking(mods::versions)
+async fn mods_versions() -> Reply<discover::Releases> {
+    tauri::async_runtime::spawn_blocking(discover::releases)
         .await
         .map_err(|_| tr!("ui.discover.unavailable"))
 }
@@ -1014,6 +1015,15 @@ async fn clean_backups(handle: AppHandle) -> Reply<()> {
         transaction::backups(&d.root, true).map(drop).map_err(err)
     })
     .await
+}
+
+/// Each bundled card's copy in the install (read only: found, folder, on, version resource).
+#[tauri::command]
+async fn mods_installed(handle: AppHandle) -> Reply<HashMap<String, discover::Installed>> {
+    let root = handle.state::<App>().install()?.to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || discover::installed(&mods::Dirs::new(&root)))
+        .await
+        .map_err(err)
 }
 
 /// Every mod in the folders the engine loads from, on and off.
@@ -2481,6 +2491,7 @@ fn main() {
             resolve_files,
             clean_backups,
             mods_versions,
+            mods_installed,
             mods_set,
             mods_remove,
             mods_inspect,

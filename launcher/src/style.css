@@ -1604,3 +1604,13 @@ input[type="range"]::-webkit-slider-thumb { width: 11px; height: 18px; border-ra
 .find-scopes button:hover { color: var(--ink); background: var(--edge); }
 .find-scopes button[aria-pressed="true"] { background: var(--grad); color: var(--on-acc); }
 .find-help { flex: none; }
+
+/* Discover: each card's bundled, upstream, installed and tested facts kept apart; the compatibility queue. */
+.mod-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; width: 100%; margin: 8px 0 10px; font-size: 12px; }
+.mod-facts > div { display: contents; }
+.mod-facts dt { color: var(--dim); }
+.mod-facts dd { margin: 0; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mod-queue { margin-top: 22px; }
+.mod-queue h2 { margin: 0 0 4px; font-size: 16px; }
+.mod-queue .desc { margin: 0 0 12px; }
+.mod-checks { margin: 6px 0 10px; padding-left: 18px; font-size: 12px; color: var(--sub); line-height: 1.5; }
