@@ -3927,6 +3927,7 @@ version = "0.1.0"
 name = "vicity-launcher"
 version = "0.1.0"
 dependencies = [
+ "rfd",
  "serde",
  "serde_json",
  "sha2",

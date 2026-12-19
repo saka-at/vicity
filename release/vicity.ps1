@@ -1105,6 +1105,62 @@ $ViseDir = Join-Path $Root 'vise'
 $ViseRepo = 'letilav0/VISE'
 # Newest VISE, at most once a launcher start: its release's Runner zip, checked against the release's SHA256SUMS.txt.
 # Offline, or nothing newer: what is in vise\ stays (the pinned version above on a first install offline fails).
+# Both launchers use UTF-8 JSON maps of slash-separated paths to SHA-256.
+function Write-ViseFile($path, $source, $text) {
+    $tmp = "$path.$([guid]::NewGuid()).tmp"
+    $out = [IO.File]::Open($tmp, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            if ($source) {
+                $stream = [IO.File]::OpenRead($source)
+                try { $stream.CopyTo($out) } finally { $stream.Dispose() }
+            } else {
+                $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+                $out.Write($bytes, 0, $bytes.Length)
+            }
+            $out.Flush($true)
+        } finally { $out.Dispose() }
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, "$tmp.old"); [IO.File]::Delete("$tmp.old") }
+        else { [IO.File]::Move($tmp, $path) }
+    } finally { [IO.File]::Delete($tmp) }
+}
+function Save-ViseRecord($name, $map) {
+    Write-ViseFile (Join-Path $Root $name) $null ($map | ConvertTo-Json -Compress)
+}
+function Test-ViseLink($base, $name) {
+    $p = $base
+    foreach ($part in @('') + ($name -split '[/\\]')) {
+        if ($part) { $p = Join-Path $p $part }
+        $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+    }
+    return $false
+}
+# Only called on files extracted from a checksum-verified download.
+function Install-ViseSource($source, $tag) {
+    $index = @{}
+    $trusted = Get-ViseHashes
+    [IO.File]::WriteAllText((Join-Path $source 'version.txt'), $tag)
+    foreach ($file in Get-ChildItem -LiteralPath $source -File -Recurse -Force) {
+        $key = $file.FullName.Substring($source.Length + 1).Replace('\','/')
+        if (Test-ViseLink $ViseDir $key) { throw "Linked cache path: $key" }
+        $index[$key] = Get-Sha256 $file.FullName
+        if ($trusted.ContainsKey($key)) {
+            $old = Get-Sha256 (Join-Path $ViseDir $key)
+            if ($old -and $old -ne $index[$key] -and $trusted[$key] -notcontains $old) { throw "Unrecognized VISE cache file $key" }
+        }
+    }
+    foreach ($key in $index.Keys) {
+        $dest = Join-Path $ViseDir $key
+        [IO.Directory]::CreateDirectory((Split-Path $dest)) | Out-Null
+        Write-ViseFile $dest (Join-Path $source $key)
+    }
+    Save-ViseRecord '.vicity-vise-source.json' $index
+}
+function Vise-Text($key, $fallback) {
+    if ($script:i18n) { return TL $key $fallback }
+    return $fallback
+}
 function Update-Vise {
     if ($script:viseChecked) { return }
     $script:viseChecked = $true
@@ -1128,9 +1184,7 @@ function Update-Vise {
         Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x')
         $src = @(Get-ChildItem -LiteralPath (Join-Path $tmp 'x') -Recurse -Filter 'vise_core.dll') | Select-Object -First 1
         if (-not $src) { return }
-        New-Item -ItemType Directory -Force $ViseDir | Out-Null
-        Copy-Item -Path (Join-Path $src.DirectoryName '*') -Destination $ViseDir -Recurse -Force
-        Set-Content -LiteralPath (Join-Path $ViseDir 'version.txt') $r.tag_name
+        Install-ViseSource $src.DirectoryName $r.tag_name
         Get-ChildItem -LiteralPath $ViseDir -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
     } catch { }
     finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
@@ -1149,14 +1203,13 @@ function Get-Vise {
         Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x')
         $src = @(Get-ChildItem -LiteralPath (Join-Path $tmp 'x') -Recurse -Filter 'vise_core.dll') | Select-Object -First 1
         if (-not $src) { throw 'the zip has no vise_core.dll' }
-        New-Item -ItemType Directory -Force $ViseDir | Out-Null
-        Copy-Item -Path (Join-Path $src.DirectoryName '*') -Destination $ViseDir -Recurse -Force
+        Install-ViseSource $src.DirectoryName 'v0.3.1'
         Get-ChildItem -LiteralPath $ViseDir -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
         $true
     } catch { $false }
     finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
 }
-function Set-Vise($on) {
+function Get-ViseHashes {
     # Windows Runner archives, matching the launcher's vise-hashes.json.
     $known = @{
         'xinput1_4.dll' = @(
@@ -1255,28 +1308,77 @@ function Set-Vise($on) {
         $path = Join-Path $Root $record
         if (Test-Path -LiteralPath $path) {
             try {
-                $saved = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+                $saved = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
                 foreach ($entry in $saved.PSObject.Properties) {
                     if ($known.ContainsKey($entry.Name)) { $known[$entry.Name] += $entry.Value }
                 }
             } catch { Write-Warning $_ }
         }
     }
-    $unknown = @()
+    return $known
+}
+function Set-Vise($on) {
+    $known = Get-ViseHashes
+    $unknown = @{}
+    $managed = @{}
+    $blocked = @()
     foreach ($name in $known.Keys) {
-        $live = Join-Path $Bin $name
-        if ((Test-Path -LiteralPath $live) -and $known[$name] -notcontains (Get-Sha256 $live)) { $unknown += $name }
+        if (Test-ViseLink $Bin $name) { $blocked += $name; continue }
+        try { $hash = Get-Sha256 (Join-Path $Bin $name) } catch { $blocked += $name; continue }
+        if (!$hash) { continue }
+        if ($known[$name] -contains $hash) { $managed[$name] = $hash }
+        else { $unknown[$name] = $hash }
+    }
+    if ($blocked.Count) {
+        Show-Msg ((Vise-Text 'vise.link' 'Linked or unreadable paths left alone. They may still load') + " - $($blocked -join ', ')") 'OK' 'Warning' | Out-Null
     }
     if ($unknown.Count) {
-        Show-Msg "Unrecognized VISE files left in bin. They may still load: $($unknown -join ', ')" 'OK' 'Warning' | Out-Null
-        if ($on) { return $true }
+        $names = $unknown.Keys -join ', '
+        if ($on) {
+            Show-Msg ((Vise-Text 'vise.foreign' 'Unrecognized files left unchanged in bin. They may still load') + " - $names") 'OK' 'Warning' | Out-Null
+            return $true
+        }
+        $risk = Vise-Text 'vise.risk' 'These files will load and may cause conflicts or crashes in multiplayer. Move them to .vicity-recovered?'
+        $move = Vise-Text 'vise.move' 'Move aside'
+        $start = Vise-Text 'vise.anyway' 'Start anyway'
+        if ($NoGui -and $env:VICITY_GATE_SETTINGS) { throw "$risk $names" }
+        $choice = Show-Msg "$risk`n$names`n`nYes - $move`nNo - $start" 'YesNoCancel' 'Warning'
+        if ($choice -eq 'Yes') {
+            $folder = ".vicity-recovered/vise-$([guid]::NewGuid())"
+            foreach ($name in $unknown.Keys) {
+                $live = Join-Path $Bin $name
+                if ((Test-ViseLink $Root "$folder/$name") -or (Test-ViseLink $Bin $name) -or (Get-Sha256 $live) -ne $unknown[$name]) { throw "Cannot move $name" }
+                $to = Join-Path $Root "$folder/$name"
+                [IO.Directory]::CreateDirectory((Split-Path $to)) | Out-Null
+                [IO.File]::Move($live, $to)
+            }
+            Show-Msg "$folder`n$names" | Out-Null
+        } elseif ($choice -ne 'No') { throw 'Cancelled' }
     }
+    if ($on -and $blocked.Count) { return $true }
+    # Keep the current live hashes across replacement of the source index.
+    Save-ViseRecord '.vicity-vise.json' $managed
     if ($on -and (Get-Vise)) {
-        foreach ($f in 'xinput1_4.dll', 'vise_core.dll', 'vise-bundle.json') { Copy-Item -LiteralPath (Join-Path $ViseDir $f) $Bin -Force -ErrorAction SilentlyContinue }
+        $index = @{}
+        $path = Join-Path $Root '.vicity-vise-source.json'
+        if (Test-Path -LiteralPath $path) {
+            foreach ($entry in (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties) { $index[$entry.Name] = $entry.Value }
+        }
+        foreach ($name in $known.Keys) {
+            $from = Join-Path $ViseDir $name
+            $live = Join-Path $Bin $name
+            if ((Test-ViseLink $Bin $name) -or (Test-ViseLink $ViseDir $name)) { continue }
+            $h = Get-Sha256 $from
+            if (!$h -or ($known[$name] -notcontains $h -and $index[$name] -ne $h)) { continue }
+            if ((Get-Sha256 $live) -ne [string]$managed[$name]) { continue }
+            [IO.Directory]::CreateDirectory((Split-Path $live)) | Out-Null
+            Write-ViseFile $live $from
+            $managed[$name] = $h
+        }
+        Save-ViseRecord '.vicity-vise.json' $managed
         if (-not (Test-Path -LiteralPath (Join-Path $Bin 'vise.ini'))) { Copy-Item -LiteralPath (Join-Path $ViseDir 'vise.ini') $Bin -ErrorAction SilentlyContinue }
         foreach ($d in 'profiles', 'licenses') { & robocopy (Join-Path $ViseDir $d) (Join-Path $Bin $d) /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null }
         New-Item -ItemType Directory -Force (Join-Path $Bin 'plugins'), (Join-Path $Bin 'scripts') | Out-Null
-        foreach ($p in 'vise-luau.asi', 'vise-menu.asi', 'vise-vfs.asi') { Copy-Item -LiteralPath (Join-Path $ViseDir "plugins\$p") (Join-Path $Bin 'plugins') -Force -ErrorAction SilentlyContinue }
         # Its scripts (not the examples): the player's own in bin\scripts are never overwritten.
         # Not its sample trainer (quick actions on F4-F11 and Page Up/Down, keys the game and the engine use: F10
         # teleported to the waypoint) or its reminder (a log line a second); taken out where an earlier version put them.
@@ -1318,11 +1420,11 @@ function Set-Vise($on) {
         }
         return $true
     }
-    # Only deactivate known loaders, even if the cached source is gone.
-    foreach ($name in 'xinput1_4.dll', 'vise_core.dll') {
+    foreach ($name in $managed.Keys) {
         $live = Join-Path $Bin $name
-        if ($known[$name] -contains (Get-Sha256 $live)) { Remove-Item -LiteralPath $live }
+        if (!(Test-ViseLink $Bin $name) -and (Get-Sha256 $live) -eq $managed[$name]) { Remove-Item -LiteralPath $live }
     }
+    Save-ViseRecord '.vicity-vise.json' @{}
     $false
 }
 
@@ -6734,6 +6836,61 @@ sw.VICITY_THEME|Oyunun F3 / F10 katmanlar\u0131 i\u00e7in koyu g\u00f6r\u00fcn\u
 log.mods|\u00d6ZELLE\u015eT\u0130R\u0130LM\u0130\u015e BA\u015eLATICI S\u00dcR\u00dcM\u00dc (OR\u0130J\u0130NAL JAXE'YE G\u00d6RE)\n------------------------------------------------------------\n\n1. Temalar, Renkler ve Diller\n   - Sistem > Tema alt\u0131nda yedi tema: Purple (sa\u011f altta palmiye sil\u00fcetli g\u00fcn bat\u0131m\u0131 alt\u0131n-turuncu vurgu), Red (hafif karbon dokulu k\u0131z\u0131l), Midnight (mikro nokta \u0131zgaral\u0131 arduvaz lacivert ve elektrik camg\u00f6be\u011fi), Santos (yanlarda Los Santos siluet manzaral\u0131 grafit ve z\u00fcmr\u00fct ye\u015fili), Gold (d\u00f6\u015femeli filigran desenli obsidyen ve l\u00fcks alt\u0131n), Synth (retro \u0131zgara \u00e7izgili outrun erik ve neon g\u00fcl-macenta) ve Slate (so\u011fuk g\u00fcm\u00fc\u015f vurgulu temiz, n\u00f6tr st\u00fcdyo grisi).\n   - Anl\u0131k ge\u00e7i\u015f t\u00fcm pencereyi, kayd\u0131r\u0131c\u0131lar\u0131, kartlar\u0131, arka planlar\u0131, \u00fcst vurgu \u00e7ubu\u011funu ve Windows 11 ba\u015fl\u0131k \u00e7ubu\u011funu tek karede, yeniden ba\u015flatmadan yeniden boyar.\n   - Red, Santos ve Gold oyun i\u00e7i F3/F10 katmanlar\u0131n\u0131 koyu moda e\u015fler (JAXE_THEME=red) ve her tema JAXE_THEME_ACCENT / JAXE_THEME_BG (#RRGGBB) d\u0131\u015fa aktar\u0131r.\n   - Sistemdeki aray\u00fcz \u00f6l\u00e7e\u011fi: Auto veya 75%-150%, 1080p, 1440p ya da 4K ekranlar i\u00e7in yaz\u0131 tiplerini, sat\u0131r y\u00fcksekliklerini, kenar \u00e7ubu\u011funu, kartlar\u0131 ve d\u00fc\u011fmeleri \u00f6l\u00e7ekler. \u0130ste\u011fe ba\u011fl\u0131 Yard\u0131m \u00e7ubu\u011funu gizle (varsay\u0131lan Off), alttaki yard\u0131m \u00e7ubu\u011funu yaln\u0131zca imle\u00e7 bir ayar\u0131n \u00fczerindeyken g\u00f6sterir.\n   - En y\u00fcksek kalite g\u00f6stergeleri: Oyna sayfas\u0131ndaki \u2605 Ultra - Maxed PC profil kart\u0131 ve Grafik ile Ayr\u0131nt\u0131'daki en y\u00fcksek kalite se\u00e7eneklerinde \u2605 i\u015faretleri.\n   - Tema vurgu renginde Jaxe+ ba\u015fl\u0131\u011f\u0131 ve kenar \u00e7ubu\u011fu logosu ile her sayfada temay\u0131 izleyen \u00f6zel koyu kayd\u0131rma \u00e7ubuklar\u0131.\n   - GPU'ya duyarl\u0131 Anahtarlar: Anahtarlar k\u0131lavuzu, alg\u0131lanan GPU'n i\u00e7in \u00f6nemli olan JAXE_ anahtarlar\u0131n\u0131 vurgular.\n   - Ara\u00e7lar'daki Bilgiyi Kopyala, alg\u0131lanan GPU/VRAM, etkin profil, \u00e7\u00f6z\u00fcn\u00fcrl\u00fck, \u00f6l\u00e7ekleyici ve JAXE_ anahtarlar\u0131n\u0131 sorun giderme i\u00e7in panoya kopyalar.\n   - Sistem > Dil alt\u0131nda on bir dil, Espa\u00f1ol (Spanish) gibi iki dilli adlarla: English, Espa\u00f1ol, Portugu\u00eas, Fran\u00e7ais, \u0420\u0443\u0441\u0441\u043a\u0438\u0439, Deutsch, T\u00fcrk\u00e7e, \u7b80\u4f53\u4e2d\u6587, \u7e41\u9ad4\u4e2d\u6587, \ud55c\uad6d\uc5b4, \u65e5\u672c\u8a9e. Se\u00e7im t\u00fcm ba\u015flat\u0131c\u0131y\u0131 an\u0131nda \u00e7evirir, yeniden ba\u015flatma gerekmez.\n\n2. Duyarl\u0131 D\u00fczen, \u00d6l\u00e7ekleme ve Pencere Belle\u011fi\n   - Sayfalar en fazla 1000 px geni\u015fli\u011fe kadar yatayda ortalan\u0131r; pencere b\u00fcy\u00fcd\u00fck\u00e7e yaz\u0131 tipleri 1.20x'e kadar \u00f6l\u00e7eklenir ve denetimler 420'den 540 px'e geni\u015fler.\n   - Alt \u00e7ubuk (92 -> 62 px) ve OYNA - F5 d\u00fc\u011fmesi (56 -> 40 px) ek dikey alan i\u00e7in b\u00fcy\u00fct\u00fcld\u00fc\u011f\u00fcnde kademeli olarak inceltilir; yard\u0131m paneli ise uzun a\u00e7\u0131klamalar asla kesilmesin diye dinamik olarak (260 px'e kadar) b\u00fcy\u00fcr.\n   - Ak\u0131c\u0131 s\u00fcr\u00fckleme i\u00e7in \u00e7ift tamponlu pencere ve ResizeEnd d\u00fczen g\u00fcncellemeleri; ayr\u0131ca pencere boyutu, konumu ve ekran\u0131 kaplama durumu i\u00e7in winpos.json kal\u0131c\u0131l\u0131\u011f\u0131.\n\n3. Sekmeler Aras\u0131 Genel Arama\n   - Ctrl+F ile a\u00e7\u0131lan kenar \u00e7ubu\u011fu arama kutusu ayar adlar\u0131n\u0131 \u00f6nerir ve Grafik, Ayr\u0131nt\u0131 ve Sistem'i [Graphics], [Detail] ve [System] etiketleri ile canl\u0131 denetimler i\u00e7eren tek bir Arama sonu\u00e7lar\u0131 g\u00f6r\u00fcn\u00fcm\u00fcnde birlikte s\u00fczer.\n   - Kutuyu temizlemek, x'e t\u0131klamak veya Esc'ye basmak aramadan \u00e7\u0131kar ve \u00f6nceki sekmene d\u00f6ner.\n\n4. \u00d6zel Kayd\u0131r\u0131c\u0131lar ve Geri Gelen \u00d6l\u00e7ekleyici Oranlar\u0131\n   - Ayr\u0131nt\u0131 sayfas\u0131nda Keskinlik (%0 Off'tan %100'e %10'luk ad\u0131mlarla) ve Pozlama (-1.00 ile +1.00 EV aras\u0131 0.25 ad\u0131mlarla) i\u00e7in temaya uyumlu \u00f6zel kayd\u0131r\u0131c\u0131lar; her birinde bir Profile ge\u00e7i\u015f d\u00fc\u011fmesi var.\n   - \u00d6l\u00e7ekleme kalitesine ve ba\u015flatma \u00f6l\u00e7eklemesine Ultra Quality (0.77x) ve Ultra Performance (0.33x) geri getirildi; ayr\u0131ca geni\u015fletilmi\u015f FSR/\u00f6l\u00e7ekleyici oran ipu\u00e7lar\u0131.\n\n5. De\u011fi\u015ftirilmi\u015f Ayar Takibi ve Sekme Ba\u015f\u0131na S\u0131f\u0131rlama\n   - De\u011fi\u015ftirilen ayarlar vurgu noktas\u0131 ve renkli etiketle g\u00f6r\u00fcn\u00fcr; Grafik, Ayr\u0131nt\u0131 ve Sistem sekmelerinde canl\u0131 de\u011fi\u015fiklik say\u0131lar\u0131 ve ba\u015flatma \u00e7ubu\u011funda [n \u00f6zel ayar] rozeti bulunur.\n   - Sa\u011f \u00fcstteki S\u0131f\u0131rla d\u00fc\u011fmeleri, onaydan sonra yaln\u0131zca o sekmenin ayarlar\u0131n\u0131 varsay\u0131lana d\u00f6nd\u00fcr\u00fcr.\n\n6. Oyna Sekmesi Yenilikleri, \u00d6zel Profil Yuvalar\u0131 ve Otomatik Yedekler\n   - Geni\u015fletilmi\u015f \u2605 Ultra - Maxed PC, High End - Series X ve Low End - Series S haz\u0131r ayar kartlar\u0131, donan\u0131m kart\u0131nda canl\u0131 shader \u00f6nbellek boyutu (GB) ve etkin mod sayac\u0131, ayr\u0131ca Oyun Klas\u00f6r\u00fc ile Kay\u0131tlar/Veriler i\u00e7in h\u0131zl\u0131 a\u00e7ma d\u00fc\u011fmeleri.\n   - Tek t\u0131kla tam kurulum ge\u00e7i\u015fi i\u00e7in kal\u0131c\u0131 iki \u00f6zel profil yuvas\u0131 (Yuva 1 ve Yuva 2, profiles.json i\u00e7inde).\n   - Her a\u00e7\u0131l\u0131\u015ftan \u00f6nce otomatik d\u00f6nen kay\u0131t yedekleri (data\\<title id>\\auto-backups\\, en yeni 3 kopya tutulur).\n\n7. Klavye K\u0131sayollar\u0131, ? Kontroller ve Anahtar Ba\u015fvurular\u0131\n   - OYNA - F5 ba\u015flatma d\u00fc\u011fmesi; 1-6 (veya NumPad 1-6) sekmelere atlar; Ctrl+Tab sekmeler aras\u0131nda dola\u015f\u0131r; F5 veya Ctrl+Enter ba\u015flat\u0131r; Esc metin kutular\u0131ndan \u00e7\u0131kar veya aramay\u0131 temizler.\n   - Sistem'deki ? Kontroller d\u00fc\u011fmesi, temaya uyumlu v2026.12.09.2 klavye, fare, Jaxe tu\u015fu ve ba\u015flat\u0131c\u0131 k\u0131sayol k\u0131lavuzunu tek t\u0131kla bindings.ini a\u00e7 d\u00fc\u011fmesiyle a\u00e7ar.\n   - Sistem'deki di\u015fli Anahtarlar d\u00fc\u011fmesi, ba\u015flat\u0131c\u0131n\u0131n bildi\u011fi her JAXE_ anahtar\u0131n\u0131 stok varsay\u0131lan\u0131, bir sonraki a\u00e7\u0131l\u0131\u015f de\u011feri ve ne yapt\u0131\u011f\u0131yla listeler; Anahtar Ekle onu Geli\u015fmi\u015f anahtarlara ekler. Geli\u015fmi\u015f anahtarlar kutusu ilk giri\u015f i\u00e7in anahtar adlar\u0131 da \u00f6nerir.\n\n8. \u00c7ift G\u00f6r\u00fcn\u00fcml\u00fc De\u011fi\u015fiklik G\u00fcnl\u00fc\u011f\u00fc ve Ara\u00e7lar \u0130yile\u015ftirmesi\n   - Ba\u015flat\u0131c\u0131 Modlar\u0131 ile Resmi S\u00fcr\u00fcm notlar\u0131 aras\u0131nda ge\u00e7i\u015f yap (yerel ya da \u00e7evrimd\u0131\u015f\u0131 yedekli olarak proje deposundan al\u0131n\u0131r).\n   - Uzun etiketler kesilmesin diye daha geni\u015f 176 x 42 Ara\u00e7lar d\u00fc\u011fmeleri ve ba\u015flatma \u00e7ubu\u011funun alt\u0131nda tam alt kayd\u0131rma bo\u015flu\u011fu.
 '@
 foreach ($TrLn in ($trData -split "`r?`n")) { if ($TrLn -match '^([^|]+)\|(.*)$') { $i18n[$LangTr][$Matches[1]] = [regex]::Unescape($Matches[2]) } }
+$i18n[$LangDe]['vise.move'] = [regex]::Unescape('Verschieben')
+$i18n[$LangDe]['vise.anyway'] = [regex]::Unescape('Trotzdem starten')
+$i18n[$LangDe]['vise.link'] = [regex]::Unescape('Verkn\u00fcpfte oder nicht lesbare Pfade bleiben unver\u00e4ndert und k\u00f6nnen geladen werden')
+$i18n[$LangDe]['vise.risk'] = [regex]::Unescape('Diese Dateien werden geladen und k\u00f6nnen im Mehrspielermodus Konflikte oder Abst\u00fcrze verursachen. Nach .vicity-recovered verschieben?')
+$i18n[$LangDe]['vise.foreign'] = [regex]::Unescape('Unbekannte Dateien in bin bleiben unver\u00e4ndert und k\u00f6nnen geladen werden')
+$i18n['English']['vise.move'] = [regex]::Unescape('Move aside')
+$i18n['English']['vise.anyway'] = [regex]::Unescape('Start anyway')
+$i18n['English']['vise.link'] = [regex]::Unescape('Linked or unreadable paths left alone. They may still load')
+$i18n['English']['vise.risk'] = [regex]::Unescape('These files will load and may cause conflicts or crashes in multiplayer. Move them to .vicity-recovered?')
+$i18n['English']['vise.foreign'] = [regex]::Unescape('Unrecognized files left unchanged in bin. They may still load')
+$i18n[$LangEs]['vise.move'] = [regex]::Unescape('Apartar')
+$i18n[$LangEs]['vise.anyway'] = [regex]::Unescape('Iniciar de todos modos')
+$i18n[$LangEs]['vise.link'] = [regex]::Unescape('Las rutas enlazadas o ilegibles se conservan y podr\u00edan cargarse')
+$i18n[$LangEs]['vise.risk'] = [regex]::Unescape('Estos archivos se cargar\u00e1n y pueden causar conflictos o cierres en multijugador. \u00bfMoverlos a .vicity-recovered?')
+$i18n[$LangEs]['vise.foreign'] = [regex]::Unescape('Archivos desconocidos sin cambios en bin. A\u00fan pueden cargarse')
+$i18n[$LangFr]['vise.move'] = [regex]::Unescape('Mettre de c\u00f4t\u00e9')
+$i18n[$LangFr]['vise.anyway'] = [regex]::Unescape('D\u00e9marrer quand m\u00eame')
+$i18n[$LangFr]['vise.link'] = [regex]::Unescape('Les chemins li\u00e9s ou illisibles sont conserv\u00e9s et peuvent se charger')
+$i18n[$LangFr]['vise.risk'] = [regex]::Unescape('Ces fichiers vont se charger et peuvent provoquer des conflits ou des plantages en multijoueur. Les d\u00e9placer vers .vicity-recovered ?')
+$i18n[$LangFr]['vise.foreign'] = [regex]::Unescape('Fichiers inconnus conserv\u00e9s dans bin. Ils peuvent encore \u00eatre charg\u00e9s')
+$i18n[$LangJa]['vise.move'] = [regex]::Unescape('\u9000\u907f\u3059\u308b')
+$i18n[$LangJa]['vise.anyway'] = [regex]::Unescape('\u305d\u306e\u307e\u307e\u8d77\u52d5')
+$i18n[$LangJa]['vise.link'] = [regex]::Unescape('\u30ea\u30f3\u30af\u5148\u3084\u8aad\u307f\u53d6\u308c\u306a\u3044\u30d1\u30b9\u306f\u5909\u66f4\u3057\u3066\u3044\u307e\u305b\u3093\u3002\u8aad\u307f\u8fbc\u307e\u308c\u308b\u53ef\u80fd\u6027\u304c\u3042\u308a\u307e\u3059')
+$i18n[$LangJa]['vise.risk'] = [regex]::Unescape('\u3053\u308c\u3089\u306e\u30d5\u30a1\u30a4\u30eb\u306f\u8aad\u307f\u8fbc\u307e\u308c\u3001\u30de\u30eb\u30c1\u30d7\u30ec\u30a4\u3067\u7af6\u5408\u3084\u30af\u30e9\u30c3\u30b7\u30e5\u304c\u8d77\u304d\u308b\u53ef\u80fd\u6027\u304c\u3042\u308a\u307e\u3059\u3002.vicity-recovered \u306b\u79fb\u52d5\u3057\u307e\u3059\u304b\uff1f')
+$i18n[$LangJa]['vise.foreign'] = [regex]::Unescape('bin \u5185\u306e\u4e0d\u660e\u306a\u30d5\u30a1\u30a4\u30eb\u306f\u5909\u66f4\u3057\u3066\u3044\u307e\u305b\u3093\u3002\u8aad\u307f\u8fbc\u307e\u308c\u308b\u53ef\u80fd\u6027\u304c\u3042\u308a\u307e\u3059')
+$i18n[$LangKo]['vise.move'] = [regex]::Unescape('\ub530\ub85c \uc774\ub3d9')
+$i18n[$LangKo]['vise.anyway'] = [regex]::Unescape('\uadf8\ub300\ub85c \uc2dc\uc791')
+$i18n[$LangKo]['vise.link'] = [regex]::Unescape('\uc5f0\uacb0\ub418\uc5c8\uac70\ub098 \uc77d\uc744 \uc218 \uc5c6\ub294 \uacbd\ub85c\ub294 \uadf8\ub300\ub85c \ub450\uc5c8\uc2b5\ub2c8\ub2e4. \uacc4\uc18d \ub85c\ub4dc\ub420 \uc218 \uc788\uc2b5\ub2c8\ub2e4')
+$i18n[$LangKo]['vise.risk'] = [regex]::Unescape('\uc774 \ud30c\uc77c\ub4e4\uc774 \ub85c\ub4dc\ub418\uba74 \uba40\ud2f0\ud50c\ub808\uc774\uc5d0\uc11c \ucda9\ub3cc\uc774\ub098 \ube44\uc815\uc0c1 \uc885\ub8cc\uac00 \ubc1c\uc0dd\ud560 \uc218 \uc788\uc2b5\ub2c8\ub2e4. .vicity-recovered\ub85c \uc774\ub3d9\ud560\uae4c\uc694?')
+$i18n[$LangKo]['vise.foreign'] = [regex]::Unescape('bin\uc5d0 \uc788\ub294 \ubbf8\ud655\uc778 \ud30c\uc77c\uc744 \uadf8\ub300\ub85c \ub450\uc5c8\uc2b5\ub2c8\ub2e4. \uc5ec\uc804\ud788 \ub85c\ub4dc\ub420 \uc218 \uc788\uc2b5\ub2c8\ub2e4')
+$i18n[$LangPt]['vise.move'] = [regex]::Unescape('Mover para fora')
+$i18n[$LangPt]['vise.anyway'] = [regex]::Unescape('Iniciar mesmo assim')
+$i18n[$LangPt]['vise.link'] = [regex]::Unescape('Caminhos vinculados ou ileg\u00edveis foram mantidos e ainda podem ser carregados')
+$i18n[$LangPt]['vise.risk'] = [regex]::Unescape('Estes arquivos ser\u00e3o carregados e podem causar conflitos ou falhas no multijogador. Mover para .vicity-recovered?')
+$i18n[$LangPt]['vise.foreign'] = [regex]::Unescape('Arquivos desconhecidos mantidos em bin. Ainda podem ser carregados')
+$i18n[$LangRu]['vise.move'] = [regex]::Unescape('\u041f\u0435\u0440\u0435\u043c\u0435\u0441\u0442\u0438\u0442\u044c')
+$i18n[$LangRu]['vise.anyway'] = [regex]::Unescape('\u0412\u0441\u0451 \u0440\u0430\u0432\u043d\u043e \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u044c')
+$i18n[$LangRu]['vise.link'] = [regex]::Unescape('\u0421\u0441\u044b\u043b\u043a\u0438 \u0438 \u043d\u0435\u0447\u0438\u0442\u0430\u0435\u043c\u044b\u0435 \u043f\u0443\u0442\u0438 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u044b \u0438 \u043c\u043e\u0433\u0443\u0442 \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044c\u0441\u044f')
+$i18n[$LangRu]['vise.risk'] = [regex]::Unescape('\u042d\u0442\u0438 \u0444\u0430\u0439\u043b\u044b \u0437\u0430\u0433\u0440\u0443\u0437\u044f\u0442\u0441\u044f \u0438 \u043c\u043e\u0433\u0443\u0442 \u0432\u044b\u0437\u0432\u0430\u0442\u044c \u043a\u043e\u043d\u0444\u043b\u0438\u043a\u0442 \u0438\u043b\u0438 \u0441\u0431\u043e\u0439 \u0432 \u0441\u0435\u0442\u0435\u0432\u043e\u0439 \u0438\u0433\u0440\u0435. \u041f\u0435\u0440\u0435\u043c\u0435\u0441\u0442\u0438\u0442\u044c \u0438\u0445 \u0432 .vicity-recovered?')
+$i18n[$LangRu]['vise.foreign'] = [regex]::Unescape('\u041d\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043d\u044b\u0435 \u0444\u0430\u0439\u043b\u044b \u0432 bin \u043e\u0441\u0442\u0430\u0432\u043b\u0435\u043d\u044b \u0431\u0435\u0437 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0439 \u0438 \u043c\u043e\u0433\u0443\u0442 \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044c\u0441\u044f')
+$i18n[$LangTr]['vise.move'] = [regex]::Unescape('Kenara ta\u015f\u0131')
+$i18n[$LangTr]['vise.anyway'] = [regex]::Unescape('Yine de ba\u015flat')
+$i18n[$LangTr]['vise.link'] = [regex]::Unescape('Ba\u011flant\u0131l\u0131 veya okunamayan yollar korunur ve yine de y\u00fcklenebilir')
+$i18n[$LangTr]['vise.risk'] = [regex]::Unescape('Bu dosyalar y\u00fcklenecek ve \u00e7ok oyunculu modda \u00e7ak\u0131\u015fma veya \u00e7\u00f6kmeye neden olabilir. .vicity-recovered klas\u00f6r\u00fcne ta\u015f\u0131ns\u0131n m\u0131?')
+$i18n[$LangTr]['vise.foreign'] = [regex]::Unescape('bin i\u00e7indeki tan\u0131nmayan dosyalar korunuyor. Yine de y\u00fcklenebilirler')
+$i18n[$LangZhS]['vise.move'] = [regex]::Unescape('\u79fb\u5230\u522b\u5904')
+$i18n[$LangZhS]['vise.anyway'] = [regex]::Unescape('\u4ecd\u7136\u542f\u52a8')
+$i18n[$LangZhS]['vise.link'] = [regex]::Unescape('\u94fe\u63a5\u6216\u65e0\u6cd5\u8bfb\u53d6\u7684\u8def\u5f84\u4fdd\u6301\u4e0d\u53d8\uff0c\u4ecd\u53ef\u80fd\u52a0\u8f7d')
+$i18n[$LangZhS]['vise.risk'] = [regex]::Unescape('\u8fd9\u4e9b\u6587\u4ef6\u5c06\u88ab\u52a0\u8f7d\uff0c\u53ef\u80fd\u5bfc\u81f4\u591a\u4eba\u6e38\u620f\u51b2\u7a81\u6216\u5d29\u6e83\u3002\u8981\u79fb\u81f3 .vicity-recovered \u5417\uff1f')
+$i18n[$LangZhS]['vise.foreign'] = [regex]::Unescape('bin \u4e2d\u7684\u672a\u77e5\u6587\u4ef6\u672a\u66f4\u6539\uff0c\u4ecd\u53ef\u80fd\u52a0\u8f7d')
+$i18n[$LangZhT]['vise.move'] = [regex]::Unescape('\u79fb\u5230\u5225\u8655')
+$i18n[$LangZhT]['vise.anyway'] = [regex]::Unescape('\u4ecd\u7136\u555f\u52d5')
+$i18n[$LangZhT]['vise.link'] = [regex]::Unescape('\u9023\u7d50\u6216\u7121\u6cd5\u8b80\u53d6\u7684\u8def\u5f91\u7dad\u6301\u4e0d\u8b8a\uff0c\u4ecd\u53ef\u80fd\u8f09\u5165')
+$i18n[$LangZhT]['vise.risk'] = [regex]::Unescape('\u9019\u4e9b\u6a94\u6848\u5c07\u6703\u8f09\u5165\uff0c\u53ef\u80fd\u5c0e\u81f4\u591a\u4eba\u904a\u6232\u885d\u7a81\u6216\u7576\u6a5f\u3002\u8981\u79fb\u81f3 .vicity-recovered \u55ce\uff1f')
+$i18n[$LangZhT]['vise.foreign'] = [regex]::Unescape('bin \u4e2d\u7684\u672a\u77e5\u6a94\u6848\u672a\u8b8a\u66f4\uff0c\u4ecd\u53ef\u80fd\u8f09\u5165')
 function T($key) {
     $lang = ([string]$s.Language -replace '\s*\([^)]+\)$', '')
     $d = $script:i18n[$lang]

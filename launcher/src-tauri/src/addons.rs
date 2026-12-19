@@ -86,7 +86,7 @@ fn put_vise(x: &Path, d: &Dirs, tag: &str) -> R<()> {
     (|| -> io::Result<()> {
         let mut files = crate::mods::tree(&src)?;
         for n in ACTIVE {
-            if !files.contains_key(n) {
+            if n != "vise-bundle.json" && !files.contains_key(n) {
                 return Err(io::Error::other(tr!(
                     "addons.incomplete_vise_bundle_n",
                     n = n
@@ -215,12 +215,13 @@ const VISE_NOT: [&str; 2] = ["vise_trainer.luau", "reminder.luau"];
 
 use crate::transaction as tx;
 use std::{collections::BTreeMap, io};
-const ACTIVE: [&str; 5] = [
+const ACTIVE: [&str; 6] = [
     "xinput1_4.dll",
     "vise_core.dll",
     "plugins/vise-luau.asi",
     "plugins/vise-menu.asi",
     "plugins/vise-vfs.asi",
+    "vise-bundle.json",
 ];
 const INSTALLED: &str = ".vicity-vise.json";
 const LAST: &str = ".vicity-last-addons.txt";
@@ -250,7 +251,12 @@ fn sources(d: &Dirs) -> io::Result<Installed> {
 fn snapshot(d: &Dirs) -> io::Result<Installed> {
     let mut files = Installed::new();
     for n in ACTIVE {
-        let h = tx::hash(&tx::checked(&d.root, &Path::new("bin").join(n))?)?;
+        let Ok(h) = tx::checked(&d.root, &Path::new("bin").join(n)).and_then(|p| tx::hash(&p))
+        else {
+            // An empty fingerprint is a blocked path, never eligible for ownership or moves.
+            files.insert(n.to_string(), String::new());
+            continue;
+        };
         if !h.is_empty() {
             files.insert(n.to_string(), h);
         }
@@ -266,7 +272,7 @@ fn installed(d: &Dirs) -> io::Result<Installed> {
 }
 // Reconcile classic Play before each operation, including the classic Off
 // shape (both loader DLLs absent, plugins left behind).
-fn adopt_live(d: &Dirs, on: bool) -> io::Result<(Installed, Vec<String>)> {
+fn adopt_live(d: &Dirs) -> io::Result<(Installed, Vec<String>)> {
     let old = tx::hash(&d.root.join(INSTALLED))?;
     let prior = installed(d)?;
     // Deactivation does not require the cache or its index.
@@ -274,25 +280,15 @@ fn adopt_live(d: &Dirs, on: bool) -> io::Result<(Installed, Vec<String>)> {
     let live = snapshot(d)?;
     let mut managed = Installed::new();
     let mut unknown = vec![];
-    let off = !live.contains_key(ACTIVE[0]) && !live.contains_key(ACTIVE[1]);
     for n in ACTIVE {
         if let Some(h) = live.get(n) {
-            if prior.get(n) == Some(h) || source.get(n) == Some(h) || stock(n, h) {
+            if !h.is_empty() && (prior.get(n) == Some(h) || source.get(n) == Some(h) || stock(n, h))
+            {
                 managed.insert(n.into(), h.clone());
             } else {
                 unknown.push(n.to_owned());
             }
         }
-    }
-    if unknown.is_empty()
-        && !off
-        && on
-        && let Some(n) = prior.keys().find(|n| !live.contains_key(*n))
-    {
-        return Err(io::Error::other(tr!(
-            "addons.vise_file_missing_or_unrecognized",
-            n = n
-        )));
     }
     if managed != prior {
         tx::apply(
@@ -323,7 +319,8 @@ fn defaults(d: &Dirs, changes: &mut Vec<tx::Operation>) -> io::Result<()> {
             additions.insert(format!("{dest}/{n}"), dir.join(n));
         }
     }
-    for n in ["vise.ini", "vise-bundle.json"] {
+    {
+        let n = "vise.ini";
         let src = d.root.join("vise").join(n);
         if src.try_exists()? {
             additions.insert(n.to_string(), src);
@@ -362,7 +359,7 @@ fn defaults(d: &Dirs, changes: &mut Vec<tx::Operation>) -> io::Result<()> {
 }
 
 fn configure_vise(d: &Dirs, on: bool, fetch: bool) -> io::Result<String> {
-    let (previous, unknown) = adopt_live(d, on)?;
+    let (previous, unknown) = adopt_live(d)?;
     let old = tx::hash(&d.root.join(INSTALLED))?;
     // A mixed install may depend on the recognized components too.
     // Leave the entire live set alone when the player requested it.
@@ -380,15 +377,18 @@ fn configure_vise(d: &Dirs, on: bool, fetch: bool) -> io::Result<String> {
         } else {
             cache.is_dir()
         };
-        if !ready && previous.len() == ACTIVE.len() {
+        if !ready && ACTIVE[..5].iter().all(|n| previous.contains_key(*n)) {
             return Ok(tr!("addons.prepared_from_verified_install_offline"));
         }
         let recorded = sources(d).unwrap_or_default();
         for n in ACTIVE {
             let path = tx::checked(&d.root, &Path::new("vise").join(n))?;
             let h = tx::hash(&path)?;
+            if n == "vise-bundle.json" && h.is_empty() {
+                continue;
+            }
             if h.is_empty() || (recorded.get(n) != Some(&h) && !stock(n, &h)) {
-                if previous.len() == ACTIVE.len() {
+                if ACTIVE[..5].iter().all(|n| previous.contains_key(*n)) {
                     return Ok(tr!(
                         "addons.prepared_from_verified_install_cache_incomplete"
                     ));
@@ -406,7 +406,9 @@ fn configure_vise(d: &Dirs, on: bool, fetch: bool) -> io::Result<String> {
         if previous.get(n) == next.get(n) {
             continue;
         }
-        let bytes = on.then(|| tx::Source::Copy(d.root.join("vise").join(n), next[n].clone()));
+        let bytes = next
+            .get(n)
+            .map(|h| tx::Source::Copy(d.root.join("vise").join(n), h.clone()));
         changes.push((
             Path::new("bin").join(n),
             previous.get(n).cloned().unwrap_or_default(),
@@ -451,6 +453,98 @@ pub struct Prepared {
     pub warnings: Vec<String>,
 }
 
+// Ask synchronously on the launch worker, including CLI, Tune and Benchmark.
+fn choose_move(message: &str) -> R<bool> {
+    #[cfg(test)]
+    {
+        assert!(!message.is_empty());
+        Ok(false)
+    }
+    #[cfg(not(test))]
+    {
+        use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+        let aside = tr!("vise.move");
+        let start = tr!("vise.anyway");
+        match MessageDialog::new()
+            .set_title("ViCity")
+            .set_description(message)
+            .set_level(MessageLevel::Warning)
+            .set_buttons(MessageButtons::YesNoCancelCustom(
+                aside.clone(),
+                start.clone(),
+                tr!("ui.dlg.cancel"),
+            ))
+            .show()
+        {
+            MessageDialogResult::Custom(s) if s == aside => Ok(true),
+            MessageDialogResult::Custom(s) if s == start => Ok(false),
+            _ => Err(tr!("ui.dlg.cancel")),
+        }
+    }
+}
+
+fn review_foreign(
+    d: &Dirs,
+    live: &Installed,
+    ask: impl FnOnce(&str) -> R<bool>,
+) -> R<Option<(String, bool)>> {
+    let movable: Vec<_> = live.iter().filter(|(_, h)| !h.is_empty()).collect();
+    if movable.is_empty() {
+        return Ok(None);
+    }
+    let files = movable
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = tr!("vise.risk", files = files);
+    if !ask(&message)? {
+        return Ok(Some((message, false)));
+    }
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let folder = format!(".vicity-recovered/vise-{id}");
+    let ops = movable
+        .into_iter()
+        .map(|(n, h)| {
+            (
+                Path::new(&folder).join(n),
+                String::new(),
+                Some(tx::Source::Move(Path::new("bin").join(n), h.clone())),
+            )
+        })
+        .collect();
+    tx::execute(&d.root, ops, "aside", || Ok(())).map_err(|e| e.to_string())?;
+    Ok(Some((
+        tr!("vise.moved", folder = folder, files = files),
+        true,
+    )))
+}
+
+pub fn recovered(root: &Path) -> Vec<String> {
+    let mut files = vec![];
+    if let Ok(path) = tx::checked(root, Path::new(".vicity-recovered"))
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for e in entries.flatten() {
+            let folder = e.file_name().to_string_lossy().into_owned();
+            if !folder.starts_with("vise-") {
+                continue;
+            }
+            for n in ACTIVE {
+                let rel = format!(".vicity-recovered/{folder}/{n}");
+                if tx::checked(root, Path::new(&rel)).is_ok_and(|p| p.is_file()) {
+                    files.push(rel)
+                }
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 pub fn prepare(d: &Dirs, mods: &str, menu: bool, multi: bool) -> R<Prepared> {
     prepare_with(d, mods, menu, multi, true)
 }
@@ -469,16 +563,39 @@ fn prepare_with(d: &Dirs, mods: &str, menu: bool, multi: bool, download: bool) -
         warnings.push(tr!("start.vise_failed"));
         result = Ok(format!("{off}. {why}"));
     }
-    if let Ok(status) = &result
-        && snapshot(d).is_ok_and(|v| v.len() > installed(d).map_or(0, |m| m.len()))
-    {
-        warnings.push(status.clone());
+    let mut live = snapshot(d).map_err(|e| e.to_string())?;
+    if result.is_ok() {
+        let managed = installed(d).map_err(|e| e.to_string())?;
+        let foreign: Installed = live
+            .iter()
+            .filter(|(n, h)| managed.get(*n) != Some(*h))
+            .map(|(n, h)| (n.clone(), h.clone()))
+            .collect();
+        let blocked = foreign
+            .iter()
+            .filter(|(_, h)| h.is_empty())
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>();
+        if !blocked.is_empty() {
+            warnings.push(tr!("vise.link", files = blocked.join(", ")))
+        }
+        if !on && let Some((status, moved)) = review_foreign(d, &foreign, choose_move)? {
+            warnings.push(status.clone());
+            result = Ok(status);
+            for (n, h) in &foreign {
+                if moved && !h.is_empty() {
+                    live.remove(n);
+                }
+            }
+        } else if foreign.values().any(|h| !h.is_empty()) {
+            warnings.push(tr!(
+                "vise.foreign",
+                files = foreign.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
     }
     receipt(d, mods, menu, multi, result, &mut warnings)?;
-    Ok(Prepared {
-        live: snapshot(d).map_err(|e| e.to_string())?,
-        warnings,
-    })
+    Ok(Prepared { live, warnings })
 }
 pub fn check_prepared(d: &Dirs, prepared: &Prepared) -> R<()> {
     if snapshot(d).map_err(|e| e.to_string())? != prepared.live {
@@ -1418,7 +1535,7 @@ mod tests {
         put_vise(&cache, &d, "old").unwrap();
         let prepared = prepare_with(&d, "On", true, false, false).unwrap();
         assert!(prepared.warnings.is_empty());
-        assert_eq!(installed(&d).unwrap().len(), 5);
+        assert_eq!(installed(&d).unwrap().len(), ACTIVE.len());
         for first in [true, false] {
             if first {
                 fs::remove_file(d.root.join(INSTALLED)).unwrap();
@@ -1430,7 +1547,7 @@ mod tests {
             assert!(snapshot(&d).unwrap().is_empty());
             classic("old");
             prepare_with(&d, "On", true, false, false).unwrap();
-            assert_eq!(installed(&d).unwrap().len(), 5);
+            assert_eq!(installed(&d).unwrap().len(), ACTIVE.len());
         }
         // Classic replaced the cache and bin together. A verified bundle can
         // refresh the index when the cache already contains its exact bytes.
@@ -1448,6 +1565,89 @@ mod tests {
         assert_eq!(fs::read(d.bin.join(ACTIVE[0])).unwrap(), b"next");
     }
 
+    #[test]
+    fn r4_download_repair_and_deactivate() {
+        let t = TempDir::new("repair").unwrap();
+        let d = Dirs::new(&t.0);
+        let src = t.join("src");
+        for tag in ["future", "newer"] {
+            for n in ACTIVE {
+                let p = src.join(n);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, tag).unwrap();
+            }
+            put_vise(&src, &d, tag).unwrap();
+            prepare_with(&d, "On", true, false, false).unwrap();
+            assert_eq!(
+                fs::read(d.bin.join("vise-bundle.json")).unwrap(),
+                tag.as_bytes()
+            );
+            assert!(installed(&d).unwrap().contains_key("vise-bundle.json"));
+            let plugin = d.bin.join("plugins/vise-vfs.asi");
+            fs::remove_file(&plugin).unwrap();
+            assert!(
+                prepare_with(&d, "On", true, false, false)
+                    .unwrap()
+                    .warnings
+                    .is_empty()
+            );
+            assert_eq!(fs::read(plugin).unwrap(), tag.as_bytes());
+        }
+        prepare_with(&d, "On", true, true, false).unwrap();
+        assert!(snapshot(&d).unwrap().is_empty());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn r4_junction() {
+        let t = TempDir::new("junction").unwrap();
+        let d = Dirs::new(&t.0);
+        fs::create_dir_all(&d.bin).unwrap();
+        let outside = t.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("vise-menu.asi"), b"custom").unwrap();
+        let link = d.bin.join("plugins");
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (on, multi) in [(true, false), (false, false), (true, true)] {
+            let p = prepare_with(&d, "On", on, multi, false).unwrap();
+            check_prepared(&d, &p).unwrap();
+            assert!(p.warnings[0].contains("plugins"));
+        }
+        fs::remove_dir(link).unwrap();
+        assert_eq!(fs::read(outside.join("vise-menu.asi")).unwrap(), b"custom");
+    }
+    #[test]
+    fn r4_preflight() {
+        let t = TempDir::new("choice").unwrap();
+        let d = Dirs::new(&t.0);
+        fs::create_dir_all(&d.bin).unwrap();
+        fs::write(d.bin.join(ACTIVE[0]), b"custom").unwrap();
+        let p = prepare_with(&d, "On", true, true, false).unwrap();
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("multiplayer") && w.contains(ACTIVE[0]))
+        );
+        assert!(review_foreign(&d, &p.live, |_| Err("cancel".into())).is_err());
+        assert!(d.bin.join(ACTIVE[0]).exists());
+        review_foreign(&d, &p.live, |msg| {
+            assert!(msg.contains(ACTIVE[0]));
+            Ok(true)
+        })
+        .unwrap();
+        let list = recovered(&d.root);
+        assert_eq!(list.len(), 1);
+        tx::backups(&d.root, true).unwrap();
+        assert_eq!(fs::read(d.root.join(&list[0])).unwrap(), b"custom");
+        assert!(!d.bin.join(ACTIVE[0]).exists());
+    }
     #[test]
     fn r3_unknown_replacement_warns_in_every_mode() {
         for (menu, multi) in [(true, false), (false, false), (true, true)] {

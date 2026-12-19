@@ -132,6 +132,7 @@ impl App {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Boot {
+    backup_budget: u64,
     recovery_pending: bool,
     restored: bool,
     last_addons: String,
@@ -203,6 +204,7 @@ fn boot_of(app: &App) -> Boot {
         .get("GameDir")
         .and_then(|d| game::read_title(Path::new(d)));
     Boot {
+        backup_budget: transaction::budget(),
         recovery_pending: !root_ok
             && app
                 .install()

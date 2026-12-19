@@ -127,3 +127,12 @@ test("r3 no install never requests recovery", async () => {
   await assert.rejects(start(), /rendered/);
   assert.equal(reviews, 0);
 });
+
+test("Mods shows the configured budget and reserves recovery for pending changes", () => {
+  const page = handler("modsPage", {}).toString();
+  assert.match(page, /boot\.backupBudget/);
+  assert.doesNotMatch(page, /modsErr\s*\?\s*.*data-mods="recover"/);
+  assert.match(page, /vise\.restore/);
+  const ci = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  assert.match(ci, /run: .*vise-ownership\.ps1/);
+});
