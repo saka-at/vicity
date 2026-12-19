@@ -973,49 +973,65 @@ fn a_waiting_refill_is_looked_at_again_within_the_short_poll() {
     assert_eq!(spares.step(1, false, EASY, UNKNOWN, NO_CUTS, Duration::ZERO), Job::Make(0));
 }
 
+/// Ends the thread loop of a test when dropped, also when the test fails (else the scope would wait for it).
+struct EndLoop<'a> {
+    stop: &'a AtomicBool,
+    quit_after: &'a AtomicUsize,
+    spares: &'a Spares<Token>,
+}
+
+impl Drop for EndLoop<'_> {
+    fn drop(&mut self) {
+        self.quit_after.store(0, SeqCst);
+        self.stop.store(true, SeqCst);
+        self.spares.wake.notify_all();
+    }
+}
+
 /// Finding 5 through the thread's loop: a spare made from a look, handed over before the next look; the thread
 /// makes the refill once a look counts the first spare, not five seconds later.
 #[test]
 fn the_thread_refills_after_the_next_look() {
-    let alloc = Alloc::new(8);
-    let spares = Spares::<Token>::new();
-    let env = Scripted::new(&alloc, 1_000, Some(Stamp { asked_ms: 1_000, room: Some(HEAP + MARGIN), heaps: 0, textures: 0 }));
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            while !stop.load(SeqCst) {
-                run(&spares, &env, Duration::from_millis(1));
-            }
+    within(Duration::from_secs(60), || {
+        let alloc = Alloc::new(8);
+        let spares = Spares::<Token>::new();
+        let first_look = Stamp { asked_ms: 1_000, room: Some(HEAP + MARGIN), heaps: 0, textures: 0 };
+        let env = Scripted::new(&alloc, 1_000, Some(first_look));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(SeqCst) {
+                    run(&spares, &env, Duration::from_millis(1));
+                }
+            });
+            let _end = EndLoop { stop: &stop, quit_after: &env.quit_after, spares: &spares };
+            spares.ask_demand(0);
+            spares.wake.notify_one();
+            let wait = |what: &str, done: &dyn Fn() -> bool| {
+                let began = Instant::now();
+                while !done() {
+                    assert!(began.elapsed() < Duration::from_secs(10), "{what}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            wait("the first spare", &|| spares.held.load(SeqCst) & 1 == 1);
+            *env.grown.lock().unwrap() = (1, 0);
+            let first = spares.hand_over(0, 0).unwrap().unwrap();
+            spares.wake.notify_one();
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(env.made.load(SeqCst), 1, "no refill from the look that asked before the first spare");
+            assert!(spares.lock().slots[0].wanted, "the refill is still wanted");
+            // The next look: the first spare counted, room for another.
+            *env.look.lock().unwrap() = Some(Stamp { asked_ms: 1_000, room: Some(1 << 30), heaps: 1, textures: 0 });
+            wait("the refill", &|| env.made.load(SeqCst) == 2);
+            alloc.release(first);
         });
-        spares.ask_demand(0);
-        spares.wake.notify_one();
-        let wait = |what: &str, done: &dyn Fn() -> bool| {
-            let began = Instant::now();
-            while !done() {
-                assert!(began.elapsed() < Duration::from_secs(10), "{what}");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
-        wait("the first spare", &|| spares.held.load(SeqCst) & 1 == 1);
-        *env.grown.lock().unwrap() = (1, 0);
-        let first = spares.hand_over(0, 0).unwrap().unwrap();
-        spares.wake.notify_one();
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(env.made.load(SeqCst), 1, "no refill from the look that asked before the first spare");
-        assert!(spares.lock().slots[0].wanted, "the refill is still wanted");
-        // The next look: the first spare counted, room for another.
-        *env.look.lock().unwrap() = Some(Stamp { asked_ms: 1_000, room: Some(1 << 30), heaps: 1, textures: 0 });
-        wait("the refill", &|| env.made.load(SeqCst) == 2);
-        alloc.release(first);
-        env.quit_after.store(0, SeqCst);
-        stop.store(true, SeqCst);
-        spares.wake.notify_all();
+        let held = spares.lock().stop();
+        for (_, h) in held {
+            alloc.release(h);
+        }
+        assert_eq!(alloc.room.load(SeqCst), 8);
     });
-    let held = spares.lock().stop();
-    for (_, h) in held {
-        alloc.release(h);
-    }
-    assert_eq!(alloc.room.load(SeqCst), 8);
 }
 
 // The ring of events (finding 4).
