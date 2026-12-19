@@ -1846,5 +1846,6 @@
   "saves.linked": "{path} ist eine Verknüpfung zu einem anderen Ort. Der Launcher ändert keine Saves, die über eine Verknüpfung abgelegt sind: Nichts wurde geändert.",
   "ui.plan.origin.list_bad": "Seine Dateiliste kann nicht gelesen werden oder widerspricht seinem Inhalt, daher lässt sich nichts darin bestätigen.",
   "ui.plan.ack.list_bad": "Seine Dateiliste (vicity-manifest.json) kann nicht gelesen werden oder widerspricht sich selbst: Nichts darin lässt sich bestätigen, und der Spielspeicher bleibt, wie er ist.",
-  "ui.discover.read_failed": "Die Mod-Ordner der Installation konnten nicht gelesen werden"
+  "ui.discover.read_failed": "Die Mod-Ordner der Installation konnten nicht gelesen werden",
+  "ui.discover.cannot_read": "{folder} kann nicht gelesen werden: {error}"
 }

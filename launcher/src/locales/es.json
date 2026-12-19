@@ -1846,5 +1846,6 @@
   "saves.linked": "{path} es un enlace a otro lugar. El launcher no cambia las partidas guardadas a través de un enlace: no se cambió nada.",
   "ui.plan.origin.list_bad": "Su lista de archivos no se puede leer o contradice lo que contiene, así que no se puede confirmar nada de su contenido.",
   "ui.plan.ack.list_bad": "Su lista de archivos (vicity-manifest.json) no se puede leer o se contradice: no se puede confirmar nada de su contenido, y el almacenamiento del juego se deja como está.",
-  "ui.discover.read_failed": "No se pudieron leer las carpetas de mods de la instalación"
+  "ui.discover.read_failed": "No se pudieron leer las carpetas de mods de la instalación",
+  "ui.discover.cannot_read": "No se puede leer {folder}: {error}"
 }

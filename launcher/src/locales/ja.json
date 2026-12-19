@@ -1846,5 +1846,6 @@
   "saves.linked": "{path} は別の場所へのリンクです。ランチャーはリンク経由で保存されたセーブを変更しません。何も変更していません。",
   "ui.plan.origin.list_bad": "ファイルリストを読み込めないか、中身と食い違っているため、含まれているものを何も確認できません。",
   "ui.plan.ack.list_bad": "ファイルリスト（vicity-manifest.json）を読み込めないか、内容が矛盾しています。含まれているものを何も確認できないため、ゲームストレージはそのまま残します。",
-  "ui.discover.read_failed": "インストールの Mod フォルダーを読み込めませんでした"
+  "ui.discover.read_failed": "インストールの Mod フォルダーを読み込めませんでした",
+  "ui.discover.cannot_read": "{folder} を読み込めません: {error}"
 }

@@ -1846,5 +1846,6 @@
   "saves.linked": "{path} başka bir yere giden bir bağlantı. Başlatıcı, bir bağlantı üzerinden tutulan kayıtları değiştirmez: hiçbir şey değiştirilmedi.",
   "ui.plan.origin.list_bad": "Dosya listesi okunamıyor ya da içindekilerle çelişiyor, bu yüzden içindeki hiçbir şey doğrulanamaz.",
   "ui.plan.ack.list_bad": "Dosya listesi (vicity-manifest.json) okunamıyor ya da kendisiyle çelişiyor: içindeki hiçbir şey doğrulanamaz ve oyun depolaması olduğu gibi bırakılır.",
-  "ui.discover.read_failed": "Kurulumun mod klasörleri okunamadı"
+  "ui.discover.read_failed": "Kurulumun mod klasörleri okunamadı",
+  "ui.discover.cannot_read": "{folder} okunamıyor: {error}"
 }

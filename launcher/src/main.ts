@@ -19,7 +19,7 @@ import { ackParts, canApply, changing, modesFor, planRows, type PlanKind, type P
 import guides from "./guides.json";
 import catalog from "./discover.json";
 import compatData from "./compat.json";
-import { installState, refreshState, testedWith, testVersion, upstreamOf, type Compat, type Installed, type Releases } from "./modstatus";
+import { installKey, installState, refreshState, testKey, testedWith, testVersion, upstreamOf, type Compat, type Installed, type Releases } from "./modstatus";
 import { DEFAULTS, PAGES, PROFILES, STAR, choiceLists, findSetting, helpOf, labelOf, unstar, type Ctx, type Setting } from "./schema";
 import { escape as esc, languageCode, setLanguage, t, th, tn } from "./i18n";
 
@@ -2739,18 +2739,12 @@ function cardStatus(item: (typeof catalog)[number]): string {
     : up.source === "portwatch" ? t("ui.discover.up_portwatch", { version: up.version, time: timeText(up.checked) })
       : t("ui.discover.up_noted", { version: up.version, date: up.noted });
   const where = inst?.folder ?? "";
-  // Not read yet, or the read failed: nothing is said of the installed copy, nor of a test of it.
-  const unread = installedFailed ? t("ui.discover.read_failed") : t("ui.discover.reading");
-  const instText = state === "unread" ? unread
-    : state === "missing" ? t("ui.discover.not_found")
-      : state === "unknown" ? t("ui.discover.version_unknown", { folder: where })
-        : state === "matches" ? t("ui.discover.inst_matches", { version: inst!.version, folder: where })
-          : state === "differs" ? t("ui.discover.inst_differs", { version: inst!.version, folder: where })
-            : t("ui.discover.inst_known", { version: inst!.version, folder: where });
+  // Not read yet, the read failed, or a folder could not be read: nothing is said of the installed copy, nor of a
+  // test of it (never "Not found").
+  const args = { version: inst?.version ?? "", folder: where, error: inst?.error ?? "" };
+  const instText = t(installKey(state, installedFailed), args);
   const rec = testedWith(item.id, testVersion(inst, up), boot.version ?? "", item.loader, compat.tested);
-  const testText = state === "unread" ? unread : !rec ? t("ui.discover.not_tested")
-    : rec.result === "works" ? t("ui.discover.tested_works", { vicity: rec.vicity, date: rec.date, version: rec.version })
-      : t("ui.discover.tested_fails", { vicity: rec.vicity, date: rec.date, version: rec.version });
+  const testText = t(testKey(state, installedFailed, rec), rec ? { vicity: rec.vicity, date: rec.date, version: rec.version } : args);
   const fact = (k: string, v: string) => `<div><dt>${esc(k)}</dt><dd title="${esc(v)}">${esc(v)}</dd></div>`;
   return `<dl class="mod-facts">${fact(t("ui.discover.bundled"), item.version)}${fact(t("ui.discover.upstream"), upText)}${fact(t("ui.discover.installed"), instText)}${fact(t("ui.discover.tested"), testText)}</dl>`;
 }

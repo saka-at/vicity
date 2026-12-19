@@ -1846,5 +1846,6 @@
   "saves.linked": "{path} 是指向其他位置的链接。启动器不会更改通过链接存放的存档：未做任何更改。",
   "ui.plan.origin.list_bad": "其文件清单无法读取，或与其中的内容不符，因此无法确认其中的任何内容。",
   "ui.plan.ack.list_bad": "其文件清单（vicity-manifest.json）无法读取或自相矛盾：无法确认其中的任何内容，游戏存储保持不变。",
-  "ui.discover.read_failed": "无法读取该安装的模组文件夹"
+  "ui.discover.read_failed": "无法读取该安装的模组文件夹",
+  "ui.discover.cannot_read": "无法读取 {folder}：{error}"
 }
