@@ -565,6 +565,11 @@ pub struct Journal {
     /// A second update before readiness must preserve the older undo plan too.
     #[serde(default)]
     prior: Option<Box<Journal>>,
+    /// Backup slot and pending cleanup survive an interrupted handoff.
+    #[serde(default)]
+    numbered: bool,
+    #[serde(default)]
+    obsolete: Vec<Option<u64>>,
     /// Launcher starts while `waiting` with no update running (the window never came up): the third goes back.
     #[serde(default)]
     pub starts: u32,
@@ -584,7 +589,7 @@ pub struct Journal {
 
 impl Journal {
     fn previous(&self, root: &Path) -> PathBuf {
-        if self.prior.is_none() {
+        if !self.numbered && self.prior.is_none() {
             work(root).join("previous")
         } else {
             work(root).join(format!("previous-{}", self.generation))
@@ -734,6 +739,7 @@ fn discard(root: &Path, rel: &str) -> io::Result<()> {
 /// fails. The journal ends `waiting`.
 pub fn apply(root: &Path, pkg: &Path, j: &mut Journal) -> R<()> {
     fs::create_dir_all(work(root)).map_err(|e| e.to_string())?;
+    recover_metadata(root)?;
     j.prior = match read_journal(root) {
         Some(old) if old.state == "started" => Some(Box::new(old)),
         None if !work(root).join(JOURNAL).try_exists().unwrap_or(true) => None,
@@ -743,6 +749,7 @@ pub fn apply(root: &Path, pkg: &Path, j: &mut Journal) -> R<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_nanos() as u64;
+    j.numbered = j.prior.is_some();
     j.attempt = 0;
     j.engine_sha = crate::fetch::sha256(&engine(pkg));
     if engine(pkg).is_file() && !is_sha256(&j.engine_sha) {
@@ -870,13 +877,64 @@ pub fn rollback(root: &Path) -> R<()> {
     }
 }
 
+/// A malformed plan is never replayed. Keep the unnumbered backup with
+/// the evidence; numbered backups already have unique names. Move the
+/// journal last so an interrupted quarantine is retried.
+fn quarantine(root: &Path) -> R<()> {
+    let w = work(root);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let dir = w.join(format!("quarantine-{stamp}"));
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    if w.join("previous").try_exists().map_err(|e| e.to_string())? {
+        move_file(&w.join("previous"), &dir.join("previous")).map_err(|e| e.to_string())?;
+    }
+    move_file(&w.join(JOURNAL), &dir.join(JOURNAL)).map_err(|e| e.to_string())
+}
+
+fn clean_obsolete(root: &Path, j: &Journal) -> R<()> {
+    for slot in &j.obsolete {
+        let name = slot.map_or_else(|| "previous".to_string(), |id| format!("previous-{id}"));
+        let path = work(root).join(name);
+        if path != j.previous(root) {
+            remove_previous(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_metadata(root: &Path) -> R<()> {
+    match read_journal(root) {
+        Some(j) if j.state == "committed" => clean_committed(root, &j),
+        Some(j) if j.state == "started" => clean_obsolete(root, &j),
+        Some(j) if matches!(j.state.as_str(), "installing" | "waiting" | "rolling-back") => Ok(()),
+        None if !work(root).join(JOURNAL).try_exists().unwrap_or(true) => Ok(()),
+        _ => quarantine(root),
+    }
+}
+
 /// Launcher boot acknowledges the handoff only. The engine is still on trial.
 pub fn mark_started(root: &Path) {
     if let Some(mut j) = read_journal(root)
         && j.state == "waiting"
     {
         j.state = "started".into();
-        let _ = write_journal(root, &j);
+        // Until handoff succeeds, a failed install must restore the prior
+        // journal too. Afterwards keep just the newly replaced generation.
+        if j.prior.is_some() && engine(&j.previous(root)).is_file() {
+            j.numbered = true;
+            let mut older = j.prior.take();
+            while let Some(old) = older {
+                j.obsolete
+                    .push((old.numbered || old.prior.is_some()).then_some(old.generation));
+                older = old.prior;
+            }
+        }
+        if write_journal(root, &j).is_ok() {
+            let _ = clean_obsolete(root, &j);
+        }
     }
 }
 
@@ -890,13 +948,18 @@ fn remove_previous(dir: &Path) -> R<()> {
 
 /// Only a durable commit permits deletion. Retry incomplete cleanup on boot.
 fn clean_committed(root: &Path, j: &Journal) -> R<()> {
-    if j.state != "committed"
-        || !is_sha256(&j.engine_sha)
+    if j.state != "committed" {
+        return Err(tr!("update.finishing"));
+    }
+    if !is_sha256(&j.engine_sha)
         || crate::game::version(root) != j.to
         || crate::fetch::sha256(&engine(root)) != j.engine_sha
     {
-        return Err(tr!("update.finishing"));
+        // The current image is no longer the one we certified. Preserve
+        // remaining files for manual recovery without blocking an update.
+        return quarantine(root);
     }
+    clean_obsolete(root, j)?;
     let mut next = Some(j);
     while let Some(generation) = next {
         remove_previous(&generation.previous(root))?;
@@ -915,10 +978,10 @@ pub fn tidy(root: &Path) {
     let Some(_lock) = Lock::take(root) else {
         return;
     };
+    if recover_metadata(root).is_err() {
+        return;
+    }
     match read_journal(root) {
-        Some(j) if j.state == "committed" => {
-            let _ = clean_committed(root, &j);
-        }
         Some(j) if j.state == "installing" || j.state == "rolling-back" => {
             let _ = rollback(root);
         }
@@ -1005,6 +1068,7 @@ pub fn install(
             total,
         })
     };
+    recover_metadata(root)?;
     match read_journal(root) {
         Some(j) if j.state == "started" => {}
         Some(_) => {
@@ -1054,9 +1118,7 @@ pub fn install(
         let _ = fs::remove_dir_all(&new);
         return Err(tr!("update.game_started"));
     }
-    if !engine(&pkg).is_file() || crate::game::version(&pkg) != r.version {
-        return Err(tr!("update.not_release"));
-    }
+    validate_release(&new, &pkg, &r.version)?;
     let plan = plan(&pkg, root, current, &r.version).inspect_err(|_| {
         let _ = fs::remove_dir_all(&new);
     });
@@ -1065,6 +1127,14 @@ pub fn install(
     let _ = fs::remove_dir_all(&new);
     applied?;
     Ok(j)
+}
+
+fn validate_release(staging: &Path, pkg: &Path, version: &str) -> R<()> {
+    if !engine(pkg).is_file() || crate::game::version(pkg) != version {
+        let _ = fs::remove_dir_all(staging);
+        return Err(tr!("update.not_release"));
+    }
+    Ok(())
 }
 
 /// Whether the journal's change touched the launcher itself (then the new one starts from the install).
@@ -1531,7 +1601,7 @@ mod tests {
         let mut j = read_journal(&root).unwrap();
         j.state = "rolling-back".into();
         write_journal(&root, &j).unwrap();
-        assert!(Trial::begin(&root).is_none());
+        assert!(Trial::begin(&root, &Lock::take(&root).unwrap()).is_none());
         assert!(work(&root).join("previous").join("vicity.ps1").is_file());
         tidy(&root);
         assert_eq!(fs::read_to_string(root.join("vicity.ps1")).unwrap(), "old");

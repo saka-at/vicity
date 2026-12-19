@@ -367,9 +367,11 @@ async fn play(
         let report = |event: fetch::Progress| {
             let _ = h.emit("addon-progress", event);
         };
-        let trial = update::Trial::begin(&root);
+        let play_lock = update::Lock::take(&root).ok_or_else(|| tr!("main.update.other_window"))?;
+        let trial = update::Trial::begin(&root, &play_lock);
         let (started, child) =
             start::start_observed(&inp, &say, &start::Opts::default(), Some(&report))?;
+        drop(play_lock);
         if let Some(trial) = trial {
             trial.watch(&child, true);
         }
@@ -874,6 +876,9 @@ async fn update_go_back(handle: AppHandle) -> Reply<()> {
         let app = h.state::<App>();
         let _updating = Preparing(&app.updating);
         let _lock = update::Lock::take(&root).ok_or_else(|| tr!("main.update.other_window"))?;
+        if game::running() {
+            return Err(tr!("main.update.game"));
+        }
         match update::read_journal(&root).map(|j| j.state) {
             Some(s) if s == "started" || s == "rolling-back" => {}
             Some(_) => {
@@ -2307,16 +2312,21 @@ fn main() {
             detail_choices: &choices,
             io: &app.io,
         };
-        let trial = update::Trial::begin(&root);
+        let Some(play_lock) = update::Lock::take(&root) else {
+            eprintln!("{}", tr!("main.update.other_window"));
+            std::process::exit(1);
+        };
+        let trial = update::Trial::begin(&root, &play_lock);
         match start::start(&inp, &|m| eprintln!("{m}")) {
             Ok((started, child)) => {
-                if let Some(trial) = trial {
-                    trial.watch(&child, false);
-                }
+                drop(play_lock);
                 for w in &started.warnings {
                     eprintln!("{}", tr!("main.play_cli.warning", warning = w));
                 }
                 println!("{}", started.summary);
+                if let Some(trial) = trial {
+                    trial.watch(&child, false);
+                }
                 return;
             }
             Err(e) => {
