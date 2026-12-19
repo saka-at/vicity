@@ -144,31 +144,70 @@ fn wait_ex_with_spin(
     wait_with_spin(timeout_ms, spin_us, |timeout| wait(timeout, alertable))
 }
 
-/// Title `WaitForSingleObject` with opt-in spin polling before blocking.
+// Preserve both the incoming last-error (success may leave it alone)
+// and the host's result, even if a recorder operation changes last-error.
+#[inline]
+fn observe(site: vicity_gpu::Site, key: usize, wait: impl FnOnce() -> u32) -> u32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: accesses only the calling thread's last-error value.
+    unsafe {
+        let before = GetLastError();
+        let phone = vicity_gpu::phone_wait(site, key);
+        SetLastError(before);
+        let result = wait();
+        let after = GetLastError();
+        drop(phone);
+        SetLastError(after);
+        result
+    }
+}
+
 extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
-    let _phone = vicity_gpu::phone_wait(vicity_gpu::Site::WaitForSingleObject, handle as usize);
-    wait_with_spin(timeout_ms, wait_spin_us(), |timeout| {
-        // SAFETY: forwards the title's handle and timeout to the host API.
-        unsafe { host_wait_for_single_object(handle, timeout) }
+    observe(vicity_gpu::Site::WaitForSingleObject, handle as usize, || {
+        wait_with_spin(timeout_ms, wait_spin_us(), |timeout| {
+            // SAFETY: forwards the title's handle and timeout.
+            unsafe { host_wait_for_single_object(handle, timeout) }
+        })
     })
 }
 
-/// Title `WaitForSingleObjectEx`; alertable waits are never spin-polled.
 extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
-    let _phone = vicity_gpu::phone_wait(vicity_gpu::Site::WaitForSingleObjectEx, handle as usize);
-    wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| {
-        // SAFETY: forwards the title's handle, timeout, and alertable flag.
-        unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) }
+    observe(vicity_gpu::Site::WaitForSingleObjectEx, handle as usize, || {
+        wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| {
+            // SAFETY: alertable waits always go straight to the host.
+            unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) }
+        })
+    })
+}
+
+// Do not dereference the title's array. Only Windows judges its validity.
+extern "system" fn WaitForMultipleObjects(n: u32, objects: *const HANDLE, all: i32, ms: u32) -> u32 {
+    observe(vicity_gpu::Site::WaitForMultipleObjects, n as usize, || {
+        // SAFETY: pass all title arguments directly through once.
+        unsafe { windows_sys::Win32::System::Threading::WaitForMultipleObjects(n, objects, all, ms) }
+    })
+}
+
+extern "system" fn WaitForMultipleObjectsEx(n: u32, objects: *const HANDLE, all: i32, ms: u32, alertable: i32) -> u32 {
+    observe(vicity_gpu::Site::WaitForMultipleObjectsEx, n as usize, || {
+        // SAFETY: pass all title arguments directly through once.
+        unsafe { windows_sys::Win32::System::Threading::WaitForMultipleObjectsEx(n, objects, all, ms, alertable) }
     })
 }
 
 pub(crate) fn module() -> HleModule {
+    wait_module(wait_spin_us(), vicity_gpu::phone_tail_requested())
+}
+
+fn wait_module(spin_us: u32, record: bool) -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
-    // Export wait hooks only when explicitly enabled so the default path
-    // adds zero per-wait overhead.
-    if wait_spin_us() != 0 {
+    if spin_us != 0 || record {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
+    }
+    if record {
+        exports.push(hle_export!(WaitForMultipleObjects));
+        exports.push(hle_export!(WaitForMultipleObjectsEx));
     }
     HleModule {
         name: "waits",
@@ -182,6 +221,49 @@ mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    #[test]
+    fn imports_are_opt_in_and_independent() {
+        let names = |spin, record| wait_module(spin, record).exports.into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(0, false), ["Sleep"]);
+        assert_eq!(names(1, false), ["Sleep", "WaitForSingleObject", "WaitForSingleObjectEx"]);
+        assert_eq!(names(0, true), ["Sleep", "WaitForSingleObject", "WaitForSingleObjectEx",
+            "WaitForMultipleObjects", "WaitForMultipleObjectsEx"]);
+        assert_eq!(names(0, true), names(1, true));
+    }
+
+    #[test]
+    fn observation_forwards_one_wait_and_last_error() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError, WAIT_FAILED};
+        let mut calls = Vec::new();
+        // SAFETY: accesses only this thread's last-error.
+        unsafe {
+            SetLastError(37);
+            let result = observe(vicity_gpu::Site::WaitForSingleObject, 0, || {
+                assert_eq!(GetLastError(), 37);
+                wait_with_spin(4321, 0, |timeout| {
+                    calls.push(timeout);
+                    SetLastError(6);
+                    WAIT_FAILED
+                })
+            });
+            assert_eq!(GetLastError(), 6);
+            assert_eq!(result, WAIT_FAILED);
+        }
+        assert_eq!(calls, [4321]);
+    }
+
+    #[test]
+    fn observed_multiple_wait_consumes_one_auto_reset() {
+        // SAFETY: valid local event and single-handle array.
+        unsafe {
+            let ev = CreateEventW(std::ptr::null(), 0, 1, std::ptr::null());
+            assert!(!ev.is_null());
+            assert_eq!(WaitForMultipleObjectsEx(1, &ev, 0, 0, 1), WAIT_OBJECT_0);
+            assert_eq!(WaitForMultipleObjects(1, &ev, 0, 0), WAIT_TIMEOUT);
+            let _ = CloseHandle(ev);
+        }
+    }
 
     #[test]
     fn spin_setting_is_off_by_default_and_bounded() {

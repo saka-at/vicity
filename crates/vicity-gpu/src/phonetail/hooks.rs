@@ -68,11 +68,12 @@ struct Batch {
     words: [u64; EDGES],
     len: usize,
     sent: u64,
+    cost: u64,
 }
 
 impl Default for Batch {
     fn default() -> Self {
-        Self { words: [0; EDGES], len: 0, sent: 0 }
+        Self { words: [0; EDGES], len: 0, sent: 0, cost: 0 }
     }
 }
 
@@ -98,14 +99,19 @@ impl Commands {
         !self.busy.load(SeqCst)
     }
 
-    pub(super) fn flush<const N: usize>(&self, ring: &Ring<N>, tid: u32, qpc: u64) {
+    // The existing exclusive claim covers the cost sum too. Read both
+    // cumulative totals at final flush, avoiding two locked adds per edge.
+    pub(super) fn flush<const N: usize>(&self, ring: &Ring<N>, tid: u32, qpc: u64) -> (u64, u64) {
         if self.busy.swap(true, SeqCst) {
             ring.dropped.fetch_add(1, Relaxed);
-            return;
+            return (0, 0);
         }
         // SAFETY: exclusively claimed.
-        unsafe { &mut *self.data.get() }.send(ring, tid, qpc);
+        let batch = unsafe { &mut *self.data.get() };
+        batch.send(ring, tid, qpc);
+        let totals = (batch.sent, batch.cost);
         self.busy.store(false, Release);
+        totals
     }
 }
 
@@ -134,10 +140,9 @@ pub(super) fn edge<const N: usize, W: Write>(rec: &Recorder<N, W>, code: u8) {
             batch.send(&rec.ring, tid, at);
         }
         let presenter = tid == rec.presenter.load(Relaxed);
-        slot.calls.fetch_add(1, Relaxed);
         if presenter { rec.calls.fetch_add(1, Relaxed); }
         let elapsed = now().saturating_sub(at);
-        slot.command_cost.fetch_add(elapsed, Relaxed);
+        batch.cost += elapsed;
         if presenter { rec.cost.fetch_add(elapsed, Relaxed); }
     }
     commands.busy.store(false, Release);
@@ -181,7 +186,12 @@ pub fn hook(site: Site) -> Hook {
 pub fn phone_wait(site: Site, handle: usize) -> Hook {
     let mut start = 0;
     if on() {
-        if site as u16 <= sites::LAST_COMMAND && REC.trigger.load(SeqCst) != 0 {
+        let id = site as usize;
+        let command = id <= sites::LAST_COMMAND as usize;
+        if command && DISABLED.get().is_some_and(|m| m[id / 64] & (1 << (id % 64)) != 0) {
+            return Hook { start: 0, site, handle: 0 };
+        }
+        if command && REC.trigger.load(SeqCst) != 0 {
             edge(&REC, site as u8);
             start = u64::MAX;
         } else {
@@ -208,6 +218,96 @@ impl Drop for Hook {
                 graphics: self.handle, ..Event::default()
             });
         }
+    }
+}
+
+pub(crate) fn upload_bytes(format: u32, pitch: u32, height: u32, depth: u32) -> u64 {
+    let block = crate::resource::element(format).map_or(1, |(_, b)| b);
+    u64::from(pitch) * u64::from(height).div_ceil(block) * u64::from(depth)
+}
+
+#[test]
+fn pitched_uploads_count_block_rows_and_depth() {
+    assert_eq!(upload_bytes(71, 256, 1, 1), 256);
+    assert_eq!(upload_bytes(98, 512, 5, 3), 3072);
+    assert_eq!(upload_bytes(28, 65536, 16384, 5), 5 << 30);
+}
+
+// Extra columns on the end only. Keep the high-frequency packed guard
+// small. The begin and end still match on site and identity (graphics).
+pub(crate) struct Measured {
+    hook: Hook,
+    pub(crate) bytes: u64,
+    pub(crate) detail: u32,
+}
+
+#[inline]
+pub(crate) fn measured(site: Site, identity: usize, bytes: u64, detail: u32) -> Measured {
+    debug_assert!(site as u16 > sites::LAST_COMMAND);
+    Measured { hook: phone_wait(site, identity), bytes, detail }
+}
+
+impl Drop for Measured {
+    fn drop(&mut self) {
+        let start = std::mem::take(&mut self.hook.start);
+        if start != 0 {
+            emit(|| Event {
+                kind: Kind::Hook, fence: start, queue: UNKNOWN, target: self.hook.site as u64,
+                graphics: self.hook.handle, completed: self.bytes, lists: self.detail, ..Event::default()
+            });
+        }
+    }
+}
+
+// Probe the unchanged lock call. Never try/poll it to detect contention.
+// The drain records every acquisition. Other paths retain slow acquisitions
+// (>= 1 us), including any scheduling delay. Meter even the fast probes.
+pub(crate) struct Ask {
+    slot: &'static Context,
+    at: u64,
+    cost: u64,
+    presenter: bool,
+}
+
+#[inline]
+pub(crate) fn heap_ask() -> Option<Ask> {
+    if !on() || REC.trigger.load(Relaxed) == 0 { return None; }
+    let began = now();
+    // SAFETY: query only. Context slots live for the process lifetime.
+    let tid = unsafe { GetCurrentThreadId() };
+    let slot = REC.context(tid)?;
+    let presenter = REC.presenter.load(Relaxed) == tid;
+    let at = now();
+    Some(Ask { slot, at, cost: at.saturating_sub(began), presenter })
+}
+
+pub(crate) struct Hold {
+    ask: u64,
+    taken: u64,
+    heap: usize,
+    path: u32,
+}
+
+#[inline]
+pub(crate) fn heap_taken(ask: Option<Ask>, heap: usize, path: u32) -> Option<Hold> {
+    let ask = ask?;
+    let taken = now();
+    if !on() { return None; }
+    let keep = path == 0 || taken.saturating_sub(ask.at) >= WAIT_TICKS.load(Relaxed);
+    let cost = ask.cost + now().saturating_sub(taken);
+    ask.slot.cost.fetch_add(cost, Relaxed);
+    if ask.presenter { REC.cost.fetch_add(cost, Relaxed); }
+    keep.then_some(Hold { ask: ask.at, taken, heap, path })
+}
+
+// Declared after the mutex guard so the timestamp directly precedes
+// unlock on every return. Only complete triples enter the ring.
+impl Drop for Hold {
+    fn drop(&mut self) {
+        emit(|| Event {
+            kind: Kind::HeapLock, queue: UNKNOWN, fence: self.ask, completed: self.taken,
+            graphics: self.heap as u64, lists: self.path, ..Event::default()
+        });
     }
 }
 

@@ -199,7 +199,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let _phone = crate::phonetail::hook(crate::phonetail::Site::HostCreateHeap);
+    let _phone = crate::phonetail::measured(crate::phonetail::Site::HostCreateHeap, 0, desc.SizeInBytes, kind as u32);
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     drop(_phone);
     let Some(heap) = made.ok().and(heap) else {

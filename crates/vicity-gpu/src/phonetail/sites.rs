@@ -1,4 +1,4 @@
-//! Stable format-8 wire ids. Keep the reader's SITES in the same order.
+//! Stable format-9 wire ids. Keep the reader's SITES in the same order.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum Site {
@@ -419,6 +419,69 @@ pub enum Site {
     XTaskQueueDispatchWait,
     XTaskQueueTerminateWait,
     XAsyncGetStatusWait,
+    TextureMipTake,
+    TextureEventTake,
+    TextureSetup,
+    TextureFind,
+    TextureMipRecord,
+    TextureEventRecord,
+    TextureExecute,
+    TexturePost,
+    TextureRemake,
+    TextureRetire,
+    TextureDue,
+    TextureLateRead,
+    MipUpload,
+    EventUpload,
+    MipLandedBuffer,
+    DeviceCreateHeap,
+    GlobalTableWait,
+    WaitForMultipleObjects,
+    WaitForMultipleObjectsEx,
 }
 
 pub(super) const LAST_COMMAND: u16 = Site::AppMipsRewriteView as u16;
+
+// Only the state group from the r8 cost analysis is switchable. Bit i
+// suppresses both edges of wire site i, including before the arm cut.
+const STATE: &[Site] = &[
+    Site::DescriptorIncrementSize, Site::DescriptorDesc, Site::DescriptorStart,
+    Site::DescriptorCreateRtv, Site::DescriptorCreateDsv, Site::DescriptorCreateCbv,
+    Site::DescriptorCreateSrv, Site::DescriptorCreateUav, Site::DescriptorCreateSampler,
+    Site::DescriptorCreateSamplerX, Site::FenceCompleted, Site::ListDriverHint,
+    Site::ListSetPipeline, Site::ListSyncCache, Site::ListIgnoredState,
+    Site::ListTopology, Site::ListViewports, Site::ListScissors,
+    Site::ListBlendFactor, Site::ListStencilRef, Site::ListDepthBounds,
+    Site::ListQuadMask, Site::ListHeaps, Site::ListComputeTable,
+    Site::ListGraphicsTable, Site::ListComputeConstant, Site::ListGraphicsConstant,
+    Site::ListComputeConstants, Site::ListGraphicsConstants, Site::ListComputeView,
+    Site::ListGraphicsView, Site::ListComputeSrv, Site::ListGraphicsSrv,
+    Site::ListComputeUav, Site::ListGraphicsUav, Site::ListIndexBuffer,
+    Site::ListVertexBuffers, Site::ListTargets, Site::ObjectAddRef,
+    Site::ObjectRelease, Site::ObjectIgnore, Site::ResourceResourceDesc,
+    Site::ResourceGpuAddress,
+];
+
+pub(super) fn disabled(enabled: &str) -> [u64; 2] {
+    let mut mask = [0; 2];
+    for &site in STATE {
+        let i = site as usize;
+        mask[i / 64] |= 1 << (i % 64);
+    }
+    for i in enabled.split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
+        if i <= LAST_COMMAND as usize {
+            mask[i / 64] &= !(1 << (i % 64));
+        }
+    }
+    mask
+}
+
+#[test]
+fn state_switches_are_independent_across_both_words() {
+    let default = disabled("");
+    assert_eq!(default[0].count_ones() + default[1].count_ones(), 43);
+    let custom = disabled("1,70,0,59,999,bad");
+    assert_eq!(default[0] ^ custom[0], 2);
+    assert_eq!(default[1] ^ custom[1], 1 << 6);
+    assert_eq!(default[0] & (1 << Site::ListDraw as usize), 0);
+}

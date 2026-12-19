@@ -682,7 +682,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
-    let _phone = crate::phonetail::hook(crate::phonetail::Site::RtBuffer);
+    let mut _phone = crate::phonetail::measured(crate::phonetail::Site::RtBuffer, 0, size, 0);
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
@@ -695,6 +695,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         state,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     ) {
+        _phone.detail = 1;
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
@@ -719,6 +720,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     };
     match r {
         Ok(()) => made.inspect(|b| {
+            _phone.detail = 2;
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
             crate::host::note_buffer(what, b, size);
         }),

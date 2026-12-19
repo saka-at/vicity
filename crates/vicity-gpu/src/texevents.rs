@@ -428,6 +428,8 @@ const MIP_HANDLE: usize = 3;
 /// ms of a 20 ms stretch of the title's serial thread where many views
 /// were written (a kernel trace).
 pub(crate) struct Hosted {
+    // Capture-local identity survives Arc clones and address reuse.
+    pub(crate) phone_id: u32,
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
@@ -511,7 +513,9 @@ impl Hosted {
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
+        static NEXT_PHONE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         Some(Hosted {
+            phone_id: if crate::phonetail::on() { NEXT_PHONE_ID.fetch_add(1, Relaxed) } else { 0 },
             desc,
             title: shape.desc,
             made: OnceLock::new(),
@@ -916,12 +920,15 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
+    let _phone = crate::phonetail::measured(crate::phonetail::Site::TextureLateRead,
+        late.hosted.phone_id as usize, late.shape.size as u64, u32::from(by_drain));
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
+    drop(_phone);
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
         // Released while it was read: the bytes may be anything.

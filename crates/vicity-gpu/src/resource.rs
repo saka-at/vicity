@@ -1042,11 +1042,13 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    let _phone = crate::phonetail::hook(crate::phonetail::Site::ResourceCreateHeap);
+    let mut _phone = crate::phonetail::measured(crate::phonetail::Site::ResourceCreateHeap, 0, 0, 0);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    _phone.bytes = desc.size;
+    _phone.detail = desc.properties.kind;
     tracing::debug!(
         size = desc.size,
         kind = desc.properties.kind,

@@ -2,7 +2,7 @@
 //! LINE and the guest fence lock, use raw QPC. The writer never calls into
 //! the engine. See #114.
 //!
-//! Format 8 is lossless at wait threshold zero. Fold us is metadata only.
+//! Format 9 preserves all admitted events. Fold us is metadata only.
 //! Every ring sequence number survives: raw points and zone transitions
 //! (seq opens the zone), span pairs (compute opens, seq closes), and opens
 //! at stop. Wait groups may be delayed but preserve every stage and seq.
@@ -23,13 +23,13 @@ mod hooks;
 mod sites;
 pub use hooks::{hook, phone_wait};
 pub use sites::Site;
-pub(crate) use hooks::{audit, count, counts, structure, Count};
+pub(crate) use hooks::{audit, count, counts, heap_ask, heap_taken, measured, structure, upload_bytes, Count, Measured};
 
 const CAPACITY: usize = 1 << 20;
 const MAX_ROWS: u64 = 1 << 26;
 const WHY: u8 = crate::host::WHY_FENCE as u8;
 /// Anchor `why`: the CSV format the reader must understand.
-const FORMAT: u8 = 8;
+const FORMAT: u8 = 9;
 const UNKNOWN: i8 = -1;
 /// Writer-made rows: a zone segment, span or wait still open at the stop.
 const OPEN: i8 = -3;
@@ -128,6 +128,8 @@ pub(crate) enum Kind {
     Window,
     Hook,
     Commands,
+    // One completed acquisition: fence=ask, completed=taken, qpc=pre-unlock.
+    HeapLock,
 }
 
 /// Every span kind, to turn a SpanBegin's `why` back into its kind.
@@ -313,10 +315,10 @@ impl<const N: usize> Ring<N> {
 // Replay those still live at the cut as a labelled prefix. Never backdate
 // a missing begin or claim a wait stage that was not observed.
 const DEPTH: usize = 64;
+const CONTEXTS: usize = 512;
 struct Context {
     commands: hooks::Commands,
     hook_cost: AtomicU64,
-    command_cost: AtomicU64,
     calls: AtomicU32,
     cost: AtomicU64,
     tid: AtomicU32,
@@ -433,8 +435,8 @@ impl<const N: usize, W: Write> Recorder<N, W> {
 
     fn prepare_contexts(&self) {
         assert!(self.ring.blocks.set(hooks::Blocks::new()).is_ok());
-        let slots = (0..512).map(|_| Context {
-            hook_cost: AtomicU64::new(0), command_cost: AtomicU64::new(0),
+        let slots = (0..CONTEXTS).map(|_| Context {
+            hook_cost: AtomicU64::new(0),
             commands: hooks::Commands::default(), cost: AtomicU64::new(0), calls: AtomicU32::new(0),
             tid: AtomicU32::new(0), busy: AtomicBool::new(false),
             state: UnsafeCell::new(([Event::default(); DEPTH], 0)),
@@ -446,7 +448,7 @@ impl<const N: usize, W: Write> Recorder<N, W> {
         let slots = self.contexts.get()?;
         let base = tid as usize >> 2;
         for i in 0..slots.len() {
-            let slot = &slots[(base + i) % slots.len()];
+            let slot = &slots[(base + i) % CONTEXTS];
             let mut id = slot.tid.load(Relaxed);
             if id == 0 {
                 id = slot.tid.compare_exchange(0, tid, Relaxed, Relaxed).err().unwrap_or(tid);
@@ -513,6 +515,10 @@ pub(crate) fn frame_line(draws: f64, dropped: f64) {
         REC.qualify(draws, dropped);
     }
 }
+
+// Set before the first producer. A writer fixture uses the default mask.
+static DISABLED: OnceLock<[u64; 2]> = OnceLock::new();
+static WAIT_TICKS: AtomicU64 = AtomicU64::new(1);
 
 static TIMER: AtomicIsize = AtomicIsize::new(0);
 static ONE_QUEUE: AtomicBool = AtomicBool::new(false);
@@ -883,9 +889,34 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
+// Slicing by eight removes the byte-at-a-time dependency chain on
+// multi-GB captures. Same IEEE polynomial and incremental CRC as before.
+const SLICES: [[u32; 256]; 8] = {
+    let mut tables = [CRC_TABLE; 8];
+    let mut i = 1;
+    while i < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = tables[i - 1][j];
+            tables[i][j] = CRC_TABLE[(prev & 255) as usize] ^ (prev >> 8);
+            j += 1;
+        }
+        i += 1;
+    }
+    tables
+};
+
 fn crc_update(crc: u32, buf: &[u8]) -> u32 {
     let mut c = !crc;
-    for &b in buf {
+    let mut words = buf.chunks_exact(8);
+    for word in &mut words {
+        let a = (u32::from_le_bytes(word[..4].try_into().unwrap()) ^ c).to_le_bytes();
+        c = SLICES[7][a[0] as usize] ^ SLICES[6][a[1] as usize]
+          ^ SLICES[5][a[2] as usize] ^ SLICES[4][a[3] as usize]
+          ^ SLICES[3][word[4] as usize] ^ SLICES[2][word[5] as usize]
+          ^ SLICES[1][word[6] as usize] ^ SLICES[0][word[7] as usize];
+    }
+    for &b in words.remainder() {
         c = CRC_TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
     }
     !c
@@ -1035,7 +1066,9 @@ impl<W: Write> Writer<W> {
         writer.out.write_all(HEADER.as_bytes())?;
         // One clock pair before enabling producers. Anchor is outside ring
         // sequence space: why = format, compute = requested fold us (ignored).
+        let [lo, hi] = DISABLED.get().copied().unwrap_or_else(|| sites::disabled(""));
         writer.put(u64::MAX, 0, Event {
+            fence: lo, completed: hi, graphics: hz.div_ceil(1_000_000),
             kind: Kind::Anchor, queue: UNKNOWN, qpc, target: unix_ms, compute: min_us, why: FORMAT, ..Event::default()
         }, true)?;
         writer.out.flush()?;
@@ -1525,20 +1558,18 @@ fn finish<const N: usize, W: Write>(rec: &Recorder<N, W>, quiet_tries: u32, busy
         }
         if let Some(slots) = rec.contexts.get() {
             writer.window.present = u32::from(rec.confirmed.load(Acquire) != 0);
-            if quiet {
-                for slot in slots {
-                    let tid = slot.tid.load(Relaxed);
-                    if tid != 0 {
-                        slot.commands.flush(&rec.ring, tid, stop);
-                    }
-                }
-            }
             for slot in slots {
-                let calls = slot.calls.load(Relaxed);
+                let tid = slot.tid.load(Relaxed);
+                let (edges, cost) = if quiet && tid != 0 {
+                    slot.commands.flush(&rec.ring, tid, stop)
+                } else {
+                    (0, 0)
+                };
+                let calls = slot.calls.load(Relaxed).saturating_add(edges as u32);
                 if calls > 0 {
-                    let t = writer.threads.entry(slot.tid.load(Relaxed)).or_default();
+                    let t = writer.threads.entry(tid).or_default();
                     t.hook_cost = slot.hook_cost.load(Relaxed);
-                    t.command_cost = slot.command_cost.load(Relaxed);
+                    t.command_cost = cost;
                     t.cost = slot.cost.load(Relaxed) + t.hook_cost + t.command_cost;
                     t.calls = calls;
                 }
@@ -1568,20 +1599,31 @@ fn path() -> PathBuf {
     if logs.is_dir() { logs.join("phone-tail.csv") } else { "phone-tail.csv".into() }
 }
 
-/// Once, at host creation, before submissions. No loader or freeze hooks.
-pub(crate) fn start() {
+/// Also queried at HLE import resolution, before host creation.
+pub fn phone_tail_requested() -> bool {
     // Stack-only switch lookup, including an explicit OFF.
     let mut value = [0u16; 2];
     // SAFETY: NUL-terminated name and writable two-unit buffer.
-    let len = unsafe { windows_sys::Win32::System::Environment::GetEnvironmentVariableW(
-        windows_sys::w!("VICITY_PHONE_TAIL"), value.as_mut_ptr(), 2) };
-    if len != 1 || value[0] != u16::from(b'1') {
+    let len = unsafe {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        let saved = GetLastError();
+        let len = windows_sys::Win32::System::Environment::GetEnvironmentVariableW(
+            windows_sys::w!("VICITY_PHONE_TAIL"), value.as_mut_ptr(), 2);
+        SetLastError(saved);
+        len
+    };
+    len == 1 && value[0] == u16::from(b'1')
+}
+
+/// Once, at host creation, before submissions.
+pub(crate) fn start() {
+    if !phone_tail_requested() {
         return;
     }
     let ms = std::env::var("VICITY_PHONE_TAIL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let min_us = std::env::var("VICITY_PHONE_TAIL_FOLD_US").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     if std::env::var_os("VICITY_PHONE_TAIL_CPU").is_some_and(|s| s == "1") {
-        tracing::warn!("phone tail r8: VICITY_PHONE_TAIL_CPU is gone (thread cycles were unvalidated); wall time only");
+        tracing::warn!("phone tail r9: VICITY_PHONE_TAIL_CPU is gone (thread cycles were unvalidated); wall time only");
     }
     if ms != 0 {
         tracing::warn!("phone tail disabled: wait filtering unsupported");
@@ -1604,6 +1646,8 @@ pub(crate) fn start() {
             tracing::warn!("phone tail disabled, no pool timer or QPC");
             return;
         }
+        DISABLED.get_or_init(|| sites::disabled(&std::env::var("VICITY_PHONE_TAIL_STATE").unwrap_or_default()));
+        WAIT_TICKS.store((hz as u64).div_ceil(1_000_000), Relaxed);
         let file = path();
         let writer = std::fs::File::create(&file).and_then(|f| Writer::new(f, hz as u64, ms, min_us));
         let Ok(writer) = writer else {
@@ -1717,6 +1761,10 @@ mod tests {
 
     #[test]
     fn crc_is_zlibs() {
+        let bytes: Vec<_> = (0..=255u8).collect();
+        for split in 0..=bytes.len() {
+            assert_eq!(crc_update(crc32(&bytes[..split]), &bytes[split..]), 0x2905_8c73);
+        }
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 
@@ -1809,7 +1857,7 @@ mod tests {
         let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
         assert_eq!(csv.lines().count(), 2);
         assert!((before..=now()).contains(&row[1].parse().unwrap()));
-        assert_eq!((row[2], row[3], row[6], row[14], row[16], row[17]), ("1000", "Anchor", "8", "7", "0", "0"));
+        assert_eq!((row[2], row[3], row[6], row[14], row[16], row[17]), ("1000", "Anchor", "9", "7", "0", "0"));
         assert!(row[9].parse::<u64>().unwrap() > 1_600_000_000_000);
     }
 
@@ -2069,6 +2117,10 @@ mod tests {
         span.end_with(|| panic!("columns computed while off"));
         drop(begin(Kind::PsoMake));
         zone(|| panic!("disabled"));
+        assert!(heap_ask().is_none());
+        assert!(heap_taken(None, 1, 0).is_none());
+        drop(measured(Site::EventUpload, 1, 4096, 3));
+        drop(hook(Site::ObjectAddRef));
         lock_ask(LOCK_SUBMISSION, LOCK_SUBMIT);
         drop(hold(LOCK_PRESENTER, LOCK_PRESENT));
         assert!(!on());
@@ -2304,7 +2356,7 @@ mod tests {
         assert_eq!(data.iter().find(|r| r[3] == "Present").unwrap()[13], "2");
         let path = std::env::temp_dir().join(format!("window-{}-{}.csv", std::process::id(), now()));
         std::fs::write(&path, file).unwrap();
-        let status = std::process::Command::new("python").args(["-I", "-B", "../../tools/phonetail8.py", "--stats"])
+        let status = std::process::Command::new("python").args(["-I", "-B", "../../tools/phonetail9.py", "--stats"])
             .arg(&path).status().unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(status.success());
@@ -2372,6 +2424,13 @@ mod tests {
         });
         let start = record(&rec, || Event { target: Site::ReadFile as u64, ..begin_at(0, Kind::Hook, 0) });
         record(&rec, || Event { target: Site::ReadFile as u64, ..end_at(0, Kind::Hook, start, 0) });
+        let upload = Site::MipUpload as u64;
+        let begin = record(&rec, || Event { target: upload, graphics: 103, ..begin_at(0, Kind::Hook, 0) });
+        record(&rec, || Event { target: upload, graphics: 103, completed: 5000000000, lists: 4,
+            ..end_at(0, Kind::Hook, begin, 0) });
+        let ask = now();
+        record(&rec, || Event { kind: Kind::HeapLock, queue: UNKNOWN, fence: ask, completed: ask,
+            graphics: 1234, ..Event::default() });
         meter(13);
         assert!(!tick(&rec));
         let w = finish(&rec, 5, 5, || {}).unwrap();
@@ -2385,12 +2444,14 @@ mod tests {
         assert_eq!(data.iter().filter(|r| r[3] == "ThreadEnd").count(), 2);
         let path = std::env::temp_dir().join(format!("commands-{}-{}.csv", std::process::id(), now()));
         std::fs::write(&path, file).unwrap();
-        let output = std::process::Command::new("python").args(["-I", "-B", "../../tools/phonetail8.py"])
+        let output = std::process::Command::new("python").args(["-I", "-B", "../../tools/phonetail9.py"])
             .arg(&path).args(["--min-ms", "0", "--min-segment-ms", "100"]).output().unwrap();
         std::fs::remove_file(path).unwrap();
         let out = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{out}\n{}", String::from_utf8_lossy(&output.stderr));
         assert!(out.contains("capture=13 engine=12") && out.contains("open command spans=1"), "{out}");
+        assert!(out.contains("1=DescriptorIncrementSize") && out.contains("70=ObjectAddRef"), "{out}");
+        assert!(out.contains("bytes=5000000000") && out.contains("drain n=1"), "{out}");
         assert!(out.contains("hook ListDraw") && out.contains("993993"), "{out}");
     }
 
@@ -2537,7 +2598,7 @@ mod tests {
     #[test]
     fn fold_invariant_through_reader() {
         use Kind::*;
-        let dir = std::env::temp_dir().join(format!("phonetail8-{}-{}", std::process::id(), now()));
+        let dir = std::env::temp_dir().join(format!("phonetail9-{}-{}", std::process::id(), now()));
         std::fs::create_dir(&dir).unwrap();
         let mut seed = 0x6acd_5112_u32;
         let mut random = |bound| {
@@ -2644,7 +2705,7 @@ mod tests {
                 std::fs::write(dir.join(format!("{case}-{fold}.csv")), w.into_inner()).unwrap();
             }
         }
-        let status = std::process::Command::new("python").args(["-I", "-B", "../../tools/test_phonetail8.py", "--property"])
+        let status = std::process::Command::new("python").args(["-I", "-B", "../../tools/test_phonetail9.py", "--property"])
             .arg(&dir).status().unwrap();
         for case in 0..12 {
             for fold in [0, 50, 500] {

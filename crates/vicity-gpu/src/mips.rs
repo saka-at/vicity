@@ -1385,6 +1385,8 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+            let _landed = crate::phonetail::measured(crate::phonetail::Site::MipLandedBuffer,
+                hosted.phone_id as usize, bytes.len() as u64, 0);
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)

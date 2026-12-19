@@ -2083,7 +2083,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    let _phone = crate::phonetail::hook(crate::phonetail::Site::DescriptorCreateHeap);
+    let mut _phone = crate::phonetail::measured(crate::phonetail::Site::DescriptorCreateHeap, 0, 0, 0);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
@@ -2092,6 +2092,8 @@ pub(crate) extern "system" fn create_heap(
     else {
         return E_INVALIDARG;
     };
+    _phone.bytes = size;
+    _phone.detail = desc.kind;
     // SAFETY: read only as a hint: a title that passes the plain
     // description has its own stack or data after it.
     let placement = unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() };

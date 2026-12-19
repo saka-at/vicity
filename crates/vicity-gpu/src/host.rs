@@ -8288,7 +8288,20 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         use crate::mips::Op;
+        use crate::phonetail::{Site, hook, measured};
         use crate::texevents::Hosted;
+
+        // Record only copies actually encoded. Measure staging rows including
+        // row padding, excluding placement gaps. BC formats use block rows.
+        #[inline]
+        fn trace_upload(site: Site, dest: &Hosted, sub: u32, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT)
+            -> Option<crate::phonetail::Measured>
+        {
+            if !crate::phonetail::on() { return None; }
+            let fp = &f.Footprint;
+            let bytes = crate::phonetail::upload_bytes(fp.Format.0 as u32, fp.RowPitch, fp.Height, fp.Depth);
+            Some(measured(site, dest.phone_id as usize, bytes, sub))
+        }
         let _zone = vicity_tracy::zone!("texture_send");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -8326,11 +8339,15 @@ impl Host {
         }
         TEX_SCRATCH.with_borrow_mut(|sc| {
             let t0 = std::time::Instant::now();
+            let mip_take = hook(Site::TextureMipTake);
             crate::mips::submission();
             crate::mips::take_into(&mut sc.ops);
+            drop(mip_take);
             let mips_take_us = t0.elapsed().as_micros() as u64;
             let t1 = std::time::Instant::now();
+            let event_take = hook(Site::TextureEventTake);
             let drained = crate::texevents::take();
+            drop(event_take);
             TEX_PARTS[1].fetch_add(t1.elapsed().as_micros() as u64, Ordering::Relaxed);
 
             let t2 = std::time::Instant::now();
@@ -8338,6 +8355,7 @@ impl Host {
             let has_drain_uploads = drained.as_ref().is_some_and(|d| !d.uploads.is_empty());
 
             if has_mips || has_drain_uploads {
+                let setup = hook(Site::TextureSetup);
                 self.graphics_send(
                     if has_mips { crate::queues::SEND_MIP_HANDLES } else { crate::queues::SEND_EVENT_TEXTURES },
                     |_| false,
@@ -8364,12 +8382,14 @@ impl Host {
                 sc.buffers.clear();
                 sc.barriers.clear();
                 sc.batch_ops.clear();
+                drop(setup);
                 let mut mips_created = 0u64;
                 let mut mips_barriers = 0u64;
                 let mut mips_find_us = 0u64;
                 let mut mips_rec_us = 0u64;
                 let mut mips_exec_us = 0u64;
                 if has_mips {
+                    let _record = hook(Site::TextureMipRecord);
                     MIPS_STATS[0].fetch_add(sc.ops.len() as u64, Ordering::Relaxed);
                     let mut find = |seen: &mut Vec<Seen>, seen_idx: &mut FastMap<usize, usize>, hosted: &std::sync::Arc<Hosted>| -> Option<usize> {
                         let ptr = std::sync::Arc::as_ptr(hosted) as usize;
@@ -8377,6 +8397,7 @@ impl Host {
                             return Some(i);
                         }
                         let t_f = std::time::Instant::now();
+                        let _find = hook(Site::TextureFind);
                         let was_made = hosted.made().is_some();
                         let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
                         mips_find_us += t_f.elapsed().as_micros() as u64;
@@ -8414,6 +8435,7 @@ impl Host {
                             match &ops[op_idx] {
                                 Op::Upload { buffer, copies, .. } => {
                                     for &(subresource, footprint) in copies {
+                                        let _upload = trace_upload(Site::MipUpload, &seen[a].hosted, subresource, &footprint);
                                         let to = D3D12_TEXTURE_COPY_LOCATION {
                                             pResource: unsafe { std::mem::transmute_copy(&seen[a].texture) },
                                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8545,9 +8567,11 @@ impl Host {
                 if let Some(d) = drained.as_ref()
                     && !d.uploads.is_empty()
                 {
+                    let _record = hook(Site::TextureEventRecord);
                     let read = crate::texevents::shader_read();
                     for (idx, u) in d.uploads.iter().enumerate() {
                         let ptr = std::ptr::from_ref(&*u.hosted) as usize;
+                        let _find = hook(Site::TextureFind);
                         if sc.drain_seen.insert(ptr)
                             && let Some(texture) = u.hosted.texture(crate::texevents::Maker::Drain)
                         {
@@ -8568,6 +8592,7 @@ impl Host {
                                 let Some((buffer, copies)) = upload.copies() else { continue };
                                 let Some(texture) = upload.hosted.made() else { continue };
                                 for (subresource, footprint) in copies {
+                                    let _upload = trace_upload(Site::EventUpload, &upload.hosted, subresource, &footprint);
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8593,6 +8618,7 @@ impl Host {
                 }
 
                 // Close and submit the combined list once.
+                let execution = hook(Site::TextureExecute);
                 let t_exec = std::time::Instant::now();
                 let sent = unsafe {
                     crate::cardzones::layer_close(&list);
@@ -8607,6 +8633,8 @@ impl Host {
                 }
                 keep_small(number, (lease, list), Vec::new());
                 self.card_sent(crate::queues::GRAPHICS);
+                drop(execution);
+                let _post = hook(Site::TexturePost);
                 mips_exec_us += t_exec.elapsed().as_micros() as u64;
 
                 let t_post = std::time::Instant::now();
@@ -8625,6 +8653,7 @@ impl Host {
                     sc.ops.clear();
                     for (handle, _) in sc.shows.drain(..) {
                         let slots = crate::texevents::slots_showing(handle);
+                        let _remake = measured(Site::TextureRemake, 0, 0, slots.len() as u32);
                         crate::mips::remade(slots.len() as u64);
                         for slot in slots {
                             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
@@ -8658,6 +8687,7 @@ impl Host {
             sc.to_read.clear();
 
             if let Some(drained) = drained {
+                let _retire = hook(Site::TextureRetire);
                 crate::texevents::linger_batch(drained.unbind, number);
                 for upload in drained.uploads {
                     if let Some(buffer) = upload.buffer() {
@@ -8670,6 +8700,7 @@ impl Host {
                 }
                 // (`VICITY_FILLED_LEVELS`) Slots whose texture's first level
                 // with bytes changed.
+                let _remake = measured(Site::TextureRemake, 0, 0, drained.remakes.len() as u32);
                 for handle in drained.remakes {
                     crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
                 }
@@ -8685,6 +8716,7 @@ impl Host {
                 TEX_PARTS[2].fetch_add(tail_us - tail_us / 2, Ordering::Relaxed);
             }
             let t3 = std::time::Instant::now();
+            let _due = hook(Site::TextureDue);
             let due = crate::texevents::due();
             if !due.is_empty() {
                 let began = std::time::Instant::now();
@@ -14676,7 +14708,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let _phone = crate::phonetail::hook(crate::phonetail::Site::HostUploadBuffer);
+        let _phone = crate::phonetail::measured(crate::phonetail::Site::HostUploadBuffer, 0, size, 0);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
@@ -16823,7 +16855,10 @@ impl Host {
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
+        let _heap = crate::phonetail::measured(crate::phonetail::Site::DeviceCreateHeap,
+            0, desc.SizeInBytes, desc.Properties.Type.0 as u32);
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        drop(_heap);
         match made.as_ref().ok().and(heap) {
             Some(heap) => {
                 crate::hostmem::heap(pool, &heap);
@@ -16928,7 +16963,10 @@ impl Host {
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
+        let _heap = crate::phonetail::measured(crate::phonetail::Site::DeviceCreateHeap,
+            0, desc.SizeInBytes, desc.Properties.Type.0 as u32);
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        drop(_heap);
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {

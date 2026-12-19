@@ -1120,7 +1120,9 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
+        let phone_ask = crate::phonetail::heap_ask();
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let _hold = crate::phonetail::heap_taken(phone_ask, std::ptr::from_ref(&self.made) as usize, 0);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
@@ -1150,6 +1152,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, f: impl FnOnce() -> R) -> R {
+        let phone_ask = crate::phonetail::heap_ask();
         let _made = match self.made.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1159,6 +1162,7 @@ impl HostHeap {
                 self.made.lock().unwrap_or_else(|e| e.into_inner())
             }
         };
+        let _hold = crate::phonetail::heap_taken(phone_ask, std::ptr::from_ref(&self.made) as usize, 2);
         f()
     }
 
@@ -1711,6 +1715,7 @@ impl HostHeap {
                 return Some(view);
             }
         }
+        let phone_ask = crate::phonetail::heap_ask();
         #[cfg(not(feature = "diagnostics"))]
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -1728,6 +1733,8 @@ impl HostHeap {
                 self.made.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
+        let _hold = crate::phonetail::heap_taken(phone_ask, std::ptr::from_ref(&self.made) as usize,
+            match by { By::Drain => 0, By::Draw => 1, By::Write => 2 });
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
