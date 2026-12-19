@@ -1888,5 +1888,16 @@
   "ui.saves.play_waits": "Spielen wartet",
   "ui.saves.leftover": "Ein früherer Launcher hat {path} hinterlassen. Eine Kopie liegt unter „Deine Sicherungen“ ({backup}). Vergleiche sie mit deinen Spielständen (stelle sie wieder her, wenn sie die gewünschten enthält) und verschiebe den Ordner dann aus dem Datenordner des Spiels.",
   "ui.saves.unfinished": "Eine Änderung der Spielstände ist nicht abgeschlossen. Schließe das Spiel und andere Launcher-Fenster und öffne dann Spielstände erneut: Dann wird sie abgeschlossen.",
-  "bench.preset_over_slots": "Die Kopie für die Durchläufe hat schon Story-Slots ({path}). Der Spielstand des Benchmarks kommt nur in eine Kopie ohne sie, daher wurde nichts geändert."
+  "bench.preset_over_slots": "Die Kopie für die Durchläufe hat schon Story-Slots ({path}). Der Spielstand des Benchmarks kommt nur in eine Kopie ohne sie, daher wurde nichts geändert.",
+  "saves.in_the_way": "{path} steht der Änderung im Weg ({why}), daher wurde nichts geändert.",
+  "saves.why_folder": "ein Ordner liegt dort, wo die Änderung eine Datei ablegt",
+  "saves.why_file": "eine Datei liegt dort, wo die Änderung einen Ordner braucht",
+  "saves.why_read_only": "sie ist schreibgeschützt: entferne „Schreibgeschützt“ in ihren Eigenschaften und versuche es erneut",
+  "saves.why_locked": "sie kann gerade nicht ersetzt werden: {error}",
+  "saves.put_back_hint": "Lässt sie sich nicht abschließen, öffne Saves und wähle „Spielstände wie vorher zurücksetzen“.",
+  "saves.linked_play": "Deine Spielstände liegen hinter einer Verknüpfung ({path}), daher wurde vor diesem Start keine Sicherung gemacht. Der Launcher ändert dort nichts.",
+  "ui.saves.put_back": "Spielstände wie vorher zurücksetzen",
+  "ui.saves.put_back_done": "Die Spielstände sind wie vor dieser Änderung; was sie hinzugefügt hat, bleibt. Ihre Sicherung steht unter Deine Backups.",
+  "ui.saves.unfinished_why": "Sie ließ sich nicht abschließen: {error}",
+  "ui.plan.ack.tick": "Ich habe das gelesen und will trotzdem fortfahren"
 }

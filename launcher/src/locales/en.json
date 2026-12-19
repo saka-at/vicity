@@ -1888,5 +1888,16 @@
   "ui.saves.play_waits": "Play waits",
   "ui.saves.leftover": "An earlier launcher left {path}. A copy is under Your backups ({backup}). Compare it with your saves (restore it if it holds the ones you want), then move the folder out of the game's data folder.",
   "ui.saves.unfinished": "A change of the saves is not finished. Close the game and other launcher windows, then open Saves again: it is finished then.",
-  "bench.preset_over_slots": "The copy for the runs already has story slots ({path}). The Benchmark's save goes only into a copy without them, so nothing was changed."
+  "bench.preset_over_slots": "The copy for the runs already has story slots ({path}). The Benchmark's save goes only into a copy without them, so nothing was changed.",
+  "saves.in_the_way": "{path} is in the way of the change ({why}), so nothing was changed.",
+  "saves.why_folder": "a folder is where the change puts a file",
+  "saves.why_file": "a file is where the change needs a folder",
+  "saves.why_read_only": "it is read-only: clear Read-only in its Properties, then try again",
+  "saves.why_locked": "it cannot be replaced now: {error}",
+  "saves.put_back_hint": "If it cannot be finished, open Saves and choose “Put the saves back as before it”.",
+  "saves.linked_play": "Your saves are reached through a link ({path}), so no backup of them was made before this start. The launcher changes nothing there.",
+  "ui.saves.put_back": "Put the saves back as before it",
+  "ui.saves.put_back_done": "The saves are as they were before that change; what it added stays. Its backup is under Your backups.",
+  "ui.saves.unfinished_why": "It could not be finished: {error}",
+  "ui.plan.ack.tick": "I have read this and want to go on anyway"
 }

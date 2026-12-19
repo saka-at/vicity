@@ -2183,7 +2183,7 @@ async function goBack() {
 /** One story slot as the game's load menu shows it (the files' unencrypted header). */
 interface Slot { slot: string; index: number; autosave: boolean; title: string; percent: number; saved: number }
 interface Backup { id: string; kind: "play" | "own"; note: string; stamp: string; slots: Slot[] }
-interface Saves { slots: Slot[]; backups: Backup[]; leftovers?: { path: string; backup: string }[]; interrupted?: boolean }
+interface Saves { slots: Slot[]; backups: Backup[]; leftovers?: { path: string; backup: string }[]; interrupted?: boolean; finishError?: string }
 
 let saves: Saves | null = null;
 let savesErr = "";
@@ -2334,7 +2334,8 @@ function savesPage(): string {
   const waits = left.length || saves.interrupted
     ? `<section class="card reveal" style="--i:1"><div class="ch"><div><h2><span class="dot warn"></span>${esc(t("ui.saves.play_waits"))}</h2>
       ${left.map((l) => `<p class="desc">${esc(t("ui.saves.leftover", { path: l.path, backup: l.backup || "-" }))}</p>`).join("")}
-      ${saves.interrupted ? `<p class="desc">${esc(t("ui.saves.unfinished"))}</p>` : ""}</div></div></section>`
+      ${saves.interrupted ? `<p class="desc">${esc(t("ui.saves.unfinished"))}</p>${saves.finishError ? `<p class="desc">${esc(t("ui.saves.unfinished_why", { error: saves.finishError }))}</p>` : ""}
+      <p><button class="btn" data-saves="put-back" ${savesWork ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.saves.put_back"))}</button></p>` : ""}</div></div></section>`
     : "";
   return `${head}${waits}${overview}${catCard(2)}${slots}${backups}`;
 }
@@ -2355,7 +2356,11 @@ async function savesDo<T>(say: string, f: () => Promise<T>): Promise<T> {
 
 async function savesAct(a: string) {
   if (savesWork || modalOpen) return;
-  if (a === "backup") {
+  if (a === "put-back") {
+    if (savesLocked()) return;
+    await savesDo(t("ui.saves.restoring"), () => call<string | null>("put_back_saves"))
+      .then(() => toast(t("ui.saves.put_back_done")), (e) => toast(String(e), true));
+  } else if (a === "backup") {
     if (savesLocked()) return;
     await savesDo(t("ui.saves.backing_up"), () => call<string>("backup_saves"))
       .then(() => toast(t("ui.saves.backed_up")), (e) => toast(String(e), true));
@@ -2489,7 +2494,8 @@ function ackHtml(p: SavePlan): string {
     ${p.origin === "legacy" ? `<p>${esc(t("ui.plan.ack.legacy"))}</p>` : ""}
     ${p.listBad ? `<p>${esc(t("ui.plan.ack.list_bad"))}</p>` : ""}
     ${list("ui.plan.ack.differ", differ)}${list("ui.plan.ack.extra", extra)}
-    <p>${esc(t("ui.plan.ack.ask"))}</p>`;
+    <p>${esc(t("ui.plan.ack.ask"))}</p>
+    <label class="check"><input type="checkbox" data-plan-ack-tick><i></i><span>${esc(t("ui.plan.ack.tick"))}</span></label>`;
 }
 
 /** Shows what a restore or an import would change, and applies exactly that when confirmed. Whether it did. */
@@ -2501,11 +2507,13 @@ async function previewSaves(source: SaveSource, kind: PlanKind, label = ""): Pro
   let plan = null as SavePlan | null;
   let err = "";
   let choices: PlanSlotInfo[] = [];
-  // The second confirmation (a source that cannot be confirmed complete) was asked for this plan.
+  // The second confirmation (a source that cannot be confirmed complete) was asked for this plan, and its box ticked.
   let acked = false;
+  let ackTicked = false;
   const fetchPlan = async () => {
     plan = null;
     acked = false;
+    ackTicked = false;
     try {
       plan = await call<SavePlan>("saves_plan", { source, mode, slot: mode === "slot" ? slot || null : null });
       err = "";
@@ -2533,7 +2541,12 @@ async function previewSaves(source: SaveSource, kind: PlanKind, label = ""): Pro
     ack.hidden = !(acked && plan);
     ack.innerHTML = acked && plan ? ackHtml(plan) : "";
     const go = box.querySelector<HTMLButtonElement>('[data-m="go"]')!;
-    go.disabled = !canApply(plan);
+    go.disabled = !canApply(plan) || (acked && !ackTicked);
+    const tick = ack.querySelector<HTMLInputElement>("[data-plan-ack-tick]");
+    if (tick) {
+      tick.checked = ackTicked;
+      tick.onchange = () => { ackTicked = tick.checked; go.disabled = !canApply(plan) || !ackTicked; };
+    }
     go.textContent = acked ? t("ui.plan.ack.go") : goLabel;
     const sel = box.querySelector<HTMLSelectElement>("[data-plan-slot]");
     if (sel) sel.onchange = async () => { slot = sel.value; await fetchPlan(); draw(box); };
@@ -2567,6 +2580,7 @@ async function previewSaves(source: SaveSource, kind: PlanKind, label = ""): Pro
         draw(box);
         return false;
       }
+      if (p.ack && !ackTicked) return false;
       try {
         applied = await savesDo(kind === "import" || kind === "other" ? t("ui.saves.importing") : t("ui.saves.restoring"),
           () => call<SaveApplied>("saves_apply", { source, mode, slot: mode === "slot" ? slot || null : null, token: p.token, ack: p.ack && acked }));

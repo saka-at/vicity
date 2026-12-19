@@ -209,6 +209,12 @@ pub(crate) fn saves_for_play(root: &Path, title_id: &str) -> R<Option<crate::sav
     if title_id.is_empty() {
         return Ok(None);
     }
+    // The game's data reached through a link: nothing is written there (no lock, backup or bundled save), and Play
+    // still waits while a change is unfinished there.
+    if crate::saves::reached_through_link(root, title_id).is_some() {
+        crate::saves::unfinished_there(root, title_id)?;
+        return Ok(None);
+    }
     let lock = crate::saves::lock(root, title_id)?;
     saves_ready(&lock, root, title_id)?;
     Ok(Some(lock))
@@ -756,6 +762,12 @@ pub fn start_observed(
         && let Some(held) = opts.saves.or(_saves.as_ref())
     {
         warnings.extend(crate::saves::auto_backup(held, root, &title.title_id));
+    } else if !opts.tune
+        && opts.data.is_none()
+        && !title.title_id.is_empty()
+        && let Some(l) = crate::saves::reached_through_link(root, &title.title_id)
+    {
+        warnings.push(tr!("saves.linked_play", path = l.display()));
     }
 
     say(&tr!("start.starting"));

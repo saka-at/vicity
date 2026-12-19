@@ -646,27 +646,41 @@ async fn with_saves<T: Send + 'static>(
 async fn list_saves(handle: AppHandle) -> Reply<saves::Saves> {
     // A change of the saves cut short (the launcher closed in it) is finished or undone first, when nothing else
     // uses the saves.
-    // One that cannot be finished is said (the list would show saves half changed), and nothing else runs.
+    // One that cannot be finished is listed with why, and the page offers to put the saves back as before it.
     let h = handle.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let failed = tauri::async_runtime::spawn_blocking(move || {
         let app = h.state::<App>();
         let (root, tid) = save_place(&app)?;
         if saves::interrupted(&root, &tid) {
             // (Looked at again under the locks: a change running now leaves the same signs until it ends.)
             let _lock = app.saves_io.lock();
             saves_free(&app)?;
-            saves::recover_title(&root, &tid)?;
+            return Ok::<_, String>(saves::recover_title(&root, &tid).err());
         }
-        Ok::<(), String>(())
+        Ok(None)
     })
     .await
     .map_err(err)??;
-    with_saves(handle, SaveUse::Look, |r, t| Ok(saves::list(r, t))).await
+    let mut s = with_saves(handle, SaveUse::Look, |r, t| Ok(saves::list(r, t))).await?;
+    s.finish_error = failed.unwrap_or_default();
+    Ok(s)
 }
 
 #[tauri::command]
 async fn backup_saves(handle: AppHandle) -> Reply<String> {
     with_saves(handle, SaveUse::Saves, saves::make_backup).await
+}
+
+/// A change of the saves that cannot be finished: the saves put back as they were before it (a restore from the
+/// backup it made). The id of the restore's own backup; None when nothing was unfinished.
+#[tauri::command]
+async fn put_back_saves(handle: AppHandle) -> Reply<Option<String>> {
+    let h = handle.clone();
+    with_saves(handle, SaveUse::Saves, move |r, t| {
+        let busy = || saves_free(&h.state::<App>());
+        saves::put_back_unfinished(r, t, &busy)
+    })
+    .await
 }
 
 /// What a restore or an import would change (read only: nothing but temporary copies is written). One at a time
@@ -1747,7 +1761,10 @@ fn saves_cli(root: &Path, args: &[String]) -> i32 {
             .and_then(|()| start::saves_for_play(root, &tid))
             .map(|held| match &held {
                 Some(l) => saves::auto_backup(l, root, &tid),
-                None => Vec::new(),
+                None => saves::reached_through_link(root, &tid)
+                    .filter(|_| !tid.is_empty())
+                    .map(|l| vec![tr!("saves.linked_play", path = l.display())])
+                    .unwrap_or_default(),
             });
         return match r {
             Ok(warnings) => out(serde_json::json!({ "ok": true, "warnings": warnings }), 0),
@@ -2601,6 +2618,7 @@ fn main() {
             save_logs,
             list_saves,
             backup_saves,
+            put_back_saves,
             saves_plan,
             saves_apply,
             delete_backup,

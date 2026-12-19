@@ -95,10 +95,14 @@ fn file_in(dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    Ok(entries
-        .flatten()
-        .find(|e| e.file_name().eq_ignore_ascii_case(name) && e.path().is_file())
-        .map(|e| e.path()))
+    // (An entry that cannot be read is an error too: it may be the file.)
+    for e in entries {
+        let e = e?;
+        if e.file_name().eq_ignore_ascii_case(name) && e.path().is_file() {
+            return Ok(Some(e.path()));
+        }
+    }
+    Ok(None)
 }
 
 /// Where a loader reads its files, in its order, with the folder's name and whether a file there is on: every folder

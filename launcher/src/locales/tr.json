@@ -1888,5 +1888,16 @@
   "ui.saves.play_waits": "Oyna bekliyor",
   "ui.saves.leftover": "Önceki bir başlatıcı {path} bıraktı. Bir kopyası Yedekleriniz altında ({backup}). Kayıtlarınızla karşılaştırın (istediğiniz kayıtlar ondaysa geri yükleyin), sonra klasörü oyunun veri klasöründen çıkarın.",
   "ui.saves.unfinished": "Kayıtlardaki bir değişiklik tamamlanmadı. Oyunu ve diğer başlatıcı pencerelerini kapatın, sonra Kayıtlar'ı yeniden açın: o zaman tamamlanır.",
-  "bench.preset_over_slots": "Çalıştırmalar için kopyada zaten hikâye yuvaları var ({path}). Benchmark'ın kaydı yalnızca bunlar olmayan bir kopyaya konur, bu yüzden hiçbir şey değiştirilmedi."
+  "bench.preset_over_slots": "Çalıştırmalar için kopyada zaten hikâye yuvaları var ({path}). Benchmark'ın kaydı yalnızca bunlar olmayan bir kopyaya konur, bu yüzden hiçbir şey değiştirilmedi.",
+  "saves.in_the_way": "{path} değişikliğin önünde ({why}), bu yüzden hiçbir şey değiştirilmedi.",
+  "saves.why_folder": "değişikliğin dosya koyduğu yerde bir klasör var",
+  "saves.why_file": "değişikliğin klasöre ihtiyaç duyduğu yerde bir dosya var",
+  "saves.why_read_only": "salt okunur: Özellikler'de Salt okunur işaretini kaldırıp yeniden deneyin",
+  "saves.why_locked": "şu anda değiştirilemiyor: {error}",
+  "saves.put_back_hint": "Tamamlanamıyorsa Kayıtlar sayfasını açıp “Kayıtları önceki haline getir” seçeneğini seçin.",
+  "saves.linked_play": "Kayıtlarınıza bir bağlantı üzerinden ulaşılıyor ({path}), bu yüzden bu başlatmadan önce yedek alınmadı. Başlatıcı orada hiçbir şeyi değiştirmez.",
+  "ui.saves.put_back": "Kayıtları önceki haline getir",
+  "ui.saves.put_back_done": "Kayıtlar o değişiklikten önceki gibi; eklediği şeyler kalır. Yedeği Yedeklerin altında.",
+  "ui.saves.unfinished_why": "Tamamlanamadı: {error}",
+  "ui.plan.ack.tick": "Bunu okudum ve yine de devam etmek istiyorum"
 }

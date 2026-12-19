@@ -1888,5 +1888,16 @@
   "ui.saves.play_waits": "開始遊戲需等待",
   "ui.saves.leftover": "舊版啟動器留下了 {path}。其副本在「你的備份」中（{backup}）。請與你的存檔比對（如果其中是你想要的就還原它），然後把該資料夾移出遊戲的資料資料夾。",
   "ui.saves.unfinished": "存檔的一次變更尚未完成。請關閉遊戲和其他啟動器視窗，然後重新開啟「存檔」，屆時會完成它。",
-  "bench.preset_over_slots": "執行用的副本中已有劇情存檔位（{path}）。基準測試的存檔只放入沒有劇情存檔位的副本，因此未做任何變更。"
+  "bench.preset_over_slots": "執行用的副本中已有劇情存檔位（{path}）。基準測試的存檔只放入沒有劇情存檔位的副本，因此未做任何變更。",
+  "saves.in_the_way": "{path} 妨礙了此次變更（{why}），因此未做任何變更。",
+  "saves.why_folder": "變更要放檔案的位置是一個資料夾",
+  "saves.why_file": "變更需要資料夾的位置是一個檔案",
+  "saves.why_read_only": "它是唯讀的：請在其內容中取消「唯讀」，然後再試一次",
+  "saves.why_locked": "現在無法取代：{error}",
+  "saves.put_back_hint": "如果無法完成，請開啟「存檔」並選擇「將存檔還原到變更之前」。",
+  "saves.linked_play": "你的存檔透過連結存取（{path}），因此本次啟動前未做備份。啟動器不會變更那裡的任何內容。",
+  "ui.saves.put_back": "將存檔還原到變更之前",
+  "ui.saves.put_back_done": "存檔已還原到該變更之前的樣子；變更新增的內容保留。其備份在「你的備份」中。",
+  "ui.saves.unfinished_why": "無法完成：{error}",
+  "ui.plan.ack.tick": "我已閱讀以上內容，仍要繼續"
 }

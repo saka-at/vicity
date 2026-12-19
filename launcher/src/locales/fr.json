@@ -1888,5 +1888,16 @@
   "ui.saves.play_waits": "Jouer attend",
   "ui.saves.leftover": "Un ancien launcher a laissé {path}. Une copie est dans Vos sauvegardes ({backup}). Comparez-la à vos sauvegardes (restaurez-la si elle contient celles que vous voulez), puis sortez le dossier du dossier de données du jeu.",
   "ui.saves.unfinished": "Une modification des sauvegardes n'est pas terminée. Fermez le jeu et les autres fenêtres du launcher, puis rouvrez Sauvegardes : elle sera terminée.",
-  "bench.preset_over_slots": "La copie pour les passages a déjà des emplacements d'histoire ({path}). La sauvegarde du Benchmark ne va que dans une copie sans eux : rien n'a été changé."
+  "bench.preset_over_slots": "La copie pour les passages a déjà des emplacements d'histoire ({path}). La sauvegarde du Benchmark ne va que dans une copie sans eux : rien n'a été changé.",
+  "saves.in_the_way": "{path} empêche la modification ({why}) : rien n'a été changé.",
+  "saves.why_folder": "un dossier se trouve là où la modification place un fichier",
+  "saves.why_file": "un fichier se trouve là où la modification a besoin d'un dossier",
+  "saves.why_read_only": "il est en lecture seule : décochez Lecture seule dans ses Propriétés, puis réessayez",
+  "saves.why_locked": "il ne peut pas être remplacé maintenant : {error}",
+  "saves.put_back_hint": "S'il est impossible de la terminer, ouvrez Sauvegardes et choisissez « Remettre les sauvegardes comme avant ».",
+  "saves.linked_play": "Vos sauvegardes sont atteintes par un lien ({path}) : aucune copie n'a été faite avant ce lancement. Le launcher n'y change rien.",
+  "ui.saves.put_back": "Remettre les sauvegardes comme avant",
+  "ui.saves.put_back_done": "Les sauvegardes sont comme avant cette modification ; ce qu'elle a ajouté reste. Sa copie est dans Vos copies.",
+  "ui.saves.unfinished_why": "Elle n'a pas pu être terminée : {error}",
+  "ui.plan.ack.tick": "J'ai lu ceci et je veux continuer quand même"
 }

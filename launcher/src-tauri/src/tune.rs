@@ -1481,8 +1481,9 @@ fn with_saves_lock<T>(
 }
 
 /// A run data folder after its runs (or found by the recovery): the saves and the storage are moved (renamed: the
-/// folder is the launcher's own) into a new rolling backup of the title, `data\<title id>\auto-backups\save-<stamp>`,
-/// with its manifest, so that what the game wrote is kept and its pruning can later prove each file. A copy no run
+/// folder is the launcher's own) into a new backup of the title, `data\<title id>\backups\<stamp>`, with its
+/// manifest and the note "Played in Tune or the Benchmark", so that what the game wrote is kept. It is the player's
+/// to restore or delete in Saves: the game wrote those files, so no rolling pruning ever deletes them. A copy no run
 /// wrote in (every file as the launcher's record of it lists it) is the launcher's alone, and goes. Then the rest
 /// (the copies of the game's settings, its temporary drive) goes, its logs kept ([`keep_logs`]), never through a
 /// junction or a link ([`remove_no_follow`]). Anything that cannot be kept leaves the whole folder as it is, for the
@@ -1515,11 +1516,14 @@ fn keep_run(root: &Path, run: &Path, saves_held: Option<&str>) -> Vec<String> {
                 && crate::saves::listing(&saves).is_ok_and(|l| l == r.saves)
                 && crate::saves::listing(&storage).is_ok_and(|l| l == r.storage)
         });
-        if unchanged {
-            // Every file one the launcher copied there, its hash as the record has it: no run saved in it.
-            for p in [&saves, &storage] {
-                if let Err(e) = remove_no_follow(p) {
-                    problems.push(format!("{}: {e}", p.display()));
+        if unchanged && let Some(r) = &record {
+            // Every file one the launcher copied there, its hash as the record has it: no run saved in it. Each
+            // goes only as the record proves it (a file not as listed stays, and the folder is kept below).
+            for (p, l) in [(&saves, &r.saves), (&storage, &r.storage)] {
+                match crate::saves::remove_listed(p, l) {
+                    Ok(left) if left.is_empty() => {}
+                    Ok(_) => problems.push(tr!("tune.run_saves_left", path = p.display())),
+                    Err(e) => problems.push(format!("{}: {e}", p.display())),
                 }
             }
             continue;
@@ -1527,7 +1531,7 @@ fn keep_run(root: &Path, run: &Path, saves_held: Option<&str>) -> Vec<String> {
         let kept = with_saves_lock(root, &id, saves_held, || {
             crate::saves::keep_moved(
                 &root.join("data").join(&id),
-                "auto-backups",
+                "backups",
                 &saves,
                 &storage,
                 crate::saves::NOTE_RUN,
@@ -3230,11 +3234,12 @@ mod tests {
         assert_eq!(files(&live.join("saves")), live_before);
         assert_eq!(files(&live.join("storage")), storage_before);
         assert!(live_before.keys().any(|k| k.contains("SARC0002~imp")));
-        // What the run saved is a rolling backup with its manifest.
-        let b = backups(&root, "auto-backups");
+        // What the run saved is a backup of the player's (never pruned by itself) with its manifest.
+        let b = backups(&root, "backups");
         assert_eq!(b.len(), 1, "{b:?}");
         let id = b[0].file_name().unwrap().to_string_lossy().into_owned();
-        assert!(id.starts_with("save-"));
+        assert!(!id.starts_with("save-"));
+        assert!(backups(&root, "auto-backups").is_empty());
         let listed = manifest_matches(&b[0]);
         assert!(
             listed.contains(&"0009/SARC0001~x/v9/0".to_owned()),
@@ -3284,7 +3289,7 @@ mod tests {
         );
         write(&data.join("ABC").join("temp").join("t.bin"), "temporary");
         assert!(rd.keep().is_empty());
-        assert!(backups(&root, "auto-backups").is_empty());
+        assert!(backups(&root, "backups").is_empty());
         assert!(!data.exists());
         assert_eq!(snapshot(&root), before);
     }
@@ -3312,9 +3317,9 @@ mod tests {
         // The import is there, nothing of the live data folder changed but the new backup beside it.
         // (The saves' lock file stays once made: the launcher no longer deletes it.)
         let mut live_after = files(&live);
-        live_after.retain(|k, _| !k.starts_with("auto-backups") && k != crate::saves::LOCK);
+        live_after.retain(|k, _| !k.starts_with("backups") && k != crate::saves::LOCK);
         assert_eq!(live_after, live_before);
-        let b = backups(&root, "auto-backups");
+        let b = backups(&root, "backups");
         assert_eq!(b.len(), 1);
         assert!(manifest_matches(&b[0]).contains(&"0009/SARC0001~x/v9/0".to_owned()));
         assert_eq!(
@@ -3363,7 +3368,7 @@ mod tests {
         assert!(rd.keep().is_empty());
         assert!(!data.exists());
         assert_eq!(files(&live), before);
-        assert!(backups(&root, "auto-backups").is_empty());
+        assert!(backups(&root, "backups").is_empty());
     }
 
     #[test]
@@ -3499,7 +3504,7 @@ mod tests {
             "not the run's log"
         );
         // The saves holding the link were kept (as they are: a link is never read through, so no manifest).
-        let b = backups(&root, "auto-backups");
+        let b = backups(&root, "backups");
         assert_eq!(b.len(), 1);
         assert!(is_link(&b[0].join("link")));
         assert!(!b[0].join("vicity-manifest.json").exists());

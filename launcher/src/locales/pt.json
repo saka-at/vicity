@@ -1888,5 +1888,16 @@
   "ui.saves.play_waits": "Jogar espera",
   "ui.saves.leftover": "Um launcher anterior deixou {path}. Uma cópia está em Seus backups ({backup}). Compare-a com seus saves (restaure-a se tiver os que você quer) e depois tire a pasta da pasta de dados do jogo.",
   "ui.saves.unfinished": "Uma alteração dos saves não terminou. Feche o jogo e outras janelas do launcher e abra Saves de novo: ela é concluída então.",
-  "bench.preset_over_slots": "A cópia para as execuções já tem slots de história ({path}). O save do Benchmark só vai para uma cópia sem eles, então nada foi alterado."
+  "bench.preset_over_slots": "A cópia para as execuções já tem slots de história ({path}). O save do Benchmark só vai para uma cópia sem eles, então nada foi alterado.",
+  "saves.in_the_way": "{path} impede a alteração ({why}), então nada foi alterado.",
+  "saves.why_folder": "há uma pasta onde a alteração coloca um arquivo",
+  "saves.why_file": "há um arquivo onde a alteração precisa de uma pasta",
+  "saves.why_read_only": "é somente leitura: desmarque Somente leitura nas Propriedades e tente de novo",
+  "saves.why_locked": "não pode ser substituído agora: {error}",
+  "saves.put_back_hint": "Se não puder ser concluída, abra Saves e escolha “Deixar os saves como antes”.",
+  "saves.linked_play": "Seus saves são acessados por um link ({path}), então nenhum backup foi feito antes deste início. O launcher não altera nada lá.",
+  "ui.saves.put_back": "Deixar os saves como antes",
+  "ui.saves.put_back_done": "Os saves estão como antes dessa alteração; o que ela adicionou fica. O backup dela está em Seus backups.",
+  "ui.saves.unfinished_why": "Não foi possível concluí-la: {error}",
+  "ui.plan.ack.tick": "Li isto e quero continuar mesmo assim"
 }

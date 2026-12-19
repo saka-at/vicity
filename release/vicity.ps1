@@ -1585,12 +1585,13 @@ function Test-SavesPending {
     }
     $journals = Join-Path $dir 'backups'
     if (-not (Test-Path -LiteralPath $journals)) { return $false }
-    try { $changes = @(Get-ChildItem -LiteralPath $journals -Directory -Force -ErrorAction Stop) } catch { return $true }
+    # (A link among the backups is never looked into: vicity.exe follows no journal through one either.)
+    try { $changes = @(Get-ChildItem -LiteralPath $journals -Directory -Force -ErrorAction Stop | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }) } catch { return $true }
     foreach ($c in $changes) {
         $j = Join-Path $c.FullName 'vicity-change.json'
         if (-not (Test-Path -LiteralPath $j)) { continue }
         try { $phase = [string]([IO.File]::ReadAllText($j, [Text.Encoding]::UTF8) | ConvertFrom-Json).phase } catch { return $true }
-        if ($phase -notin 'done', 'aborted') { return $true }
+        if ($phase -notin 'done', 'aborted', 'stopped') { return $true }
     }
     $false
 }

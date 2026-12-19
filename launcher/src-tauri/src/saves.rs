@@ -107,6 +107,8 @@ pub struct Saves {
     pub leftovers: Vec<Leftover>,
     /// A change of the saves was cut short and is not finished yet.
     pub interrupted: bool,
+    /// Why it could not be finished just now (empty: not tried, or nothing to say).
+    pub finish_error: String,
 }
 
 /// The slot a container file holds, if it is a story save.
@@ -468,6 +470,7 @@ pub fn list(root: &Path, title_id: &str) -> Saves {
             })
             .collect(),
         interrupted: incomplete(&dir),
+        finish_error: String::new(),
     }
 }
 
@@ -863,12 +866,32 @@ fn write_synced(p: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(link_at(p));
     }
     step()?;
-    // (One left by a crash is the launcher's own, never a save: it is written again.)
-    let mut f = fs::File::create(&tmp)?;
+    // Made new, never opened where a file is: one left there (by a crash, or a hard link to a save someone put
+    // there) is not written into, and a name of its own is taken beside it.
+    let mut tmp = tmp;
+    let mut f = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tmp = p.with_extension(format!("{}-{n}.vicity-part", std::process::id()));
+                if is_link(&tmp) {
+                    return Err(link_at(&tmp));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
     step()?;
+    // (A rename replaces the name only: a hard link at `p` keeps what it holds.)
     fs::rename(&tmp, p)
 }
 
@@ -1172,15 +1195,15 @@ pub(crate) fn auto_backup(_lock: &Lock, root: &Path, title_id: &str) -> Vec<Stri
                 .filter_map(|e| {
                     let n = e.file_name().to_string_lossy().into_owned();
                     let m = read_manifest(&e.path()).ok().flatten()?;
-                    n.strip_prefix("save-")
-                        .is_some_and(is_stamp)
+                    (n != id && n.strip_prefix("save-").is_some_and(is_stamp))
                         .then(|| (n, e.path(), m))
                 })
                 .collect()
         })
         .unwrap_or_default();
     proven.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, p, m) in proven.iter().skip(3) {
+    // (The new one and the 2 newest others.)
+    for (_, p, m) in proven.iter().skip(2) {
         match delete_own(root, p, m) {
             Ok(kept) if kept.is_empty() => {}
             Ok(kept) => said.push(trn!(
@@ -1257,7 +1280,8 @@ enum Op {
 
 /// The journal of a change ([`CHANGE`], in its backup): "staging" (the new files are copied in beside; a crash
 /// undoes it, the staged files removed as proven), "switching" (each switch done or to do: a crash finishes it),
-/// "done", "aborted". `kept` names every file the switches kept (what was replaced, what the game wrote late).
+/// "done", "aborted", "stopped" (put back by a restore from its backup instead). `kept` names every file the
+/// switches kept (what was replaced, what the game wrote late).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Change {
@@ -1285,6 +1309,69 @@ enum Want {
         size: u64,
         sha: String,
     },
+}
+
+/// Whether every item of a change can be switched in one step: refused before anything is switched when something
+/// is in the way (a file where a folder goes, a folder where a file goes, a file that is read-only or cannot be
+/// replaced now). Checked when the change is worked out and again right before its switch.
+fn blocked(t: &Path, wants: &[Want]) -> R<()> {
+    let in_way =
+        |p: &Path, why: String| Err(tr!("saves.in_the_way", path = p.display(), why = why));
+    for w in wants {
+        let (target, file) = match w {
+            Want::Version { container, .. } => (container.as_path(), false),
+            Want::File { target, .. } => (target.as_path(), true),
+        };
+        let rel = target
+            .strip_prefix(t)
+            .map_err(|_| tr!("saves.journal_format"))?;
+        let parts: Vec<_> = rel.components().collect();
+        let mut cur = t.to_path_buf();
+        for (k, c) in parts.iter().enumerate() {
+            cur.push(c);
+            let m = match fs::symlink_metadata(&cur) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return in_way(&cur, tr!("saves.why_locked", error = e)),
+                Ok(m) => m,
+            };
+            if is_reparse(&m) {
+                return Err(tr!("saves.linked", path = cur.display()));
+            }
+            if k + 1 == parts.len() && file {
+                if m.is_dir() {
+                    return in_way(&cur, tr!("saves.why_folder"));
+                }
+                if m.permissions().readonly() {
+                    return in_way(&cur, tr!("saves.why_read_only"));
+                }
+                if let Err(e) = replaceable(&cur) {
+                    return in_way(&cur, tr!("saves.why_locked", error = e));
+                }
+            } else if !m.is_dir() {
+                return in_way(&cur, tr!("saves.why_file"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opened as ReplaceFileW opens the file it replaces (read and delete; others may read, write and delete).
+fn replaceable(p: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        fs::OpenOptions::new()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(7)
+            .open(p)
+            .map(drop)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(p).map(drop)
+    }
 }
 
 fn rel_of(base: &Path, p: &Path) -> String {
@@ -1351,7 +1438,7 @@ fn read_change(b: &Path) -> Result<Option<Change>, String> {
         Op::File { path, stage, .. } => plain_rel(path).is_some() && plain_rel(stage).is_some(),
     }) && j.kept.iter().all(|k| plain_rel(&k.path).is_some());
     let ok = j.version == CHANGE_VERSION
-        && ["staging", "switching", "done", "aborted"].contains(&j.phase.as_str())
+        && ["staging", "switching", "done", "aborted", "stopped"].contains(&j.phase.as_str())
         && rels_ok;
     if ok {
         Ok(Some(j))
@@ -1450,6 +1537,7 @@ fn change(
                 }
             }
         }
+        blocked(&t, wants)?;
         busy()
     };
     if let Err(e) = staged(&j) {
@@ -1466,7 +1554,7 @@ fn change(
         switch_all(root, &t, &b, j)?;
         done(&b, j)
     };
-    go(&mut j).map_err(|e| tr!("saves.not_finished", error = e))?;
+    go(&mut j).map_err(|e| unfinished(&e))?;
     Ok(id)
 }
 
@@ -1476,6 +1564,14 @@ fn abort(root: &Path, b: &Path, j: &mut Change) -> io::Result<()> {
     if !there(&b.join(CHANGE)) {
         return Ok(());
     }
+    unstage(root, b, j)?;
+    j.phase = "aborted".to_owned();
+    write_change(b, j)?;
+    seal_change(b, j)
+}
+
+/// The staged files of a change still in its backup (switches not made), removed as proven.
+fn unstage(root: &Path, b: &Path, j: &Change) -> io::Result<()> {
     unlinked(root, b)?;
     for o in &j.ops {
         match o {
@@ -1496,10 +1592,7 @@ fn abort(root: &Path, b: &Path, j: &mut Change) -> io::Result<()> {
             }
         }
     }
-    remove_empty_dirs(&b.join(STAGE))?;
-    j.phase = "aborted".to_owned();
-    write_change(b, j)?;
-    seal_change(b, j)
+    remove_empty_dirs(&b.join(STAGE)).map(drop)
 }
 
 /// Every switch of a change, each done once (run again after a crash, it goes on where it stopped).
@@ -1646,6 +1739,9 @@ fn switch_one(root: &Path, t: &Path, b: &Path, j: &mut Change, i: usize) -> io::
                 return Err(link_at(&l));
             }
             mkdirs(t, Path::new(&container))?;
+            // What the game wrote since the backup copied first (a newer version makes the engine delete the older
+            // ones when it next reads the container); what it writes from here to the switch is copied after it.
+            keep_late(b, j, t, &container, u64::MAX)?;
             // The version goes in after the newest there at that moment, with nothing written between the look
             // and the move: when the game took that number meanwhile, the move is refused and tried again after it.
             for _ in 0..64 {
@@ -1773,7 +1869,11 @@ fn changes_in(t: &Path) -> R<Vec<(PathBuf, Change)>> {
     let Ok(rd) = fs::read_dir(t.join("backups")) else {
         return Ok(out);
     };
-    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir() && !is_reparse(&m)))
+        .map(|e| e.path())
+        .collect();
     dirs.sort();
     for b in dirs {
         if !there(&b.join(CHANGE)) {
@@ -1815,18 +1915,104 @@ pub fn interrupted(root: &Path, title_id: &str) -> bool {
 fn finish_changes(root: &Path, title_id: &str) -> R<()> {
     let t = title_dir(root, title_id);
     let todo = changes_in(&t)?;
-    if todo.iter().all(|(_, j)| j.phase == "aborted") {
+    if todo
+        .iter()
+        .all(|(_, j)| matches!(j.phase.as_str(), "aborted" | "stopped"))
+    {
         return Ok(());
     }
     title_unlinked(root, title_id)?;
     for (b, mut j) in todo {
         let r = match j.phase.as_str() {
             "staging" => abort(root, &b, &mut j),
-            "switching" => switch_all(root, &t, &b, &mut j).and_then(|()| done(&b, &mut j)),
+            "switching" => unlinked(root, &b)
+                .and_then(|()| switch_all(root, &t, &b, &mut j))
+                .and_then(|()| done(&b, &mut j)),
             "done" => seal_change(&b, &j),
             _ => Ok(()),
         };
-        r.map_err(|e| tr!("saves.not_finished", error = e))?;
+        r.map_err(|e| unfinished(&e))?;
+    }
+    Ok(())
+}
+
+/// A change that could not be finished: why, and the way out.
+fn unfinished(e: &dyn std::fmt::Display) -> String {
+    format!(
+        "{} {}",
+        tr!("saves.not_finished", error = e),
+        tr!("saves.put_back_hint")
+    )
+}
+
+/// The way out of a change that cannot be finished (something came in its way after it began): the saves put back
+/// as they were before it, by a restore from the backup it made (nothing is removed: what it added stays). When that
+/// restore cannot be done either, the change stays unfinished as it was (Play waits) and why is said. The caller
+/// has checked that the game does not run. The id of the restore's backup; None when nothing was unfinished.
+pub fn put_back_unfinished(
+    root: &Path,
+    title_id: &str,
+    busy: &dyn Fn() -> R<()>,
+) -> R<Option<String>> {
+    let held = lock(root, title_id)?;
+    if finish_changes(root, title_id).is_ok() {
+        return Ok(None);
+    }
+    let t = title_dir(root, title_id);
+    let mut last = None;
+    for (b, mut j) in changes_in(&t)? {
+        if j.phase != "switching" {
+            continue;
+        }
+        unlinked(root, &b).map_err(|e| e.to_string())?;
+        let id = b
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        j.phase = "stopped".to_owned();
+        write_change(&b, &j).map_err(|e| e.to_string())?;
+        let src = Source::Backup {
+            kind: "own".to_owned(),
+            id,
+        };
+        let back = prepare(root, title_id, &src, Mode::Full, None, None).and_then(|p| {
+            if p.plan.ack {
+                return Err(tr!("saves.ack_needed"));
+            }
+            change(&held, root, title_id, &p.wants, NOTE_RESTORE, busy)
+        });
+        match back {
+            Ok(n) => {
+                // What it staged and never switched goes, as proven (the launcher's own, in its backup).
+                let _ = unstage(root, &b, &j);
+                let _ = seal_change(&b, &j);
+                last = Some(n);
+            }
+            Err(e) => {
+                j.phase = "switching".to_owned();
+                let _ = write_change(&b, &j);
+                return Err(e);
+            }
+        }
+    }
+    Ok(last)
+}
+
+/// The title's folder reached through a link (the game's data moved elsewhere by the player): Play goes on there
+/// without the saves' lock, backup or bundled save (nothing is written or deleted through a link). The link.
+pub(crate) fn reached_through_link(root: &Path, title_id: &str) -> Option<PathBuf> {
+    let t = title_dir(root, title_id);
+    link_on_way(root, &t).unwrap_or(Some(t))
+}
+
+/// Play through such a link: still refused while a change is unfinished there or an earlier launcher left
+/// something (looked at only: nothing is changed through the link).
+pub(crate) fn unfinished_there(root: &Path, title_id: &str) -> R<()> {
+    let t = title_dir(root, title_id);
+    changes_in(&t)?;
+    if incomplete(&t) || !leftovers(&t).is_empty() {
+        return Err(tr!("saves.interrupted"));
     }
     Ok(())
 }
@@ -1858,6 +2044,26 @@ pub(crate) fn ready_for_play(_lock: &Lock, root: &Path, title_id: &str) -> R<()>
 /// folder has none; a link in it is an error.
 pub(crate) fn listing(dir: &Path) -> io::Result<Files> {
     files_of(dir, &[])
+}
+
+/// A folder of the launcher's own (a run's copy of the saves) deleted as its record `listed` proves, the way a
+/// backup is: nothing when a reparse point is in it; each listed file only when exactly as listed; then the folders
+/// left empty. What is kept (not as listed, or not listed), by path in it.
+pub(crate) fn remove_listed(dir: &Path, listed: &Files) -> io::Result<Vec<String>> {
+    if is_link(dir) {
+        return Err(link_at(dir));
+    }
+    if let Some(l) = link_under(dir)? {
+        return Err(link_at(&l));
+    }
+    for (rel, (size, sha)) in listed {
+        if let Some(r) = plain_rel(rel) {
+            remove_proven(&dir.join(r), *size, sha)?;
+        }
+    }
+    let left: Vec<String> = files_of(dir, &[])?.into_keys().collect();
+    remove_empty_dirs(dir)?;
+    Ok(left)
 }
 
 /// A folder of the launcher's own holding saves and the game's storage (Tune's runs, an earlier Tune's copy), made
@@ -2027,9 +2233,18 @@ fn keep_leftovers(root: &Path, title_id: &str) {
             f.write_all(leftover_note(&p).as_bytes())?;
             f.sync_all()?;
             drop(f);
-            // (Not a backup of the saves: its list says nothing of the storage.)
+            // (A copy of saves says nothing of the storage; one of storage holds all of what was left.)
             let files = files_of(&part, &BESIDE)?;
-            let mut m = manifest_of(&files, "backup", vec!["saves".to_owned()], "");
+            let mut m = if n.starts_with("storage") && fs::symlink_metadata(&p)?.is_dir() {
+                manifest_of(
+                    &files,
+                    "backup",
+                    vec!["saves".to_owned(), "storage".to_owned()],
+                    STORAGE_PRESENT,
+                )
+            } else {
+                manifest_of(&files, "backup", vec!["saves".to_owned()], "")
+            };
             let (size, sha256) = sha_of(&part.join(NOTE))?;
             m.kept.push(Entry {
                 path: NOTE.to_owned(),
@@ -2981,6 +3196,7 @@ fn prepare(
         .chain(staged.differ.iter().cloned())
         .chain(staged.extra.iter().cloned())
         .collect();
+    blocked(&t, &wants)?;
     let plan = Plan {
         token,
         mode,
@@ -4280,7 +4496,7 @@ mod tests {
                             written.borrow_mut().push(sha_bytes(body.as_bytes()));
                         }
                     }
-                    if mix % 8 == 0 {
+                    if mix.is_multiple_of(8) {
                         let c = std_dir(&tt.join("saves")).join(engine_folder("SARC0001"));
                         let top = top_version(&c).map(|v| v.0).unwrap_or(0) + 1;
                         let tmp = c.join(format!("v{top}.new"));
@@ -4710,5 +4926,167 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn read_only(p: &Path, on: bool) {
+        let mut perm = fs::metadata(p).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(on);
+        fs::set_permissions(p, perm).unwrap();
+    }
+
+    /// Something in the way of a change (a folder where it puts a file, a read-only file): refused before anything
+    /// is switched. One that comes in the way during the switch strands the change: Play waits, saying why and the
+    /// way out, and putting the saves back as before it ends it.
+    #[test]
+    fn r4_something_in_the_way_refuses_and_a_stranded_change_is_put_back() {
+        let t = TempDir::new("r4-way").unwrap();
+        let zip = t.join("b.zip");
+        theirs(&t.join("b"), &zip);
+        let root = t.join("folder");
+        mine(&root);
+        let st = title(&root).join("storage").join("s.bin");
+        fs::remove_file(&st).unwrap();
+        fs::create_dir_all(st.join("x")).unwrap();
+        let before = view(&root);
+        let e = plan(&root, TID, &path_src(&zip), Mode::Full, None, None)
+            .err()
+            .unwrap();
+        assert!(e.contains("s.bin"), "{e}");
+        assert_eq!(view(&root), before);
+        let root = t.join("ro");
+        mine(&root);
+        let st = title(&root).join("storage").join("s.bin");
+        read_only(&st, true);
+        assert!(plan(&root, TID, &path_src(&zip), Mode::Full, None, None).is_err());
+        read_only(&st, false);
+        // The same coming in the way during the switch (after the slots went in, before the storage).
+        let p = plan(&root, TID, &path_src(&zip), Mode::Full, None, None).unwrap();
+        let st2 = st.clone();
+        BEFORE_SWITCH.with(|h| *h.borrow_mut() = Some(Box::new(move || read_only(&st2, true))));
+        let r = apply_t(&root, &path_src(&zip), Mode::Full, None, &p.token, false);
+        BEFORE_SWITCH.with(|h| *h.borrow_mut() = None);
+        let e = r.err().unwrap();
+        assert!(e.contains(&tr!("saves.put_back_hint")), "{e}");
+        assert!(interrupted(&root, TID));
+        assert_eq!(newest(&root, "SARC0001"), slot_save("SARC0001", "B"));
+        let e = crate::start::saves_for_play(&root, TID).err().unwrap();
+        assert!(e.contains(&tr!("saves.put_back_hint")), "{e}");
+        let before = originals(&root);
+        let id = put_back_unfinished(&root, TID, &|| Ok(())).unwrap();
+        assert!(id.is_some());
+        assert!(!interrupted(&root, TID));
+        assert_eq!(newest(&root, "SARC0001"), slot_save("SARC0001", "A"));
+        assert_eq!(fs::read(&st).unwrap(), b"my storage");
+        kept_all(&root, &before);
+        drop(crate::start::saves_for_play(&root, TID).unwrap());
+        read_only(&st, false);
+    }
+
+    /// A journal reached through a junction among the backups is never followed (nothing moves out of the saves).
+    #[cfg(windows)]
+    #[test]
+    fn r4_a_journal_behind_a_junction_is_never_followed() {
+        let t = TempDir::new("r4-jlink").unwrap();
+        let root = t.join("root");
+        mine(&root);
+        let o = t.join("outside");
+        fs::create_dir_all(o.join("s")).unwrap();
+        fs::write(o.join("s").join("0"), b"crafted").unwrap();
+        let j = serde_json::json!({"version": 3, "phase": "switching", "kept": [], "ops": [
+            {"kind": "file", "path": "saves/notes.bin", "stage": "s/0", "size": 7, "sha256": sha_bytes(b"crafted")}
+        ]});
+        fs::write(o.join(CHANGE), serde_json::to_vec(&j).unwrap()).unwrap();
+        fs::create_dir_all(title(&root).join("backups")).unwrap();
+        junction(&title(&root).join("backups").join("20260101-000000"), &o);
+        let v = view(&root);
+        drop(crate::start::saves_for_play(&root, TID).unwrap());
+        assert_eq!(view(&root), v);
+        assert_eq!(fs::read(o.join("s").join("0")).unwrap(), b"crafted");
+        assert!(!o.join(REPLACED).exists());
+    }
+
+    /// The game's data folder reached through a junction (moved to another drive): Play goes on, writing nothing
+    /// there, and still waits while a change is unfinished there.
+    #[cfg(windows)]
+    #[test]
+    fn r4_play_goes_on_through_a_linked_data_folder_but_not_past_an_unfinished_change() {
+        let t = TempDir::new("r4-linkplay").unwrap();
+        let root = t.join("root");
+        mine(&root);
+        let real = t.join("real");
+        fs::rename(root.join("data"), &real).unwrap();
+        junction(&root.join("data"), &real);
+        let v = view(&root);
+        assert!(crate::start::saves_for_play(&root, TID).unwrap().is_none());
+        assert_eq!(view(&root), v);
+        assert!(!real.join(TID).join("auto-backups").exists());
+        let b = real.join(TID).join("backups").join("20260101-000000");
+        fs::create_dir_all(&b).unwrap();
+        fs::write(
+            b.join(CHANGE),
+            br#"{"version":3,"phase":"switching","ops":[],"kept":[]}"#,
+        )
+        .unwrap();
+        assert!(crate::start::saves_for_play(&root, TID).is_err());
+    }
+
+    /// Rolling backups dated ahead (a clock once set wrong): the one just made is never the one pruned.
+    #[test]
+    fn r4_backups_dated_ahead_never_prune_the_new_one() {
+        let t = TempDir::new("r4-ahead").unwrap();
+        let root = t.join("root");
+        mine(&root);
+        for d in ["20990101-000000", "20990102-000000", "20990103-000000"] {
+            let p = title(&root).join("auto-backups").join(format!("save-{d}"));
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("a"), b"a").unwrap();
+            seal(&p).unwrap();
+        }
+        let held = lock(&root, TID).unwrap();
+        assert!(auto_backup(&held, &root, TID).is_empty());
+        let mut names: Vec<String> = fs::read_dir(title(&root).join("auto-backups"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(!names[0].starts_with("save-2099"), "{names:?}");
+        assert!(!names.contains(&"save-20990101-000000".to_owned()));
+    }
+
+    /// A hard link at the part name of the launcher's own file (to a save) is never written through.
+    #[test]
+    fn r4_a_hard_link_at_a_part_name_is_never_written_through() {
+        let t = TempDir::new("r4-hard").unwrap();
+        let live = t.join("live.bin");
+        fs::write(&live, b"save").unwrap();
+        let dir = t.join("b");
+        fs::create_dir_all(&dir).unwrap();
+        fs::hard_link(&live, dir.join("vicity-change.vicity-part")).unwrap();
+        write_synced(&dir.join(CHANGE), b"journal").unwrap();
+        assert_eq!(fs::read(&live).unwrap(), b"save");
+        assert_eq!(fs::read(dir.join(CHANGE)).unwrap(), b"journal");
+    }
+
+    /// The copy kept of a storage folder an earlier launcher left lists itself as storage: restoring it needs no
+    /// second confirmation.
+    #[test]
+    fn r4_the_copy_of_left_storage_lists_itself_whole() {
+        let t = TempDir::new("r4-leftst").unwrap();
+        let root = t.join("root");
+        mine(&root);
+        let old = title(&root).join("storage.vicity-old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("s.bin"), b"old storage").unwrap();
+        assert!(crate::start::saves_for_play(&root, TID).is_err());
+        let l = list(&root, TID);
+        let id = &l.leftovers[0].backup;
+        assert!(!id.is_empty());
+        let m = read_manifest(&title(&root).join("backups").join(id))
+            .unwrap()
+            .unwrap();
+        assert!(!contradicts(&m), "{:?}", m.scope);
+        assert!(m.files.iter().any(|f| f.path == "storage/s.bin"));
     }
 }

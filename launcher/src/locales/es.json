@@ -1888,5 +1888,16 @@
   "ui.saves.play_waits": "Jugar espera",
   "ui.saves.leftover": "Un launcher anterior dejó {path}. Hay una copia en Tus copias ({backup}). Compárala con tus partidas (restáurala si tiene las que quieres) y luego saca la carpeta de la carpeta de datos del juego.",
   "ui.saves.unfinished": "Un cambio de las partidas no está terminado. Cierra el juego y otras ventanas del launcher y vuelve a abrir Partidas: entonces se termina.",
-  "bench.preset_over_slots": "La copia para las pruebas ya tiene ranuras de historia ({path}). La partida del Benchmark solo va a una copia sin ellas, así que no se cambió nada."
+  "bench.preset_over_slots": "La copia para las pruebas ya tiene ranuras de historia ({path}). La partida del Benchmark solo va a una copia sin ellas, así que no se cambió nada.",
+  "saves.in_the_way": "{path} impide el cambio ({why}), así que no se cambió nada.",
+  "saves.why_folder": "hay una carpeta donde el cambio pone un archivo",
+  "saves.why_file": "hay un archivo donde el cambio necesita una carpeta",
+  "saves.why_read_only": "es de solo lectura: quita Solo lectura en sus Propiedades e inténtalo de nuevo",
+  "saves.why_locked": "ahora no se puede reemplazar: {error}",
+  "saves.put_back_hint": "Si no se puede terminar, abre Partidas y elige «Dejar las partidas como antes».",
+  "saves.linked_play": "Tus partidas están tras un enlace ({path}), así que no se hizo copia de ellas antes de este inicio. El launcher no cambia nada allí.",
+  "ui.saves.put_back": "Dejar las partidas como antes",
+  "ui.saves.put_back_done": "Las partidas están como antes de ese cambio; lo que añadió se queda. Su copia está en Tus copias de seguridad.",
+  "ui.saves.unfinished_why": "No se pudo terminar: {error}",
+  "ui.plan.ack.tick": "Lo he leído y quiero continuar de todos modos"
 }
