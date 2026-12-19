@@ -750,8 +750,13 @@ struct Registry {
     /// texture yet ([`Miss::Creation`]), by the handle, and the handle by
     /// slot: the drain that sends the handle's texture makes them again
     /// ([`slots_showing`]), so a slot no list binds again does not stay
-    /// null (#83b). A slot leaves when it is made from another record
-    /// ([`Registry::show`], [`not_shown`]).
+    /// null (#83b). A slot leaves at every write of its record the
+    /// registry hears of: a making from another record ([`Registry::show`],
+    /// [`not_shown`]), a buffer view or no view written over it
+    /// ([`not_held`]), its free ([`slot_freed`]); and at its handle's
+    /// release. A slot noted is the handle's until then: the drain never
+    /// makes a slot whose record names something else (a live buffer view
+    /// made null at a drain, review r2 N1). Counted in [`UNBORN`].
     unborn: BTreeMap<u64, BTreeSet<u64>>,
     unborn_of: BTreeMap<u64, u64>,
     /// Where the check goes on.
@@ -779,6 +784,7 @@ impl Registry {
         self.unborn_forget(handle);
         self.unborn.entry(address).or_default().insert(handle);
         self.unborn_of.insert(handle, address);
+        self.unborn_counted();
     }
 
     fn unborn_forget(&mut self, handle: u64) {
@@ -793,6 +799,13 @@ impl Registry {
                 self.unborn.remove(&at);
             }
         }
+        self.unborn_counted();
+    }
+
+    /// [`UNBORN`] after a change of [`Registry::unborn`] (under the
+    /// registry's lock).
+    fn unborn_counted(&self) {
+        UNBORN.store(self.unborn_of.len() as u64, Relaxed);
     }
 
     fn forget_slot(&mut self, handle: u64) {
@@ -837,6 +850,10 @@ impl Registry {
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+/// The slots noted in [`Registry::unborn`]: none, and [`not_held`] takes no
+/// lock for them.
+static UNBORN: AtomicU64 = AtomicU64::new(0);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -2507,8 +2524,14 @@ pub(crate) fn not_shown(handle: u64) {
 }
 
 /// The record at `handle` names a view that is not the registry's, or none:
-/// a hold of the slot for a registry texture is over.
+/// a hold of the slot for a registry texture is over, and a slot noted
+/// null for a mip handle ([`Registry::unborn`]) is not the handle's any
+/// more (`crate::descriptor::host` `make_from`: a buffer view written over
+/// a slot made from nothing, a record that names no view).
 pub(crate) fn not_held(handle: u64) {
+    if UNBORN.load(Relaxed) > 0 {
+        with_registry(|r| r.unborn_forget(handle));
+    }
     if HOLDING.load(Relaxed) > 0
         && let Some(h) = held().remove(&handle)
     {
@@ -3233,6 +3256,8 @@ pub(crate) fn slot_freed(handle: u64) {
     let frame = crate::frame::current();
     let showed = with_registry(|r| {
         r.written.remove(&handle);
+        // (Noted null for a mip handle: not the handle's any more.)
+        r.unborn_forget(handle);
         let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
         let shows = r.by_handle.get(&handle).and_then(|s| {
             let slots = r.by_address.get(&s.address)?;
@@ -3483,6 +3508,7 @@ pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
                     slots.push(slot);
                 }
             }
+            r.unborn_counted();
         }
         slots
     })
@@ -3524,6 +3550,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             for slot in r.unborn.remove(&a).unwrap_or_default() {
                 r.unborn_of.remove(&slot);
             }
+            r.unborn_counted();
         }
         add(REMOVED, gone.len() as u64);
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
@@ -6328,6 +6355,42 @@ mod handle_publish_tests {
         handle_released(hx);
     }
 
+    /// Review r2, N1. A slot noted null for a handle and then given a
+    /// buffer view (`crate::descriptor::host` `make_from`: a buffer view
+    /// over a slot made from nothing, or a record that names no view, both
+    /// end in [`not_held`]) is not the handle's: its drain must not make
+    /// it, which would make the live buffer view null for that submission.
+    #[test]
+    fn a_noted_slot_given_a_buffer_view_is_not_made_by_the_drain() {
+        let (hh, slot) = (fresh_handle(), fresh_slot());
+        assert!(matches!(make(slot, 1, &view(&KEY_H, hh)), Made::Null));
+        not_held(slot);
+        let (sh, h) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, sh, h.clone());
+        h.set_sent(1);
+        handle_sent(hh, &h);
+        assert!(!slots_showing(hh).contains(&slot), "the drain makes a slot that holds a buffer view");
+        not_shown(slot);
+        handle_released(hh);
+    }
+
+    /// Review r2, N1. A slot noted null for a handle and then freed by the
+    /// title ([`slot_freed`]) is not the handle's: the pool gives it to any
+    /// view, which the handle's drain must not make.
+    #[test]
+    fn a_freed_noted_slot_is_not_made_by_the_drain() {
+        let (hh, slot) = (fresh_handle(), fresh_slot());
+        assert!(matches!(make(slot, 1, &view(&KEY_H, hh)), Made::Null));
+        slot_freed(slot);
+        let (sh, h) = texture(&KEY_H);
+        handle_shows(hh, KEY_H, 0, sh, h.clone());
+        h.set_sent(1);
+        handle_sent(hh, &h);
+        assert!(!slots_showing(hh).contains(&slot), "the drain makes a slot the title freed");
+        not_shown(slot);
+        handle_released(hh);
+    }
+
     /// A handle released while its first texture waits for its drain:
     /// that drain does not bring it back.
     #[test]
@@ -6344,10 +6407,68 @@ mod handle_publish_tests {
         not_shown(slot);
     }
 
+    /// What the title's record at a slot of the threaded test names.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Rec {
+        /// The view of a texture of another format, at a handle of its own.
+        Other,
+        /// The view of the slot's mip handle.
+        Handle,
+        /// A buffer view (no texture of the registry).
+        Buffer,
+        /// Nothing: the title freed the slot.
+        Freed,
+    }
+
+    /// A host slot after a making: what it shows of the registry.
+    fn apply(content: &mut Option<Arc<Hosted>>, made: Made) {
+        match made {
+            Made::Shows(t) => *content = Some(t),
+            Made::Null => *content = None,
+            Made::Kept => {}
+        }
+    }
+
+    /// One drain: the queued shows sent, then the slots showing their
+    /// handles made again, under the heap's lock (`crate::descriptor::host`
+    /// makes a slot under it; held here for the whole drain, so that a
+    /// title write between the drain's list and its making, which the host
+    /// makes from the new record, is not taken for a stale note). Every
+    /// slot the drain makes is one whose record names its handle (N1).
+    fn drain(
+        ops: &Mutex<Vec<(u64, Arc<Hosted>)>>, heap: &Mutex<Vec<(Rec, Option<Arc<Hosted>>)>>, handles: &[u64], slots: &[u64],
+    ) -> u64 {
+        let taken = std::mem::take(&mut *ops.lock().unwrap());
+        let mut heap = heap.lock().unwrap();
+        for (h, hosted) in &taken {
+            // (Sent ahead of every list: `copied_before_any_reader`.)
+            hosted.set_sent(1);
+            handle_sent(*h, hosted);
+        }
+        let mut remade = 0;
+        for (h, _) in &taken {
+            for slot in slots_showing(*h) {
+                let i = slots.iter().position(|&s| s == slot).expect("a slot of the test");
+                assert_eq!(handles[i], *h, "a slot made for another handle");
+                assert_eq!(heap[i].0, Rec::Handle, "the drain makes a slot whose record is not the handle's view");
+                let m = make(slot, 1, &view(&KEY_H, handles[i]));
+                never_unsent(&m);
+                apply(&mut heap[i].1, m);
+                remade += 1;
+            }
+        }
+        remade
+    }
+
     /// Exchanges (a storage worker's or the retry thread's), drains and the
-    /// title's slot makings on three threads at once, handles released and
-    /// given a first texture again all along: no making, the title's or a
-    /// drain's, ever shows an unsent texture. Bounded (about a second).
+    /// title's slot writes on three threads at once, handles released and
+    /// given a first texture again all along, slots given to another
+    /// texture, to a buffer view, freed: no making, the title's or a
+    /// drain's, ever shows an unsent texture; a drain makes only slots
+    /// whose record names its handle (review r2, N1); and once the last
+    /// textures are sent, every slot whose record names its handle shows
+    /// the handle's texture (made, not left null). Bounded (about a
+    /// second).
     #[test]
     fn drains_exchanges_and_makings_on_threads() {
         use std::sync::atomic::AtomicBool;
@@ -6367,10 +6488,19 @@ mod handle_publish_tests {
         }
         // The ops queue (`crate::mips` `OPS`): an exchange queues its show
         // under it, as it calls `handle_shows`.
-        let ops: Arc<Mutex<Vec<(u64, Arc<Hosted>)>>> = Arc::default();
-        let stop = Arc::new(AtomicBool::new(false));
+        let ops: Mutex<Vec<(u64, Arc<Hosted>)>> = Mutex::default();
+        // The heap: each slot's record and what its host slot shows.
+        let heap: Mutex<Vec<(Rec, Option<Arc<Hosted>>)>> = Mutex::new(vec![(Rec::Freed, None); HANDLES]);
+        let stop = AtomicBool::new(false);
         let end = Instant::now() + Duration::from_millis(1000);
-        let (made, remade) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (made, remade, buffers, freed) =
+            (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        let exchange = |h: u64| {
+            let hosted = Hosted::for_test(&shape);
+            let mut q = ops.lock().unwrap();
+            handle_shows(h, KEY_H, 0, shape.clone(), hosted.clone());
+            q.push((h, hosted));
+        };
         std::thread::scope(|scope| {
             // The exchanges, and the releases that make the next one a
             // handle's first again.
@@ -6378,10 +6508,7 @@ mod handle_publish_tests {
                 let mut round = 0u64;
                 while Instant::now() < end {
                     for &h in &handles {
-                        let hosted = Hosted::for_test(&shape);
-                        let mut q = ops.lock().unwrap();
-                        handle_shows(h, KEY_H, 0, shape.clone(), hosted.clone());
-                        q.push((h, hosted));
+                        exchange(h);
                     }
                     round += 1;
                     if round.is_multiple_of(3) {
@@ -6395,44 +6522,72 @@ mod handle_publish_tests {
                 }
                 stop.store(true, Relaxed);
             });
-            // The drains.
+            // The drains, a frame's gap between them: exchanges come in it.
             scope.spawn(|| {
-                let mut number = 0;
                 while !stop.load(Relaxed) {
-                    number += 1;
-                    let taken = std::mem::take(&mut *ops.lock().unwrap());
-                    for (h, hosted) in &taken {
-                        // (Sent ahead of every list: `copied_before_any_reader`.)
-                        hosted.set_sent(1);
-                        handle_sent(*h, hosted);
-                    }
-                    for (h, _) in &taken {
-                        for slot in slots_showing(*h) {
-                            let i = slots.iter().position(|&s| s == slot).expect("a slot of the test");
-                            let m = make(slot, 1, &view(&KEY_H, handles[i]));
-                            never_unsent(&m);
-                            remade.fetch_add(1, Relaxed);
-                        }
-                    }
-                    let _ = number;
-                    // (A frame's gap between drains: exchanges come in it.)
+                    remade.fetch_add(drain(&ops, &heap, &handles, &slots), Relaxed);
                     std::thread::sleep(Duration::from_micros(500));
                 }
             });
-            // The title's writes, each slot of its own handle.
+            // The title's writes, each slot of its own handle, each write
+            // made under the heap's lock.
             scope.spawn(|| {
+                let mut round = 0usize;
                 while !stop.load(Relaxed) {
                     for (i, &slot) in slots.iter().enumerate() {
-                        let _ = make(slot, 2, &view(&KEY_X, others[i]));
+                        let mut heap = heap.lock().unwrap();
+                        heap[i].0 = Rec::Other;
+                        let m = make(slot, 2, &view(&KEY_X, others[i]));
+                        apply(&mut heap[i].1, m);
+                        heap[i].0 = Rec::Handle;
                         let m = make(slot, 1, &view(&KEY_H, handles[i]));
                         never_unsent(&m);
+                        apply(&mut heap[i].1, m);
                         made.fetch_add(1, Relaxed);
+                        match (round + i) % 3 {
+                            // A buffer view over it: made from nothing
+                            // where the slot reads null, else no texture
+                            // of the registry from here on.
+                            1 => {
+                                heap[i].0 = Rec::Buffer;
+                                if heap[i].1.is_none() {
+                                    not_held(slot);
+                                } else {
+                                    not_shown(slot);
+                                }
+                                heap[i].1 = None;
+                                buffers.fetch_add(1, Relaxed);
+                            }
+                            // Freed where it reads null (one that shows a
+                            // texture is held back from the pool).
+                            2 if heap[i].1.is_none() => {
+                                heap[i].0 = Rec::Freed;
+                                slot_freed(slot);
+                                freed.fetch_add(1, Relaxed);
+                            }
+                            _ => {}
+                        }
                     }
+                    round += 1;
                     std::thread::yield_now();
                 }
             });
         });
-        assert!(made.load(Relaxed) > 0);
+        // The last textures, sent by a last drain: every slot whose record
+        // names its handle shows the handle's texture.
+        for &h in &handles {
+            exchange(h);
+        }
+        remade.fetch_add(drain(&ops, &heap, &handles, &slots), Relaxed);
+        let heap = heap.into_inner().unwrap();
+        for (i, (rec, content)) in heap.iter().enumerate() {
+            if *rec == Rec::Handle {
+                let entry = with_registry(|r| r.entries.get(&handles[i]).map(|e| e.hosted.clone())).expect("sent");
+                assert!(content.as_ref().is_some_and(|t| Arc::ptr_eq(t, &entry)), "slot {i} of a sent handle left unmade");
+            }
+        }
+        assert!(made.load(Relaxed) > 0 && remade.load(Relaxed) > 0);
+        assert!(buffers.load(Relaxed) > 0 && freed.load(Relaxed) > 0);
         for ((&slot, &h), &o) in slots.iter().zip(&handles).zip(&others) {
             not_shown(slot);
             handle_released(h);

@@ -240,7 +240,7 @@
 //! texture (`VICITY_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -794,9 +794,9 @@ struct Check {
 }
 
 /// An index of handles: its next handle's generation and its record.
-struct Slot {
+struct Slot<H = Hosted> {
     generation: u16,
-    record: Option<Record>,
+    record: Option<Record<H>>,
 }
 
 #[derive(Default)]
@@ -856,7 +856,7 @@ fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 }
 
 /// [`record`], in the handles' slots alone (beside the store).
-fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
+fn record_in<H>(slots: &mut [Slot<H>], handle: u64) -> Result<&mut Record<H>, usize> {
     let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
     let slot = slots.get_mut(index as usize).ok_or(UNKNOWN)?;
     if generation == 0 {
@@ -1458,33 +1458,45 @@ pub fn landed(into: Destination, ok: bool) {
     // holds it.
     drop(b);
     with_mips(|m| {
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
-        }
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.cpu_slices.extend(d.cpu);
-        c.done.extend(d.done);
-        c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
-        c.retained.extend(keep);
-        c.open -= 1;
-        advance(&mut m.store, handle, r);
-        // Over the cap, the oldest change waiting with kept bytes is given
-        // up ([`cap_retained`]).
-        if RETAINED_BYTES.load(Relaxed) > RETAINED_CAP {
-            let records = m
-                .slots
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, s)| {
-                    let handle = handle_of(i as u32, s.generation);
-                    s.record.as_mut().map(|r| (handle, r))
-                })
-                .collect();
-            cap_retained(&mut m.store, records, RETAINED_CAP);
-        }
+        landed_in(&mut m.store, &mut m.slots, handle, id, d, origin, keep, || RETAINED_BYTES.load(Relaxed), RETAINED_CAP, |u| {
+            queue([u])
+        })
     });
+}
+
+/// What [`landed`] does under the handles' lock with a read of change `id`
+/// of `handle`, detiled (`d`, its kept bytes `keep`): its upload to `queue`
+/// (before a completion it allows), its pieces and kept bytes to the
+/// change, the handle's changes on; then, where the bytes kept for retries
+/// (`kept_now`, read after) are over `cap`, the changes that kept bytes
+/// first are given up until they are not ([`cap_retained`]).
+#[allow(clippy::too_many_arguments)] // the read's parts, the lock's and the cap's
+fn landed_in<H: MipTexture>(
+    store: &mut Store<H>, slots: &mut [Slot<H>], handle: u64, id: u64, d: Detiled<H::Upload>, origin: (Kind, bool),
+    keep: Option<Retained>, kept_now: impl Fn() -> u64, cap: u64, mut queue: impl FnMut(H::Upload),
+) {
+    let Ok(r) = record_in(slots, handle) else { return };
+    if let Some(upload) = d.upload {
+        queue(upload);
+    }
+    let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+    c.cpu_slices.extend(d.cpu);
+    c.done.extend(d.done);
+    c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
+    c.retained.extend(keep);
+    c.open -= 1;
+    advance(store, handle, r);
+    if kept_now() > cap {
+        let records = slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let handle = handle_of(i as u32, s.generation);
+                s.record.as_mut().map(|r| (handle, r))
+            })
+            .collect();
+        cap_retained(store, records, cap);
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1958,9 +1970,10 @@ fn advance<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>) 
 // ones waiting for a retry or a making cancels them ([`supersede`]): it is
 // not held behind work the title no longer wants. The bytes kept are at
 // most [`RETAINED_CAP`] in all: over it, the change that kept bytes first
-// is given up as before ([`cap_retained`]). With no thread for its lane, a
-// change is given up at once as before, and a texture still to make is
-// made where its change completes, before it is shown (refused: given up).
+// is given up as before ([`cap_retained`]). With no thread for its lane
+// (none could be started, or it stopped at the device's removal), a change
+// is given up at once as before, one whose texture is still to make too:
+// the shown texture stays; no texture is made under the handles' lock.
 // The success path is the same as before: a change whose pieces all
 // reached their uploads is shown where it completes, with no wait.
 
@@ -1989,12 +2002,18 @@ struct Retained {
     offset: u64,
     /// When it was kept ([`RETAINED_SEQ`]).
     seq: u64,
+    /// Where its bytes are counted: [`RETAINED_BYTES`] (a test's own).
+    count: &'static AtomicU64,
 }
 
 impl Retained {
     fn new(memory: Arc<Memory>, offset: u64) -> Self {
-        RETAINED_BYTES.fetch_add(memory.len as u64, Relaxed);
-        Self { memory, offset, seq: RETAINED_SEQ.fetch_add(1, Relaxed) }
+        Self::counted(memory, offset, &RETAINED_BYTES)
+    }
+
+    fn counted(memory: Arc<Memory>, offset: u64, count: &'static AtomicU64) -> Self {
+        count.fetch_add(memory.len as u64, Relaxed);
+        Self { memory, offset, seq: RETAINED_SEQ.fetch_add(1, Relaxed), count }
     }
 
     fn len(&self) -> u64 {
@@ -2004,7 +2023,7 @@ impl Retained {
 
 impl Drop for Retained {
     fn drop(&mut self) {
-        RETAINED_BYTES.fetch_sub(self.memory.len as u64, Relaxed);
+        self.count.fetch_sub(self.memory.len as u64, Relaxed);
     }
 }
 
@@ -2015,9 +2034,10 @@ impl Drop for Retained {
 /// shown texture stays, `Record::retry`). The number given up.
 fn cap_retained<H: MipTexture>(store: &mut Store<H>, mut records: Vec<(u64, &mut Record<H>)>, cap: u64) -> u32 {
     let kept = |c: &Change<H>| c.retained.iter().map(Retained::len).sum::<u64>();
-    let mut total: u64 = records.iter().flat_map(|(_, r)| r.changes.iter()).map(kept).sum();
     let mut given = 0;
-    while total > cap {
+    // (Counted again each round: the handle's changes going on after one
+    // given up can fail, or be cancelled, and let their bytes go too.)
+    while records.iter().flat_map(|(_, r)| r.changes.iter()).map(kept).sum::<u64>() > cap {
         let oldest = records
             .iter()
             .enumerate()
@@ -2026,7 +2046,6 @@ fn cap_retained<H: MipTexture>(store: &mut Store<H>, mut records: Vec<(u64, &mut
         let Some((_, i, j)) = oldest else { break };
         let (handle, r) = &mut records[i];
         let c = &mut r.changes[j];
-        total -= kept(c);
         c.retained = Vec::new();
         c.tries = RETRY_TRIES;
         c.due_us = None;
@@ -2151,9 +2170,9 @@ fn waits_for_retry<H: MipTexture>(handle: u64, r: &mut Record<H>) -> bool {
             c.due_us = Some(due);
             true
         }
-        // (No thread for its lane: as before, a change is given up at once;
-        // a texture still to make is made where it completes, before it is
-        // shown, [`complete`].)
+        // (No thread for its lane: as before, a change is given up at once,
+        // a texture still to make too, [`complete`]: the shown texture
+        // stays.)
         _ => {
             c.retained = Vec::new();
             false
@@ -2302,47 +2321,69 @@ struct Lane {
     asked: std::sync::Condvar,
     /// Its thread was started (false: it could not be).
     started: std::sync::OnceLock<bool>,
+    /// It stopped (the device removed): asked for nothing more (under
+    /// `due`'s lock).
+    stopped: AtomicBool,
+    /// Its work for a handle: (handle, a making, give up) ([`retry_one`]).
+    work: fn(u64, bool, bool),
+    /// Whether the device is removed (`crate::host::device_removed`).
+    removed: fn() -> bool,
 }
 
-static RETRY_LANE: Lane = Lane::new("vicity-mip-retry", false);
-static MAKE_LANE: Lane = Lane::new("vicity-mip-make", true);
+static RETRY_LANE: Lane = Lane::new("vicity-mip-retry", false, retry_one, crate::host::device_removed);
+static MAKE_LANE: Lane = Lane::new("vicity-mip-make", true, retry_one, crate::host::device_removed);
 
 fn lane(make: bool) -> &'static Lane {
     if make { &MAKE_LANE } else { &RETRY_LANE }
 }
 
 impl Lane {
-    const fn new(name: &'static str, make: bool) -> Self {
-        Self { name, make, due: Mutex::new(BTreeMap::new()), asked: std::sync::Condvar::new(), started: std::sync::OnceLock::new() }
+    const fn new(name: &'static str, make: bool, work: fn(u64, bool, bool), removed: fn() -> bool) -> Self {
+        Self {
+            name,
+            make,
+            due: Mutex::new(BTreeMap::new()),
+            asked: std::sync::Condvar::new(),
+            started: std::sync::OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            work,
+            removed,
+        }
     }
 
     /// [`MipTexture::schedule`] for the host's textures: the lane's thread
     /// (started at the first) wakes for `handle` at `due_us`. False where
-    /// it could not be started.
+    /// it could not be started, or stopped.
     fn wake(&'static self, handle: u64, due_us: u64) -> bool {
         let started = *self.started.get_or_init(|| {
             let made = std::thread::Builder::new().name(self.name.into()).spawn(move || self.run());
             if let Err(e) = &made {
                 tracing::warn!(
-                    "mip handles: no thread {} ({e}): an incomplete change is given up at once, a texture still to \
-                     make is made where its change completes",
+                    "mip handles: no thread {} ({e}): an incomplete change, or one whose texture is still to make, \
+                     is given up at once (the shown texture stays)",
                     self.name
                 );
             }
             made.is_ok()
         });
-        if started {
-            let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
-            let at = due.entry(handle).or_insert(due_us);
-            *at = (*at).min(due_us);
-            drop(due);
-            self.asked.notify_one();
+        if !started {
+            return false;
         }
-        started
+        let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped.load(Relaxed) {
+            return false;
+        }
+        let at = due.entry(handle).or_insert(due_us);
+        *at = (*at).min(due_us);
+        drop(due);
+        self.asked.notify_one();
+        true
     }
 
     /// The lane's thread: the work due, each with the handles' lock only
-    /// to take it and to apply it.
+    /// to take it and to apply it. At the device's removal it stops: what
+    /// is asked of it then is given up, and it is asked nothing more
+    /// ([`Lane::wake`]: given up at once, as with no thread).
     fn run(&'static self) {
         loop {
             let ready: Vec<u64> = {
@@ -2362,45 +2403,90 @@ impl Lane {
                     due = self.asked.wait_timeout(due, wait).unwrap_or_else(|e| e.into_inner()).0;
                 }
             };
+            if (self.removed)() {
+                let rest: Vec<u64> = {
+                    let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+                    self.stopped.store(true, Relaxed);
+                    std::mem::take(&mut *due).into_keys().collect()
+                };
+                tracing::warn!("mip handles: the device is removed; thread {} stops, its changes are given up", self.name);
+                for handle in ready.into_iter().chain(rest) {
+                    (self.work)(handle, self.make, true);
+                }
+                return;
+            }
             for handle in ready {
-                retry_one(handle, self.make);
+                (self.work)(handle, self.make, false);
             }
         }
     }
 }
 
 /// The retry (`make`: the making) of `handle`'s front change, if one is
-/// due.
-fn retry_one(handle: u64, make: bool) {
-    let job = with_mips(|m| {
-        // (A handle released since, or of another kind: nothing to retry,
-        // and no premise said for it.)
-        mip_record(m, handle).ok()?;
-        let r = record_in(&mut m.slots, handle).ok()?;
-        match take_retry(r, crate::host::now_us(), Hosted::for_handle, Some(make)) {
-            Ok(job) => Some(job),
+/// due; `give_up`: the change is given up instead (the device removed).
+fn retry_one(handle: u64, make: bool, give_up: bool) {
+    retry_one_in::<Hosted>(
+        handle,
+        make,
+        give_up,
+        crate::host::now_us(),
+        &mut |f| {
+            with_mips(|m| {
+                // (A handle released since, or of another kind: nothing to
+                // retry, and no premise said for it.)
+                if mip_record(m, handle).is_ok() {
+                    f(&mut m.store, &mut m.slots);
+                }
+            })
+        },
+        &|of, handle, due| lane(of).wake(handle, due),
+        &Hosted::for_handle,
+        &mut |upload| queue([upload]),
+    );
+}
+
+/// [`retry_one`], the handles' lock (`locked` runs its argument under it),
+/// the lanes (`wake(make, handle, due)`, [`Lane::wake`]), a new texture
+/// (`fresh`) and the upload queue given: the job taken under the lock, run
+/// with none, applied under it. A job of the other lane is asked of it
+/// (no thread there: the change goes on with none asked, and is given up
+/// as with no thread).
+#[allow(clippy::too_many_arguments)] // the lock's, the lanes' and the queue's
+fn retry_one_in<H: MipTexture>(
+    handle: u64, make: bool, give_up: bool, now_us: u64,
+    locked: &mut dyn FnMut(&mut dyn FnMut(&mut Store<H>, &mut [Slot<H>])), wake: &dyn Fn(bool, u64, u64) -> bool,
+    fresh: &dyn Fn(&Shape) -> Option<Arc<H>>, queue: &mut dyn FnMut(H::Upload),
+) {
+    let mut job = None;
+    locked(&mut |store, slots| {
+        let Ok(r) = record_in(slots, handle) else { return };
+        if give_up {
+            if let Some(c) = r.changes.front_mut().filter(|c| !c.out) {
+                (c.due_us, c.retained, c.tries) = (None, Vec::new(), RETRY_TRIES);
+            }
+            advance(store, handle, r);
+            return;
+        }
+        match take_retry(r, now_us, fresh, Some(make)) {
+            Ok(taken) => job = Some(taken),
             Err(Some((due, of))) => {
-                // (No thread for the other lane: given up, or made where it
-                // completes, as with no thread at all.)
-                if !lane(of).wake(handle, due) {
+                if !wake(of, handle, due) {
                     if let Some(c) = r.changes.front_mut() {
                         c.due_us = None;
                     }
-                    advance(&mut m.store, handle, r);
+                    advance(store, handle, r);
                 }
-                None
             }
-            Err(None) => {
-                advance(&mut m.store, handle, r);
-                None
-            }
+            Err(None) => advance(store, handle, r),
         }
     });
     let Some(job) = job else { return };
-    let got = run_retry(&job);
-    with_mips(|m| {
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        apply_retry(&mut m.store, handle, r, &job, got, |upload| queue([upload]));
+    let mut got = Some(run_retry(&job));
+    locked(&mut |store, slots| {
+        let Ok(r) = record_in(slots, handle) else { return };
+        if let Some(got) = got.take() {
+            apply_retry(store, handle, r, &job, got, &mut *queue);
+        }
     });
 }
 
@@ -2480,11 +2566,12 @@ fn complete<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>,
         #[cfg(feature = "diagnostics")]
         add(CARD_BYTES, bytes);
     }
-    // Made before it is shown (made ahead on the making lane; here only
-    // where that lane has no thread): never the drain's to make, which,
-    // short of memory, would show a texture its copies never reached.
-    // Refused: the shown texture stays ([`advance`] says it).
-    if !hosted.is_made() && !hosted.make_resource() {
+    // Made before it is shown, on the making lane, never here under the
+    // handles' lock, nor by the drain, which, short of memory, would show a
+    // texture its copies never reached. Not made (that lane has no thread,
+    // or the host refused it): given up, the shown texture stays
+    // ([`advance`] says it).
+    if !hosted.is_made() {
         return false;
     }
     H::exchange(handle, r, c.first, shape.clone(), hosted.clone(), subresources);
@@ -4743,12 +4830,13 @@ mod coverage_tests {
         assert!(r.changes.is_empty());
     }
 
-    /// Finding 5: with no retry thread, a drop's texture is still made
-    /// before it is shown (on the completing thread), and one the host
-    /// refuses keeps the shown texture (83a's give-up), never a texture
-    /// the drain would make and its copies miss.
+    /// Finding 5, and review r2 N4: with no thread for its lane, a drop is
+    /// given up as 83a gives up a change it cannot show (the shown texture
+    /// stays), and its texture is never made where it completes, under the
+    /// handles' lock; one the host refuses too. Never a texture the drain
+    /// would make and its copies miss.
     #[test]
-    fn with_no_retry_thread_a_drop_is_made_before_shown_or_given_up() {
+    fn with_no_making_thread_a_drop_is_given_up_not_made_under_the_lock() {
         for refused in [false, true] {
             let mut store = Store::default();
             let mut r = initial(&mut store, 1);
@@ -4762,13 +4850,9 @@ mod coverage_tests {
             r.changes[0].issued = true;
             advance(&mut store, 1, &mut r);
             assert!(r.changes.is_empty());
-            if refused {
-                assert!(r.retry && !old.replaced.get() && texture.shows.get() == 0);
-                assert_eq!(r.shown.as_ref().unwrap().0, 2);
-            } else {
-                assert!(texture.made.get() && texture.shows.get() == 1);
-                assert_eq!(r.shown.as_ref().unwrap().0, 3);
-            }
+            assert!(r.retry && !old.replaced.get() && texture.shows.get() == 0, "refused {refused}");
+            assert_eq!(r.shown.as_ref().unwrap().0, 2);
+            assert!(!texture.made.get() && !texture.unmade.get(), "a texture made under the handles' lock");
         }
     }
 
@@ -4804,6 +4888,222 @@ mod coverage_tests {
         settle(&mut store_b, &mut b);
         assert!(b.changes.is_empty() && !b.retry);
         assert_eq!(b.shown.as_ref().unwrap().0, 0);
+    }
+
+    /// Review r2 N3: the cap counts the bytes kept again after each change
+    /// given up. Giving up the oldest change lets the handle's next change
+    /// fail too (no thread for its retry), and its bytes go with it: the
+    /// bytes are then under the cap, and the other handle's change, newer,
+    /// keeps waiting for its retry.
+    #[test]
+    fn the_cap_counts_again_after_each_change_given_up() {
+        let (mut store_a, mut store_b) = (Store::default(), Store::default());
+        let mut a = initial(&mut store_a, 1);
+        request_levels(&mut store_a, &mut a, 1);
+        let _ = land_all(&mut a.changes[0], 0, Failure::Staging);
+        advance(&mut store_a, 1, &mut a);
+        request_levels(&mut store_a, &mut a, 0);
+        let _ = land_all(&mut a.changes[1], 0, Failure::Staging);
+        a.changes[1].hosted.as_ref().unwrap().no_thread.set(true);
+        advance(&mut store_a, 1, &mut a);
+        assert!(a.changes.len() == 2 && a.changes[0].due_us.is_some() && !a.changes[1].retained.is_empty());
+        let mut b = initial(&mut store_b, 1);
+        request_levels(&mut store_b, &mut b, 0);
+        let _ = land_all(&mut b.changes[0], 0, Failure::Staging);
+        advance(&mut store_b, 1, &mut b);
+        let kept_b: u64 = b.changes[0].retained.iter().map(Retained::len).sum();
+        assert_eq!(cap_retained(&mut store_a, vec![(1, &mut a), (2, &mut b)], kept_b), 1, "one change given up");
+        assert!(a.changes.is_empty() && a.retry);
+        assert!(b.changes[0].due_us.is_some() && !b.changes[0].retained.is_empty(), "the newer change waits");
+    }
+
+    /// Review r2 N5: the cap through [`landed_in`], as [`landed`] calls it
+    /// under the handles' lock, with the bytes kept counted by each kept
+    /// buffer ([`Retained::counted`], a count of this test's own): a read
+    /// that takes the bytes over the cap gives up the change that kept
+    /// bytes first; the count follows every kept buffer let go.
+    #[test]
+    fn a_landing_over_the_cap_gives_up_the_oldest_change() {
+        static KEPT: AtomicU64 = AtomicU64::new(0);
+        let (mut store, mut store_b) = (Store::default(), Store::default());
+        let mut a = initial(&mut store, 1);
+        let mut b = initial(&mut store_b, 1);
+        let shape = crate::texevents::handle_shape(&range(1).desc, 0).unwrap();
+        let reads = level_reads(&shape, 0, 2);
+        assert_eq!(reads.len(), 2);
+        for (store, r) in [(&mut store, &mut a), (&mut store_b, &mut b)] {
+            request_levels(store, r, 0);
+            (r.changes[0].issued, r.changes[0].open) = (true, reads.len() as u32);
+        }
+        let old_a = a.shown.as_ref().unwrap().2.clone();
+        let mut slots = vec![Slot { generation: 1, record: Some(a) }, Slot { generation: 1, record: Some(b) }];
+        let (ha, hb) = (handle_of(0, 1), handle_of(1, 1));
+        let cap = 2 * reads[0].1 - 1;
+        let mut uploads = Vec::new();
+        let mut land_one = |store: &mut Store<Fake>, slots: &mut Vec<Slot<Fake>>, handle: u64, read: usize, fail: Failure| {
+            let r = record_in(slots, handle).unwrap();
+            let c = &r.changes[0];
+            let (id, shape, hosted, new, origin) =
+                (c.id, c.shape.clone().unwrap(), c.hosted.clone().unwrap(), c.new, (r.range.kind, r.range.shifted));
+            hosted.fail.set(fail);
+            let (offset, len) = reads[read];
+            let memory = Memory::heap(len as usize);
+            // SAFETY: a heap block of `len` zeroed bytes, all "landed".
+            let d = detile(&shape, &hosted, new, offset, unsafe { memory.bytes() }, false, None, DETILED_BYTES, false);
+            let keep = d.retry.then(|| Retained::counted(memory.clone(), offset, &KEPT));
+            landed_in(store, &mut slots[..], handle, id, d, origin, keep, || KEPT.load(Relaxed), cap, |u| uploads.push(u));
+        };
+        land_one(&mut store, &mut slots, ha, 0, Failure::Staging);
+        land_one(&mut store, &mut slots, ha, 1, Failure::None);
+        assert_eq!(KEPT.load(Relaxed), reads[0].1, "under the cap: kept");
+        land_one(&mut store, &mut slots, hb, 0, Failure::Staging);
+        // Over the cap: the older change given up, its bytes let go.
+        assert_eq!(KEPT.load(Relaxed), reads[0].1);
+        let a = slots[0].record.as_mut().unwrap();
+        assert!(a.changes.is_empty() && a.retry);
+        assert!(Arc::ptr_eq(&old_a, &a.shown.as_ref().unwrap().2) && !old_a.replaced.get());
+        land_one(&mut store, &mut slots, hb, 1, Failure::None);
+        let b = slots[1].record.as_mut().unwrap();
+        assert!(b.changes[0].due_us.is_some() && !b.changes[0].retained.is_empty());
+        b.changes[0].hosted.as_ref().unwrap().fail.set(Failure::None);
+        settle(&mut store_b, b);
+        assert!(b.changes.is_empty() && !b.retry);
+        assert_eq!(b.shown.as_ref().unwrap().0, 0);
+        assert_eq!(KEPT.load(Relaxed), 0, "every kept buffer let go is counted out");
+    }
+
+    /// [`retry_one_in`] under a lock of this test's (one thread): what the
+    /// lane thread runs for a handle.
+    fn retry_one_here(
+        store: &mut Store<Fake>, slots: &mut [Slot<Fake>], handle: u64, make: bool, give_up: bool,
+        wake: &dyn Fn(bool, u64, u64) -> bool,
+    ) -> Vec<Upload> {
+        let mut uploads = Vec::new();
+        retry_one_in(handle, make, give_up, u64::MAX, &mut |f| f(&mut *store, &mut *slots), wake, &fresh_ok, &mut |u| {
+            uploads.push(u)
+        });
+        uploads
+    }
+
+    /// Review r2 N5: a lane's work for a handle ([`retry_one_in`], as
+    /// [`retry_one`] runs it). A job of the other lane is asked of that
+    /// lane and not run; the right lane takes it, runs it with no lock and
+    /// applies it (the growth shown whole); with no thread on the other
+    /// lane the change is given up as with no thread; at the device's
+    /// removal a waiting change is given up at once, the shown texture
+    /// staying.
+    #[test]
+    fn retry_one_runs_its_lanes_job_and_passes_the_others_on() {
+        let asked = RefCell::new(Vec::new());
+        let yes = |of: bool, handle: u64, _: u64| {
+            asked.borrow_mut().push((of, handle));
+            true
+        };
+        let no = |_: bool, _: u64, _: u64| false;
+        let h = handle_of(0, 1);
+
+        // A growth waiting for its retry, asked of the making lane.
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        request_levels(&mut store, &mut r, 0);
+        let _ = land_all(&mut r.changes[0], 0, Failure::Staging);
+        advance(&mut store, 1, &mut r);
+        let mut slots = vec![Slot { generation: 1, record: Some(r) }];
+        assert!(retry_one_here(&mut store, &mut slots, h, true, false, &yes).is_empty());
+        assert_eq!(*asked.borrow(), [(false, h)], "passed to the retry lane");
+        let r = slots[0].record.as_mut().unwrap();
+        assert!(r.changes[0].due_us.is_some() && !r.changes[0].out);
+        // The retry lane: run and applied, shown whole.
+        r.changes[0].hosted.as_ref().unwrap().fail.set(Failure::None);
+        assert!(!retry_one_here(&mut store, &mut slots, h, false, false, &yes).is_empty());
+        let r = slots[0].record.as_ref().unwrap();
+        assert!(r.changes.is_empty() && !r.retry);
+        assert_eq!(r.shown.as_ref().unwrap().0, 0);
+
+        // A drop waiting for its texture, asked of the retry lane, with no
+        // thread on the making lane.
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        request_levels(&mut store, &mut r, 3);
+        r.changes[0].issued = true;
+        advance(&mut store, 1, &mut r);
+        r.changes[0].hosted.as_ref().unwrap().no_thread.set(true);
+        let mut slots = vec![Slot { generation: 1, record: Some(r) }];
+        assert!(retry_one_here(&mut store, &mut slots, h, false, false, &no).is_empty());
+        let r = slots[0].record.as_ref().unwrap();
+        assert!(r.changes.is_empty() && r.retry);
+        assert_eq!(r.shown.as_ref().unwrap().0, 2);
+
+        // The device removed: a growth waiting for its retry is given up.
+        let mut store = Store::default();
+        let mut r = initial(&mut store, 1);
+        let old = r.shown.as_ref().unwrap().2.clone();
+        request_levels(&mut store, &mut r, 0);
+        let (_, kept) = land_all(&mut r.changes[0], 0, Failure::Staging);
+        advance(&mut store, 1, &mut r);
+        let mut slots = vec![Slot { generation: 1, record: Some(r) }];
+        assert!(retry_one_here(&mut store, &mut slots, h, false, true, &yes).is_empty());
+        let r = slots[0].record.as_ref().unwrap();
+        assert!(r.changes.is_empty() && r.retry && !old.replaced.get());
+        assert!(kept.iter().all(|m| m.upgrade().is_none()), "its kept bytes let go");
+    }
+
+    static LANE_RELEASE: AtomicBool = AtomicBool::new(false);
+    static LANE_REMOVED: AtomicBool = AtomicBool::new(false);
+    static LANE_DONE: Mutex<Vec<(u64, bool, bool, u64)>> = Mutex::new(Vec::new());
+    static TEST_RETRY_LANE: Lane = Lane::new("test-mip-retry", false, lane_work, lane_removed);
+    static TEST_MAKE_LANE: Lane = Lane::new("test-mip-make", true, lane_work, lane_removed);
+
+    /// The lanes' work in [`lanes_run_on_threads_of_their_own`]: handle 1's
+    /// retry runs until the test lets it go (at most 10 s).
+    fn lane_work(handle: u64, make: bool, give_up: bool) {
+        if handle == 1 && !give_up {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !LANE_RELEASE.load(Relaxed) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        LANE_DONE.lock().unwrap().push((handle, make, give_up, crate::host::now_us()));
+    }
+
+    fn lane_removed() -> bool {
+        LANE_REMOVED.load(Relaxed)
+    }
+
+    fn lane_done(handle: u64) -> (bool, bool, u64) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(&(_, make, give_up, at)) = LANE_DONE.lock().unwrap().iter().find(|d| d.0 == handle) {
+                return (make, give_up, at);
+            }
+            assert!(std::time::Instant::now() < until, "handle {handle} not run by its lane");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Review r2 N3/N5: the lanes on threads of their own ([`Lane::wake`],
+    /// [`Lane::run`]): a making runs while a retry on the other lane is
+    /// still running (a drop never waits behind a retry); work due later
+    /// runs no sooner; at the device's removal the lane gives up what it
+    /// is asked and stops, and is asked nothing more (given up at once).
+    #[test]
+    fn lanes_run_on_threads_of_their_own() {
+        assert!(TEST_RETRY_LANE.wake(1, 0));
+        assert!(TEST_MAKE_LANE.wake(2, 0));
+        let (make, give_up, _) = lane_done(2);
+        assert!(make && !give_up);
+        assert!(!LANE_DONE.lock().unwrap().iter().any(|d| d.0 == 1), "the retry still runs");
+        let at = crate::host::now_us() + 30_000;
+        assert!(TEST_MAKE_LANE.wake(3, at));
+        assert!(lane_done(3).2 >= at, "run before it was due");
+        LANE_REMOVED.store(true, Relaxed);
+        assert!(TEST_MAKE_LANE.wake(4, 0));
+        let (make, give_up, _) = lane_done(4);
+        assert!(make && give_up, "given up at the removal");
+        assert!(!TEST_MAKE_LANE.wake(5, 0), "a stopped lane is asked nothing");
+        LANE_RELEASE.store(true, Relaxed);
+        let (make, _, _) = lane_done(1);
+        assert!(!make);
     }
 
     /// Finding 3: a texture's making and a retry are taken on lanes (threads)
