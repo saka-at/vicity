@@ -74,8 +74,19 @@ pub fn save(path: &Path, updates: &BTreeMap<String, String>) -> io::Result<Entri
         text.push_str(v);
         text.push_str("\r\n");
     }
-    let tmp = path.with_extension("ini.tmp");
-    fs::write(&tmp, text.as_bytes())?;
+    use io::Write;
+    let tmp = path.with_extension(format!(
+        "ini.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut file = fs::File::create_new(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     fs::rename(&tmp, path)?;
     Ok(entries)
 }

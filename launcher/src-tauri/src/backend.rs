@@ -133,6 +133,7 @@ impl App {
 #[serde(rename_all = "camelCase")]
 struct Boot {
     restored: bool,
+    last_addons: String,
     root: String,
     root_ok: bool,
     root_problem: Option<String>,
@@ -202,6 +203,11 @@ fn boot_of(app: &App) -> Boot {
         .and_then(|d| game::read_title(Path::new(d)));
     Boot {
         restored,
+        last_addons: if root_ok {
+            addons::last(&root)
+        } else {
+            String::new()
+        },
         version: game::version(&root),
         root: root.display().to_string(),
         root_ok,
@@ -291,6 +297,11 @@ fn tune_quiet(app: &App) -> bool {
     })
 }
 
+#[tauri::command]
+fn last_addons(app: State<'_, App>) -> Reply<String> {
+    Ok(addons::last(app.install()?))
+}
+
 /// Play: prepares and starts the game (see `start`), telling the window each
 /// step (`play-progress`). The game already running: the answer is the error
 /// "running" unless `force`, which ends it first (as the classic launcher's
@@ -298,6 +309,7 @@ fn tune_quiet(app: &App) -> bool {
 #[tauri::command]
 async fn play(
     handle: AppHandle,
+    selections: BTreeMap<String, String>,
     force: bool,
     detail_choices: BTreeMap<String, Vec<String>>,
 ) -> Reply<start::Started> {
@@ -378,8 +390,13 @@ async fn play(
         let report = |event: fetch::Progress| {
             let _ = h.emit("addon-progress", event);
         };
-        let (started, child) =
-            start::start_observed(&inp, &say, &start::Opts::default(), Some(&report))?;
+        let (started, child) = start::start_observed(
+            &inp,
+            &say,
+            &start::Opts::default(),
+            Some(&report),
+            Some(&selections),
+        )?;
         if let Ok(mut g) = app.game.lock() {
             *g = Some(child);
         }
@@ -2347,6 +2364,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             boot,
             save_settings,
+            last_addons,
             set_language,
             check_game_dir,
             play,

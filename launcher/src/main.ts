@@ -1,4 +1,5 @@
 import { binding, keycap, mouse, mouseLegend, mouseNames, settingHelp, shortcuts } from "./inputs";
+import { persistence } from "./persistence";
 import { bindDepth, landscapes, ribbon } from "./depth";
 import { searchIndex, type SearchEntry } from "./search";
 import { options } from "./options";
@@ -28,7 +29,7 @@ interface Auto { profile: string; upscaler: string; why: string[] }
 interface Pick { key: string; value: string; why: string }
 interface Recommendation { signature: string; picks: Pick[]; notes: string[] }
 interface Title { exe: string; titleId: string }
-interface Boot { restored?: boolean; detailPresets: Presets; root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
+interface Boot { restored?: boolean; lastAddons?: string; detailPresets: Presets; root: string; rootOk: boolean; rootProblem: string | null; version: string; launcherVersion: string; settings: Record<string, string>; title: Title | null; hardware: Hardware; auto: Auto; recommend: Recommendation; support: boolean }
 interface CacheInfo { path: string; bytes: number; files: number; hasPipelines: boolean }
 /** The shader compile's progress (`compile-progress`): a step before it runs, then the count. */
 interface Step { say: string; done: number; total: number; secs: number }
@@ -303,11 +304,19 @@ function set(key: string, value: string) {
   clearTimeout(saveTimer);
   saveTimer = window.setTimeout(flush, 250);
 }
+const persist = persistence(pending, values => call<void>("save_settings", { values }));
+let unsaved = "";
 async function flush() {
-  const batch = { ...pending };
-  for (const k of Object.keys(batch)) delete pending[k];
-  if (!Object.keys(batch).length) return;
-  try { await call("save_settings", { values: batch }); } catch (e) { toast(String(e), true); }
+  try {
+    await persist();
+    if (unsaved) { unsaved = ""; render(); }
+    return true;
+  } catch (e) {
+    unsaved = t("ui.play.unsaved") + " " + String(e);
+    toast(unsaved, true);
+    render();
+    return false;
+  }
 }
 
 const ICON_OK = '<svg viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></svg>';
@@ -868,6 +877,8 @@ function hero(): string {
       <div class="statusline" role="status">${esc(headline)}</div>
       <h1 class="display" aria-label="ViCity">Vi<span>City</span></h1>
       ${lede ? `<p class="lede">${esc(lede)}</p>` : ""}
+      ${unsaved ? `<p role="alert">${esc(unsaved)}</p>` : ""}
+      ${boot.lastAddons ? `<details><summary>${esc(t("ui.play.addons"))}</summary><p>${esc(boot.lastAddons)}</p></details>` : ""}
       <div class="shortcuts">
         ${compiling ? `<div class="compile-action">${compRead()}
             <button type="button" class="compile-stop" data-stop-compile ${compiling.stopping ? "disabled" : ""} title="${esc(t("ui.common.stop"))}">${ICON_STOP}<span>${esc(t("ui.common.stop"))}</span></button>
@@ -4417,20 +4428,24 @@ async function doPlay() {
   progress = "";
   render();
   clearTimeout(saveTimer);
-  await flush();
   try {
+    const submit = async (force: boolean): Promise<Started | false> => {
+      if (!await flush()) return false;
+      const { Mods, ModMenu, Multiplayer } = values;
+      return call<Started>("play", { force, detailChoices: detailChoices(), selections: { Mods, ModMenu, Multiplayer } });
+    };
     // The backend checks the game files again: changed since the question above, it refuses ("game-files") and
     // the new set is asked about. False: not accepted.
     const play = async (f: boolean): Promise<Started | false> => {
       try {
-        return await call<Started>("play", { force: f, detailChoices: detailChoices() });
+        return await submit(f);
       } catch (e) {
         if (String(e) !== "game-files") throw e;
         asking = true;
         const go = await filesGate().finally(() => (asking = false));
         if (!go) return false;
         try {
-          return await call<Started>("play", { force: f, detailChoices: detailChoices() });
+          return await submit(f);
         } catch (e2) {
           throw String(e2) === "game-files" ? t("ui.playrun.files_changed") : e2;
         }
@@ -4461,6 +4476,7 @@ async function doPlay() {
   } catch (e) {
     toast(String(e), true);
   } finally {
+    boot.lastAddons = await call<string>("last_addons").catch(() => boot.lastAddons);
     launching = false;
     progress = "";
     transfer = null;

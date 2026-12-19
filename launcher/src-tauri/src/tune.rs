@@ -686,6 +686,9 @@ pub fn guarded(title_id: &str) -> Vec<String> {
     let mut v: Vec<String> = [
         "vicity.ini",
         "profiles.json",
+        ".vicity-vise.json",
+        ".vicity-vise-source.json",
+        ".vicity-last-addons.txt",
         "bin",
         "mods",
         "vise",
@@ -2611,6 +2614,9 @@ mod tests {
             "vicity.ini",
             "bin",
             "mods",
+            ".vicity-vise.json",
+            ".vicity-vise-source.json",
+            ".vicity-last-addons.txt",
             "data\\7952987A\\saves",
             "data\\7952987A\\settings.ini",
         ] {
