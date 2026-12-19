@@ -1298,6 +1298,16 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
     }
     // Held until everything is put back: another launcher leaves the copy alone meanwhile.
     let held = lock(root).map_err(|_| tr!("tune.elsewhere"))?;
+    // The saves' lock (the Saves page, Play, the classic launcher take it too), held to the end: nothing else changes
+    // the saves while they are copied, played with and put back.
+    let saves_held = match crate::saves::lock(root, &title.title_id) {
+        Ok(l) => l,
+        Err(e) => {
+            drop(held);
+            let _ = let_go(root);
+            return Err(e);
+        }
+    };
     if let Some(p) = recover_held(root, game::running)
         && !p.is_empty()
     {
@@ -1316,7 +1326,7 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
     };
     // A change of the saves cut short is finished or undone first: the guard copies the saves and puts that copy
     // back afterwards (a half-done change would come back with it).
-    if let Err(e) = crate::saves::recover_title(root, &title.title_id) {
+    if let Err(e) = crate::saves::recover_under(&saves_held, root, &title.title_id) {
         drop(held);
         let _ = let_go(root);
         return Err(e);
@@ -1371,6 +1381,7 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
         let opts = start::Opts {
             adjust: Some(&adjust),
             tune: true,
+            saves: Some(&saves_held),
         };
         // The report file is read by the developers: its line in English, the window's in the player's language.
         let (res, english) = crate::i18n::with_english(|| start::start_with(&inp, &|_| {}, &opts));

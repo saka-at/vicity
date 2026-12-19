@@ -1802,5 +1802,12 @@
   "ui.plan.ack.more.other": "und {n} weitere",
   "ui.plan.ack.ask": "Trotzdem verwenden? Deine jetzigen Saves werden zuerst gesichert, „Rückgängig“ funktioniert also weiterhin.",
   "ui.plan.ack.go": "Trotzdem verwenden",
-  "saves.other_interrupted": "Eine Änderung der Saves in {from} wurde abgebrochen und ist noch nicht abgeschlossen. Öffne einmal den Launcher dieser Installation, damit er sie abschließen kann, oder wähle eine andere Installation."
+  "saves.other_interrupted": "Eine Änderung der Saves in {from} wurde abgebrochen und ist noch nicht abgeschlossen. Öffne einmal den Launcher dieser Installation, damit er sie abschließen kann, oder wähle eine andere Installation.",
+  "saves.slot_identity": "{folder} ist nicht der Ordner, in dem das Spiel den Save {name} ablegt, daher würde das Spiel ihn nie lesen. Nichts wurde importiert.",
+  "saves.reserved_name": "Der Save-Ordner enthält {name} auf oberster Ebene, einen Namen, den ein Backup neben den Saves verwendet, daher kann er nicht vollständig gesichert werden. Nichts wurde geändert: Verschiebe {name} oder benenne es um und versuch es dann erneut.",
+  "saves.legacy_unclear": "Eine Änderung der Saves durch einen früheren Launcher wurde abgebrochen, und es ist unklar, welche Saves vollständig sind. Nichts wurde geändert. Deine Saves liegen in {folder}: die Save- und Speicherordner sowie die Ordner, die auf .vicity-old enden. Bewahre eine Kopie dieses Ordners auf; lösche dann entweder die Ordner, die auf .vicity-old enden (um die verwendeten Saves zu behalten), oder setze sie an die Stelle der Save- und Speicherordner (um zu ihnen zurückzukehren).",
+  "saves.linked": "{path} ist eine Verknüpfung zu einem anderen Ort. Der Launcher ändert keine Saves, die über eine Verknüpfung abgelegt sind: Nichts wurde geändert.",
+  "ui.plan.origin.list_bad": "Seine Dateiliste kann nicht gelesen werden oder widerspricht seinem Inhalt, daher lässt sich nichts darin bestätigen.",
+  "ui.plan.ack.list_bad": "Seine Dateiliste (vicity-manifest.json) kann nicht gelesen werden oder widerspricht sich selbst: Nichts darin lässt sich bestätigen, und der Spielspeicher bleibt, wie er ist.",
+  "ui.discover.read_failed": "Die Mod-Ordner der Installation konnten nicht gelesen werden"
 }

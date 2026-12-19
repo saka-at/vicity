@@ -1802,5 +1802,12 @@
   "ui.plan.ack.more.other": "et {n} autres",
   "ui.plan.ack.ask": "Les utiliser quand même ? Vos sauvegardes actuelles sont d'abord copiées, donc Annuler fonctionne toujours.",
   "ui.plan.ack.go": "Utiliser quand même",
-  "saves.other_interrupted": "Une modification des sauvegardes dans {from} a été interrompue et n'est pas encore terminée. Ouvrez une fois le launcher de cette installation pour qu'il puisse la terminer, ou choisissez une autre installation."
+  "saves.other_interrupted": "Une modification des sauvegardes dans {from} a été interrompue et n'est pas encore terminée. Ouvrez une fois le launcher de cette installation pour qu'il puisse la terminer, ou choisissez une autre installation.",
+  "saves.slot_identity": "{folder} n'est pas le dossier où le jeu range la sauvegarde nommée {name} : le jeu ne la lirait donc jamais. Rien n'a été importé.",
+  "saves.reserved_name": "Le dossier des sauvegardes contient {name} à sa racine, un nom qu'une copie utilise à côté des sauvegardes : il ne peut donc pas être copié en entier. Rien n'a été modifié : déplacez ou renommez {name}, puis réessayez.",
+  "saves.legacy_unclear": "Une modification des sauvegardes par un launcher précédent a été interrompue, et on ne sait pas quelles sauvegardes sont complètes. Rien n'a été modifié. Vos sauvegardes sont dans {folder} : les dossiers des sauvegardes et du stockage, et ceux qui se terminent par .vicity-old. Gardez une copie de ce dossier ; ensuite, supprimez les dossiers qui se terminent par .vicity-old (pour garder les sauvegardes utilisées) ou mettez-les à la place des dossiers des sauvegardes et du stockage (pour y revenir).",
+  "saves.linked": "{path} est un lien vers un autre emplacement. Le launcher ne modifie pas les sauvegardes conservées via un lien : rien n'a été modifié.",
+  "ui.plan.origin.list_bad": "Sa liste de fichiers est illisible ou contredit son contenu : rien de son contenu ne peut donc être confirmé.",
+  "ui.plan.ack.list_bad": "Sa liste de fichiers (vicity-manifest.json) est illisible ou se contredit : rien de son contenu ne peut être confirmé, et le stockage du jeu reste tel quel.",
+  "ui.discover.read_failed": "Impossible de lire les dossiers de mods de l’installation"
 }

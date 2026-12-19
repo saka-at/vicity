@@ -1802,5 +1802,12 @@
   "ui.plan.ack.more.other": "and {n} more",
   "ui.plan.ack.ask": "Use them anyway? Your saves now are backed up first, so Undo still works.",
   "ui.plan.ack.go": "Use anyway",
-  "saves.other_interrupted": "A change of the saves in {from} was cut short and is not finished yet. Open that install's launcher once so it can finish it, or pick another install."
+  "saves.other_interrupted": "A change of the saves in {from} was cut short and is not finished yet. Open that install's launcher once so it can finish it, or pick another install.",
+  "saves.slot_identity": "{folder} is not the folder the game keeps the save named {name} in, so the game would never read it. Nothing was imported.",
+  "saves.reserved_name": "The saves folder holds {name} at its top, a name a backup keeps beside the saves, so it cannot be backed up whole. Nothing was changed: move or rename {name}, then try again.",
+  "saves.legacy_unclear": "A change of the saves by an earlier launcher was cut short, and it is not clear which saves are whole. Nothing was changed. Your saves are in {folder}: the saves and storage folders, and the ones ending in .vicity-old. Keep a copy of that folder; then either delete the folders ending in .vicity-old (to keep the saves in use) or put them in place of the saves and storage folders (to go back to them).",
+  "saves.linked": "{path} is a link to another place. The launcher does not change saves kept through a link: nothing was changed.",
+  "ui.plan.origin.list_bad": "Its list of files cannot be read, or contradicts what is in it, so nothing in it can be confirmed.",
+  "ui.plan.ack.list_bad": "Its list of files (vicity-manifest.json) cannot be read or contradicts itself: nothing in it can be confirmed, and the game's storage is left as it is.",
+  "ui.discover.read_failed": "Could not read the install's mod folders"
 }

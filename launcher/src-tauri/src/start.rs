@@ -254,6 +254,10 @@ pub(crate) fn saves_for_play(root: &Path, title_id: &str) -> R<Option<crate::sav
 /// (restoring it undoes this), and the folders are swapped with a journal.
 fn install_bundled_save(lock: &crate::saves::Lock, root: &Path, title_id: &str) -> R<()> {
     let here = root.join("data").join(title_id);
+    // The saves or the storage linked to another place: left as they are (a folder would take the link's place).
+    if crate::saves::linked(&here).is_some() {
+        return Ok(());
+    }
     let saves = here.join("saves");
     let mut dirs = Vec::new();
     all_dirs(&saves, &mut dirs);
@@ -334,6 +338,10 @@ fn backup_saves(root: &Path, title_id: &str) {
     let dir = root.join("data").join(title_id);
     let saves = dir.join("saves");
     if !fs::read_dir(&saves).is_ok_and(|mut rd| rd.next().is_some()) {
+        return;
+    }
+    // (A name its list would take the place of: no copy, rather than one that leaves a file out.)
+    if crate::saves::reserved_in(&saves).is_some() {
         return;
     }
     let bk = dir.join("auto-backups");
@@ -570,6 +578,9 @@ pub struct Opts<'a> {
     /// A Tune run: no rolling save backup (Tune keeps a copy of the saves itself and puts them back, and six
     /// starts would push the player's three backups out).
     pub tune: bool,
+    /// The saves' lock, held by the caller (Tune, the Benchmark) for all its runs: the start uses it instead of
+    /// taking its own.
+    pub saves: Option<&'a crate::saves::Lock>,
 }
 
 /// Prepares and starts the game. `say` reports each step for the window.
@@ -630,7 +641,14 @@ pub fn start_observed(
     say(&tr!("start.preparing_cache"));
     let cache = initialize_cache(inp, &mut s, say);
     // (Held until the game is started: nothing changes the saves meanwhile.)
-    let _saves = saves_for_play(root, &title.title_id)?;
+    let _saves = match opts.saves {
+        Some(held) => {
+            crate::saves::recover_under(held, root, &title.title_id)?;
+            install_bundled_save(held, root, &title.title_id)?;
+            None
+        }
+        None => saves_for_play(root, &title.title_id)?,
+    };
 
     let mut p = launch::plan(hw, &s, &ctx(root, hw));
     if p.env
@@ -1074,6 +1092,41 @@ mod tests {
                 .flatten()
                 .any(|e| e.file_name().to_string_lossy().starts_with("save-backup-"))
         );
+    }
+
+    /// Saves kept through a junction (to another drive): Play's bundled save never takes the link's place, and
+    /// nothing behind the link is touched.
+    #[cfg(windows)]
+    #[test]
+    fn a_bundled_save_never_takes_the_place_of_linked_saves() {
+        let t = tmp("save-linked");
+        let root = t.0.clone();
+        bundled_zip(&root);
+        let dir = root.join("data").join("1A2B");
+        fs::create_dir_all(&dir).unwrap();
+        let outside = root.join("elsewhere");
+        let cont = "0009000000000001/00000000-0000-0000-0000-00001a2b";
+        let settings = outside.join(format!("{cont}/SettingsProfileSettings~x/v1/0"));
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, b"my settings").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(dir.join("saves"))
+            .arg(&outside)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(made);
+        saves_for_play(&root, "1A2B").unwrap();
+        assert_eq!(fs::read(&settings).unwrap(), b"my settings");
+        assert!(
+            fs::symlink_metadata(dir.join("saves"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!outside.join(format!("{cont}/SARC0001~slot")).exists());
     }
 
     #[test]

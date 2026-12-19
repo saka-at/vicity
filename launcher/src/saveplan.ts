@@ -9,9 +9,18 @@ export interface SavePlan {
   token: string; mode: SaveMode; origin: string; checked: number; differ: number; extra: number; problems: string[];
   /** It cannot be confirmed complete: applying it takes a second, separate confirmation naming what is wrong. */
   ack: boolean; from: string;
+  /** Its list of files cannot be read, or contradicts what it holds (then `problems` starts with the list). */
+  listBad: boolean;
   slots: PlanSlot[]; profiles: PlanPart[]; other: PlanPart; storage: PlanPart; choices: PlanSlotInfo[];
   changes: number; backup: boolean; warnings: string[];
 }
+/** What the second confirmation names: the list itself when it cannot be trusted, then every path missing or
+ *  changed, then every path not on the list. All of them: the window shows each before anything is used. */
+export function ackParts(p: SavePlan): { listBad: boolean; differ: string[]; extra: string[] } {
+  const off = p.listBad ? 1 : 0;
+  return { listBad: p.listBad, differ: p.problems.slice(off, off + p.differ), extra: p.problems.slice(off + p.differ) };
+}
+
 /** Where the saves come from: a backup here, a zip or folder, another install, a preset, or an Undo. */
 export type PlanKind = "restore" | "import" | "other" | "preset" | "undo";
 

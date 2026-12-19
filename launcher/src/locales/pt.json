@@ -1802,5 +1802,12 @@
   "ui.plan.ack.more.other": "e mais {n}",
   "ui.plan.ack.ask": "Usar mesmo assim? Antes, é feito um backup dos seus saves atuais, então Desfazer continua funcionando.",
   "ui.plan.ack.go": "Usar mesmo assim",
-  "saves.other_interrupted": "Uma alteração dos saves em {from} foi interrompida e ainda não foi concluída. Abra o launcher dessa instalação uma vez para que ele possa concluí-la, ou escolha outra instalação."
+  "saves.other_interrupted": "Uma alteração dos saves em {from} foi interrompida e ainda não foi concluída. Abra o launcher dessa instalação uma vez para que ele possa concluí-la, ou escolha outra instalação.",
+  "saves.slot_identity": "{folder} não é a pasta em que o jogo guarda o save chamado {name}, então o jogo nunca o leria. Nada foi importado.",
+  "saves.reserved_name": "A pasta de saves tem {name} no nível superior, um nome que um backup usa ao lado dos saves, então não é possível fazer o backup dela inteira. Nada foi alterado: mova ou renomeie {name} e tente de novo.",
+  "saves.legacy_unclear": "Uma alteração dos saves feita por um launcher anterior foi interrompida, e não está claro quais saves estão completos. Nada foi alterado. Seus saves estão em {folder}: as pastas de saves e de armazenamento, e as que terminam em .vicity-old. Guarde uma cópia dessa pasta; depois, apague as pastas que terminam em .vicity-old (para ficar com os saves em uso) ou coloque-as no lugar das pastas de saves e de armazenamento (para voltar a eles).",
+  "saves.linked": "{path} é um link para outro local. O launcher não altera saves guardados por meio de um link: nada foi alterado.",
+  "ui.plan.origin.list_bad": "A lista de arquivos dele não pode ser lida ou contradiz o que há nele, então nada nele pode ser confirmado.",
+  "ui.plan.ack.list_bad": "A lista de arquivos dele (vicity-manifest.json) não pode ser lida ou se contradiz: nada nele pode ser confirmado, e o armazenamento do jogo fica como está.",
+  "ui.discover.read_failed": "Não foi possível ler as pastas de mods da instalação"
 }

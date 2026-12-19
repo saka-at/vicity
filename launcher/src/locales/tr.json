@@ -1802,5 +1802,12 @@
   "ui.plan.ack.more.other": "ve {n} tane daha",
   "ui.plan.ack.ask": "Yine de kullanılsın mı? Şu anki kayıtların önce yedeklenir, yani Geri al yine çalışır.",
   "ui.plan.ack.go": "Yine de kullan",
-  "saves.other_interrupted": "{from} içindeki kayıtlarda bir değişiklik yarıda kesildi ve henüz tamamlanmadı. Tamamlayabilmesi için o kurulumun başlatıcısını bir kez aç ya da başka bir kurulum seç."
+  "saves.other_interrupted": "{from} içindeki kayıtlarda bir değişiklik yarıda kesildi ve henüz tamamlanmadı. Tamamlayabilmesi için o kurulumun başlatıcısını bir kez aç ya da başka bir kurulum seç.",
+  "saves.slot_identity": "{folder}, oyunun {name} adlı kaydı tuttuğu klasör değil, bu yüzden oyun onu hiçbir zaman okumaz. Hiçbir şey içe aktarılmadı.",
+  "saves.reserved_name": "Kayıt klasörünün en üst düzeyinde {name} var; bu, bir yedeğin kayıtların yanında kullandığı bir ad, bu yüzden klasör bütün olarak yedeklenemiyor. Hiçbir şey değiştirilmedi: {name} öğesini taşı ya da yeniden adlandır, sonra yeniden dene.",
+  "saves.legacy_unclear": "Daha önceki bir başlatıcının kayıtlarda yaptığı bir değişiklik yarıda kesildi ve hangi kayıtların eksiksiz olduğu belli değil. Hiçbir şey değiştirilmedi. Kayıtların {folder} içinde: kayıt ve depolama klasörleri ile adı .vicity-old ile bitenler. Bu klasörün bir kopyasını sakla; sonra ya .vicity-old ile biten klasörleri sil (kullanımdaki kayıtları tutmak için) ya da onları kayıt ve depolama klasörlerinin yerine koy (onlara geri dönmek için).",
+  "saves.linked": "{path} başka bir yere giden bir bağlantı. Başlatıcı, bir bağlantı üzerinden tutulan kayıtları değiştirmez: hiçbir şey değiştirilmedi.",
+  "ui.plan.origin.list_bad": "Dosya listesi okunamıyor ya da içindekilerle çelişiyor, bu yüzden içindeki hiçbir şey doğrulanamaz.",
+  "ui.plan.ack.list_bad": "Dosya listesi (vicity-manifest.json) okunamıyor ya da kendisiyle çelişiyor: içindeki hiçbir şey doğrulanamaz ve oyun depolaması olduğu gibi bırakılır.",
+  "ui.discover.read_failed": "Kurulumun mod klasörleri okunamadı"
 }

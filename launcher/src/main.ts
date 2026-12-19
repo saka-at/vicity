@@ -15,7 +15,7 @@ import { detailState, type Presets } from "./detail";
 import { noPickHeading, noPickReason, tuneRow, type TuneReport, type TuneRun } from "./tune";
 import { displayPlan, outputModes, outputPatch } from "./display";
 import { logo } from "./logo";
-import { canApply, changing, modesFor, planRows, type PlanKind, type PlanRow, type PlanSlotInfo, type SaveMode, type SavePlan } from "./saveplan";
+import { ackParts, canApply, changing, modesFor, planRows, type PlanKind, type PlanRow, type PlanSlotInfo, type SaveMode, type SavePlan } from "./saveplan";
 import guides from "./guides.json";
 import catalog from "./discover.json";
 import compatData from "./compat.json";
@@ -104,7 +104,7 @@ function demoPlan() {
   const [auto, , imported, night] = demoSaves().slots;
   const part = (name: string, action: string) => ({ name, action, filesBefore: 2, filesAfter: 2, sizeBefore: 41_000, sizeAfter: 41_000 });
   return {
-    token: "demo", mode: "full", origin: "manifest", checked: 9, differ: 0, extra: 0, problems: [], ack: false, from: "",
+    token: "demo", mode: "full", origin: "manifest", checked: 9, differ: 0, extra: 0, problems: [], listBad: false, ack: false, from: "",
     slots: [
       { slot: auto.slot, action: "replace", before: auto, after: { ...auto, percent: 6.1, saved: auto.saved - 7200 }, sizeBefore: 1_900_000, sizeAfter: 1_850_000 },
       { slot: imported.slot, action: "same", before: imported, after: imported, sizeBefore: 2_100_000, sizeAfter: 2_100_000 },
@@ -2423,7 +2423,7 @@ function partName(name: string): string {
 function originText(p: SavePlan): string {
   switch (p.origin) {
     case "manifest": return tn("ui.plan.origin.manifest", p.checked);
-    case "damaged": return t("ui.plan.origin.damaged", { bad: p.differ, extra: p.extra, n: p.checked });
+    case "damaged": return p.listBad ? t("ui.plan.origin.list_bad") : t("ui.plan.origin.damaged", { bad: p.differ, extra: p.extra, n: p.checked });
     case "legacy": return t("ui.plan.origin.legacy");
     case "install": return t("ui.plan.origin.install", { from: p.from });
     default: return t("ui.plan.origin.found");
@@ -2466,15 +2466,21 @@ function planBody(p: SavePlan | null, err: string, mode: SaveMode, slot: string,
     ${notes.map((n) => `<p class="fine">${esc(n)}</p>`).join("")}`;
 }
 
-/** The second confirmation of a source that cannot be confirmed complete: what is missing, changed or not listed. */
+/** Paths shown at once in the second confirmation; the rest open with one click. */
+const ACK_SHOWN = 20;
+
+/** The second confirmation of a source that cannot be confirmed complete: every path missing, changed or not listed
+ *  (the first ones shown, all of them a click away), before anything is used. */
 function ackHtml(p: SavePlan): string {
-  const shownDiffer = p.problems.slice(0, Math.min(p.differ, p.problems.length));
-  const shownExtra = p.problems.slice(shownDiffer.length);
-  const list = (key: string, paths: string[], total: number) => !total ? ""
-    : `<p>${esc(t(key))}</p><ul>${paths.map((x) => `<li><code>${esc(x)}</code></li>`).join("")}${total > paths.length ? `<li>${esc(tn("ui.plan.ack.more", total - paths.length))}</li>` : ""}</ul>`;
+  const { differ, extra } = ackParts(p);
+  const li = (paths: string[]) => paths.map((x) => `<li><code>${esc(x)}</code></li>`).join("");
+  const list = (key: string, paths: string[]) => !paths.length ? ""
+    : `<p>${esc(t(key))}</p><ul>${li(paths.slice(0, ACK_SHOWN))}</ul>${paths.length > ACK_SHOWN
+      ? `<details><summary>${esc(tn("ui.plan.ack.more", paths.length - ACK_SHOWN))}</summary><ul>${li(paths.slice(ACK_SHOWN))}</ul></details>` : ""}`;
   return `<p><b>${esc(t("ui.plan.ack.lead"))}</b></p>
     ${p.origin === "legacy" ? `<p>${esc(t("ui.plan.ack.legacy"))}</p>` : ""}
-    ${list("ui.plan.ack.differ", shownDiffer, p.differ)}${list("ui.plan.ack.extra", shownExtra, p.extra)}
+    ${p.listBad ? `<p>${esc(t("ui.plan.ack.list_bad"))}</p>` : ""}
+    ${list("ui.plan.ack.differ", differ)}${list("ui.plan.ack.extra", extra)}
     <p>${esc(t("ui.plan.ack.ask"))}</p>`;
 }
 

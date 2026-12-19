@@ -1802,5 +1802,12 @@
   "ui.plan.ack.more.other": "还有 {n} 项",
   "ui.plan.ack.ask": "仍要使用吗？会先备份你现在的存档，因此“撤销”仍然可用。",
   "ui.plan.ack.go": "仍要使用",
-  "saves.other_interrupted": "{from} 中的一次存档更改被中断，尚未完成。请打开一次该安装的启动器，让它完成此更改，或选择另一个安装。"
+  "saves.other_interrupted": "{from} 中的一次存档更改被中断，尚未完成。请打开一次该安装的启动器，让它完成此更改，或选择另一个安装。",
+  "saves.slot_identity": "{folder} 不是游戏存放名为 {name} 的存档的文件夹，因此游戏永远不会读取它。未导入任何内容。",
+  "saves.reserved_name": "存档文件夹顶层有 {name}，这是备份放在存档旁边时使用的名称，因此无法完整备份该文件夹。未做任何更改：请移动或重命名 {name}，然后重试。",
+  "saves.legacy_unclear": "之前的启动器对存档的一次更改被中断，无法确定哪些存档是完整的。未做任何更改。你的存档位于 {folder}：存档文件夹和存储文件夹，以及名称以 .vicity-old 结尾的文件夹。请先保留该文件夹的一份副本；然后删除以 .vicity-old 结尾的文件夹（保留正在使用的存档），或用它们替换存档文件夹和存储文件夹（回到那些存档）。",
+  "saves.linked": "{path} 是指向其他位置的链接。启动器不会更改通过链接存放的存档：未做任何更改。",
+  "ui.plan.origin.list_bad": "其文件清单无法读取，或与其中的内容不符，因此无法确认其中的任何内容。",
+  "ui.plan.ack.list_bad": "其文件清单（vicity-manifest.json）无法读取或自相矛盾：无法确认其中的任何内容，游戏存储保持不变。",
+  "ui.discover.read_failed": "无法读取该安装的模组文件夹"
 }

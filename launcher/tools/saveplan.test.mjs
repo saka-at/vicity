@@ -40,3 +40,13 @@ test("a zip or folder defaults to story progress; own backups and installs to ev
   assert.deepEqual(modesFor("preset"), ["full"]);
   assert.deepEqual(modesFor("undo"), ["full"]);
 });
+
+test("the second confirmation names every path, not the first twenty", async () => {
+  const { ackParts } = await import("../src/saveplan.ts");
+  const extra = Array.from({ length: 21 }, (_, i) => `extra/${i}`);
+  const p = plan({ origin: "damaged", differ: 2, extra: 21, listBad: false, problems: ["a", "b", ...extra] });
+  assert.deepEqual(ackParts(p), { listBad: false, differ: ["a", "b"], extra });
+  // A list that cannot be trusted comes first, and is named apart.
+  const q = plan({ origin: "damaged", differ: 0, extra: 1, listBad: true, problems: ["vicity-manifest.json", "x"] });
+  assert.deepEqual(ackParts(q), { listBad: true, differ: [], extra: ["x"] });
+});

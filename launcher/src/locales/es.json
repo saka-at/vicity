@@ -1802,5 +1802,12 @@
   "ui.plan.ack.more.other": "y {n} más",
   "ui.plan.ack.ask": "¿Usarlas de todos modos? Primero se hace una copia de seguridad de tus partidas actuales, así que Deshacer sigue funcionando.",
   "ui.plan.ack.go": "Usar de todos modos",
-  "saves.other_interrupted": "Un cambio de las partidas en {from} se interrumpió y aún no está terminado. Abre una vez el launcher de esa instalación para que pueda terminarlo, o elige otra instalación."
+  "saves.other_interrupted": "Un cambio de las partidas en {from} se interrumpió y aún no está terminado. Abre una vez el launcher de esa instalación para que pueda terminarlo, o elige otra instalación.",
+  "saves.slot_identity": "{folder} no es la carpeta en la que el juego guarda la partida llamada {name}, así que el juego nunca la leería. No se importó nada.",
+  "saves.reserved_name": "La carpeta de partidas contiene {name} en su nivel superior, un nombre que una copia de seguridad usa junto a las partidas, así que no se puede hacer una copia completa de ella. No se cambió nada: mueve {name} o cámbiale el nombre, e inténtalo de nuevo.",
+  "saves.legacy_unclear": "Un cambio de las partidas hecho por un launcher anterior se interrumpió, y no está claro qué partidas están completas. No se cambió nada. Tus partidas están en {folder}: las carpetas de partidas y de almacenamiento, y las que terminan en .vicity-old. Guarda una copia de esa carpeta; después, borra las carpetas que terminan en .vicity-old (para quedarte con las partidas en uso) o ponlas en lugar de las carpetas de partidas y de almacenamiento (para volver a ellas).",
+  "saves.linked": "{path} es un enlace a otro lugar. El launcher no cambia las partidas guardadas a través de un enlace: no se cambió nada.",
+  "ui.plan.origin.list_bad": "Su lista de archivos no se puede leer o contradice lo que contiene, así que no se puede confirmar nada de su contenido.",
+  "ui.plan.ack.list_bad": "Su lista de archivos (vicity-manifest.json) no se puede leer o se contradice: no se puede confirmar nada de su contenido, y el almacenamiento del juego se deja como está.",
+  "ui.discover.read_failed": "No se pudieron leer las carpetas de mods de la instalación"
 }
