@@ -231,6 +231,69 @@ pub(crate) fn set_room(room: Option<u64>) {
     publish_room(&ROOM_LOOK, room);
 }
 
+/// The last look at the card as `crate::spareheap` goes by it ([`stamp`]),
+/// set with spares on: when it asked the system (`crate::host::now_ms`,
+/// taken before asking, so never later than the figures), the room under
+/// the target it gave (`None`: no figures), and, taken before asking too,
+/// `crate::spareheap::card_heaps` and the streamed textures' heaps' bytes,
+/// so that what grows after is counted as grown since the look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub(crate) asked_ms: u64,
+    pub(crate) room: Option<u64>,
+    pub(crate) heaps: u64,
+    pub(crate) textures: u64,
+}
+
+/// [`Stamp`] in atomics, under a count that is odd while it is written
+/// (0: never): a reader takes the fields only where the count was even and
+/// the same before and after, so never fields of two looks. Written under
+/// [`LOOK`]'s lock, so by one look at a time.
+struct Stamps {
+    seq: AtomicU64,
+    fields: [AtomicU64; 4],
+}
+
+static STAMP: Stamps = Stamps { seq: AtomicU64::new(0), fields: [const { AtomicU64::new(0) }; 4] };
+
+/// [`Stamp::room`] where there are no figures.
+const NO_ROOM: u64 = u64::MAX;
+
+fn write_stamp(stamps: &Stamps, s: Stamp) {
+    let seq = stamps.seq.load(Relaxed);
+    stamps.seq.store(seq.wrapping_add(1) | 1, Relaxed);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    for (field, value) in stamps.fields.iter().zip([s.asked_ms, s.room.unwrap_or(NO_ROOM), s.heaps, s.textures]) {
+        field.store(value, Relaxed);
+    }
+    stamps.seq.store((seq | 1).wrapping_add(1), std::sync::atomic::Ordering::Release);
+}
+
+fn read_stamp(stamps: &Stamps) -> Option<Stamp> {
+    for _ in 0..4 {
+        let seq = stamps.seq.load(std::sync::atomic::Ordering::Acquire);
+        if seq == 0 {
+            return None;
+        }
+        if seq & 1 == 1 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let [asked_ms, room, heaps, textures] = std::array::from_fn(|i| stamps.fields[i].load(Relaxed));
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        if stamps.seq.load(Relaxed) == seq {
+            return Some(Stamp { asked_ms, room: (room != NO_ROOM).then_some(room), heaps, textures });
+        }
+    }
+    None
+}
+
+/// The last look at the card with spares on ([`Stamp`]), read with no
+/// lock; `None` before one, or where it is being written at every try.
+pub(crate) fn stamp() -> Option<Stamp> {
+    read_stamp(&STAMP)
+}
+
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -242,6 +305,10 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    // With spares on (`crate::spareheap`): the time and what had grown, taken before the system is asked.
+    let before = crate::spareheap::on().then(|| {
+        (crate::host::now_ms(), crate::spareheap::card_heaps(), crate::texheap::bytes().map_or(0, |[heaps, _]| heaps))
+    });
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
@@ -249,7 +316,11 @@ fn look() -> (Option<Figures>, u64) {
         target_pct: target_pct(),
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+    let room = l.figures.map(|f| f.target().saturating_sub(f.used));
+    publish_room(&ROOM_LOOK, room);
+    if let Some((asked_ms, heaps, textures)) = before {
+        write_stamp(&STAMP, Stamp { asked_ms, room, heaps, textures });
+    }
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -836,5 +907,43 @@ mod tests {
         let reads: u64 = readers.into_iter().map(|r| r.join().expect("a reader held")).sum();
         assert!(reads > 0);
         assert_eq!(read_room(&WORD), (200_000, Some(room_of(200_000))));
+    }
+
+    /// The spare heaps' stamp (re-review of the spare heap r2, finding 2):
+    /// none before a look, no figures kept as none, and a reader never takes
+    /// fields of two looks while one writer stamps looks whose fields are
+    /// functions of one number.
+    #[test]
+    fn a_stamp_is_read_whole_or_not_at_all() {
+        static STAMPS: Stamps = Stamps { seq: AtomicU64::new(0), fields: [const { AtomicU64::new(0) }; 4] };
+        static DONE: AtomicBool = AtomicBool::new(false);
+        assert_eq!(read_stamp(&STAMPS), None, "no look yet");
+        let of = |n: u64| Stamp { asked_ms: n, room: (n % 7 != 0).then_some(n * 3), heaps: n * 5, textures: n * 11 };
+        write_stamp(&STAMPS, of(7));
+        assert_eq!(read_stamp(&STAMPS), Some(of(7)));
+        assert_eq!(read_stamp(&STAMPS).unwrap().room, None, "no figures");
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let (mut reads, mut last) = (0u64, 0u64);
+                    while !DONE.load(Relaxed) {
+                        if let Some(s) = read_stamp(&STAMPS) {
+                            assert_eq!(s, of(s.asked_ms), "fields of two looks");
+                            assert!(s.asked_ms >= last, "a look read before one already read");
+                            last = s.asked_ms;
+                            reads += 1;
+                        }
+                    }
+                    reads
+                })
+            })
+            .collect();
+        for n in 8..=200_000 {
+            write_stamp(&STAMPS, of(n));
+        }
+        DONE.store(true, Relaxed);
+        let reads: u64 = readers.into_iter().map(|r| r.join().expect("a reader held")).sum();
+        assert!(reads > 0);
+        assert_eq!(read_stamp(&STAMPS), Some(of(200_000)));
     }
 }

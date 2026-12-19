@@ -194,7 +194,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // ready: made as below, by the same description and set-up; else one is
     // made here. Where that fails with spares on, the spares are taken back
     // and it is tried once more before the kind is refused
-    // (`crate::spareheap::due`): a spare is never why a kind is refused.
+    // (`crate::spareheap::due`): a spare is never why a kind is refused (a
+    // spare still being made or let go when the wait for it ran out leaves
+    // this take with none but the kind not refused: `Due::NotNow`).
     let heap = match crate::spareheap::hand_over(device, kind) {
         Some(heap) => heap,
         None => {
@@ -204,21 +206,26 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 let made = unsafe { device.CreateHeap(&desc(kind), &mut heap) };
                 made.ok().and(heap)
             };
-            let Some((heap, made_here)) = crate::spareheap::due(kind, create) else {
-                let mut pools = pools();
-                let pool = &mut pools[kind as usize];
-                if !pool.refused {
-                    pool.refused = true;
-                    REFUSED.fetch_or(1 << kind as u32, Ordering::Relaxed);
-                    tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            match crate::spareheap::due(device, kind, create) {
+                crate::spareheap::Due::Heap(heap, made_here) => {
+                    if made_here {
+                        crate::made::at("heap of placed buffers", HEAP);
+                        set_up(device, kind, &heap);
+                    }
+                    heap
                 }
-                return None;
-            };
-            if made_here {
-                crate::made::at("heap of placed buffers", HEAP);
-                set_up(device, kind, &heap);
+                crate::spareheap::Due::NotNow => return None,
+                crate::spareheap::Due::Refused => {
+                    let mut pools = pools();
+                    let pool = &mut pools[kind as usize];
+                    if !pool.refused {
+                        pool.refused = true;
+                        REFUSED.fetch_or(1 << kind as u32, Ordering::Relaxed);
+                        tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+                    }
+                    return None;
+                }
             }
-            heap
         }
     };
     MADE[kind as usize].fetch_add(1, Ordering::Relaxed);

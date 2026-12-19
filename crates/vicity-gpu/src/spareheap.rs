@@ -30,18 +30,23 @@
 //! go, takes its own kind's spare if there is one (then no creation at all),
 //! else lets every spare go, stops spares for the rest of the run, and tries
 //! the creation once more. Only that second failure leaves the kind refused,
-//! as the first one does without spares.
+//! as the first one does without spares; and not even that where a spare was
+//! still being made or let go when the wait ran out ([`Due::NotNow`]: its
+//! memory may still come back, so this take has none and the kind's next one
+//! tries again). A spare is taken back only for the host's device while it
+//! is not removed; else it is let go with the others.
 //!
 //! **Memory.** At most one spare per kind: 128 MiB of the card's memory and
 //! 3 × 128 MiB of the PC's at the very most, counted in `crate::hostmem` as
 //! free bytes of heaps of pieces from when it is made. It fails closed
-//! ([`Reading`], [`ram`]): no spare is made for the card, and one held is let
-//! go, while the card's room under the layer's target (`crate::cardmem::room`,
-//! the last look, read lock-free) is not reported, comes from no look, or has
-//! not changed for [`STALE_MS`]; none is made while that room is under a heap
-//! plus [`MARGIN`], or from the very look that was counted when the last card
-//! spare was done (it may not count that spare); one held is let go under
-//! [`LET_GO_ROOM`]. For the PC's memory: none made unless the free physical
+//! ([`card`], [`ram`]): no spare is made for the card, and one held is let
+//! go, while the card's last look (`crate::cardmem::stamp`, read lock-free)
+//! is missing, has no figures, or asked the system more than [`STALE_MS`] ago
+//! by its own time; none is made while its room under the layer's target is
+//! under a heap plus [`MARGIN`], or while what grew since it asked (heaps of
+//! placed buffers made on the card, the streamed textures' heaps) leaves less
+//! (then it waits for the next look); one held is let go under
+//! [`LET_GO_ROOM`] left. For the PC's memory: none made unless the free physical
 //! memory is read and at least [`RAM_FLOOR`] plus a heap; one held is let go
 //! when it is unread or under [`RAM_FLOOR`]. Memory too short to make one
 //! makes the kind deaf to low-room asks for [`QUIET_MS`]. A spare is let go on
@@ -54,7 +59,10 @@
 //! and said one INFO line each by the host's sweep once a second
 //! ([`say_events`]), with the frame, the kind, the time it took and the
 //! wall-clock time it happened, where `VICITY_SPARE_HEAP` is set at all (`0`
-//! too, for the lab's off arm) or the build has diagnostics.
+//! too, for the lab's off arm) or the build has diagnostics. A writer never
+//! overwrites a later event or one being written (it drops its own,
+//! counted); events lost are said as a count; those left at process exit
+//! are said then ([`last_events`]).
 //!
 //! **Locks.** [`Spares::ahead`] is a leaf: nothing is taken or called under
 //! it but its condition variables' waits (which let it go) and the clock.
@@ -68,7 +76,8 @@
 //! heap with no lock held (or another failed take releasing what it took
 //! back). The thread takes no lock of `crate::heaps`' but `POOLS` with
 //! `try_lock` (busy: it looks again next poll), holding the spares' lock then
-//! neither.
+//! neither; it reads the streamed textures' heaps' bytes (the allocator's own
+//! lock, a leaf) holding no lock.
 //!
 //! **Suspended threads.** The loader's code writes suspend every thread
 //! (`vicity-loader` `freeze.rs`); the writing thread never calls into this
@@ -77,13 +86,15 @@
 //! holding the lock (held for a few instructions) makes a take that tries it
 //! make its heap itself.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{self, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, fence};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, Once, TryLockError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Heap};
 use windows::core::Interface;
 
+use crate::cardmem::Stamp;
 use crate::heaps::{HEAP, Kind};
 
 /// The kinds of `crate::heaps`, by their number.
@@ -111,6 +122,11 @@ const RAM_FLOOR: u64 = 4 << 30;
 /// How often the thread looks at memory, room and takes, and at most how long
 /// it sleeps (a wake lost to a race costs no more).
 const POLL: Duration = Duration::from_millis(250);
+/// How often it looks while a spare is wanted but waits for a look at the
+/// card that counts the heaps made since the last one ([`Tight::not_yet`]):
+/// about a frame, as `crate::cardmem` looks once a frame (50 ms where none
+/// begins).
+const DEFER_POLL: Duration = Duration::from_millis(50);
 /// Heaps not made in a row before the thread stops making them, and the
 /// pause between tries (as `crate::copyheaps`).
 const RETRIES: u32 = 3;
@@ -178,14 +194,19 @@ impl<H> Slot<H> {
 /// Memory as it stands for a kind, at the thread's last look.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tight {
-    /// Make no spare.
+    /// Make no spare: a spare wanted is dropped and the kind is quiet for
+    /// [`QUIET_MS`].
     no_make: bool,
+    /// Make none yet, but keep it wanted and look again after
+    /// [`DEFER_POLL`]: the last look had room, but heaps made since it
+    /// (which it may not count) leave too little.
+    not_yet: bool,
     /// Let a spare held go.
     let_go: bool,
 }
 
 /// No reading, or one that cannot be trusted: nothing made, nothing kept.
-const CLOSED: Tight = Tight { no_make: true, let_go: true };
+const CLOSED: Tight = Tight { no_make: true, not_yet: true, let_go: true };
 
 /// The spares and what is asked of them: the hand-over's state, with no
 /// device in it (tested with plain numbers for heaps).
@@ -260,8 +281,8 @@ impl<H> Ahead<H> {
     /// `ample` says (`Some(true)`: [`AMPLE`] free, `Some(false)`: short,
     /// `None`: not known this time) and its takes so far `cuts`: first the
     /// spares to let go (memory, which makes the kind quiet; or idle), then a
-    /// spare wanted (dropped, and the kind quiet, where memory is short), else
-    /// wait.
+    /// spare wanted (dropped, and the kind quiet, where memory is short; kept
+    /// wanted where it is [`Tight::not_yet`]), else wait.
     fn next(&mut self, now: u64, tight: [Tight; 4], ample: [Option<bool>; 4], cuts: [u64; 4]) -> Job<H> {
         if self.stopped {
             return Job::Exit;
@@ -308,11 +329,16 @@ impl<H> Ahead<H> {
             if !s.wanted || s.making || s.held.is_some() {
                 continue;
             }
-            s.wanted = false;
             if tight[kind].no_make {
+                s.wanted = false;
                 s.quiet_until = now.saturating_add(QUIET_MS);
                 continue;
             }
+            if tight[kind].not_yet {
+                // Still wanted: looked at again at the next look of the card ([`Spares::step`]).
+                continue;
+            }
+            s.wanted = false;
             s.making = true;
             return Job::Make(kind);
         }
@@ -362,6 +388,11 @@ impl<H> Ahead<H> {
         self.letting_go > 0 || self.slots.iter().any(|s| s.making)
     }
 
+    /// Whether a spare is wanted and waits ([`Tight::not_yet`], or a drain).
+    fn waiting(&self) -> bool {
+        self.slots.iter().any(|s| s.wanted && !s.making && s.held.is_none())
+    }
+
     /// The kinds that hold a spare (bit `1 << kind`).
     fn held_mask(&self) -> u32 {
         self.slots.iter().enumerate().filter(|(_, s)| s.held.is_some()).fold(0, |m, (k, _)| m | 1 << k)
@@ -381,13 +412,33 @@ impl<H> Ahead<H> {
     }
 }
 
-/// What a failed creation took back ([`Spares::reclaim`]).
+/// What a failed creation took back ([`Spares::reclaim`]). Every heap in it
+/// is counted in [`Ahead::letting_go`] until [`Spares::released`].
 struct Reclaim<H> {
-    /// The spare of the take's own kind: installed instead of a creation.
+    /// The spare of the take's own kind: installed instead of a creation
+    /// (or let go where the device is no longer usable).
     mine: Option<H>,
-    /// The other spares: to let go before the creation is tried again, then
-    /// [`Spares::released`].
+    /// The other spares: to let go before the creation is tried again.
     others: Vec<(usize, H)>,
+    /// A spare was still being made or let go elsewhere when the wait ran
+    /// out: its memory may come back later, so a failure now is no proof
+    /// that there is none ([`Due::NotNow`]).
+    unsettled: bool,
+}
+
+/// What a take that found no room and no spare gets ([`due_with`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Due<H> {
+    /// A heap: made here (`true`: it needs `crate::heaps::set_up`) or this
+    /// kind's spare taken back (`false`: set up when made).
+    Heap(H, bool),
+    /// None, and none can be had: the kind is refused for good, as main
+    /// refuses it after one failed creation.
+    Refused,
+    /// None for this take, but a spare was still being made or let go
+    /// elsewhere ([`RECLAIM_BOUND`] ran out): its memory may come back, so
+    /// the kind is not refused and its next take tries again.
+    NotNow,
 }
 
 /// The spares, their lock and the asks to their thread: one in the process
@@ -466,9 +517,10 @@ impl<H> Spares<H> {
     /// A creation of `kind` failed: the spares are taken back. Waits (at most
     /// `bound`) while a spare is being made or let go elsewhere, so that every
     /// byte a spare held is back or in hand; then takes `kind`'s spare, hands
-    /// out the others to let go (counted until [`Spares::released`]) and stops
-    /// the spares for good. Called again (another take failing at once), it
-    /// waits for the first one's releases too.
+    /// out the others to let go (all counted until [`Spares::released`]) and
+    /// stops the spares for good. Called again (another take failing at
+    /// once), it waits for the first one's releases too. Says whether
+    /// something was still in flight when the wait ran out.
     fn reclaim(&self, kind: usize, bound: Duration, now: u64) -> Reclaim<H> {
         let mut ahead = self.lock();
         ahead.draining = !ahead.stopped;
@@ -481,12 +533,16 @@ impl<H> Spares<H> {
             }
             ahead = self.settled.wait_timeout(ahead, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+        let unsettled = ahead.in_flight();
         let mine = ahead.slots[kind].held.take();
         let others = ahead.stop();
+        if mine.is_some() {
+            ahead.letting_go += 1;
+        }
         self.publish(&ahead, now);
         drop(ahead);
         self.wake.notify_all();
-        Reclaim { mine, others }
+        Reclaim { mine, others, unsettled }
     }
 
     /// `n` spares handed out to let go ([`Job::LetGo`], [`Job::Stop`],
@@ -503,7 +559,8 @@ impl<H> Spares<H> {
     }
 
     /// The thread's step: applies the asks, then the next job; where there is
-    /// none, sleeps (at most `poll`) and says [`Job::Wait`].
+    /// none, sleeps (at most `poll`, at most [`DEFER_POLL`] while a spare is
+    /// wanted and waits) and says [`Job::Wait`].
     #[allow(clippy::too_many_arguments)]
     fn step(&self, now: u64, gone: bool, tight: [Tight; 4], ample: [Option<bool>; 4], cuts: [u64; 4], poll: Duration) -> Job<H> {
         let mut ahead = self.lock();
@@ -523,6 +580,7 @@ impl<H> Spares<H> {
         let job = ahead.next(now, tight, ample, cuts);
         self.publish(&ahead, now);
         if matches!(job, Job::Wait) {
+            let poll = if ahead.waiting() { poll.min(DEFER_POLL) } else { poll };
             drop(self.wake.wait_timeout(ahead, poll));
         }
         job
@@ -553,34 +611,58 @@ impl<H> Spares<H> {
 
 /// A heap of `kind` for a take that found no room and no spare: `create`d,
 /// and where that fails with spares on, the spares taken back first
-/// ([`Spares::reclaim`]; the others let go by `let_go`) and then either this
-/// kind's spare (`false`: no set-up needed) or a second creation (`true`).
-/// `None` only once no spare holds memory any more: where main would have
-/// had none either.
+/// ([`Spares::reclaim`], waiting at most `bound`; the others let go by
+/// `let_go`) and then either this kind's spare ([`Due::Heap`] `false`: no
+/// set-up needed) or a second creation (`true`).
+///
+/// [`Due::Refused`] only once no spare holds memory any more (where main
+/// would have had none either), or where the device is not `usable` (then
+/// this kind's spare is let go too, not handed out: a heap of a removed
+/// device is never installed); [`Due::NotNow`] where the second creation
+/// failed while a spare was still being made or let go elsewhere.
+#[allow(clippy::too_many_arguments)]
 fn due_with<H>(
     spares: &Spares<H>,
     kind: usize,
     on: bool,
     now: u64,
+    bound: Duration,
     mut create: impl FnMut() -> Option<H>,
+    usable: impl Fn() -> bool,
     mut let_go: impl FnMut(usize, H),
-) -> Option<(H, bool)> {
+) -> Due<H> {
     if let Some(heap) = create() {
-        return Some((heap, true));
+        return Due::Heap(heap, true);
     }
     if !on {
-        return None;
+        return Due::Refused;
     }
-    let Reclaim { mine, others } = spares.reclaim(kind, RECLAIM_BOUND, now);
-    let n = others.len();
+    let Reclaim { mine, others, unsettled } = spares.reclaim(kind, bound, now);
+    let n = others.len() + usize::from(mine.is_some());
     for (k, heap) in others {
         let_go(k, heap);
     }
+    // Checked after the wait: the device may have gone meanwhile.
+    let ok = usable();
+    let mine = match mine {
+        Some(heap) if !ok => {
+            let_go(kind, heap);
+            None
+        }
+        mine => mine,
+    };
     spares.released(n);
-    if let Some(heap) = mine {
-        return Some((heap, false));
+    if !ok {
+        return Due::Refused;
     }
-    create().map(|heap| (heap, true))
+    if let Some(heap) = mine {
+        return Due::Heap(heap, false);
+    }
+    match create() {
+        Some(heap) => Due::Heap(heap, true),
+        None if unsettled => Due::NotNow,
+        None => Due::Refused,
+    }
 }
 
 /// What the thread reads and does, apart from its spares: the process's
@@ -588,8 +670,12 @@ fn due_with<H>(
 trait Env<H> {
     fn now(&self) -> u64;
     fn gone(&self) -> bool;
-    /// `crate::cardmem::room`: the count of looks and the room.
-    fn card_room(&self) -> (u64, Option<u64>);
+    /// `crate::cardmem::stamp`: the last look at the card, with when it
+    /// asked and what had grown by then.
+    fn card(&self) -> Option<Stamp>;
+    /// What has grown since: [`card_heaps`] and the streamed textures'
+    /// heaps' bytes, now (read after [`Env::card`]).
+    fn card_grown(&self) -> (u64, u64);
     fn ram_free(&self) -> Option<u64>;
     fn free_bytes(&self, kind: usize) -> Option<u64>;
     fn cuts(&self) -> [u64; 4];
@@ -602,47 +688,44 @@ trait Env<H> {
     }
 }
 
-/// The thread's reading of the card ([`Reading::card`]).
-#[derive(Debug, Default)]
-struct Reading {
-    /// The count of looks last seen, and when (the thread's clock) it was
-    /// first seen.
-    count: u64,
-    since: u64,
-    /// The count seen when the last card spare was done: a look no later
-    /// may not count it.
-    after_make: Option<u64>,
-}
-
-impl Reading {
-    /// The card as `room` (`crate::cardmem::room`: count of looks, room under
-    /// the target) says at `now`, failing closed.
-    fn card(&mut self, (count, room): (u64, Option<u64>), now: u64) -> Tight {
-        if count != self.count {
-            self.count = count;
-            self.since = now;
-        }
-        let Some(room) = room else { return CLOSED };
-        if count == 0 || now.saturating_sub(self.since) > STALE_MS {
-            return CLOSED;
-        }
-        Tight {
-            no_make: room < HEAP + MARGIN || self.after_make == Some(count),
-            let_go: room < LET_GO_ROOM,
-        }
+/// The card as its last look (`look`, `crate::cardmem::stamp`) says at
+/// `now`, with [`card_heaps`] and the streamed textures' heaps' bytes as
+/// they are now (`heaps_now`, `textures_now`, read after the look), failing
+/// closed: no look, no figures, or a look that asked the system more than
+/// [`STALE_MS`] ago (by its own time, taken before it asked, so never
+/// younger than it is), is [`CLOSED`].
+///
+/// What grew since the look asked, which it may not count, is taken off its
+/// room: a heap of placed buffers for each one made on the card since
+/// (spares and heaps made when due, counted once made: a heap made before
+/// the look asked and counted after it is taken off twice, never not at
+/// all), and the streamed textures' heaps' growth. A spare is made with a
+/// heap plus [`MARGIN`] left after that: the margin stands for what nothing
+/// here counts (copies, the title's own resources) in at most [`STALE_MS`].
+/// Where the look itself had that room but what grew since leaves less,
+/// none is made yet ([`Tight::not_yet`]: the next look counts it); where the
+/// look had less, none ([`Tight::no_make`]). A spare held is let go under
+/// [`LET_GO_ROOM`] left.
+fn card(look: Option<Stamp>, (heaps_now, textures_now): (u64, u64), now: u64) -> Tight {
+    let Some(look) = look else { return CLOSED };
+    let Some(room) = look.room else { return CLOSED };
+    if now.saturating_sub(look.asked_ms) > STALE_MS {
+        return CLOSED;
     }
-
-    /// A card spare was made: the look counted `count` then.
-    fn made(&mut self, count: u64) {
-        self.after_make = Some(count);
-    }
+    let grown = heaps_now
+        .saturating_sub(look.heaps)
+        .saturating_mul(HEAP)
+        .saturating_add(textures_now.saturating_sub(look.textures));
+    let left = room.saturating_sub(grown);
+    Tight { no_make: room < HEAP + MARGIN, not_yet: left < HEAP + MARGIN, let_go: left < LET_GO_ROOM }
 }
 
 /// The PC's memory as `free` (free physical memory, `None`: not read) says,
 /// failing closed.
 fn ram(free: Option<u64>) -> Tight {
     let Some(free) = free else { return CLOSED };
-    Tight { no_make: free < RAM_FLOOR + HEAP, let_go: free < RAM_FLOOR }
+    let no_make = free < RAM_FLOOR + HEAP;
+    Tight { no_make, not_yet: no_make, let_go: free < RAM_FLOOR }
 }
 
 /// Whether the thread stops making spares after `failed` in a row not made:
@@ -655,14 +738,14 @@ fn stop_making(failed: u32, gone: bool) -> bool {
 /// lets go heaps with no lock held, until the spares stop.
 fn run<H, E: Env<H>>(spares: &Spares<H>, env: &E, poll: Duration) {
     let mut failed = 0;
-    let mut reading = Reading::default();
     loop {
         if env.quit() {
             return;
         }
         let now = env.now();
         let gone = env.gone();
-        let card_tight = reading.card(env.card_room(), now);
+        let look = env.card();
+        let card_tight = card(look, env.card_grown(), now);
         let pc_tight = ram(env.ram_free());
         let tight = std::array::from_fn(|kind| if kind == Kind::Card as usize { card_tight } else { pc_tight });
         let held = spares.held.load(Relaxed);
@@ -697,9 +780,6 @@ fn run<H, E: Env<H>>(spares: &Spares<H>, env: &E, poll: Duration) {
             Job::Make(kind) => match env.create(kind) {
                 Some(heap) => {
                     failed = 0;
-                    if kind == Kind::Card as usize {
-                        reading.made(env.card_room().0);
-                    }
                     if let Some(heap) = spares.made(kind, heap, env.now()) {
                         env.let_go(kind, heap, Why::Extra);
                         spares.released(1);
@@ -738,6 +818,24 @@ static SPARES: Spares<Spare> = Spares::new();
 static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Takes that cut a piece, by kind, while spares are on ([`cut`]).
 static CUTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Heaps of placed buffers made on the card while spares are on (made when
+/// due, or spares made ahead), each counted once its creation returned
+/// ([`card_heaps`]).
+static CARD_HEAPS: AtomicU64 = AtomicU64::new(0);
+
+/// [`CARD_HEAPS`]: read by `crate::cardmem` before a look asks the system,
+/// so that a heap not in the count then is taken off that look's room as
+/// grown since ([`card`]).
+pub(crate) fn card_heaps() -> u64 {
+    CARD_HEAPS.load(Ordering::Acquire)
+}
+
+/// A heap of placed buffers of `kind` was made: counted where on the card.
+fn card_heap_made(kind: usize) {
+    if kind == Kind::Card as usize {
+        CARD_HEAPS.fetch_add(1, Ordering::Release);
+    }
+}
 
 /// Counters, since the start: spares made and the time spent making them
 /// (µs, on the thread), spares handed over or taken back, spares let go
@@ -755,6 +853,9 @@ static DUE_LONGEST_US: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static RECLAIMS: AtomicU64 = AtomicU64::new(0);
 static RECLAIMED_OK: AtomicU64 = AtomicU64::new(0);
+/// Of those, the ones that got none with a spare still in flight, the kind
+/// not refused ([`Due::NotNow`]).
+static NOT_NOW: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a take of `kind` should say when its kind's room is low: spares
 /// on, and none held, made, wanted or quiet for it (lock-free reads; a quiet
@@ -785,14 +886,14 @@ pub(crate) fn hand_over(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap>
     if !on() || SPARES.held.load(Relaxed) & (1 << kind as u32) == 0 {
         return None;
     }
-    let host = crate::host::host()?;
-    if host.device.as_raw() != device.as_raw() || crate::host::device_gone() {
+    if !usable(device) {
         return None;
     }
+    let began = Instant::now();
     match SPARES.hand_over(kind as usize, crate::host::now_ms()) {
         Ok(Some(Spare(heap))) => {
             USED.fetch_add(1, Relaxed);
-            note(What::HandOver, kind as usize, 0);
+            note(What::HandOver, kind as usize, began.elapsed().as_micros() as u64);
             Some(heap)
         }
         Ok(None) => None,
@@ -803,14 +904,21 @@ pub(crate) fn hand_over(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap>
     }
 }
 
-/// A heap of `kind` made when due by `create` (the driver call), timed and
-/// noted; where it fails with spares on, the spares are taken back first and
-/// the creation tried once more ([`due_with`]). The heap, and whether it was
-/// made here (`true`: it needs `crate::heaps::set_up`) or is this kind's spare
-/// taken back (`false`: set up when made). `None`: the kind is refused, as
-/// without spares.
-pub(crate) fn due(kind: Kind, mut create: impl FnMut() -> Option<ID3D12Heap>) -> Option<(ID3D12Heap, bool)> {
+/// Whether a heap for a take on `device` may come from here: the host's
+/// device (every take's is), not removed.
+fn usable(device: &ID3D12Device) -> bool {
+    crate::host::host().is_some_and(|host| host.device.as_raw() == device.as_raw()) && !crate::host::device_gone()
+}
+
+/// A heap of `kind` made when due on `device` by `create` (the driver
+/// call), timed and noted; where it fails with spares on, the spares are
+/// taken back first and the creation tried once more ([`due_with`]; this
+/// kind's spare only while the device is [`usable`], else it is let go
+/// with the others). [`Due::Refused`]: the kind is refused, as without
+/// spares; [`Due::NotNow`]: this take gets none, the kind is not refused.
+pub(crate) fn due(device: &ID3D12Device, kind: Kind, mut create: impl FnMut() -> Option<ID3D12Heap>) -> Due<ID3D12Heap> {
     let k = kind as usize;
+    let on = on();
     let mut tries = 0u32;
     let timed = || {
         tries += 1;
@@ -820,32 +928,52 @@ pub(crate) fn due(kind: Kind, mut create: impl FnMut() -> Option<ID3D12Heap>) ->
         DUE_US.fetch_add(us, Relaxed);
         DUE_LONGEST_US.fetch_max(us, Relaxed);
         note(if made.is_some() { What::Due } else { What::DueFailed }, k, us);
+        if on && made.is_some() {
+            card_heap_made(k);
+        }
         made.map(Spare)
     };
-    let on = on();
-    let got = due_with(&SPARES, k, on, crate::host::now_ms(), timed, |k, Spare(heap)| let_go(k, heap, Why::Stopped));
-    let reclaimed = matches!(got, Some((_, false))) || tries > 1;
+    let got = due_with(
+        &SPARES,
+        k,
+        on,
+        crate::host::now_ms(),
+        RECLAIM_BOUND,
+        timed,
+        || usable(device),
+        |k, Spare(heap)| let_go(k, heap, Why::Stopped),
+    );
+    // Anything but a heap made at the first try went through the spares' take-back.
+    let reclaimed = on && !(matches!(got, Due::Heap(_, true)) && tries == 1);
     match &got {
-        Some((_, true)) => {
+        Due::Heap(_, true) => {
             DUE.fetch_add(1, Relaxed);
         }
-        Some((_, false)) => {
+        Due::Heap(_, false) => {
             USED.fetch_add(1, Relaxed);
             note(What::TakenBack, k, 0);
         }
-        None => {}
+        Due::NotNow => {
+            NOT_NOW.fetch_add(1, Relaxed);
+            note(What::NotNow, k, 0);
+        }
+        Due::Refused => {}
     }
     if reclaimed {
         RECLAIMS.fetch_add(1, Relaxed);
         STOPPED.store(true, Relaxed);
-        if got.is_some() {
+        if matches!(got, Due::Heap(..)) {
             RECLAIMED_OK.fetch_add(1, Relaxed);
         }
-    } else if on && got.is_some() {
+    } else if on && matches!(got, Due::Heap(..)) {
         SPARES.ask_demand(k);
         wake();
     }
-    got.map(|(Spare(heap), made)| (heap, made))
+    match got {
+        Due::Heap(Spare(heap), made) => Due::Heap(heap, made),
+        Due::Refused => Due::Refused,
+        Due::NotNow => Due::NotNow,
+    }
 }
 
 /// Wakes the thread, started at the first ask.
@@ -874,8 +1002,12 @@ impl Env<Spare> for Real {
     fn gone(&self) -> bool {
         crate::host::device_gone()
     }
-    fn card_room(&self) -> (u64, Option<u64>) {
-        crate::cardmem::room()
+    fn card(&self) -> Option<Stamp> {
+        crate::cardmem::stamp()
+    }
+    fn card_grown(&self) -> (u64, u64) {
+        // The streamed textures' heaps' bytes are the allocator's own count (its lock, a leaf; this thread holds none).
+        (card_heaps(), crate::texheap::bytes().map_or(0, |[heaps, _]| heaps))
     }
     fn ram_free(&self) -> Option<u64> {
         crate::host::available_physical_ram()
@@ -891,6 +1023,7 @@ impl Env<Spare> for Real {
         let made = crate::heaps::make_ahead(self.device, KINDS[kind]);
         let us = began.elapsed().as_micros() as u64;
         if made.is_some() {
+            card_heap_made(kind);
             MADE.fetch_add(1, Relaxed);
             MADE_US.fetch_add(us, Relaxed);
             note(What::Made, kind, us);
@@ -960,6 +1093,9 @@ enum What {
     Made,
     /// A spare let go unused.
     LetGo(Why),
+    /// A take whose creations failed with a spare still being made or let go
+    /// elsewhere: none for it, the kind not refused ([`Due::NotNow`]).
+    NotNow,
 }
 
 impl What {
@@ -971,6 +1107,7 @@ impl What {
             What::TakenBack => 3,
             What::Made => 4,
             What::LetGo(why) => 5 + why as u64,
+            What::NotNow => 9,
         }
     }
 
@@ -985,6 +1122,7 @@ impl What {
             6 => "spare let go (memory)",
             7 => "spare let go (extra)",
             8 => "spare let go (stopped)",
+            9 => "no heap for this take, a spare still in flight (the kind not refused)",
             _ => "?",
         }
     }
@@ -992,30 +1130,168 @@ impl What {
 
 const RING: usize = 512;
 
-/// One event: its number plus one once written (0: being written or never),
+/// One event's slot in a [`Ring`]: its state ([`written`]), then the event:
 /// wall-clock ms (Unix), the layer's clock (`crate::host::now_ms`), the
-/// frame, and the event's code, kind and microseconds packed (8, 8 and 48
-/// bits).
+/// frame, and its code, kind and microseconds packed (8, 8 and 48 bits).
 struct Event {
     seq: AtomicU64,
-    unix_ms: AtomicU64,
-    now_ms: AtomicU64,
-    frame: AtomicU64,
-    packed: AtomicU64,
+    fields: [AtomicU64; 4],
 }
 
-static EVENTS: [Event; RING] = [const {
-    Event {
-        seq: AtomicU64::new(0),
-        unix_ms: AtomicU64::new(0),
-        now_ms: AtomicU64::new(0),
-        frame: AtomicU64::new(0),
-        packed: AtomicU64::new(0),
+/// A slot's state once event `n` (its number in the order the events were
+/// noted) is written in it; bit 0 set while it is being written. 0: never
+/// written.
+const fn written(n: u64) -> u64 {
+    (n + 1) << 1
+}
+
+/// Drains in a row that stop at the same event not yet written before it is
+/// counted lost and passed: a writer held up that long (a thread suspended
+/// between its number and its write, or one that dropped its event) is not
+/// waited for.
+const STUCK_DRAINS: u64 = 2;
+
+/// Events in a ring of `N` slots, with no lock. A writer takes the next
+/// number ([`Ring::reserve`]) and writes that number's slot ([`Ring::fill`])
+/// only where the slot holds no later event and no write in progress: else
+/// its event is dropped, counted. So a writer held up between its number and
+/// its write never overwrites a later event, and two writes never mix. The
+/// sweep says them in order ([`Ring::drain`]), one drain at a time.
+struct Ring<const N: usize> {
+    events: [Event; N],
+    /// Numbers taken so far.
+    noted: AtomicU64,
+    /// The next number to say (the drain's own).
+    said: AtomicU64,
+    /// Events their writers dropped, since the last drain.
+    dropped: AtomicU64,
+    /// The number a drain last stopped at (plus one), not written, and how
+    /// many drains in a row did (the drain's own).
+    stuck_at: AtomicU64,
+    stuck_drains: AtomicU64,
+    /// A drain runs.
+    draining: AtomicBool,
+}
+
+/// One event as said: its number and its fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Record {
+    n: u64,
+    fields: [u64; 4],
+}
+
+impl<const N: usize> Ring<N> {
+    const fn new() -> Self {
+        Ring {
+            events: [const { Event { seq: AtomicU64::new(0), fields: [const { AtomicU64::new(0) }; 4] } }; N],
+            noted: AtomicU64::new(0),
+            said: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            stuck_at: AtomicU64::new(0),
+            stuck_drains: AtomicU64::new(0),
+            draining: AtomicBool::new(false),
+        }
     }
-}; RING];
-/// Events noted so far, and the next one to say.
-static NOTED: AtomicU64 = AtomicU64::new(0);
-static SAID: AtomicU64 = AtomicU64::new(0);
+
+    /// Notes an event: atomics only.
+    fn note(&self, fields: [u64; 4]) -> bool {
+        self.fill(self.reserve(), fields)
+    }
+
+    /// The next event's number.
+    fn reserve(&self) -> u64 {
+        self.noted.fetch_add(1, Relaxed)
+    }
+
+    /// Writes event `n` in its slot, unless the slot holds a later event or
+    /// is being written (then dropped and counted: `false`).
+    fn fill(&self, n: u64, fields: [u64; 4]) -> bool {
+        let e = &self.events[(n % N as u64) as usize];
+        let mut state = e.seq.load(Relaxed);
+        loop {
+            if state & 1 == 1 || state >> 1 >= n + 1 {
+                self.dropped.fetch_add(1, Relaxed);
+                return false;
+            }
+            match e.seq.compare_exchange_weak(state, written(n) | 1, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(now) => state = now,
+            }
+        }
+        // The slot is this writer's until it says `written(n)`; a drain that read a field stored here sees the
+        // slot's state changed when it looks again (the fences pair up).
+        fence(Release);
+        for (slot, value) in e.fields.iter().zip(fields) {
+            slot.store(value, Relaxed);
+        }
+        e.seq.store(written(n), Release);
+        true
+    }
+
+    /// Says the events noted since the last drain, in order, by `say`. An
+    /// event overwritten or dropped is counted lost; the drain stops at one
+    /// not yet written (said by the next drain), unless [`STUCK_DRAINS`]
+    /// drains in a row stopped there or this is the `last` drain (the process
+    /// ends): then that one is lost and the drain goes on. `None`: another
+    /// drain runs. Else the events lost, and those their writers dropped since
+    /// the last drain (counted among the lost once the drain passes them).
+    fn drain(&self, last: bool, mut say: impl FnMut(Record)) -> Option<(u64, u64)> {
+        if self.draining.swap(true, Acquire) {
+            return None;
+        }
+        let noted = self.noted.load(Relaxed);
+        let mut next = self.said.load(Relaxed);
+        let mut lost = 0;
+        if noted.saturating_sub(next) > N as u64 {
+            lost += noted - next - N as u64;
+            next = noted - N as u64;
+        }
+        while next < noted {
+            let e = &self.events[(next % N as u64) as usize];
+            let state = e.seq.load(Acquire);
+            if state == written(next) {
+                let fields = std::array::from_fn(|i| e.fields[i].load(Relaxed));
+                fence(Acquire);
+                if e.seq.load(Relaxed) == state {
+                    say(Record { n: next, fields });
+                } else {
+                    // Overwritten while read.
+                    lost += 1;
+                }
+                next += 1;
+                continue;
+            }
+            if state >> 1 > next + 1 {
+                // A later event's slot now (written or being written): this one was overwritten or dropped.
+                lost += 1;
+                next += 1;
+                continue;
+            }
+            // Not written yet: its writer is between its number and its write, or dropped it.
+            if last || self.stuck(next) {
+                lost += 1;
+                next += 1;
+                continue;
+            }
+            break;
+        }
+        self.said.store(next, Relaxed);
+        let dropped = self.dropped.swap(0, Relaxed);
+        self.draining.store(false, Release);
+        Some((lost, dropped))
+    }
+
+    /// Whether this drain stopping at `n`, not written, is the
+    /// [`STUCK_DRAINS`]th in a row to stop there.
+    fn stuck(&self, n: u64) -> bool {
+        let drains = if self.stuck_at.load(Relaxed) == n + 1 { self.stuck_drains.load(Relaxed) + 1 } else { 1 };
+        self.stuck_at.store(n + 1, Relaxed);
+        self.stuck_drains.store(drains, Relaxed);
+        drains >= STUCK_DRAINS
+    }
+}
+
+static EVENTS: Ring<RING> = Ring::new();
 
 /// Notes an event: atomics and two clock reads only (no lock, no allocation,
 /// no log), on any thread.
@@ -1024,48 +1300,45 @@ fn note(what: What, kind: usize, us: u64) {
         return;
     }
     let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    let n = NOTED.fetch_add(1, Relaxed);
-    let e = &EVENTS[(n % RING as u64) as usize];
-    e.seq.store(0, std::sync::atomic::Ordering::Release);
-    e.unix_ms.store(unix_ms, Relaxed);
-    e.now_ms.store(crate::host::now_ms(), Relaxed);
-    e.frame.store(crate::frame::current(), Relaxed);
-    e.packed.store(what.code() << 56 | (kind as u64 & 0xFF) << 48 | us.min((1 << 48) - 1), Relaxed);
-    e.seq.store(n + 1, std::sync::atomic::Ordering::Release);
+    EVENTS.note([
+        unix_ms,
+        crate::host::now_ms(),
+        crate::frame::current(),
+        what.code() << 56 | (kind as u64 & 0xFF) << 48 | us.min((1 << 48) - 1),
+    ]);
+}
+
+unsafe extern "C" {
+    fn atexit(f: extern "C" fn()) -> i32;
 }
 
 /// Says the events noted since the last call, one INFO line each (the host's
 /// sweep, once a second, on a submitting thread: never one suspended or
-/// suspending). Events overwritten before they were said are counted.
+/// suspending), and those lost before they were said. Its first call also
+/// has the events left at process exit said ([`last_events`]).
 pub(crate) fn say_events() {
     if !events_on() {
         return;
     }
-    let noted = NOTED.load(Relaxed);
-    let mut next = SAID.load(Relaxed);
-    if noted.saturating_sub(next) > RING as u64 {
-        let lost = noted - next - RING as u64;
-        tracing::info!("spare heaps: {lost} events overwritten before they were said");
-        next = noted - RING as u64;
-    }
-    while next < noted {
-        let e = &EVENTS[(next % RING as u64) as usize];
-        let seq = e.seq.load(std::sync::atomic::Ordering::Acquire);
-        if seq != next + 1 {
-            if seq > next + 1 {
-                // Overwritten meanwhile.
-                next += 1;
-                continue;
-            }
-            // Still being written: said next time.
-            break;
-        }
-        let (unix_ms, now_ms, frame, packed) =
-            (e.unix_ms.load(Relaxed), e.now_ms.load(Relaxed), e.frame.load(Relaxed), e.packed.load(Relaxed));
-        if e.seq.load(std::sync::atomic::Ordering::Acquire) != seq {
-            next += 1;
-            continue;
-        }
+    static AT_EXIT: Once = Once::new();
+    // Registered at the first sweep, after the title's images attached (`vicity-loader` registers its own exit
+    // function, which ends the other threads, at the first of them): exit functions run last registered first, so
+    // this one runs before that, with every thread still running.
+    // SAFETY: registers a function with the CRT's exit table, as `vicity-loader` `threads.rs` does.
+    AT_EXIT.call_once(|| unsafe {
+        atexit(last_events);
+    });
+    say(false);
+}
+
+/// The process exits (the CRT's `exit`): the events not said yet, every one
+/// still unwritten counted lost. Not on a crash or a process ended by force.
+extern "C" fn last_events() {
+    say(true);
+}
+
+fn say(last: bool) {
+    let said = EVENTS.drain(last, |Record { fields: [unix_ms, now_ms, frame, packed], .. }| {
         let kind = ((packed >> 48) & 0xFF) as usize;
         tracing::info!(
             "spare heaps event: {} kind {} frame {frame} at {now_ms} ms (unix {unix_ms} ms) took {} us",
@@ -1073,9 +1346,15 @@ pub(crate) fn say_events() {
             KIND_NAMES.get(kind).copied().unwrap_or("?"),
             packed & ((1 << 48) - 1),
         );
-        next += 1;
+    });
+    if let Some((lost, dropped)) = said
+        && (lost > 0 || dropped > 0)
+    {
+        tracing::info!(
+            "spare heaps: {lost} events lost before they were said; {dropped} dropped by their writers since the last \
+             look (a slot still being written or holding a later event)"
+        );
     }
-    SAID.store(next, Relaxed);
 }
 
 /// The line of the memory report (`crate::shadow::memory_line`): spares on
@@ -1092,8 +1371,9 @@ pub(crate) fn line() -> String {
     format!(
         "heaps of placed buffers made ahead (VICITY_SPARE_HEAP {state}): made {} ({:.1} ms on their thread), handed \
          over or taken back {}, let go unused {} idle {} for memory {} extra {} stopped, held now {held}, hand-overs \
-         missed for a busy lock {}, failed creations that took the spares back {} ({} got a heap); heaps made when \
-         due on the taking thread {} ({:.1} ms, the longest {:.1} ms since the last line); events noted {}",
+         missed for a busy lock {}, failed creations that took the spares back {} ({} got a heap, {} none with a \
+         spare still in flight, the kind not refused); heaps made when due on the taking thread {} ({:.1} ms, the \
+         longest {:.1} ms since the last line); events noted {}",
         MADE.load(Relaxed),
         ms(MADE_US.load(Relaxed)),
         USED.load(Relaxed),
@@ -1104,10 +1384,11 @@ pub(crate) fn line() -> String {
         BUSY.load(Relaxed),
         RECLAIMS.load(Relaxed),
         RECLAIMED_OK.load(Relaxed),
+        NOT_NOW.load(Relaxed),
         DUE.load(Relaxed),
         ms(DUE_US.load(Relaxed)),
         ms(DUE_LONGEST_US.swap(0, Relaxed)),
-        NOTED.load(Relaxed),
+        EVENTS.noted.load(Relaxed),
     )
 }
 
