@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -104,6 +104,7 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`VICITY_CARD_TIMES`
 /// set and not 0).
+#[inline(always)]
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICITY_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
@@ -140,12 +141,22 @@ static BARRIER_IN_ROW: AtomicU64 = AtomicU64::new(0);
 /// (The frame line's own count is of its last second only, and the line
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+static FIRST_US: AtomicU64 = AtomicU64::new(0);
+static LAST_US: AtomicU64 = AtomicU64::new(0);
 
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
     if times() {
-        FRAMES.fetch_add(1, Ordering::Relaxed);
+        // The reader can discard whole reports crossing a scene boundary.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
+        if FRAMES.fetch_add(1, Ordering::Relaxed) == 0 {
+            FIRST_US.store(now, Ordering::Relaxed);
+        }
+        LAST_US.store(now, Ordering::Relaxed);
     }
 }
 
@@ -200,11 +211,46 @@ struct Marks {
 // SAFETY: the pointer is into a mapped buffer the struct owns.
 unsafe impl Send for Marks {}
 
+// An exact set, not a priority order. A mixed prefix has one row. No
+// timestamp is inserted and no mark key changes. DRAWN freezes the set
+// on actual execution recording (a pipeline bind can still fail).
+pub(crate) const DRAWN: u16 = 1;
+pub(crate) const RTV: u16 = 2;
+pub(crate) const DSV: u16 = 4;
+pub(crate) const COPY: u16 = 8;
+pub(crate) const RESOLVE: u16 = 16;
+pub(crate) const TWIN: u16 = 32;
+pub(crate) const GLOBAL: u16 = 64;
+pub(crate) const TEXTURE: u16 = 128;
+pub(crate) const ALIAS: u16 = 256;
+pub(crate) const UAV: u16 = 512;
+pub(crate) const SYNC: u16 = 1024;
+pub(crate) const DEFERRED: u16 = 2048;
+pub(crate) const QUERY: u16 = 4096;
+
+fn prefix_name(bits: u16) -> String {
+    let mut names = Vec::new();
+    for (bit, name) in [
+        (RTV, "clear RTV"), (DSV, "clear DSV"), (COPY, "copy"), (DEFERRED, "deferred copy"),
+        (RESOLVE, "resolve"), (QUERY, "query resolve"), (TWIN, "twin copy"), (GLOBAL, "global barrier"),
+        (TEXTURE, "texture barrier"), (ALIAS, "alias barrier"), (UAV, "UAV barrier"), (SYNC, "sync barrier"),
+    ] {
+        if bits & bit != 0 {
+            names.push(name);
+        }
+    }
+    if names.is_empty() { "nothing".to_owned() } else { names.join(" + ") }
+}
+
+static EMPTY: AtomicU64 = AtomicU64::new(0);
+static CLEAR_MISSES: AtomicU64 = AtomicU64::new(0);
+
 /// A host list's marks.
 #[derive(Default)]
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    work: AtomicU16,
     marks: Mutex<Marks>,
 }
 
@@ -213,16 +259,62 @@ impl OnList {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[inline(always)]
+    pub(crate) fn record(&self, bits: u16) {
+        if times() {
+            self.note(bits);
+        }
+    }
+
+    /// Within a times() guard only.
+    pub(crate) fn note(&self, bits: u16) {
+        let old = self.work.load(Ordering::Relaxed);
+        if old & DRAWN == 0 && old & bits != bits {
+            self.work.fetch_or(bits, Ordering::Relaxed);
+        }
+    }
+
+    fn empty(&self) -> bool {
+        self.work.load(Ordering::Relaxed) & (DRAWN | COPY | DEFERRED | RESOLVE | QUERY | RTV | DSV | TWIN) == 0
+    }
+
+    /// Once per submitted title host list, including repeats, excluding
+    /// released lists. Barrier-only lists qualify. This never elides one.
+    #[inline(always)]
+    pub(crate) fn submitted(&self) {
+        if times() && self.empty() {
+            EMPTY.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_rtv(&self, resource: crate::object::This, colour: &[f32; 4]) {
+        if times() {
+            self.note(RTV);
+            if !matches_clear(crate::resource::creation_clear(resource), colour) {
+                CLEAR_MISSES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
         if !on() {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        if times() {
+            self.work.store(0, Ordering::Relaxed);
+        }
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
+}
+
+// Word zero is the format. Compare colours numerically (including signed zero).
+fn matches_clear(clear: Option<[u32; 5]>, colour: &[f32; 4]) -> bool {
+    clear.is_some_and(|[_, r, g, b, a]| [r, g, b, a].map(f32::from_bits) == *colour)
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
@@ -700,6 +792,8 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             end,
             sent,
             last: m.marks[m.marks.len() - 1].name.clone(),
+            prefix: zones.work.load(Ordering::Relaxed) & !DRAWN,
+            start_ticks: (m.marks[0].name == START).then(|| t[1].saturating_sub(t[0])),
         });
     }
     if !vicity_tracy::ON || !vicity_tracy::connected() {
@@ -765,6 +859,8 @@ struct Span {
     end: u64,
     sent: Sending,
     last: Cow<'static, str>,
+    prefix: u16,
+    start_ticks: Option<u64>,
 }
 
 /// A host queue's lists landed since the last report, and of those before
@@ -773,19 +869,24 @@ struct Span {
 struct Spans {
     spans: Vec<Span>,
     reach: u64,
+    prefix: u16,
     last: Cow<'static, str>,
     submission: u64,
 }
 
 /// [`Spans`] per host queue.
 static SPANS: [Mutex<Spans>; 2] =
-    [const { Mutex::new(Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 }) }; 2];
+    [const { Mutex::new(Spans { spans: Vec::new(), reach: 0, prefix: 0, last: Cow::Borrowed(""), submission: 0 }) }; 2];
 
 /// The time on a host queue that no landed list's timestamps cover
 /// ([`between`]).
 #[derive(Default)]
 struct Gaps {
     all: Sum,
+    // These are breakdowns of START and the gap AFTER a list ending
+    // with START. The latter belongs to the previous list, even across reports.
+    starts: std::collections::BTreeMap<u16, Sum>,
+    after_start: std::collections::BTreeMap<u16, Sum>,
     /// Between two lists of one submission.
     inside: Sum,
     /// Before a submission's first list, until the submission was sent:
@@ -834,8 +935,15 @@ fn between(queue: usize, late: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
+    classify(&mut spans, landed, late)
+}
+
+fn classify(spans: &mut Spans, landed: Vec<Span>, late: u64) -> Gaps {
     let mut gaps = Gaps::default();
     for s in landed {
+        if let Some(ticks) = s.start_ticks {
+            gaps.starts.entry(s.prefix).or_default().add(ticks);
+        }
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
@@ -859,6 +967,9 @@ fn between(queue: usize, late: u64) -> Gaps {
                 s.start - cut
             };
             if had > 0 {
+                if spans.last == START {
+                    gaps.after_start.entry(spans.prefix).or_default().add(had);
+                }
                 match gaps.after.get_mut(spans.last.as_ref()) {
                     Some(sum) => sum.add(had),
                     None => gaps.after.entry(spans.last.as_ref().to_owned()).or_default().add(had),
@@ -866,6 +977,7 @@ fn between(queue: usize, late: u64) -> Gaps {
             }
         }
         if s.end >= spans.reach {
+            spans.prefix = s.prefix;
             (spans.reach, spans.last, spans.submission) = (s.end, s.last, s.sent.submission);
         }
     }
@@ -950,15 +1062,28 @@ pub(crate) fn report() {
         let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
         (read.ticks, read.stretches) = (read.ticks * PROBE_EVERY, read.stretches * PROBE_EVERY);
         gap(read, format!("{BETWEEN}: the lists' read-backs of their timestamps, by one in {PROBE_EVERY} measured{tag}"));
+        for (prefix, s) in gaps.starts {
+            gap(s, format!("prefix: list start [{}]{tag}", prefix_name(prefix)));
+        }
+        for (prefix, s) in gaps.after_start {
+            gap(s, format!("{BETWEEN}: a list the queue had and not begun, after {START} [{}]{tag}", prefix_name(prefix)));
+        }
         if queue == crate::queues::GRAPHICS {
             let mut after: Vec<(String, Sum)> = gaps.after.into_iter().collect();
             after.sort_by_key(|(_, s)| std::cmp::Reverse(s.ticks));
-            for (name, s) in after.into_iter().take(3) {
-                gap(s, format!("{BETWEEN}: a list the queue had and not begun, after {name}"));
+            for (rank, (name, s)) in after.into_iter().enumerate() {
+                if rank < 3 || name == START {
+                    gap(s, format!("{BETWEEN}: a list the queue had and not begun, after {name}"));
+                }
             }
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let first = FIRST_US.load(Ordering::Relaxed);
+    let last = LAST_US.load(Ordering::Relaxed);
+    let empty = EMPTY.swap(0, Ordering::Relaxed);
+    let misses = CLEAR_MISSES.swap(0, Ordering::Relaxed);
+    let full = FULL.swap(0, Ordering::Relaxed);
     let heaviest: Vec<String> =
         all.iter().take(if std::env::var_os("VICITY_CARD_TIMES_ALL").is_some() { usize::MAX } else { 40 }).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -966,14 +1091,14 @@ pub(crate) fn report() {
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (VICITY_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
-         queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
+         queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); presents_us={first}..{last} empty_lists={empty} clear_misses={misses} spill={full}; the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
          program where there is one), the heaviest thirty of {} as ms a frame: {}",
         queues[0].0,
         queues[0].1,
         queues[1].0,
         queues[1].1,
-        FULL.swap(0, Ordering::Relaxed) as f64 / frames,
+        full as f64 / frames,
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
@@ -1039,5 +1164,63 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_execution_ends_the_prefix() {
+        let zones = OnList::default();
+        assert_eq!(prefix_name(0), "nothing");
+        for bit in [GLOBAL, TEXTURE, GLOBAL, RTV, DRAWN, COPY, DSV] {
+            zones.note(bit);
+        }
+        assert_eq!(prefix_name(zones.work.load(Ordering::Relaxed)), "clear RTV + global barrier + texture barrier");
+    }
+
+    #[test]
+    fn barrier_only_counts_as_empty_but_other_work_does_not() {
+        for bit in [DRAWN, RTV, DSV, COPY, RESOLVE, QUERY, TWIN, DEFERRED] {
+            let zones = OnList::default();
+            assert!(zones.empty());
+            zones.note(ALIAS | UAV | GLOBAL | TEXTURE | SYNC);
+            assert!(zones.empty());
+            zones.note(bit);
+            assert!(!zones.empty());
+        }
+    }
+
+    #[test]
+    fn clear_compares_all_four_components_and_ignores_format() {
+        let colour = [0.0, 0.25, 0.5, 1.0];
+        let mut hint = [28, (-0.0f32).to_bits(), 0.25f32.to_bits(), 0.5f32.to_bits(), 1f32.to_bits()];
+        assert!(!matches_clear(None, &colour));
+        assert!(matches_clear(Some(hint), &colour));
+        hint[4] = 0;
+        assert!(!matches_clear(Some(hint), &colour));
+    }
+
+    #[test]
+    fn gaps_follow_the_previous_list_across_reports_and_exclude_unsent_time() {
+        let mut state = Spans { spans: Vec::new(), reach: 0, prefix: 0, last: Cow::Borrowed(""), submission: 0 };
+        let span = |start, prefix, submission, clock, last| Span {
+            start, end: start + 2, prefix, start_ticks: Some(2), last: Cow::Borrowed(last),
+            sent: Sending { submission, clock, behind: 0 },
+        };
+        let first = classify(&mut state, vec![span(10, RTV | GLOBAL, 1, 8, START)], 1);
+        assert!(first.after_start.is_empty());
+        let next = classify(&mut state, vec![
+            span(20, COPY, 2, 15, START),
+            span(26, TWIN, 2, 15, "layer: depth textures and their twins"),
+            span(30, 0, 2, 15, START),
+        ], 1);
+        assert_eq!(next.unsent.ticks, 3);
+        assert_eq!(next.after_start[&(RTV | GLOBAL)].ticks, 5);
+        assert_eq!(next.after_start[&COPY].ticks, 4);
+        assert_eq!(next.starts[&TWIN].ticks, 2);
+        assert_eq!(next.after_start.values().map(|s| s.ticks).sum::<u64>(), next.after[START].ticks);
     }
 }

@@ -1392,6 +1392,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            if crate::cardzones::times() {
+                for b in &host {
+                    list.zones.note(if b.kind == 1 { crate::cardzones::ALIAS } else { crate::cardzones::UAV });
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1526,6 +1531,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
+    list.zones.record(crate::cardzones::COPY);
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     true
 }
@@ -1548,10 +1554,13 @@ extern "system" fn copy_buffer_region(
         }
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
-        && !crate::rt::size_copied(list, to as usize, from as usize, len)
-        && !copy_owned(list, to as u64, from as u64, len)
     {
-        list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        if crate::rt::size_copied(list, to as usize, from as usize, len) {
+            list.zones.record(crate::cardzones::DEFERRED);
+        } else if !copy_owned(list, to as u64, from as u64, len) {
+            list.zones.record(crate::cardzones::DEFERRED);
+            list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        }
     }
 }
 
@@ -1595,11 +1604,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
+        list.zones.record(crate::cardzones::COPY);
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
     ) && !copy_owned(list, to as u64, from as u64, a.min(b))
     {
+        list.zones.record(crate::cardzones::DEFERRED);
         list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
     }
 }
@@ -1650,6 +1661,9 @@ extern "system" fn copy_texture_region(
         static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let made = read_back(list, dst, x, y, z, src, source_box);
+        if made.is_ok() {
+            list.zones.record(crate::cardzones::COPY);
+        }
         if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
@@ -1748,6 +1762,7 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
+    list.zones.record(crate::cardzones::COPY);
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
@@ -1973,6 +1988,7 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.zones.record(crate::cardzones::COPY);
     }
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
@@ -2077,8 +2093,11 @@ extern "system" fn resolve(
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
+            } else {
+                return;
             }
         }
+        list.zones.record(crate::cardzones::RESOLVE);
     }
 }
 
@@ -2134,6 +2153,7 @@ extern "system" fn clear_rtv(
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
+        list.zones.clear_rtv(record.resource, color);
     }
 }
 
@@ -2184,6 +2204,7 @@ extern "system" fn clear_dsv(
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    list.zones.record(crate::cardzones::DSV);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
@@ -2200,6 +2221,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
         && !copy_owned(list, dst, src, len)
     {
+        list.zones.record(crate::cardzones::DEFERRED);
         let len = len as usize;
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
@@ -2366,6 +2388,9 @@ extern "system" fn resolve_queries(
         }
         if let Some(list) = host_list(this) {
             list.queries().hold(answers);
+            if !at.is_empty() {
+                list.zones.record(crate::cardzones::QUERY);
+            }
         }
         for (i, &from) in at.iter().enumerate() {
             // SAFETY: inside the buffer, checked above.
@@ -2383,6 +2408,9 @@ extern "system" fn resolve_queries(
     };
     if offset + u64::from(count) * bytes > size {
         return;
+    }
+    if crate::cardzones::times() && count != 0 && let Some(list) = host_list(this) {
+        list.zones.note(crate::cardzones::QUERY);
     }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.

@@ -5049,6 +5049,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        list.zones.record(crate::cardzones::DRAWN);
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -5959,6 +5960,7 @@ impl State {
         let cells = self.cells_before(list);
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, false, || format!("mesh {x} {y} {z}"));
+        list.zones.record(crate::cardzones::DRAWN);
         emit();
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -7640,6 +7642,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            list.zones.record(crate::cardzones::DRAWN);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -7814,6 +7817,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            list.zones.record(crate::cardzones::DRAWN);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -8067,6 +8071,7 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if clamped { None } else { Some((arguments, len)) }));
+        list.zones.record(crate::cardzones::DRAWN);
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {

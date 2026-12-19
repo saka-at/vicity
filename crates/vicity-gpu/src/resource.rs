@@ -2107,6 +2107,11 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// The immutable creation hint of a live title texture, without another host lookup.
+pub(crate) fn creation_clear(this: This) -> Option<[u32; 5]> {
+    resource(this).host.clear
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {

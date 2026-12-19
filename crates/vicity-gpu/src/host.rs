@@ -11053,6 +11053,7 @@ impl Host {
                 }
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
+                list.zones.submitted();
                 list.layouts_submitted();
                 lists.push(Some(ID3D12CommandList::from(list.list.clone())));
                 // Frame generation's colour without the interface: a copy this list recorded
@@ -12255,6 +12256,7 @@ impl HostList {
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
+        self.zones.record(crate::cardzones::TWIN);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         true
     }
