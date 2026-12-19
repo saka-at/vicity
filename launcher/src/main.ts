@@ -39,7 +39,7 @@ interface Crash { deviceRemoved: boolean }
 interface UpdateInfo { current: string; latest: string; newer: boolean; name: string; notes: string; page: string; published: string; size: number; checksum: boolean }
 /** How far an update's install is (`update-progress`). */
 interface UpdateStep { say: string; done: number; total: number }
-/** The previous version an update keeps until the game has started once with the new one. */
+/** The previous version an update keeps until the new engine shows frames. */
 interface Kept { from: string; to: string; state: string }
 interface SetupLink { id: string; label: string }
 interface SetupFix { label: string; changes: string[]; admin: boolean; restart: boolean; undo: string }
@@ -1182,7 +1182,7 @@ function updatesCard(i: number): string {
       ${busy ? `<div class="track upd-track"><i style="--p:${pct.toFixed(1)}%"></i></div>` : ""}`
     : "";
   const retry = kept?.state === "rolling-back";
-  const back = kept && (kept.state === "started" || retry)
+  const back = kept && (kept.state === "started" || kept.state === "waiting" || retry)
     ? `<div class="kept"><p class="desc">${retry
         ? esc(kept.from ? t("ui.upd.back_failed", { from: kept.from }) : t("ui.upd.back_failed.none"))
         : esc(kept.from

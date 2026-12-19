@@ -247,7 +247,7 @@ mod tests {
         package(&pkg, "2", bytes);
         let mut j = plan(&pkg, &root, "1", "2").unwrap();
         apply(&root, &pkg, &mut j).unwrap();
-        mark_started(&root);
+        mark_started(&root).unwrap();
         root
     }
 
@@ -408,6 +408,104 @@ mod tests {
         }
     }
 
+    fn waiting_update(t: &TempDir) -> (PathBuf, Journal) {
+        let root = install_fixture(t, b"second");
+        let pkg = t.join("third");
+        package(&pkg, "3", b"third");
+        let mut j = plan(&pkg, &root, "2", "3").unwrap();
+        apply(&root, &pkg, &mut j).unwrap();
+        (root, j)
+    }
+
+    #[test]
+    fn handoff_readonly_original_is_recoverable() {
+        let t = TempDir::new("readonly").unwrap();
+        let (root, mut j) = waiting_update(&t);
+        let source = j.previous(&root).join("readme.txt");
+        fs::write(&source, b"original").unwrap();
+        let mut permissions = source.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&source, permissions).unwrap();
+        fs::write(root.join("readme.txt"), b"replacement").unwrap();
+        j.replaced.push("readme.txt".into());
+        write_journal(&root, &j).unwrap();
+        mark_started(&root).unwrap();
+        assert_eq!(read_journal(&root).unwrap().state, "started");
+        crate::update::go_back(&root, &Lock::take(&root).unwrap()).unwrap();
+        assert_eq!(fs::read(root.join("readme.txt")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn handoff_waiting_go_back_reaches_proven_build() {
+        let t = TempDir::new("waiting").unwrap();
+        let (root, _) = waiting_update(&t);
+        assert_eq!(crate::update::kept_version(&root).unwrap().from, "1");
+        crate::update::go_back(&root, &Lock::take(&root).unwrap()).unwrap();
+        assert_eq!(fs::read(engine(&root)).unwrap(), b"good");
+        assert!(read_journal(&root).is_none());
+    }
+
+    #[test]
+    fn handoff_respects_shortcut_lock() {
+        let t = TempDir::new("shortcut").unwrap();
+        let (root, _) = waiting_update(&t);
+        let lock = Lock::take(&root).unwrap();
+        let trial = Trial::begin(&root, &lock).unwrap();
+        assert!(mark_started(&root).is_err());
+        assert!(trial.matches_build());
+        drop(lock);
+        trial.commit();
+        mark_started(&root).unwrap();
+        assert!(read_journal(&root).is_none());
+    }
+
+    #[test]
+    fn handoff_child_can_acknowledge_while_parent_blocks_play() {
+        let t = TempDir::new("ack").unwrap();
+        let (root, j) = waiting_update(&t);
+        let lock = Lock::take(&root).unwrap();
+        crate::update::finish_handoff(&root, j, false).unwrap();
+        let parent = lock.handoff();
+        assert!(Lock::take(&root).is_none());
+        mark_started(&root).unwrap();
+        assert_eq!(read_journal(&root).unwrap().state, "started");
+        drop(parent);
+        assert!(Lock::take(&root).is_some());
+    }
+
+    #[test]
+    fn handoff_merge_error_is_visible_and_go_back_survives_a_cut() {
+        let t = TempDir::new("blocked").unwrap();
+        let (root, j) = waiting_update(&t);
+        let blocker = work(&root).join("journal.tmp");
+        fs::create_dir(&blocker).unwrap();
+        assert!(mark_started(&root).is_err());
+        assert_eq!(read_journal(&root).unwrap(), j);
+        fs::remove_dir(blocker).unwrap();
+        // Force a retry at the boundary between the two undo plans.
+        use std::os::windows::fs::OpenOptionsExt;
+        let old = engine(&j.prior.as_ref().unwrap().previous(&root));
+        let hold = fs::OpenOptions::new().read(true).share_mode(0).open(old).unwrap();
+        assert!(crate::update::go_back(&root, &Lock::take(&root).unwrap()).is_err());
+        assert_eq!(read_journal(&root).unwrap().state, "rolling-back");
+        drop(hold);
+        tidy(&root);
+        assert_eq!(fs::read(engine(&root)).unwrap(), b"good");
+        assert!(read_journal(&root).is_none());
+    }
+
+    #[test]
+    fn handoff_retries_older_cleanup() {
+        let t = TempDir::new("obsolete").unwrap();
+        let (root, mut j) = waiting_update(&t);
+        let stale = work(&root).join("previous-42");
+        fs::create_dir(&stale).unwrap();
+        j.prior.as_mut().unwrap().obsolete.push(Some(42));
+        write_journal(&root, &j).unwrap();
+        mark_started(&root).unwrap();
+        assert!(!stale.exists());
+    }
+
     #[test]
     fn second_install_preserves_prior_recovery_until_commit() {
         let t = TempDir::new("trial-second").unwrap();
@@ -454,7 +552,7 @@ mod tests {
         assert_eq!(fs::read(&old).unwrap(), b"good");
         package(&pkg, "3", b"latest");
         apply(&root, &pkg, &mut j).unwrap();
-        mark_started(&root);
+        mark_started(&root).unwrap();
         assert_eq!(fs::read(&old).unwrap(), b"good");
         assert!(!j.previous(&root).exists());
         fs::write(root.join("extra.dll"), b"original").unwrap();
@@ -463,7 +561,7 @@ mod tests {
         package(&pkg, "4", b"fourth");
         let mut fourth = plan(&pkg, &root, "3", "4").unwrap();
         apply(&root, &pkg, &mut fourth).unwrap();
-        mark_started(&root);
+        mark_started(&root).unwrap();
         assert!(!j.previous(&root).exists());
         assert!(read_journal(&root).unwrap().prior.is_none());
         assert!(!fourth.previous(&root).exists());
@@ -471,7 +569,7 @@ mod tests {
         assert_eq!(kept.from, "1");
         assert_eq!(kept.to, "4");
         assert_eq!(fs::read(&old).unwrap(), b"good");
-        crate::update::rollback(&root).unwrap();
+        crate::update::go_back(&root, &Lock::take(&root).unwrap()).unwrap();
         assert_eq!(fs::read(engine(&root)).unwrap(), b"good");
         assert_eq!(fs::read(root.join("extra.dll")).unwrap(), b"original");
         assert!(!root.join("added.dll").exists());

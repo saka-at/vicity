@@ -825,11 +825,20 @@ fn players(rel: &str) -> bool {
     KEEP.iter().any(|k| k.eq_ignore_ascii_case(first))
 }
 
+/// Player request only. An unfinished install is handled separately by tidy.
+pub fn go_back(root: &Path, _lock: &Lock) -> R<()> {
+    match read_journal(root).map(|j| j.state) {
+        Some(s) if matches!(s.as_str(), "waiting" | "started" | "rolling-back") => rollback(root),
+        Some(_) => Err(tr!("main.update.in_place")),
+        None => Err(tr!("main.update.no_previous")),
+    }
+}
+
 /// Puts the previous version back from the journal: the added files go, the replaced ones come back. Safe to run
 /// again after a cut (a file not moved yet is where it was). The journal and the previous files go when all came
 /// back; otherwise they stay, marked `rolling-back`, for another try (at the next start, or Go back). The caller
 /// holds the [`Lock`].
-pub fn rollback(root: &Path) -> R<()> {
+fn rollback(root: &Path) -> R<()> {
     let Some(mut j) = read_journal(root) else {
         return Err(tr!("update.no_previous"));
     };
@@ -837,6 +846,11 @@ pub fn rollback(root: &Path) -> R<()> {
         return Err(tr!("update.no_previous"));
     }
     // From here the previous files are what counts: nothing may drop them until they are back.
+    // A player can request Go Back before the handoff merged both plans.
+    // Persist that intent across a cut between the two undo operations.
+    if j.state == "waiting" && let Some(base) = &mut j.prior {
+        base.state = "rolling-back".into();
+    }
     if j.state != "rolling-back" {
         j.state = "rolling-back".into();
         write_journal(root, &j)?;
@@ -893,9 +907,14 @@ pub fn rollback(root: &Path) -> R<()> {
     if !failed.is_empty() {
         return Err(tr!("update.not_put_back", files = failed.join("; ")));
     }
+    clean_obsolete(root, &j)?;
     remove_previous(&prev)?;
     if let Some(prior) = j.prior {
-        write_journal(root, &prior)
+        write_journal(root, &prior)?;
+        if prior.state == "rolling-back" {
+            return rollback(root);
+        }
+        Ok(())
     } else {
         fs::remove_file(work(root).join(JOURNAL)).map_err(|e| e.to_string())
     }
@@ -972,8 +991,20 @@ fn retain_proven(root: &Path, mut current: Journal) -> io::Result<Journal> {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(temporary.join(rel), &dest)?;
-            fs::OpenOptions::new().write(true).open(dest)?.sync_all()?;
+            // CopyFile preserves DOS read-only. A previous launcher may
+            // also have left such a copy here before failing to flush it.
+            let mut original = fs::File::open(temporary.join(rel))?;
+            #[cfg(windows)]
+            if let Ok(meta) = dest.symlink_metadata() && meta.is_file() && meta.permissions().readonly() {
+                let mut permissions = meta.permissions();
+                // Windows only. This clears a DOS attribute, never Unix mode bits.
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                fs::set_permissions(&dest, permissions)?;
+            }
+            let mut copy = fs::File::create(&dest)?;
+            io::copy(&mut original, &mut copy)?;
+            copy.sync_all()?;
             base.replaced.push(rel.clone());
         }
     }
@@ -992,7 +1023,7 @@ fn retain_proven(root: &Path, mut current: Journal) -> io::Result<Journal> {
     if base.numbered {
         base.backup_generation.get_or_insert(base.generation);
     }
-    base.obsolete = vec![Some(current.generation)];
+    base.obsolete.push(Some(current.generation));
     base.generation = current.generation;
     base.engine_sha = current.engine_sha;
     base.to = current.to;
@@ -1001,17 +1032,30 @@ fn retain_proven(root: &Path, mut current: Journal) -> io::Result<Journal> {
     Ok(*base)
 }
 
-/// Launcher boot acknowledges the handoff only. The engine is still on trial.
-pub fn mark_started(root: &Path) {
-    if let Some(j) = read_journal(root)
-        && j.state == "waiting"
-        && let Ok(mut j) = retain_proven(root, j)
-    {
+// Merge while the installer still owns both locks. A boot after a cut
+// retries the same operation before acknowledging the launcher.
+fn finish_handoff(root: &Path, j: Journal, started: bool) -> R<()> {
+    let mut j = retain_proven(root, j)
+        .map_err(|e| tr!("update.journal_not_written", error = e))?;
+    if started {
         j.state = "started".into();
-        if write_journal(root, &j).is_ok() {
-            let _ = clean_obsolete(root, &j);
-        }
     }
+    write_journal(root, &j)?;
+    clean_obsolete(root, &j)
+}
+
+/// Launcher boot acknowledges the handoff only. The engine is still on trial.
+pub fn mark_started(root: &Path) -> R<()> {
+    if read_journal(root).is_none_or(|j| j.state != "waiting") {
+        return Ok(());
+    }
+    let _journal = Lock::exclusive(root, "journal.lock").ok_or_else(|| tr!("main.update.other_window"))?;
+    if let Some(j) = load_journal(root).map_err(|e| e.to_string())?
+        && j.state == "waiting"
+    {
+        finish_handoff(root, j, true)?;
+    }
+    Ok(())
 }
 
 fn remove_previous(dir: &Path) -> R<()> {
@@ -1070,7 +1114,10 @@ pub fn tidy(root: &Path) {
 
 /// One update at a time: `.vicity-update\lock`, held open with no sharing while an update (until its new launcher
 /// is up), going back or a tidy-up runs.
-pub struct Lock(#[allow(dead_code)] fs::File);
+pub struct Lock {
+    install: fs::File,
+    _journal: fs::File,
+}
 
 impl Lock {
     /// A finishing observer may briefly own the lock. Acquire it before
@@ -1089,6 +1136,19 @@ impl Lock {
     }
 
     pub fn take(root: &Path) -> Option<Lock> {
+        Some(Self {
+            install: Self::exclusive(root, "lock")?,
+            _journal: Self::exclusive(root, "journal.lock")?,
+        })
+    }
+
+    // Keep Play, tidy and other installers out until the child boots.
+    // Only the journal writer lock passes to the child for mark_started.
+    pub fn handoff(self) -> fs::File {
+        self.install
+    }
+
+    fn exclusive(root: &Path, name: &str) -> Option<fs::File> {
         let w = work(root);
         fs::create_dir_all(&w).ok()?;
         let mut o = fs::OpenOptions::new();
@@ -1098,7 +1158,7 @@ impl Lock {
             use std::os::windows::fs::OpenOptionsExt;
             o.share_mode(0);
         }
-        o.open(w.join("lock")).ok().map(Lock)
+        o.open(w.join(name)).ok()
     }
 }
 
@@ -1206,6 +1266,9 @@ pub fn install(
     let applied = apply(root, &pkg, &mut j);
     let _ = fs::remove_dir_all(&new);
     applied?;
+    if j.prior.is_some() {
+        finish_handoff(root, j.clone(), false)?;
+    }
     Ok(j)
 }
 
@@ -1238,7 +1301,7 @@ pub fn kept_version(root: &Path) -> Option<Kept> {
     read_journal(root)
         .filter(|j| j.state != "committed")
         .map(|j| Kept {
-            from: j.from,
+            from: j.prior.map_or(j.from, |base| base.from),
             to: j.to,
             state: j.state,
         })
@@ -1532,7 +1595,7 @@ mod tests {
         assert_eq!(read_journal(&root).unwrap().state, "waiting");
         assert_eq!(kept_version(&root).unwrap().from, "2026.12.09.2");
         // The new launcher came up; then going back puts every old file back and takes the new ones away.
-        mark_started(&root);
+        mark_started(&root).unwrap();
         assert_eq!(read_journal(&root).unwrap().state, "started");
         rollback(&root).unwrap();
         assert_eq!(r("vicity.ps1"), "old ps");
@@ -1581,7 +1644,7 @@ mod tests {
             read_journal(&root).is_some(),
             "kept until the new launcher has started"
         );
-        mark_started(&root);
+        mark_started(&root).unwrap();
         tidy(&root);
         assert_eq!(read_journal(&root).unwrap().state, "started");
         assert!(work(&root).join("previous").exists());
@@ -1709,7 +1772,7 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("vicity.ps1")).unwrap(), "new");
         tidy(&root);
         assert_eq!(fs::read_to_string(root.join("vicity.ps1")).unwrap(), "new");
-        mark_started(&root);
+        mark_started(&root).unwrap();
         assert_eq!(read_journal(&root).unwrap().state, "started");
     }
 
