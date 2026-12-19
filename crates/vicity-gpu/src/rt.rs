@@ -118,6 +118,7 @@ mod race;
 #[cfg(feature = "diagnostics")]
 pub(crate) use race::{at_fault as race_at_fault, at_hang as race_at_hang, mark as race_mark};
 mod prebuild_cache;
+mod build_pool;
 mod stream;
 
 /// The pool's size, `VICITY_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -170,6 +171,7 @@ const NONE: u32 = u32::MAX;
 struct Ready {
     device: ID3D12Device5,
     prebuild: Option<prebuild_cache::Cache>,
+    buffers: Option<build_pool::Pools>,
     decode: Pass,
     positions: Pass,
     /// The empty top level (built and run before anything could bind it).
@@ -297,6 +299,7 @@ fn make_ready() -> Option<Ready> {
     Some(Ready {
         device,
         prebuild: prebuild_cache::Cache::configured(host),
+        buffers: build_pool::Pools::configured(host),
         decode,
         positions,
         empty,
@@ -1415,6 +1418,8 @@ const SLAB_OWN: u64 = SLAB / 2;
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
     resource: ID3D12Resource,
+    // A Shown TLAS can outlive its lease. Recycle BLAS-only slabs.
+    bottom_only: bool,
     gpu: u64,
     len: u64,
     free: Runs,
@@ -1468,7 +1473,7 @@ unsafe impl Send for Lease {}
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
-    fn take(size: u64) -> Option<Lease> {
+    fn take(size: u64, top: bool) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
         let found = if len > SLAB_OWN {
@@ -1480,7 +1485,7 @@ impl Lease {
             Some(f) => f,
             None => {
                 let whole = if len > SLAB_OWN { len } else { SLAB };
-                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
+                let resource = build_pool::slab(whole, top)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
@@ -1488,12 +1493,13 @@ impl Lease {
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                s.by_id.insert(id, Slab { resource, bottom_only: true, gpu, len: whole, free, used: 0 });
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
                 (id, at)
             }
         };
         let b = s.by_id.get_mut(&id)?;
+        b.bottom_only &= !top;
         b.used += len;
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
@@ -1519,7 +1525,7 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(b.resource);
+            build_pool::retire_slab(b);
         }
     }
 }
@@ -2590,6 +2596,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
         l.keep(&from_resource);
+        // A copy may still be unsubmitted when the source leaves the map.
+        // Pin its range too, so no empty slab can be recycled under it.
+        if let Some(lease) = &from.lease
+            && ready.buffers.is_some()
+        {
+            l.hold(Box::new(lease.clone()));
+        }
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
@@ -3654,7 +3667,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         crate::blackbox::rt_built(l, crate::blackbox::RT_IN_PLACE);
                         Some((s.3, s.4, s.5))
                     }
-                    None => Lease::take(info.ResultDataMaxSizeInBytes)
+                    None => Lease::take(info.ResultDataMaxSizeInBytes, job.top)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
@@ -3871,10 +3884,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The layer's scratch, for a rehydrate call's builds.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
-    let scratch = if scratch_len == 0 {
-        None
+    let base = if scratch_len == 0 {
+        0
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(base) = build_pool::scratch(l, scratch_len) else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3882,10 +3895,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             return passes;
         };
-        Some(scratch)
+        base
     };
-    // SAFETY: a live buffer.
-    let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
@@ -3966,9 +3977,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
-    if let Some(scratch) = &scratch {
-        l.keep(scratch);
-    }
     drop(jobs);
     passes
 }
@@ -4158,6 +4166,9 @@ impl Ready {
     fn reuse_summary(&self) {
         if let Some(cache) = &self.prebuild {
             cache.summary();
+        }
+        if let Some(pools) = &self.buffers {
+            pools.summary();
         }
     }
 }
