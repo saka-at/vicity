@@ -144,10 +144,10 @@ fn parse_versions(bytes: &[u8]) -> Option<HashMap<String, String>> {
     Some(found)
 }
 
-pub fn versions() -> HashMap<String, String> {
-    fetch::portwatch_mods()
-        .and_then(|bytes| parse_versions(&bytes))
-        .unwrap_or_default()
+/// The release tags PortWatch lists for the bundled cards; None when it did not answer or its answer could not be
+/// read (an empty map is an answer that named none of them). See `discover::releases`.
+pub fn observed() -> Option<HashMap<String, String>> {
+    fetch::portwatch_mods().and_then(|bytes| parse_versions(&bytes))
 }
 
 /// Where the engine loads mods from, in its order.
