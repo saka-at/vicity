@@ -1848,6 +1848,14 @@ impl HostHeap {
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
             let event = crate::texevents::takes(&view);
+            // A drain makes a slot again for a texture of the registry
+            // (`crate::texevents::slots_showing`, the filled levels): a
+            // record that names a view not the registry's was written after
+            // the drain listed the slot, and its own making makes it (a live
+            // buffer view a draw made is not made null; review r3 of #83b, R2).
+            if again && by == By::Drain && !event {
+                return Some(view);
+            }
             let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)

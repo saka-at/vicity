@@ -1916,21 +1916,42 @@ impl MipTexture for Hosted {
 /// every n-th request for upload memory of its pieces come back empty, so
 /// that the lab sees the retries (#83b) recover. Only in a diagnostics
 /// build (`--features diagnostics`), never in a play build; off unless
-/// set. Read once.
+/// set. Read once, and said once: on, or set to something that is not a
+/// count above 0 and so off (review r3 of #83b, R3).
 #[cfg(feature = "diagnostics")]
 fn fault(count: &AtomicU64) -> bool {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
-        let every = std::env::var("VICITY_MIP_FAULT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        if every > 0 {
-            tracing::warn!(
-                "mip handles: VICITY_MIP_FAULT={every}: every {every}th making of a handle's texture and every \
-                 {every}th request for its upload memory fails (diagnostics build)"
-            );
+        let set = std::env::var("VICITY_MIP_FAULT").ok();
+        match fault_every(set.as_deref()) {
+            Some(0) => 0,
+            Some(every) => {
+                tracing::warn!(
+                    "mip handles: VICITY_MIP_FAULT={every}: every {every}th making of a handle's texture and every \
+                     {every}th request for its upload memory fails (diagnostics build)"
+                );
+                every
+            }
+            None => {
+                tracing::warn!(
+                    value = set.as_deref().unwrap_or_default(),
+                    "mip handles: VICITY_MIP_FAULT is set but not to a count above 0: the fault switch is off"
+                );
+                0
+            }
         }
-        every
     });
     nth(count, every)
+}
+
+/// `VICITY_MIP_FAULT`'s value read ([`fault`]): 0 if unset; the count if a
+/// count above 0; none if set to anything else.
+#[cfg(any(test, feature = "diagnostics"))]
+fn fault_every(set: Option<&str>) -> Option<u64> {
+    match set {
+        None => Some(0),
+        Some(v) => v.trim().parse().ok().filter(|&every: &u64| every > 0),
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2577,13 +2598,13 @@ fn complete<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>,
     let mut hashes = c.hashes;
     let mut subresources = Vec::new();
     let kept = c.first.max(before)..end;
+    #[cfg(feature = "diagnostics")]
+    let mut bytes = 0;
     if !kept.is_empty() {
         let Some((_, old_shape, old)) = &r.shown else { return false };
         if !r.shown_whole || old.unmade() {
             return false;
         }
-        #[cfg(feature = "diagnostics")]
-        let mut bytes = 0;
         for level in kept {
             for slice in 0..slices {
                 let (Some(from), Some(to)) = (
@@ -2604,9 +2625,6 @@ fn complete<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>,
                 }
             }
         }
-        add(CARD_COPIES, subresources.len() as u64);
-        #[cfg(feature = "diagnostics")]
-        add(CARD_BYTES, bytes);
     }
     // Made before it is shown, on the making lane, never here under the
     // handles' lock, nor by the drain, which, short of memory, would show a
@@ -2616,6 +2634,10 @@ fn complete<H: MipTexture>(store: &mut Store<H>, handle: u64, r: &mut Record<H>,
     if !hosted.is_made() {
         return false;
     }
+    // (Counted once it is exchanged: review r3 of #83b, R4.)
+    add(CARD_COPIES, subresources.len() as u64);
+    #[cfg(feature = "diagnostics")]
+    add(CARD_BYTES, bytes);
     H::exchange(handle, r, c.first, shape.clone(), hosted.clone(), subresources);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = c.name.filter(|&name| store.enter(name, r.key, &hosted, hashes.clone()));
@@ -5101,6 +5123,17 @@ mod coverage_tests {
         let hits: Vec<bool> = (0..6).map(|_| nth(&count, 3)).collect();
         assert_eq!(hits, [false, false, true, false, false, true]);
         assert!((0..5).all(|_| !nth(&count, 0)));
+    }
+
+    /// Review r3, R3: a fault switch set to anything but a count above 0
+    /// is told apart from one unset (and said once, by `fault`).
+    #[test]
+    fn a_mistyped_fault_switch_is_not_taken_for_unset() {
+        assert_eq!(fault_every(None), Some(0));
+        assert_eq!(fault_every(Some(" 7 ")), Some(7));
+        for mistyped in ["seven", "7x", "-7", "0", "", "7.5"] {
+            assert_eq!(fault_every(Some(mistyped)), None, "{mistyped:?}");
+        }
     }
 
     static LANE_RELEASE: AtomicBool = AtomicBool::new(false);
