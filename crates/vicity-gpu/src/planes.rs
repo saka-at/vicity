@@ -40,7 +40,9 @@ cbuffer Params : register(b0) {
     uint over_space;
     uint over_on;
     uint out_kind;       // hdr::Out codes
-    uint reserved;
+    uint ui_filter;      // 0: original, 1: aligned 3:2, 2: general area
+    float2 ui_step;      // 3:2 phase correction or size of one texel in UV
+    float2 ui_span;      // source texels per output pixel, at least one
 };
 struct Corner {
     float4 at : SV_Position;
@@ -111,16 +113,50 @@ float3 light(float3 c, uint space) {
     }
     return x;
 }
+// Pack the covered lengths of two adjacent texels into one linear sample.
+// The pair starts inside, or at the floor of, the footprint's left edge.
+float2 area_pair(float i, float lo, float hi) {
+    float first = saturate(hi - i) - saturate(lo - i);
+    float second = saturate(hi - i - 1.0);
+    float sum = first + second;
+    return float2(i + 0.5 + second / sum, sum);
+}
+// Filter all four premultiplied components together, before HDR decoding.
+float4 interface_texel(Texture2D<float4> src, Corner c) {
+    [branch] if (ui_filter == 0u)
+        return src.Sample(stretch, c.uv);
+    [branch] if (ui_filter == 1u) {
+        // 3:2 alternates [1, 1/2] and [1/2, 1] coverage. Move the
+        // bilinear fraction from 1/4 to 1/3 (or 3/4 to 2/3).
+        float2 sign_xy = 1.0 - 2.0 * float2(uint2(c.at.xy) & 1u);
+        return src.SampleLevel(stretch, c.uv + sign_xy * ui_step, 0);
+    }
+    // Fractional viewports and other ratios. A span of one reproduces
+    // bilinear interpolation along an axis that isn't shrinking.
+    float2 start = c.uv / ui_step - 0.5 * ui_span;
+    float2 origin = floor(start);
+    float2 lo = start - origin;
+    float2 hi = lo + ui_span;
+    float4 total = 0.0;
+    [loop] for (float j = 0.0; j < hi.y; j += 2.0) {
+        float2 y = area_pair(j, lo.y, hi.y);
+        [loop] for (float i = 0.0; i < hi.x; i += 2.0) {
+            float2 x = area_pair(i, lo.x, hi.x);
+            total += src.SampleLevel(stretch, (origin + float2(x.x, y.x)) * ui_step, 0) * (x.y * y.y);
+        }
+    }
+    return total / (ui_span.x * ui_span.y);
+}
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
     // flags & 1: the HDR composer, both planes blended in linear light and
     // written as PQ (HDR10) or gamma 2.2 (the way down to SDR).
     if ((flags & 1u) != 0u) {
+        float4 col = plane.Sample(stretch, c.uv);
         // Already PQ in and out, no overlay: the values stand as they are.
         if (over_on == 0u && base_space == 2u && out_kind == 1u && exposure_mul == 1.0) {
             return col;
         }
-        float4 over = over_on != 0u ? overlay_plane.Sample(stretch, c.uv) : float4(0.0, 0.0, 0.0, 0.0);
+        float4 over = over_on != 0u ? interface_texel(overlay_plane, c) : float4(0.0, 0.0, 0.0, 0.0);
         float a = saturate(over.a);
         // An opaque interface hides the scene: only its own light is needed.
         if (over_on != 0u && a >= 1.0 && out_kind == 1u) {
@@ -149,6 +185,7 @@ float4 texel(Corner c) : SV_Target {
         return float4(linear_to_pq(sum), 1.0);
     }
     // The plain SDR path: one plane over the back buffer, as before.
+    float4 col = interface_texel(plane, c);
     if (exposure_mul != 1.0) {
         float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
         col.rgb = pow(saturate(lin), 1.0 / 2.2);
@@ -246,7 +283,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 8,
+                        Num32BitValues: 12,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -410,8 +447,27 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
-/// Records the one draw both entry points use. `constants` is the whole
-/// eight-dword root constant block the shader declares.
+/// Last five root constants. Use the actual rasterized viewport, including
+/// letterboxing. At aligned 2:1 the original bilinear sample already gives
+/// exact area weights (1/2, 1/2). At 3:2 use the pixel parity shortcut.
+fn interface_filter(size: [u32; 2], vp: &D3D12_VIEWPORT) -> [u32; 5] {
+    let [w, h] = size.map(|n| n as f32);
+    if vp.Width <= 0.0 || vp.Height <= 0.0 || (w <= vp.Width && h <= vp.Height) {
+        return [0; 5];
+    }
+    let span = [(w / vp.Width).max(1.0), (h / vp.Height).max(1.0)];
+    let aligned = vp.TopLeftX == 0.0 && vp.TopLeftY == 0.0;
+    if aligned && span == [2.0; 2] {
+        return [0; 5];
+    }
+    if aligned && span == [1.5; 2] {
+        return [1, (1.0 / (12.0 * w)).to_bits(), (1.0 / (12.0 * h)).to_bits(), 0, 0];
+    }
+    [2, w.recip().to_bits(), h.recip().to_bits(), span[0].to_bits(), span[1].to_bits()]
+}
+
+/// Records the one draw both entry points use. Only the SDR blend draw
+/// (t0) and HDR overlay (t1) carry a separate interface.
 fn draw(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -422,7 +478,7 @@ fn draw(
     overlay: Option<(&ID3D12Resource, DXGI_FORMAT)>,
     blend: bool,
     fit_window: bool,
-    constants: [u32; 8],
+    mut constants: [u32; 12],
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -453,7 +509,6 @@ fn draw(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let full = D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -464,6 +519,15 @@ fn draw(
         };
         let fitted = fit_window.then(|| aspect_viewport(size)).flatten();
         let vp = fitted.unwrap_or(full);
+        if blend || overlay.is_some() {
+            static ENABLED: OnceLock<bool> = OnceLock::new();
+            if *ENABLED.get_or_init(|| !std::env::var("VICITY_INTERFACE_FILTER").is_ok_and(|v| v.trim() == "0")) {
+                // t1 aliases t0 on the SDR draw.
+                let ui = second.GetDesc();
+                constants[7..].copy_from_slice(&interface_filter([ui.Width as u32, ui.Height], &vp));
+            }
+        }
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && fitted.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
@@ -489,7 +553,9 @@ pub(crate) fn record(
     blend: bool,
 ) -> bool {
     let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-    let constants = [exposure_mul.to_bits(), crate::hdr::paper_white().to_bits(), 0, 0, 0, 0, 0, 0];
+    let mut constants = [0; 12];
+    constants[0] = exposure_mul.to_bits();
+    constants[1] = crate::hdr::paper_white().to_bits();
     draw(host, list, back, size, format, (plane, viewed), None, blend, true, constants)
 }
 
@@ -497,7 +563,7 @@ fn hdr_constants(
     base: crate::hdr::Space,
     overlay: Option<crate::hdr::Space>,
     out: crate::hdr::Out,
-) -> [u32; 8] {
+) -> [u32; 12] {
     [
         exposure_ev().exp2().to_bits(),
         crate::hdr::paper_white().to_bits(),
@@ -506,7 +572,7 @@ fn hdr_constants(
         overlay.map_or(0, |space| space as u32),
         u32::from(overlay.is_some()),
         out as u32,
-        0,
+        0, 0, 0, 0, 0, // interface filter, set by draw
     ]
 }
 
@@ -547,8 +613,18 @@ pub(crate) fn record_hdr_whole(
 }
 
 #[cfg(test)]
+mod filter_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plane_shaders_compile() {
+        use windows::core::s;
+        crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+        crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
