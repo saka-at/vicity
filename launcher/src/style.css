@@ -1609,6 +1609,10 @@ input[type="range"]::-webkit-slider-thumb { width: 11px; height: 18px; border-ra
 .plan-modes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .plan-pick { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 13px; color: var(--sub); }
 .plan-pick select { flex: 1; min-width: 0; padding: 6px 8px; border-radius: 8px; background: var(--field); color: var(--ink); border: 1px solid var(--edge); }
+.plan-ack { margin: 10px 0 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--bad); font-size: 13px; }
+.plan-ack p { margin: 0 0 6px; }
+.plan-ack ul { margin: 0 0 8px 18px; padding: 0; max-height: 140px; overflow: auto; }
+.plan-ack code { font-size: 12px; word-break: break-all; }
 .plan-rows { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 10px; max-height: 280px; overflow-y: auto; }
 .plan-row { display: grid; grid-template-columns: 74px 150px minmax(0, 1fr); align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px; background: var(--well); border: 1px solid var(--edge); }
 .plan-row.chg { border-color: var(--edge-hi); }

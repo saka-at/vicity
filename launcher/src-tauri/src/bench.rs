@@ -1942,6 +1942,13 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
             measure_s,
         });
     };
+    // A change of the saves cut short is finished or undone first: the guard copies the saves and puts that copy
+    // back afterwards (a half-done change would come back with it).
+    if let Err(e) = crate::saves::recover_title(root, &title.title_id) {
+        drop(held);
+        let _ = tune::let_go(root);
+        return Err(e);
+    }
     say(Pass::Standard, 0, 1, "copying", 0);
     let mut guard = match Guard::take(root, &tune::guarded(&title.title_id)) {
         Ok(g) => g,

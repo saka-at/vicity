@@ -6,7 +6,9 @@ export interface PlanPart { name: string; action: string; filesBefore: number; f
 export interface PlanSlot { slot: string; action: string; before: PlanSlotInfo | null; after: PlanSlotInfo | null; sizeBefore: number; sizeAfter: number }
 export type SaveMode = "full" | "story" | "slot";
 export interface SavePlan {
-  token: string; mode: SaveMode; origin: string; checked: number; differ: number; from: string;
+  token: string; mode: SaveMode; origin: string; checked: number; differ: number; extra: number; problems: string[];
+  /** It cannot be confirmed complete: applying it takes a second, separate confirmation naming what is wrong. */
+  ack: boolean; from: string;
   slots: PlanSlot[]; profiles: PlanPart[]; other: PlanPart; storage: PlanPart; choices: PlanSlotInfo[];
   changes: number; backup: boolean; warnings: string[];
 }

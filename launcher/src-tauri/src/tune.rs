@@ -1314,6 +1314,13 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
             runs: runs.to_vec(),
         });
     };
+    // A change of the saves cut short is finished or undone first: the guard copies the saves and puts that copy
+    // back afterwards (a half-done change would come back with it).
+    if let Err(e) = crate::saves::recover_title(root, &title.title_id) {
+        drop(held);
+        let _ = let_go(root);
+        return Err(e);
+    }
     say("copying", 0, 0, &runs);
     let mut guard = match Guard::take(root, &guarded(&title.title_id)) {
         Ok(g) => g,

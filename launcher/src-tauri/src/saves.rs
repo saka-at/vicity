@@ -41,6 +41,8 @@ const NOTE: &str = "vicity-backup.txt";
 const NOTE_RESTORE: &str = "Before restoring"; // i18n-ignore
 const NOTE_IMPORT: &str = "Before an import"; // i18n-ignore
 const NOTE_PRESET: &str = "Before loading a preset"; // i18n-ignore
+const NOTE_BUNDLED: &str = "Before the bundled save was put in place"; // i18n-ignore
+const NOTE_UNDONE: &str = "Set aside when an interrupted change was undone"; // i18n-ignore
 
 /// A backup's note as the window shows it.
 fn note_shown(note: &str) -> String {
@@ -48,6 +50,8 @@ fn note_shown(note: &str) -> String {
         NOTE_RESTORE => tr!("saves.note.restoring"),
         NOTE_IMPORT => tr!("saves.note.import"),
         NOTE_PRESET => tr!("saves.note.preset"),
+        NOTE_BUNDLED => tr!("saves.note.bundled"),
+        NOTE_UNDONE => tr!("saves.note.undone"),
         _ => note.to_owned(),
     }
 }
@@ -154,10 +158,23 @@ fn read_slot(dir: &Path) -> Option<Slot> {
     })
 }
 
+/// The part of a save folder's name after `~` as the engine writes it (a hash). A save the game deleted is renamed
+/// `<folder>.gone` until the engine removes it: not one of the saves.
+fn plain_suffix(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn is_slot_dir(name: &str) -> bool {
-    name.split_once('~').is_some_and(|(n, _)| {
-        n.len() == 8 && n.starts_with("SARC") && n[4..].bytes().all(|b| b.is_ascii_digit())
-    })
+    name.split_once('~')
+        .is_some_and(|(n, h)| is_slot_name(n) && plain_suffix(h))
+}
+
+/// `Player~...`, `SettingsProfileSettings~...`.
+fn is_profile_dir(name: &str) -> bool {
+    name.split_once('~')
+        .is_some_and(|(n, h)| PROFILES.contains(&n) && plain_suffix(h))
 }
 
 /// Folders kept beside the saves that hold other copies of them: the backups,
@@ -183,7 +200,7 @@ fn container_dirs(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
         }
         // Both profile families (`Player~`, `SettingsProfileSettings~`): an import without the settings one loses the
         // player's settings.
-        let save = is_slot_dir(&name) || crate::bench::is_profile(&name);
+        let save = is_slot_dir(&name) || is_profile_dir(&name);
         if save {
             out.push(e.path());
         } else if depth > 0 {
@@ -281,42 +298,60 @@ fn backup_dir(root: &Path, title_id: &str, kind: &str, id: &str) -> R<PathBuf> {
     Ok(p)
 }
 
-/// A backup of the saves as they are now (and of the game's storage, with
-/// `storage`), kept until deleted. Its id; None when there is nothing to keep.
+/// What a backup holds of the game's storage: all of it, or that there was none (restoring the backup whole takes
+/// any away). Not kept (`""`): restoring it leaves the storage as it is.
+const STORAGE_PRESENT: &str = "present";
+const STORAGE_ABSENT: &str = "absent";
+
+/// A backup of the saves as they are now (and of the game's storage, with `storage`), kept until deleted, with the
+/// manifest that lists every file in it. Written beside the backups and renamed into them when whole. Its id; None
+/// when there is nothing to keep.
 fn backup_now(root: &Path, title_id: &str, note: &str, storage: bool) -> R<Option<String>> {
     let dir = title_dir(root, title_id);
     let saves = dir.join("saves");
+    let st = dir.join("storage");
     let full = |p: &Path| fs::read_dir(p).is_ok_and(|mut rd| rd.next().is_some());
     // The storage alone is kept, too (saves deleted to start afresh): an import replaces it.
-    if !full(&saves) && !(storage && full(&dir.join("storage"))) {
+    if !full(&saves) && !(storage && full(&st)) {
         return Ok(None);
     }
-    let mut id = crate::start::stamp();
-    // Two in one second (a backup, then a restore): the next free second.
-    while dir.join("backups").join(&id).exists() {
-        id = next_second(&id);
-    }
-    let to = dir.join("backups").join(&id);
-    let made = fetch::copy_tree(&saves, &to, Existing::Replace, &[]).and_then(|()| {
-        if storage && dir.join("storage").is_dir() {
-            fetch::copy_tree(
-                &dir.join("storage"),
-                &to.join("storage"),
-                Existing::Replace,
-                &[],
-            )?;
+    let backups = dir.join("backups");
+    let id = free_id(&backups, &[]);
+    let part = backups.join(format!("{id}.vicity-part"));
+    let made = (|| -> io::Result<()> {
+        rm_tree(&part)?;
+        copy_synced(&saves, &part)?;
+        if storage && st.is_dir() {
+            copy_synced(&st, &part.join("storage"))?;
         }
-        fs::create_dir_all(&to)?;
         if !note.is_empty() {
-            fs::write(to.join(NOTE), note)?;
+            write_synced(&part.join(NOTE), note.as_bytes())?;
         }
-        write_manifest(&to)
-    });
+        let kept = match (storage, st.is_dir()) {
+            (false, _) => "",
+            (true, true) => STORAGE_PRESENT,
+            (true, false) => STORAGE_ABSENT,
+        };
+        write_manifest(&part, kept)?;
+        mv(&part, &backups.join(&id))
+    })();
     if let Err(e) = made {
-        let _ = fs::remove_dir_all(&to);
+        let _ = rm_tree(&part);
         return Err(tr!("saves.backup_not_made", error = e));
     }
     Ok(Some(id))
+}
+
+/// A name for a new backup (`yyyyMMdd-HHmmss`: now, or the next free second) not taken in `backups` nor in `taken`.
+fn free_id(backups: &Path, taken: &[&str]) -> String {
+    let mut id = crate::start::stamp();
+    while backups.join(&id).exists()
+        || backups.join(format!("{id}.vicity-part")).exists()
+        || taken.contains(&id.as_str())
+    {
+        id = next_second(&id);
+    }
+    id
 }
 
 /// `yyyyMMdd-HHmmss` one second on (a name, not a date: 59 goes to 60).
@@ -326,10 +361,15 @@ fn next_second(id: &str) -> String {
 }
 
 pub fn make_backup(root: &Path, title_id: &str) -> R<String> {
+    let _lock = lock(root, title_id)?;
+    recover(&title_dir(root, title_id))?;
     backup_now(root, title_id, "", false)?.ok_or_else(|| tr!("saves.nothing_to_back_up"))
 }
 
 pub fn delete_backup(root: &Path, title_id: &str, id: &str) -> R<()> {
+    let _lock = lock(root, title_id)?;
+    // (An interrupted change is finished first: finishing it may need the backup it made.)
+    recover(&title_dir(root, title_id))?;
     let p = backup_dir(root, title_id, "own", id)?;
     fs::remove_dir_all(&p).map_err(|e| tr!("saves.backup_not_deleted", error = e))
 }
@@ -340,8 +380,18 @@ pub fn delete_backup(root: &Path, title_id: &str, id: &str) -> R<()> {
 /// SHA-256, so that a restore can say whether the copy is whole. Older backups have none (shown as such).
 const MANIFEST: &str = "vicity-manifest.json";
 const MANIFEST_VERSION: u32 = 1;
+/// What a backup keeps beside the saves that is not one of them (its note, its manifest, either cut short).
+const BESIDE: [&str; 4] = [
+    NOTE,
+    MANIFEST,
+    "vicity-backup.vicity-part",
+    "vicity-manifest.vicity-part",
+];
 /// Left in the title's folder while a change swaps folders: what to finish or undo after a crash.
 const JOURNAL: &str = "vicity-swap.json";
+const JOURNAL_VERSION: u32 = 2;
+/// Held open while the saves are changed (see [`lock`]).
+const LOCK: &str = "vicity-saves.lock";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Entry {
@@ -359,6 +409,9 @@ struct Manifest {
     layout: String,
     /// What it holds: "saves", and "storage" when the game's storage is in it.
     scope: Vec<String>,
+    /// What it says of the game's storage ([`STORAGE_PRESENT`], [`STORAGE_ABSENT`]; `""`: not kept).
+    #[serde(default)]
+    storage: String,
     files: Vec<Entry>,
 }
 
@@ -381,8 +434,8 @@ fn sha_of(p: &Path) -> io::Result<(u64, String)> {
     Ok((size, hex))
 }
 
-/// Every file under `dir` (`rel` -> size, SHA-256), the top-level names in `skip` left out. A missing `dir` has
-/// none.
+/// Every file under `dir` (`rel` -> size, SHA-256), the top-level names in `skip` left out (nothing below the top
+/// is left out). A missing `dir` has none; a link in it is an error (nothing is read through one).
 fn files_of(dir: &Path, skip: &[&str]) -> io::Result<Files> {
     fn go(base: &Path, dir: &Path, skip: &[&str], top: bool, out: &mut Files) -> io::Result<()> {
         let rd = match fs::read_dir(dir) {
@@ -407,6 +460,11 @@ fn files_of(dir: &Path, skip: &[&str]) -> io::Result<Files> {
                     .to_string_lossy()
                     .replace('\\', "/");
                 out.insert(rel, sha_of(&e.path())?);
+            } else {
+                return Err(io::Error::other(tr!(
+                    "saves.link",
+                    path = e.path().display()
+                )));
             }
         }
         Ok(())
@@ -416,11 +474,12 @@ fn files_of(dir: &Path, skip: &[&str]) -> io::Result<Files> {
     Ok(out)
 }
 
-fn manifest_of(files: &Files, layout: &str, scope: Vec<String>) -> Manifest {
+fn manifest_of(files: &Files, layout: &str, scope: Vec<String>, storage: &str) -> Manifest {
     Manifest {
         version: MANIFEST_VERSION,
         layout: layout.to_owned(),
         scope,
+        storage: storage.to_owned(),
         files: files
             .iter()
             .map(|(path, (size, sha))| Entry {
@@ -432,47 +491,229 @@ fn manifest_of(files: &Files, layout: &str, scope: Vec<String>) -> Manifest {
     }
 }
 
-/// Writes a file whole or not at all: beside it first, then renamed over it.
-fn write_whole(p: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = p.with_extension("vicity-part");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, p).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
-}
-
 /// The manifest of a backup folder (the saves at its top, the storage in `storage`).
-fn write_manifest(backup: &Path) -> io::Result<()> {
-    let files = files_of(backup, &[NOTE, MANIFEST])?;
+fn write_manifest(backup: &Path, storage: &str) -> io::Result<()> {
+    let files = files_of(backup, &BESIDE)?;
     let mut scope = vec!["saves".to_owned()];
     if backup.join("storage").is_dir() {
         scope.push("storage".to_owned());
     }
-    let m = manifest_of(&files, "backup", scope);
-    write_whole(
+    let m = manifest_of(&files, "backup", scope, storage);
+    write_synced(
         &backup.join(MANIFEST),
         &serde_json::to_vec_pretty(&m).map_err(io::Error::other)?,
     )
 }
 
-fn read_manifest(dir: &Path) -> Option<Manifest> {
-    let m: Manifest = serde_json::from_slice(&fs::read(dir.join(MANIFEST)).ok()?).ok()?;
-    (m.version == MANIFEST_VERSION && (m.layout == "backup" || m.layout == "export")).then_some(m)
+/// A backup Play made (the saves only), given its manifest.
+pub(crate) fn seal(backup: &Path) -> io::Result<()> {
+    write_manifest(backup, "")
 }
 
-/// How many files the manifest lists, and how many of them (and of the files it does not list) differ.
-fn verify(dir: &Path, m: &Manifest) -> (usize, usize) {
-    let have = files_of(dir, &[NOTE, MANIFEST]).unwrap_or_default();
-    let mut differ = 0;
+/// A folder's manifest: None when it has none; an error when it has one that cannot be read.
+fn read_manifest(dir: &Path) -> Result<Option<Manifest>, String> {
+    let raw = match fs::read(dir.join(MANIFEST)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(r) => r,
+    };
+    let m: Manifest = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let ok = m.version == MANIFEST_VERSION
+        && (m.layout == "backup" || m.layout == "export")
+        && ["", STORAGE_PRESENT, STORAGE_ABSENT].contains(&m.storage.as_str());
+    if ok {
+        Ok(Some(m))
+    } else {
+        Err(tr!("saves.journal_format"))
+    }
+}
+
+/// What a manifest says against what is there: the files it lists, those of them missing or different, and the
+/// files there it does not list.
+fn verify(dir: &Path, m: &Manifest) -> R<(usize, Vec<String>, Vec<String>)> {
+    let have = files_of(dir, &BESIDE).map_err(|e| e.to_string())?;
+    let mut differ = Vec::new();
     let mut listed = BTreeSet::new();
     for e in &m.files {
         listed.insert(e.path.as_str());
         if have.get(&e.path) != Some(&(e.size, e.sha256.clone())) {
-            differ += 1;
+            differ.push(e.path.clone());
         }
     }
-    differ += have.keys().filter(|k| !listed.contains(k.as_str())).count();
-    (m.files.len(), differ)
+    let extra = have
+        .keys()
+        .filter(|k| !listed.contains(k.as_str()))
+        .cloned()
+        .collect();
+    Ok((m.files.len(), differ, extra))
+}
+
+// ---------- changes on disk, a step at a time ----------
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: (steps taken, the step that fails, whether that is a crash: then every later step fails, gone).
+    static CUT: std::cell::Cell<(usize, Option<usize>, bool, bool)> =
+        const { std::cell::Cell::new((0, None, false, false)) };
+}
+
+/// Before each change on disk a change of the saves makes (tests fail one of them, or crash there).
+fn step() -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let (n, at, crash, gone) = CUT.with(|c| c.get());
+        if gone {
+            return Err(io::Error::other("test: the launcher is gone")); // i18n-ignore
+        }
+        let hit = at == Some(n);
+        CUT.with(|c| c.set((n + 1, at, crash, hit && crash)));
+        if hit {
+            return Err(io::Error::other("test failure")); // i18n-ignore
+        }
+    }
+    Ok(())
+}
+
+fn mv(from: &Path, to: &Path) -> io::Result<()> {
+    step()?;
+    fs::rename(from, to)
+}
+
+fn mkdir(p: &Path) -> io::Result<()> {
+    step()?;
+    fs::create_dir_all(p)
+}
+
+/// Removes a file (one marked read-only, too).
+fn remove_one(p: &Path) -> io::Result<()> {
+    match fs::remove_file(p) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let mut perm = fs::metadata(p)?.permissions();
+            // (Windows: clears the read-only attribute, nothing else.)
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            fs::set_permissions(p, perm)?;
+            fs::remove_file(p)
+        }
+        r => r,
+    }
+}
+
+/// Removes a file; a missing one is fine.
+fn rm_file(p: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(p).is_err() {
+        return Ok(());
+    }
+    step()?;
+    match remove_one(p) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// Removes a folder and everything in it, a file at a time; a missing one is fine.
+fn rm_tree(p: &Path) -> io::Result<()> {
+    let rd = match fs::read_dir(p) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    for e in rd {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_dir() {
+            rm_tree(&e.path())?;
+        } else if t.is_symlink() {
+            // (The link only, never what it points to.)
+            step()?;
+            fs::remove_dir(e.path()).or_else(|_| fs::remove_file(e.path()))?;
+        } else {
+            step()?;
+            remove_one(&e.path())?;
+        }
+    }
+    step()?;
+    fs::remove_dir(p)
+}
+
+/// Copies a folder a file at a time, each on disk before the next; a missing folder gives an empty one. A link is
+/// refused (nothing is read through one).
+fn copy_synced(from: &Path, to: &Path) -> io::Result<()> {
+    mkdir(to)?;
+    let rd = match fs::read_dir(from) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    for e in rd {
+        let e = e?;
+        let t = e.file_type()?;
+        let dst = to.join(e.file_name());
+        if t.is_dir() {
+            copy_synced(&e.path(), &dst)?;
+        } else if t.is_file() {
+            step()?;
+            fs::copy(e.path(), &dst)?;
+            // (A read-only copy cannot be opened to flush it; it was written all the same.)
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(&dst) {
+                f.sync_all()?;
+            }
+        } else {
+            return Err(io::Error::other(tr!(
+                "saves.link",
+                path = e.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Writes a file whole or not at all: beside it first, on disk, then renamed over it.
+fn write_synced(p: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = p.with_extension("vicity-part");
+    step()?;
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    mv(&tmp, p)
+}
+
+// ---------- one change at a time: the lock ----------
+
+/// Held while the saves are changed (a restore, an import, a backup, Play getting them ready): the file [`LOCK`]
+/// in the title's folder, open for this process alone. Another launcher, or Play in this one, cannot take it
+/// meanwhile. Let go when dropped, and by Windows when the process ends (a crash leaves no lock behind).
+pub struct Lock {
+    file: Option<fs::File>,
+    path: PathBuf,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn lock(root: &Path, title_id: &str) -> R<Lock> {
+    let dir = title_dir(root, title_id);
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(LOCK);
+    let mut o = fs::OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+    }
+    match o.open(&path) {
+        Ok(f) => Ok(Lock {
+            file: Some(f),
+            path,
+        }),
+        // ERROR_SHARING_VIOLATION: someone holds it.
+        Err(e) if e.raw_os_error() == Some(32) => Err(tr!("saves.busy")),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 // ---------- putting saves in place, crash-safe ----------
@@ -481,217 +722,498 @@ fn aside_name(n: &str, what: &str) -> String {
     format!("{n}.vicity-{what}")
 }
 
-/// Puts `saves` (and `storage`, when given) in place of the title's, the ones there now kept as a backup first
-/// (with a manifest). The new ones are written beside the old ones, then swapped in by renames, with a journal
-/// that [`recover`] finishes or undoes after a crash. The id of the backup made.
-fn put_in_place(
-    root: &Path,
-    title_id: &str,
-    saves: &Path,
-    storage: Option<&Path>,
-    note: &str,
-) -> R<Option<String>> {
-    let dir = title_dir(root, title_id);
-    let kept = backup_now(root, title_id, note, storage.is_some())?;
-    let mut parts = vec![("saves", saves)];
-    if let Some(s) = storage {
-        parts.push(("storage", s));
+/// The journal of a change ([`JOURNAL`]), written whole before its first rename and again once every folder is in
+/// place. Recovery goes by this alone; a journal it cannot read stops it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Journal {
+    version: u32,
+    /// "prepared": the new folders are written, the swap may have started (a crash undoes it); "committed": every
+    /// folder is in place (a crash finishes it).
+    phase: String,
+    parts: Vec<JPart>,
+    /// The backup of the folders as they were (`""`: there was nothing to keep).
+    backup: String,
+    /// A free backup name: an undo keeps what the change had put in place there.
+    aside: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct JPart {
+    /// "saves" or "storage".
+    name: String,
+    /// It was there before the change.
+    had: bool,
+    /// A new one goes in its place (else it is taken away).
+    put: bool,
+}
+
+fn write_journal(dir: &Path, j: &Journal) -> io::Result<()> {
+    write_synced(
+        &dir.join(JOURNAL),
+        &serde_json::to_vec_pretty(j).map_err(io::Error::other)?,
+    )
+}
+
+/// The journal: None when there is none; an error when there is one that cannot be read (held open by another
+/// program, damaged, of another version): then nothing may be guessed.
+fn read_journal(dir: &Path) -> Result<Option<Journal>, String> {
+    let raw = match fs::read(dir.join(JOURNAL)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(r) => r,
+    };
+    let j: Journal = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let names: BTreeSet<&str> = j.parts.iter().map(|p| p.name.as_str()).collect();
+    let ok = j.version == JOURNAL_VERSION
+        && (j.phase == "prepared" || j.phase == "committed")
+        && !j.parts.is_empty()
+        && names.len() == j.parts.len()
+        && names.iter().all(|n| *n == "saves" || *n == "storage")
+        && is_stamp(&j.aside)
+        && (j.backup.is_empty() || is_stamp(&j.backup));
+    if ok {
+        Ok(Some(j))
+    } else {
+        Err(tr!("saves.journal_format"))
     }
-    match swap_in(&dir, &parts) {
-        Ok(()) => Ok(kept),
-        Err((e, back)) => {
-            let what = tr!("saves.not_put_in_place", error = e);
-            Err(match (back, &kept) {
-                (true, _) => tr!("saves.undo.as_they_were", what = what),
-                (false, Some(id)) => tr!(
-                    "saves.undo.restore_backup",
-                    what = what,
-                    when = stamp_text(id)
-                ),
-                (false, None) => tr!("saves.undo.incomplete", what = what),
+}
+
+/// Tests: the journal a change leaves when it is cut short in its swap (each part: whether it was there; a new
+/// folder goes in its place).
+#[cfg(test)]
+pub(crate) fn test_journal_prepared(dir: &Path, parts: &[(&str, bool)]) {
+    test_journal(dir, "prepared", parts, "");
+}
+
+#[cfg(test)]
+fn test_journal(dir: &Path, phase: &str, parts: &[(&str, bool)], backup: &str) {
+    let j = Journal {
+        version: JOURNAL_VERSION,
+        phase: phase.to_owned(),
+        parts: parts
+            .iter()
+            .map(|(n, h)| JPart {
+                name: (*n).to_owned(),
+                had: *h,
+                put: true,
             })
+            .collect(),
+        backup: backup.to_owned(),
+        aside: "20000101-000000".to_owned(),
+    };
+    fs::write(dir.join(JOURNAL), serde_json::to_vec(&j).unwrap()).unwrap();
+}
+
+/// What a change does with the game's storage.
+#[derive(Clone, Debug, PartialEq)]
+enum StorageTo {
+    Keep,
+    Put(PathBuf),
+    /// Taken away (a backup made when there was none, restored whole).
+    Remove,
+}
+
+/// The saves and the storage as they are (None: the folder is not there).
+type Live = (Option<Files>, Option<Files>);
+
+fn live(dir: &Path) -> R<Live> {
+    let one = |p: &Path| -> R<Option<Files>> {
+        if p.exists() {
+            files_of(p, &[]).map(Some).map_err(|e| e.to_string())
+        } else {
+            Ok(None)
         }
-    }
+    };
+    Ok((one(&dir.join("saves"))?, one(&dir.join("storage"))?))
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: an error after this many renames of the swap (`Some(n)`), or a crash there (`stop`: no undo).
-    static FAIL_AT: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+    /// Tests: run right after the backup of a change is made (the game saving meanwhile).
+    pub(crate) static AFTER_BACKUP: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-fn failpoint(renames: usize) -> Result<(), (io::Error, bool)> {
+fn after_backup() {
     #[cfg(test)]
-    if let Some((n, crash)) = FAIL_AT.with(|f| f.get())
-        && n == renames
-    {
-        return Err((io::Error::other("test failure"), crash));
-    }
-    let _ = renames;
-    Ok(())
+    AFTER_BACKUP.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f()
+        }
+    });
 }
 
-/// The swap: `Err((error, put back))`; put back says whether the folders are as they were.
-fn swap_in(dir: &Path, parts: &[(&str, &Path)]) -> Result<(), (io::Error, bool)> {
-    fs::create_dir_all(dir).map_err(|e| (e, true))?;
-    // 1. The new ones, written beside the old ones under names nothing reads (a crash here leaves only those).
-    let write = || -> io::Result<()> {
-        for (n, from) in parts {
-            let new = dir.join(aside_name(n, "new"));
-            remove_dir_if(&new)?;
-            fs::create_dir_all(&new)?;
-            fetch::copy_tree(from, &new, Existing::Replace, &[])?;
-            // A leftover of a change that could not be cleaned up: it is in that change's backup.
-            remove_dir_if(&dir.join(aside_name(n, "old")))?;
+/// Puts `saves` in place of the title's (and the storage as `storage` says), the ones there now kept as a backup
+/// first. `expect` is what the preview read: the saves must still be exactly that when the backup is made and again
+/// right before the first rename, and `busy` must still let it run (the game, a benchmark), else nothing is done.
+/// The id of the backup made (restoring it undoes the change).
+#[allow(clippy::too_many_arguments)]
+fn put_in_place(
+    _lock: &Lock,
+    root: &Path,
+    title_id: &str,
+    saves: &Path,
+    storage: &StorageTo,
+    note: &str,
+    expect: &Live,
+    busy: &dyn Fn() -> R<()>,
+) -> R<Option<String>> {
+    let dir = title_dir(root, title_id);
+    let unchanged = || -> R<()> {
+        busy()?;
+        if live(&dir)? != *expect {
+            return Err(tr!("saves.changed_meanwhile"));
         }
         Ok(())
     };
-    if let Err(e) = write() {
-        for (n, _) in parts {
-            let _ = fs::remove_dir_all(dir.join(aside_name(n, "new")));
+    unchanged()?;
+    let with_storage = *storage != StorageTo::Keep;
+    let kept = backup_now(root, title_id, note, with_storage)?;
+    after_backup();
+    // (Renamed out of the list first: cut short, what is left is a part [`tidy`] removes, never a backup that
+    // reads as damaged.)
+    let drop_backup = || {
+        if let Some(id) = &kept {
+            let b = dir.join("backups");
+            let part = b.join(format!("{id}.vicity-part"));
+            let _ = mv(&b.join(id), &part).and_then(|()| rm_tree(&part));
         }
-        return Err((e, true));
-    }
-    // 2. The journal: which folders were there before.
-    let had: Vec<(String, bool)> = parts
-        .iter()
-        .map(|(n, _)| ((*n).to_owned(), dir.join(n).exists()))
-        .collect();
-    let journal = serde_json::to_vec(&had).unwrap_or_default();
-    if let Err(e) = write_whole(&dir.join(JOURNAL), &journal) {
-        for (n, _) in parts {
-            let _ = fs::remove_dir_all(dir.join(aside_name(n, "new")));
+    };
+    // The backup holds exactly what the preview read.
+    if let Some(id) = &kept {
+        let b = dir.join("backups").join(id);
+        let mut skip = BESIDE.to_vec();
+        skip.push("storage");
+        let got = files_of(&b, &skip).and_then(|s| Ok((s, files_of(&b.join("storage"), &[])?)));
+        let want = (
+            expect.0.clone().unwrap_or_default(),
+            expect.1.clone().unwrap_or_default(),
+        );
+        let same = got.is_ok_and(|(s, st)| s == want.0 && (!with_storage || st == want.1));
+        if !same {
+            drop_backup();
+            return Err(tr!("saves.changed_meanwhile"));
         }
-        return Err((e, true));
     }
-    // 3. The renames.
-    let mut renames = 0;
-    let swap = |renames: &mut usize| -> Result<(), (io::Error, bool)> {
+    let aside = free_id(&dir.join("backups"), &[kept.as_deref().unwrap_or("")]);
+    let mut parts: Vec<(&str, Option<&Path>)> = vec![("saves", Some(saves))];
+    match storage {
+        StorageTo::Keep => {}
+        StorageTo::Put(p) => parts.push(("storage", Some(p))),
+        StorageTo::Remove => parts.push(("storage", None)),
+    }
+    match swap(
+        &dir,
+        &parts,
+        kept.as_deref().unwrap_or(""),
+        &aside,
+        &unchanged,
+    ) {
+        Ok(()) => Ok(kept),
+        Err((e, Cut::Undone)) => {
+            drop_backup();
+            let what = tr!("saves.not_put_in_place", error = e);
+            Err(tr!("saves.undo.as_they_were", what = what))
+        }
+        Err((e, Cut::Pending)) => {
+            let what = tr!("saves.not_put_in_place", error = e);
+            Err(tr!("saves.undo.pending", what = what))
+        }
+    }
+}
+
+/// How a change that failed left the folders.
+enum Cut {
+    /// As they were.
+    Undone,
+    /// Cut short: [`recover`] finishes undoing it before the saves are used again.
+    Pending,
+}
+
+/// Puts each part's new folder in place (`None`: takes the part away) with a journal [`recover`] finishes or undoes
+/// after a crash. `check` runs once the new folders are written, right before the journal and the first rename.
+fn swap(
+    dir: &Path,
+    parts: &[(&str, Option<&Path>)],
+    backup: &str,
+    aside: &str,
+    check: &dyn Fn() -> R<()>,
+) -> Result<(), (String, Cut)> {
+    let undone = |e: String| {
         for (n, _) in parts {
+            let _ = rm_tree(&dir.join(aside_name(n, "new")));
+        }
+        let _ = rm_file(&dir.join(JOURNAL).with_extension("vicity-part"));
+        (e, Cut::Undone)
+    };
+    // 1. The new folders, beside the ones in use under names nothing reads.
+    for (n, from) in parts {
+        if ["old", "undone"]
+            .iter()
+            .any(|w| dir.join(aside_name(n, w)).exists())
+        {
+            return Err((tr!("saves.interrupted"), Cut::Undone));
+        }
+        if let Some(from) = from {
+            let new = dir.join(aside_name(n, "new"));
+            rm_tree(&new)
+                .and_then(|()| copy_synced(from, &new))
+                .map_err(|e| undone(e.to_string()))?;
+        }
+    }
+    // 2. Nothing changed meanwhile (the game, another program), else nothing is done.
+    check().map_err(&undone)?;
+    // 3. The journal, then the renames, then the journal again.
+    let mut j = Journal {
+        version: JOURNAL_VERSION,
+        phase: "prepared".to_owned(),
+        parts: parts
+            .iter()
+            .map(|(n, from)| JPart {
+                name: (*n).to_owned(),
+                had: dir.join(n).exists(),
+                put: from.is_some(),
+            })
+            .collect(),
+        backup: backup.to_owned(),
+        aside: aside.to_owned(),
+    };
+    write_journal(dir, &j).map_err(|e| undone(e.to_string()))?;
+    let renamed = (|| -> io::Result<()> {
+        for (n, from) in parts {
             let cur = dir.join(n);
             if cur.exists() {
-                failpoint(*renames)?;
-                fs::rename(&cur, dir.join(aside_name(n, "old"))).map_err(|e| (e, false))?;
-                *renames += 1;
+                mv(&cur, &dir.join(aside_name(n, "old")))?;
             }
-            failpoint(*renames)?;
-            fs::rename(dir.join(aside_name(n, "new")), &cur).map_err(|e| (e, false))?;
-            *renames += 1;
+            if from.is_some() {
+                mv(&dir.join(aside_name(n, "new")), &cur)?;
+            }
         }
-        failpoint(*renames)
-    };
-    if let Err((e, crash)) = swap(&mut renames) {
-        // A crash (tests) leaves everything as it is for `recover`; an error is undone now.
-        return Err((e, !crash && recover(dir)));
+        j.phase = "committed".to_owned();
+        write_journal(dir, &j)
+    })();
+    if let Err(e) = renamed {
+        // Undone now when it can be (an error); else (the launcher is closing) by the next recover. (A journal that
+        // reached "committed" all the same is finished: the change is done.)
+        return match recover_how(dir) {
+            Ok(Recovered::Finished) => Ok(()),
+            Ok(_) => Err((e.to_string(), Cut::Undone)),
+            Err(_) => Err((e.to_string(), Cut::Pending)),
+        };
     }
-    // 4. Done: the journal, then what was set aside (a leftover is removed by the next change).
-    let _ = fs::remove_file(dir.join(JOURNAL));
-    for (n, _) in parts {
-        let _ = fs::remove_dir_all(dir.join(aside_name(n, "old")));
-    }
+    // 4. Done: what was set aside is removed (it is in the backup), then the journal. Cut short, the next recover
+    // finishes it.
+    let _ = recover(dir);
     Ok(())
-}
-
-fn remove_dir_if(p: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(p) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
-/// A folder a change cut short leaves (removed, or renamed out of the way when a file in it is held open).
-fn set_aside(p: &Path) -> bool {
-    !p.exists()
-        || fs::remove_dir_all(p).is_ok()
-        || fs::rename(
-            p,
-            p.with_extension(format!("vicity-failed-{}", crate::start::stamp())),
-        )
-        .is_ok()
 }
 
 /// Whether a change of the saves was cut short (the launcher closed or crashed in it): [`recover`] finishes it.
 pub fn interrupted(root: &Path, title_id: &str) -> bool {
-    let dir = title_dir(root, title_id);
+    pending_in(&title_dir(root, title_id))
+}
+
+/// A title's data folder with signs of a change cut short.
+fn pending_in(dir: &Path) -> bool {
     dir.join(JOURNAL).exists()
+        || dir.join(JOURNAL).with_extension("vicity-part").exists()
         || ["saves", "storage"].iter().any(|n| {
-            dir.join(aside_name(n, "new")).exists()
-                || (!dir.join(n).exists() && dir.join(aside_name(n, "old")).exists())
+            ["new", "old", "undone"]
+                .iter()
+                .any(|w| dir.join(aside_name(n, w)).exists())
         })
 }
 
-/// Finishes or undoes a change of the saves that was cut short; whether the folders are whole now. With the
-/// journal: every new folder in place means the change is kept, else it is undone. Without one: new folders
-/// never swapped in are dropped, and a saves folder set aside with none in its place is put back.
-pub fn recover(dir: &Path) -> bool {
-    let journal = dir.join(JOURNAL);
-    let Ok(raw) = fs::read(&journal) else {
-        for n in ["saves", "storage"] {
-            let _ = fs::remove_dir_all(dir.join(aside_name(n, "new")));
-            let old = dir.join(aside_name(n, "old"));
-            if !dir.join(n).exists() && old.exists() {
-                let _ = fs::rename(&old, dir.join(n));
-            }
-        }
-        return true;
-    };
-    let Ok(had) = serde_json::from_slice::<Vec<(String, bool)>>(&raw) else {
-        return false;
-    };
-    if had.iter().any(|(n, _)| n != "saves" && n != "storage") {
-        return false;
+/// [`recover`] for an install's title, under the [`lock`].
+pub fn recover_title(root: &Path, title_id: &str) -> R<()> {
+    if !interrupted(root, title_id) {
+        return Ok(());
     }
-    let done = had
-        .iter()
-        .all(|(n, _)| !dir.join(aside_name(n, "new")).exists());
-    let mut ok = true;
-    if done {
-        for (n, _) in &had {
-            let _ = fs::remove_dir_all(dir.join(aside_name(n, "old")));
-        }
-    } else {
-        for (n, had_old) in had.iter().rev() {
-            let cur = dir.join(n);
-            let old = dir.join(aside_name(n, "old"));
-            let new = dir.join(aside_name(n, "new"));
-            if new.exists() {
-                // Not swapped in yet: what is in place (if anything) is the old one.
-                ok &= fs::remove_dir_all(&new).is_ok();
-            } else if old.exists() || !had_old {
-                // Swapped in: what is in place is the new one.
-                ok &= set_aside(&cur);
-            }
-            if old.exists() {
-                ok &= !cur.exists() && fs::rename(&old, &cur).is_ok();
-            }
-        }
-    }
-    if ok {
-        let _ = fs::remove_file(&journal);
-    }
-    ok
+    let _lock = lock(root, title_id)?;
+    recover(&title_dir(root, title_id))
 }
 
-/// `yyyyMMdd-HHmmss` as `yyyy-MM-dd HH:mm:ss`.
-fn stamp_text(id: &str) -> String {
-    if !is_stamp(id) {
-        return id.to_owned();
+/// Finishes or undoes a change of the saves that was cut short, from its journal: "committed" is finished (what was
+/// set aside is removed, being in the change's backup), "prepared" is undone (the folders as they were put back;
+/// what the change had put in place is kept as a backup). With no journal: new folders never swapped in are
+/// dropped, and a folder set aside is put back, or kept as a backup when another is in its place. A journal that
+/// cannot be read stops it, touching nothing. Each step can be cut short and the whole run again.
+pub fn recover(dir: &Path) -> R<()> {
+    recover_how(dir).map(drop)
+}
+
+/// Which way [`recover`] went.
+enum Recovered {
+    /// No journal: leftovers tidied.
+    Tidied,
+    /// A committed change finished.
+    Finished,
+    /// A prepared change undone.
+    RolledBack,
+}
+
+fn recover_how(dir: &Path) -> R<Recovered> {
+    let j = read_journal(dir).map_err(|e| tr!("saves.journal_bad", error = e))?;
+    let how = match &j {
+        Some(j) if j.phase == "committed" => finish(dir, j).map(|()| Recovered::Finished),
+        Some(j) => roll_back(dir, j).map(|()| Recovered::RolledBack),
+        None => tidy(dir).map(|()| Recovered::Tidied),
+    };
+    how.and_then(|h| {
+        rm_file(&dir.join(JOURNAL))?;
+        rm_file(&dir.join(JOURNAL).with_extension("vicity-part"))?;
+        Ok(h)
+    })
+    .map_err(|e| tr!("saves.recover_failed", error = e))
+}
+
+fn unclear(n: &str) -> io::Error {
+    io::Error::other(tr!("saves.unclear", name = n))
+}
+
+/// A committed change: every new folder is in place; what was set aside goes (it is in the change's backup; kept as
+/// a backup when that one is gone).
+fn finish(dir: &Path, j: &Journal) -> io::Result<()> {
+    // The backup still holds every file its list names, and nothing else: else what was set aside is kept.
+    let kept = j.backup.is_empty()
+        || listed(&dir.join("backups").join(&j.backup))
+            .is_ok_and(|l| l.is_some_and(|l| l.origin == "manifest"));
+    for p in &j.parts {
+        let n = p.name.as_str();
+        let (cur, old, new) = (
+            dir.join(n),
+            dir.join(aside_name(n, "old")),
+            dir.join(aside_name(n, "new")),
+        );
+        if p.put && !cur.exists() {
+            return Err(unclear(n));
+        }
+        rm_tree(&new)?;
+        if !old.exists() {
+            continue;
+        }
+        if kept {
+            rm_tree(&old)?;
+        } else {
+            let undone = dir.join(aside_name(n, "undone"));
+            if undone.exists() {
+                return Err(unclear(n));
+            }
+            mv(&old, &undone)?;
+        }
     }
-    format!(
-        "{}-{}-{} {}:{}:{}",
-        &id[..4],
-        &id[4..6],
-        &id[6..8],
-        &id[9..11],
-        &id[11..13],
-        &id[13..15]
-    )
+    keep_aside(dir, &j.aside, NOTE_UNDONE)
+}
+
+/// A prepared change: each part as it was. A folder the change had put in place is kept aside (then as a backup),
+/// never removed.
+fn roll_back(dir: &Path, j: &Journal) -> io::Result<()> {
+    for p in &j.parts {
+        let n = p.name.as_str();
+        let (cur, old, new, undone) = (
+            dir.join(n),
+            dir.join(aside_name(n, "old")),
+            dir.join(aside_name(n, "new")),
+            dir.join(aside_name(n, "undone")),
+        );
+        match (p.had, cur.exists(), old.exists()) {
+            // As it was: never moved, or put back already.
+            (true, true, false) | (false, false, false) => {}
+            // Set aside, nothing in its place: put back.
+            (true, false, true) => mv(&old, &cur)?,
+            // The new one in place, the old one aside: the new one kept aside, the old one put back.
+            (true, true, true) if p.put && !undone.exists() => {
+                mv(&cur, &undone)?;
+                mv(&old, &cur)?;
+            }
+            // Put in place where there was none: kept aside.
+            (false, true, false) if p.put && !new.exists() && !undone.exists() => {
+                mv(&cur, &undone)?
+            }
+            _ => return Err(unclear(n)),
+        }
+        rm_tree(&new)?;
+    }
+    keep_aside(dir, &j.aside, NOTE_UNDONE)
+}
+
+/// No journal: a crash before it was written (new folders only), or an older launcher's change.
+fn tidy(dir: &Path) -> io::Result<()> {
+    for n in ["saves", "storage"] {
+        let (cur, old, new, undone) = (
+            dir.join(n),
+            dir.join(aside_name(n, "old")),
+            dir.join(aside_name(n, "new")),
+            dir.join(aside_name(n, "undone")),
+        );
+        rm_tree(&new)?;
+        if old.exists() {
+            // The folder set aside is the whole one (an older launcher copied the new one in after it, and may
+            // have been cut short in the copy): it goes back; what is in its place is kept as a backup.
+            if cur.exists() {
+                if undone.exists() {
+                    return Err(unclear(n));
+                }
+                mv(&cur, &undone)?;
+            }
+            mv(&old, &cur)?;
+        }
+    }
+    // Backups never finished.
+    if let Ok(rd) = fs::read_dir(dir.join("backups")) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().ends_with(".vicity-part") {
+                rm_tree(&e.path())?;
+            }
+        }
+    }
+    if ["saves", "storage"]
+        .iter()
+        .any(|n| dir.join(aside_name(n, "undone")).exists())
+    {
+        keep_aside(dir, &free_id(&dir.join("backups"), &[]), NOTE_UNDONE)?;
+    }
+    Ok(())
+}
+
+/// What was kept aside (`saves.vicity-undone`, `storage.vicity-undone`) made the backup `id`, with its note and
+/// manifest. Run again after a cut, it goes on where it stopped.
+fn keep_aside(dir: &Path, id: &str, note: &str) -> io::Result<()> {
+    let to = dir.join("backups").join(id);
+    let saves = dir.join(aside_name("saves", "undone"));
+    let storage = dir.join(aside_name("storage", "undone"));
+    let started = to.is_dir() && !to.join(MANIFEST).exists();
+    if !saves.exists() && !storage.exists() && !started {
+        return Ok(());
+    }
+    if saves.exists() {
+        if to.exists() {
+            return Err(unclear("saves"));
+        }
+        mkdir(&dir.join("backups"))?;
+        mv(&saves, &to)?;
+    }
+    if storage.exists() {
+        if to.join("storage").exists() {
+            return Err(unclear("storage"));
+        }
+        mkdir(&to)?;
+        mv(&storage, &to.join("storage"))?;
+    }
+    write_synced(&to.join(NOTE), note.as_bytes())?;
+    let kept = if to.join("storage").is_dir() {
+        STORAGE_PRESENT
+    } else {
+        ""
+    };
+    write_manifest(&to, kept)
 }
 
 // ---------- restore and import: a preview first, then the same plan applied ----------
 
 /// Where saves come from.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "from", rename_all = "camelCase")]
 pub enum Source {
     /// One of the backups here (`kind` "own" or "play").
@@ -744,20 +1266,25 @@ pub struct SlotChange {
     pub size_after: u64,
 }
 
-/// What a restore or an import would change, read only. `token` names exactly this: applying it with another
-/// (the saves or the source changed since) is refused.
+/// What a restore or an import would change, read only. `token` names exactly this (the source, its list, the
+/// install, the saves now and after): applying it with another is refused.
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
     pub token: String,
     pub mode: Mode,
-    /// "manifest" (made here, every file as its list says), "damaged" (made here, files differ from its list),
-    /// "legacy" (a backup with no list), "found" (save folders found in a zip or folder), "install" (another
-    /// install's saves folder as it is).
+    /// "manifest" (made here, every file as its list says), "damaged" (made here, files differ from its list, or
+    /// the list cannot be read), "legacy" (a backup with no list), "found" (save folders found in a zip or folder),
+    /// "install" (another install's saves folder as it is).
     pub origin: String,
-    /// Files its list names, and how many differ.
+    /// Files its list names; how many of them are missing or differ; files in it its list does not name.
     pub checked: usize,
     pub differ: usize,
+    pub extra: usize,
+    /// Those files (missing or different first), the first [`PROBLEMS_SHOWN`] of them.
+    pub problems: Vec<String>,
+    /// It cannot be confirmed complete ("damaged", "legacy"): applying it needs a second, separate confirmation.
+    pub ack: bool,
     /// The other install's data folder (Other), else "".
     pub from: String,
     pub slots: Vec<SlotChange>,
@@ -775,6 +1302,8 @@ pub struct Plan {
     pub warnings: Vec<String>,
 }
 
+const PROBLEMS_SHOWN: usize = 20;
+
 /// What an applied plan did: the backup it made of what it replaced (restoring it undoes the change).
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -783,22 +1312,26 @@ pub struct Applied {
     pub changes: usize,
 }
 
+/// The most a zip or a folder of saves picked for an import may hold (saves are 0.5 to 2 MB a slot).
+const IMPORT_UNPACKED: u64 = 1 << 30;
+const IMPORT_ENTRIES: usize = 4096;
+
 /// A source copied out (nothing is read from it again), as saves to put in place.
 struct Staged {
     _tmp: TempDir,
     saves: PathBuf,
-    storage: Option<PathBuf>,
+    storage: StorageTo,
     origin: &'static str,
     checked: usize,
-    differ: usize,
+    differ: Vec<String>,
+    extra: Vec<String>,
     from: String,
     note: &'static str,
 }
 
 /// `SARC0003~...` -> `SARC0003`, `Player~...` -> `Player`.
 fn part_of(name: &str) -> Option<&str> {
-    (is_slot_dir(name) || crate::bench::is_profile(name))
-        .then(|| name.split('~').next().unwrap_or(name))
+    (is_slot_dir(name) || is_profile_dir(name)).then(|| name.split('~').next().unwrap_or(name))
 }
 
 fn standard_container(saves: &Path, title_id: &str) -> PathBuf {
@@ -808,25 +1341,44 @@ fn standard_container(saves: &Path, title_id: &str) -> PathBuf {
     ))
 }
 
+/// A save folder holds what the game reads: a story slot a save of its own slot, a profile at least one file.
+fn slot_reads(d: &Path) -> R<()> {
+    let folder = d
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let part = part_of(&folder).unwrap_or_default();
+    if is_slot_name(part) {
+        return match read_slot(d) {
+            Some(s) if s.slot.eq_ignore_ascii_case(part) => Ok(()),
+            Some(s) => Err(tr!("saves.slot_other", folder = folder, slot = s.slot)),
+            None => Err(tr!("saves.slot_unreadable", folder = folder)),
+        };
+    }
+    match files_of(d, &[]) {
+        Ok(f) if !f.is_empty() => Ok(()),
+        _ => Err(tr!("saves.slot_unreadable", folder = folder)),
+    }
+}
+
+/// `p` under `base`, as the window shows it.
+fn shown(p: &Path, base: &Path) -> String {
+    p.strip_prefix(base).unwrap_or(p).display().to_string()
+}
+
 /// The save folders in an unpacked zip or a copied folder that was not made here, put where the title keeps them
-/// (`saves\<user>\<container>\`), with the storage found beside them.
-fn found_saves(inp: &Path, title_id: &str, out: &Path) -> R<Option<PathBuf>> {
+/// (`saves\<user>\<container>\`), with the storage beside them. Refused unless it is one clear set of saves: every
+/// save folder in one folder and holding what the game reads, at most one storage folder, and that one beside them.
+/// A save the game deleted (`...~<hash>.gone`) is not one of the saves.
+fn found_saves(inp: &Path, title_id: &str, out: &Path) -> R<StorageTo> {
     let mut dirs = Vec::new();
     container_dirs(inp, 6, &mut dirs);
-    // A slot twice (two copies of the saves in it): their versions would mix into one.
-    let mut seen = std::collections::HashSet::new();
-    if let Some(d) = dirs
-        .iter()
-        .find(|d| !seen.insert(d.file_name().unwrap_or_default().to_ascii_lowercase()))
-    {
-        return Err(tr!(
-            "saves.twice",
-            name = d.file_name().unwrap_or_default().to_string_lossy()
-        ));
-    }
     if dirs.is_empty() {
         return Err(tr!("saves.no_slots"));
     }
+    one_set(&dirs, inp)?;
+    let places: BTreeSet<&Path> = dirs.iter().filter_map(|d| d.parent()).collect();
     let container = standard_container(out, title_id);
     for d in &dirs {
         fetch::copy_tree(
@@ -837,20 +1389,175 @@ fn found_saves(inp: &Path, title_id: &str, out: &Path) -> R<Option<PathBuf>> {
         )
         .map_err(|e| e.to_string())?;
     }
-    let mut storage = Vec::new();
-    find_named(inp, "storage", 6, &mut storage);
-    Ok(storage.into_iter().next())
+    found_storage(inp, places.into_iter().next().unwrap_or(inp))
 }
 
-/// The saves of a folder in a manifest's layout, copied to `out` (the storage beside them returned).
-fn laid_out(dir: &Path, m: &Manifest, out: &Path) -> R<Option<PathBuf>> {
-    let (saves, storage) = if m.layout == "export" {
-        (dir.join("saves"), dir.join("storage"))
-    } else {
-        (dir.to_path_buf(), dir.join("storage"))
+/// Save folders that are one clear set: each slot or profile once, all in one folder, each holding what the game
+/// reads.
+fn one_set(dirs: &[PathBuf], inp: &Path) -> R<()> {
+    // A slot twice (two copies of the saves in it, or two folders of one slot): which one is meant is not clear.
+    let mut seen = std::collections::HashSet::new();
+    if let Some(d) = dirs.iter().find(|d| {
+        let name = d.file_name().unwrap_or_default().to_string_lossy();
+        !seen.insert(part_of(&name).unwrap_or_default().to_ascii_lowercase())
+    }) {
+        return Err(tr!(
+            "saves.twice",
+            name = d.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    let places: BTreeSet<&Path> = dirs.iter().filter_map(|d| d.parent()).collect();
+    if let [a, b, ..] = places.iter().collect::<Vec<_>>()[..] {
+        return Err(tr!(
+            "saves.two_places",
+            a = shown(a, inp),
+            b = shown(b, inp)
+        ));
+    }
+    dirs.iter().try_for_each(|d| slot_reads(d))
+}
+
+/// The storage folder that goes with saves found in `place`: none, or exactly one beside them.
+fn found_storage(inp: &Path, place: &Path) -> R<StorageTo> {
+    let mut storage = Vec::new();
+    find_named(inp, "storage", 6, &mut storage);
+    match &storage[..] {
+        [] => Ok(StorageTo::Keep),
+        [one] if one.parent().is_some_and(|p| place.starts_with(p)) => {
+            Ok(StorageTo::Put(one.clone()))
+        }
+        [one] => Err(tr!("saves.storage_where", path = shown(one, inp))),
+        [a, b, ..] => Err(tr!(
+            "saves.storage_twice",
+            a = shown(a, inp),
+            b = shown(b, inp)
+        )),
+    }
+}
+
+/// Copies `from` to `to` but the top-level names in `skip` (everything below the top is copied).
+fn copy_top_except(from: &Path, to: &Path, skip: &[&str]) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    let rd = match fs::read_dir(from) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
     };
-    fetch::copy_tree(&saves, out, Existing::Replace, &["storage"]).map_err(|e| e.to_string())?;
-    Ok(storage.is_dir().then_some(storage))
+    for e in rd {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if skip.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let t = e.file_type()?;
+        if t.is_dir() {
+            fetch::copy_tree(&e.path(), &to.join(&name), Existing::Replace, &[])?;
+        } else if t.is_file() {
+            fs::copy(e.path(), to.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// A picked folder copied out, at most `max_bytes` in `max_entries` files, links refused, the copies of the saves
+/// kept beside them (backups) left out.
+fn copy_capped(from: &Path, to: &Path, max_bytes: u64, max_entries: usize) -> R<()> {
+    fn go(from: &Path, to: &Path, left: &mut (u64, usize), top: &Path) -> R<()> {
+        let too_big = || {
+            tr!(
+                "saves.folder_too_big",
+                path = top.display(),
+                mb = IMPORT_UNPACKED >> 20,
+                entries = IMPORT_ENTRIES
+            )
+        };
+        fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+        let rd = fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
+        for e in rd {
+            let e = e.map_err(|e| format!("{}: {e}", from.display()))?;
+            let t = e.file_type().map_err(|e| e.to_string())?;
+            let name = e.file_name();
+            if t.is_symlink() || !(t.is_dir() || t.is_file()) {
+                return Err(tr!("saves.link", path = e.path().display()));
+            }
+            if t.is_dir() && beside_saves(&name.to_string_lossy()) {
+                continue;
+            }
+            left.1 = left.1.checked_sub(1).ok_or_else(&too_big)?;
+            if t.is_dir() {
+                go(&e.path(), &to.join(&name), left, top)?;
+                continue;
+            }
+            let len = e.metadata().map_err(|e| e.to_string())?.len();
+            left.0 = left.0.checked_sub(len).ok_or_else(&too_big)?;
+            fs::copy(e.path(), to.join(&name)).map_err(|e| format!("{}: {e}", from.display()))?;
+        }
+        Ok(())
+    }
+    go(from, to, &mut (max_bytes, max_entries), from)
+}
+
+/// A folder made here (a backup, an export) checked against its manifest: how it is laid out, what it says of the
+/// storage, origin, files listed, those missing or different, files not listed. None when it has no manifest.
+struct Listed {
+    layout: String,
+    storage: String,
+    origin: &'static str,
+    checked: usize,
+    differ: Vec<String>,
+    extra: Vec<String>,
+}
+
+fn listed(dir: &Path) -> R<Option<Listed>> {
+    Ok(match read_manifest(dir) {
+        Ok(None) => None,
+        Ok(Some(m)) => {
+            let (checked, differ, extra) = verify(dir, &m)?;
+            Some(Listed {
+                origin: if differ.is_empty() && extra.is_empty() {
+                    "manifest"
+                } else {
+                    "damaged"
+                },
+                checked,
+                differ,
+                extra,
+                layout: m.layout,
+                storage: m.storage,
+            })
+        }
+        // A list that cannot be read: nothing in the folder can be confirmed.
+        Err(_) => Some(Listed {
+            origin: "damaged",
+            checked: 0,
+            differ: vec![MANIFEST.to_owned()],
+            extra: Vec::new(),
+            layout: if dir.join("saves").is_dir() && !dir.join(USER).exists() {
+                "export".to_owned()
+            } else {
+                "backup".to_owned()
+            },
+            storage: String::new(),
+        }),
+    })
+}
+
+/// The saves of a folder in a manifest's layout, copied to `out` (everything but the storage beside them, which is
+/// returned).
+fn laid_out(dir: &Path, layout: &str, storage: &str, out: &Path) -> R<StorageTo> {
+    let copied = if layout == "export" {
+        copy_top_except(&dir.join("saves"), out, &[])
+    } else {
+        let mut skip = BESIDE.to_vec();
+        skip.push("storage");
+        copy_top_except(dir, out, &skip)
+    };
+    copied.map_err(|e| e.to_string())?;
+    let st = dir.join("storage");
+    Ok(match storage {
+        STORAGE_ABSENT => StorageTo::Remove,
+        _ if st.is_dir() => StorageTo::Put(st),
+        _ => StorageTo::Keep,
+    })
 }
 
 fn stage(root: &Path, title_id: &str, src: &Source, local: Option<&Path>) -> R<Staged> {
@@ -858,11 +1565,11 @@ fn stage(root: &Path, title_id: &str, src: &Source, local: Option<&Path>) -> R<S
     let saves = tmp.join("saves");
     let raw = tmp.join("in");
     let mut origin = "found";
-    let (mut checked, mut differ) = (0, 0);
+    let (mut checked, mut differ, mut extra) = (0, Vec::new(), Vec::new());
     let mut from = String::new();
-    let verified = |m: &Manifest, dir: &Path| {
-        let (c, d) = verify(dir, m);
-        (if d == 0 { "manifest" } else { "damaged" }, c, d)
+    let mut take = |l: Listed, saves: &Path| -> R<StorageTo> {
+        (origin, checked, differ, extra) = (l.origin, l.checked, l.differ, l.extra);
+        laid_out(&raw, &l.layout, &l.storage, saves)
     };
     let (storage, note) = match src {
         Source::Backup { kind, id } => {
@@ -870,16 +1577,12 @@ fn stage(root: &Path, title_id: &str, src: &Source, local: Option<&Path>) -> R<S
             // Copied out first: the backup made of the saves now could otherwise replace it (Play's keep only 3).
             fetch::copy_tree(&dir, &raw, Existing::Replace, &[])
                 .map_err(|e| tr!("saves.backup_unreadable", error = e))?;
-            let storage = match read_manifest(&raw) {
-                Some(m) => {
-                    (origin, checked, differ) = verified(&m, &raw);
-                    laid_out(&raw, &m, &saves)?
-                }
+            let storage = match listed(&raw)? {
+                Some(l) => take(l, &saves)?,
                 None => {
                     origin = "legacy";
-                    fetch::copy_tree(&raw, &saves, Existing::Replace, &["storage"])
-                        .map_err(|e| tr!("saves.backup_unreadable", error = e))?;
-                    raw.join("storage").is_dir().then(|| raw.join("storage"))
+                    laid_out(&raw, "backup", "", &saves)
+                        .map_err(|e| tr!("saves.backup_unreadable", error = e))?
                 }
             };
             (storage, NOTE_RESTORE)
@@ -887,14 +1590,23 @@ fn stage(root: &Path, title_id: &str, src: &Source, local: Option<&Path>) -> R<S
         Source::Path { path } => {
             let path = Path::new(path);
             if path.is_dir() {
-                fetch::copy_tree(path, &raw, Existing::Replace, &[]).map_err(|e| e.to_string())?;
+                copy_capped(path, &raw, IMPORT_UNPACKED, IMPORT_ENTRIES)?;
             } else {
-                fetch::unzip(path, &raw)?;
+                fetch::unzip_capped(path, &raw, IMPORT_UNPACKED, IMPORT_ENTRIES)?;
             }
-            let storage = match read_manifest(&raw) {
-                Some(m) => {
-                    (origin, checked, differ) = verified(&m, &raw);
-                    laid_out(&raw, &m, &saves)?
+            let storage = match listed(&raw)? {
+                Some(l) => {
+                    // Its list says only that its files are as listed, not that they are one clear set of saves.
+                    let st = take(l, &saves)?;
+                    let mut dirs = Vec::new();
+                    container_dirs(&saves, 6, &mut dirs);
+                    one_set(&dirs, &saves)?;
+                    // (Taking the storage away is an Undo's, of a backup made here.)
+                    if st == StorageTo::Remove {
+                        StorageTo::Keep
+                    } else {
+                        st
+                    }
                 }
                 None => found_saves(&raw, title_id, &saves)?,
             };
@@ -920,25 +1632,35 @@ fn stage(root: &Path, title_id: &str, src: &Source, local: Option<&Path>) -> R<S
             origin = "install";
             from = o.from.clone();
             let data = PathBuf::from(&o.from);
-            fetch::copy_tree(&data.join("saves"), &saves, Existing::Replace, &[])
-                .and_then(|()| {
-                    if o.storage {
-                        fetch::copy_tree(
-                            &data.join("storage"),
-                            &raw.join("storage"),
-                            Existing::Replace,
-                            &[],
-                        )
-                    } else {
-                        Ok(())
-                    }
-                })
-                .map_err(|e| tr!("saves.other_unreadable", error = e))?;
-            (o.storage.then(|| raw.join("storage")), NOTE_IMPORT)
+            // Its saves half changed (that launcher closed in a change): not taken until that one finishes it.
+            let whole = || {
+                if pending_in(&data) {
+                    Err(tr!("saves.other_interrupted", from = o.from))
+                } else {
+                    Ok(())
+                }
+            };
+            whole()?;
+            copy_capped(&data.join("saves"), &saves, IMPORT_UNPACKED, IMPORT_ENTRIES)?;
+            if o.storage {
+                copy_capped(
+                    &data.join("storage"),
+                    &raw.join("storage"),
+                    IMPORT_UNPACKED,
+                    IMPORT_ENTRIES,
+                )?;
+            }
+            whole()?;
+            let storage = if o.storage {
+                StorageTo::Put(raw.join("storage"))
+            } else {
+                StorageTo::Keep
+            };
+            (storage, NOTE_IMPORT)
         }
     };
     fs::create_dir_all(&saves).map_err(|e| e.to_string())?;
-    for n in [NOTE, MANIFEST] {
+    for n in BESIDE {
         let _ = fs::remove_file(saves.join(n));
     }
     Ok(Staged {
@@ -948,6 +1670,7 @@ fn stage(root: &Path, title_id: &str, src: &Source, local: Option<&Path>) -> R<S
         origin,
         checked,
         differ,
+        extra,
         from,
         note,
     })
@@ -1037,7 +1760,9 @@ fn is_slot_name(s: &str) -> bool {
 struct Prepared {
     plan: Plan,
     saves: PathBuf,
-    storage: Option<PathBuf>,
+    storage: StorageTo,
+    /// The saves and storage the plan was worked out from.
+    live: Live,
     note: &'static str,
     _staged: Staged,
     _work: TempDir,
@@ -1051,6 +1776,9 @@ fn prepare(
     slot: Option<&str>,
     local: Option<&Path>,
 ) -> R<Prepared> {
+    if interrupted(root, title_id) {
+        return Err(tr!("saves.interrupted"));
+    }
     let staged = stage(root, title_id, src, local)?;
     let theirs = containers(&staged.saves);
     // A preset has the story's slots only: its own profile is taken when it has one, else the player's stays.
@@ -1061,6 +1789,7 @@ fn prepare(
     };
     let dir = title_dir(root, title_id);
     let cur = dir.join("saves");
+    let live_now = live(&dir)?;
     let work = TempDir::new("plan")?;
     let copy_current = |to: &Path| -> R<()> {
         fetch::copy_tree(&cur, to, Existing::Replace, &[]).map_err(|e| e.to_string())
@@ -1082,7 +1811,8 @@ fn prepare(
     };
     let (saves, storage) = match mode {
         Mode::Full => {
-            if containers(&staged.saves).is_empty() {
+            // (A backup restored whole is exactly what was there, saves or none: the storage alone, too.)
+            if theirs.is_empty() && !matches!(src, Source::Backup { .. }) {
                 return Err(tr!("saves.no_slots"));
             }
             (staged.saves.clone(), staged.storage.clone())
@@ -1091,6 +1821,9 @@ fn prepare(
             let new = slot_parts(&theirs);
             if new.is_empty() {
                 return Err(tr!("saves.no_slots"));
+            }
+            for d in &new {
+                slot_reads(d)?;
             }
             let r = work.join("saves");
             copy_current(&r)?;
@@ -1101,7 +1834,7 @@ fn prepare(
             for d in &new {
                 put(d, &into)?;
             }
-            (r, None)
+            (r, StorageTo::Keep)
         }
         Mode::Slot => {
             let name = slot
@@ -1112,6 +1845,7 @@ fn prepare(
                 Some(_) => return Err(tr!("saves.slot_twice", slot = name)),
                 None => return Err(tr!("saves.slot_missing", slot = name)),
             };
+            slot_reads(&pick)?;
             let r = work.join("saves");
             copy_current(&r)?;
             let mine = containers(&r);
@@ -1125,15 +1859,16 @@ fn prepare(
                 None => standard_container(&r, title_id),
             };
             put(&pick, &into)?;
-            (r, None)
+            (r, StorageTo::Keep)
         }
     };
     let before = parts(&cur)?;
     let after = parts(&saves)?;
-    let st_before = files_of(&dir.join("storage"), &[]).map_err(|e| e.to_string())?;
+    let st_before = live_now.1.clone().unwrap_or_default();
     let st_after = match &storage {
-        Some(s) => Some(files_of(s, &[]).map_err(|e| e.to_string())?),
-        None => None,
+        StorageTo::Keep => None,
+        StorageTo::Put(s) => Some(files_of(s, &[]).map_err(|e| e.to_string())?),
+        StorageTo::Remove => Some(Files::new()),
     };
     let full = mode == Mode::Full;
     let mut slots = Vec::new();
@@ -1190,21 +1925,46 @@ fn prepare(
     if !after.contains_key("Player") {
         warnings.push("no_profile".to_owned());
     }
-    let storage = storage.filter(|_| changing(&storage_part.action));
-    // The token: the saves now, the storage now, what they become, and how.
+    let storage = if changing(&storage_part.action) {
+        storage
+    } else {
+        StorageTo::Keep
+    };
+    // The token: the source and what its list says, the install, the saves and storage now, what they become, and
+    // how.
     let token: String = {
+        // (Not resolved on disk: a fresh install's folder is made by the change itself.)
+        let place = std::path::absolute(root)
+            .unwrap_or_else(|_| root.to_path_buf())
+            .display()
+            .to_string();
+        let body = serde_json::to_vec(&(
+            (&mode, slot, src, place, title_id),
+            (staged.origin, staged.checked, &staged.differ, &staged.extra),
+            (&before, &after, &st_before, &st_after),
+            (live_now.0.is_some(), live_now.1.is_some()),
+        ))
+        .unwrap_or_default();
         let mut h = Sha256::new();
-        let body = serde_json::to_vec(&(&mode, slot, &before, &after, &st_before, &st_after))
-            .unwrap_or_default();
         h.update(&body);
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     };
+    let problems = staged
+        .differ
+        .iter()
+        .chain(&staged.extra)
+        .take(PROBLEMS_SHOWN)
+        .cloned()
+        .collect();
     let plan = Plan {
         token,
         mode,
         origin: staged.origin.to_owned(),
         checked: staged.checked,
-        differ: staged.differ,
+        differ: staged.differ.len(),
+        extra: staged.extra.len(),
+        problems,
+        ack: matches!(staged.origin, "damaged" | "legacy"),
         from: staged.from.clone(),
         slots,
         profiles,
@@ -1212,13 +1972,14 @@ fn prepare(
         storage: storage_part,
         choices: slots_in(&staged.saves),
         changes,
-        backup: !before.is_empty() || (storage.is_some() && !st_before.is_empty()),
+        backup: !before.is_empty() || (storage != StorageTo::Keep && !st_before.is_empty()),
         warnings,
     };
     Ok(Prepared {
         plan,
         saves,
         storage,
+        live: live_now,
         note: staged.note,
         _staged: staged,
         _work: work,
@@ -1237,8 +1998,11 @@ pub fn plan(
     prepare(root, title_id, src, mode, slot, local).map(|p| p.plan)
 }
 
-/// Applies the plan `token` names: worked out again first, and refused when anything changed since the preview.
-/// The saves there now are kept as a backup (with its manifest) before anything is replaced.
+/// Applies the plan `token` names, under the [`lock`] for all of it: an interrupted change finished first, the plan
+/// worked out again and refused when anything changed since the preview, or when it cannot be confirmed complete
+/// and `ack` (the second confirmation) is not given. `busy` says why the saves may not be changed now (the game, a
+/// benchmark); it is asked again right before the swap. The saves there now are kept as a backup first.
+#[allow(clippy::too_many_arguments)]
 pub fn apply(
     root: &Path,
     title_id: &str,
@@ -1246,15 +2010,19 @@ pub fn apply(
     mode: Mode,
     slot: Option<&str>,
     token: &str,
+    ack: bool,
     local: Option<&Path>,
+    busy: &dyn Fn() -> R<()>,
 ) -> R<Applied> {
-    let dir = title_dir(root, title_id);
-    if !recover(&dir) {
-        return Err(tr!("saves.interrupted"));
-    }
+    let lock = lock(root, title_id)?;
+    recover(&title_dir(root, title_id))?;
+    busy()?;
     let p = prepare(root, title_id, src, mode, slot, local)?;
     if p.plan.token != token {
         return Err(tr!("saves.plan_stale"));
+    }
+    if p.plan.ack && !ack {
+        return Err(tr!("saves.ack_needed"));
     }
     if p.plan.changes == 0 {
         return Ok(Applied {
@@ -1262,12 +2030,40 @@ pub fn apply(
             changes: 0,
         });
     }
-    let backup = put_in_place(root, title_id, &p.saves, p.storage.as_deref(), p.note)?;
+    let backup = put_in_place(
+        &lock, root, title_id, &p.saves, &p.storage, p.note, &p.live, busy,
+    )?;
     Ok(Applied {
         backup,
         changes: p.plan.changes,
     })
 }
+
+/// Play: `saves` (composed from the saves there and the bundled save) put in place of the title's, with the
+/// storage when given, the ones there now kept as a backup (listed under the backups: restoring it undoes this).
+/// Under the `lock` Play holds.
+pub(crate) fn put_for_play(
+    lock: &Lock,
+    root: &Path,
+    title_id: &str,
+    saves: &Path,
+    storage: Option<&Path>,
+) -> R<Option<String>> {
+    let dir = title_dir(root, title_id);
+    let expect = live(&dir)?;
+    let storage = storage.map_or(StorageTo::Keep, |s| StorageTo::Put(s.to_path_buf()));
+    put_in_place(
+        lock,
+        root,
+        title_id,
+        saves,
+        &storage,
+        NOTE_BUNDLED,
+        &expect,
+        &|| Ok(()),
+    )
+}
+
 /// A save shipped with the release in `saves\presets` (Load Save Preset).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1342,8 +2138,10 @@ fn other_data(root: &Path, title_id: &str, picked: &Path, local: Option<&Path>) 
         // Its name before the rename to ViCity (an older install's, or one not moved yet).
         cands.push(l.join("jaxe").join("data").join(title_id));
     }
+    // (One whose saves are set aside in a change cut short is that install's, too: the import says so.)
     cands.into_iter().find(|c| {
-        c.join("saves").is_dir() && fs::canonicalize(c).is_ok_and(|c| mine.as_ref() != Some(&c))
+        (c.join("saves").is_dir() || pending_in(c))
+            && fs::canonicalize(c).is_ok_and(|c| mine.as_ref() != Some(&c))
     })
 }
 
@@ -1390,9 +2188,12 @@ pub fn export(root: &Path, title_id: &str) -> R<PathBuf> {
 
 /// The export, written beside `dest` and renamed to it when whole.
 fn export_to(root: &Path, title_id: &str, dest: &Path) -> R<()> {
+    if interrupted(root, title_id) {
+        return Err(tr!("saves.interrupted"));
+    }
     let saves = title_dir(root, title_id).join("saves");
     let mut files = Vec::new();
-    walk(&saves, &mut files);
+    walk(&saves, &mut files).map_err(|e| tr!("saves.export_unreadable", error = e))?;
     if files.is_empty() {
         return Err(tr!("saves.nothing_to_export"));
     }
@@ -1415,7 +2216,7 @@ fn export_to(root: &Path, title_id: &str, dest: &Path) -> R<()> {
             z.start_file(name, opts).map_err(|e| e.to_string())?;
             z.write_all(&bytes).map_err(|e| e.to_string())?;
         }
-        let m = manifest_of(&listed, "export", vec!["saves".to_owned()]);
+        let m = manifest_of(&listed, "export", vec!["saves".to_owned()], "");
         z.start_file(MANIFEST, opts).map_err(|e| e.to_string())?;
         z.write_all(&serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -1427,15 +2228,27 @@ fn export_to(root: &Path, title_id: &str, dest: &Path) -> R<()> {
     })
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        match e.file_type() {
-            Ok(t) if t.is_dir() => walk(&e.path(), out),
-            Ok(t) if t.is_file() => out.push(e.path()),
-            _ => {}
+/// Every file under `dir`; a folder that cannot be read, or a link, is an error (an export never leaves one out).
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let rd = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    for e in rd {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_dir() {
+            walk(&e.path(), out)?;
+        } else if t.is_file() {
+            out.push(e.path());
+        } else {
+            return Err(io::Error::other(tr!(
+                "saves.link",
+                path = e.path().display()
+            )));
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1476,7 +2289,7 @@ mod tests {
         local: Option<&Path>,
     ) -> R<(Plan, Applied)> {
         let p = plan(root, tid, src, mode, slot, local)?;
-        let a = apply(root, tid, src, mode, slot, &p.token, local)?;
+        let a = apply_t(root, tid, src, mode, slot, &p.token, local)?;
         Ok((p, a))
     }
 
@@ -1602,7 +2415,7 @@ mod tests {
         assert_eq!(p.storage.action, "none");
         assert!(!p.backup && p.warnings.is_empty());
         assert_eq!(p.changes, 5);
-        let done = apply(&b, TID, &src, Mode::Full, None, &p.token, None).unwrap();
+        let done = apply_t(&b, TID, &src, Mode::Full, None, &p.token, None).unwrap();
         assert_eq!((done.backup, done.changes), (None, 5));
         assert_eq!(
             snap(&title(&b).join("saves")),
@@ -1620,7 +2433,7 @@ mod tests {
         let p = plan(&c, TID, &path_src(&plain), Mode::Full, None, None).unwrap();
         assert_eq!(p.origin, "found");
         assert_eq!(p.profiles[1].action, "add");
-        apply(&c, TID, &path_src(&plain), Mode::Full, None, &p.token, None).unwrap();
+        apply_t(&c, TID, &path_src(&plain), Mode::Full, None, &p.token, None).unwrap();
         assert_eq!(
             snap(&title(&c).join("saves")),
             snap(&title(&a).join("saves"))
@@ -1657,7 +2470,7 @@ mod tests {
             ("keep", "keep")
         );
         assert!(p.backup);
-        let done = apply(&b, TID, &src, Mode::Story, None, &p.token, None).unwrap();
+        let done = apply_t(&b, TID, &src, Mode::Story, None, &p.token, None).unwrap();
         assert_eq!(titles(&b), ["(Autosave) A", "A one", "A two"]);
         let c = standard_container(&saves, TID);
         let read = |n: &str| {
@@ -1678,7 +2491,7 @@ mod tests {
         let undo = plan(&b, TID, &backup_src("own", &id), Mode::Full, None, None).unwrap();
         assert_eq!(undo.origin, "manifest");
         assert_eq!(act(&undo, "SARC0007"), "add");
-        apply(
+        apply_t(
             &b,
             TID,
             &backup_src("own", &id),
@@ -1745,7 +2558,7 @@ mod tests {
         let s2 = p.slots.iter().find(|s| s.slot == "SARC0002").unwrap();
         assert_eq!(s2.before.as_ref().unwrap().title, "B two later");
         assert_eq!(s2.after.as_ref().unwrap().title, "B two");
-        apply(&b, TID, &src, Mode::Slot, Some("SARC0002"), &p.token, None).unwrap();
+        apply_t(&b, TID, &src, Mode::Slot, Some("SARC0002"), &p.token, None).unwrap();
         assert_eq!(titles(&b), ["(Autosave) B", "B one later", "B two"]);
         assert_eq!(
             fs::read(title(&b).join("storage").join("s.bin")).unwrap(),
@@ -1817,83 +2630,14 @@ mod tests {
             &header("SARC0001", 1, "B newer", 11.0, 110),
         );
         let now = snap(&b);
-        let e = apply(&b, TID, &src, Mode::Story, None, &p.token, None).unwrap_err();
+        let e = apply_t(&b, TID, &src, Mode::Story, None, &p.token, None).unwrap_err();
         assert_eq!(e, tr!("saves.plan_stale"));
         assert_eq!(snap(&b), now);
         assert!(list(&b, TID).backups.is_empty());
         // Another mode than the one previewed is refused too.
         let p = plan(&b, TID, &src, Mode::Story, None, None).unwrap();
-        assert!(apply(&b, TID, &src, Mode::Full, None, &p.token, None).is_err());
+        assert!(apply_t(&b, TID, &src, Mode::Full, None, &p.token, None).is_err());
         assert_eq!(snap(&b), now);
-    }
-
-    #[test]
-    fn a_failed_or_cut_short_swap_is_undone_or_finished() {
-        let t = TempDir::new("saves-swap").unwrap();
-        let a = t.join("a");
-        fixture(&title(&a).join("saves"), "A");
-        fs::create_dir_all(title(&a).join("storage")).unwrap();
-        fs::write(title(&a).join("storage").join("s.bin"), b"storage A").unwrap();
-        let b = t.join("b");
-        fixture(&title(&b).join("saves"), "B");
-        fs::create_dir_all(title(&b).join("storage")).unwrap();
-        fs::write(title(&b).join("storage").join("s.bin"), b"storage B").unwrap();
-        let src = path_src(&title(&a));
-        let parts_of = |root: &Path| {
-            (
-                snap(&title(root).join("saves")),
-                snap(&title(root).join("storage")),
-            )
-        };
-        let original = parts_of(&b);
-        let clean = |root: &Path| {
-            let dir = title(root);
-            !dir.join(JOURNAL).exists()
-                && ["saves", "storage"].iter().all(|n| {
-                    !dir.join(aside_name(n, "new")).exists()
-                        && !dir.join(aside_name(n, "old")).exists()
-                })
-        };
-        let attempt = |fail: (usize, bool)| {
-            let p = plan(&b, TID, &src, Mode::Full, None, None).unwrap();
-            assert_eq!(p.storage.action, "replace");
-            FAIL_AT.with(|f| f.set(Some(fail)));
-            let r = apply(&b, TID, &src, Mode::Full, None, &p.token, None);
-            FAIL_AT.with(|f| f.set(None));
-            r
-        };
-        // An error between the renames: put back at once.
-        let e = attempt((1, false)).unwrap_err();
-        assert!(e.contains("test failure"), "{e}");
-        assert_eq!(parts_of(&b), original);
-        assert!(clean(&b) && !interrupted(&b, TID));
-        // A crash with the saves swapped and the storage not: the next start undoes it.
-        attempt((2, true)).unwrap_err();
-        assert!(interrupted(&b, TID));
-        assert!(recover(&title(&b)));
-        assert_eq!(parts_of(&b), original);
-        assert!(clean(&b));
-        // A crash after every rename, before the clean-up: the next start keeps the change.
-        attempt((4, true)).unwrap_err();
-        assert!(interrupted(&b, TID));
-        assert!(recover(&title(&b)));
-        assert_eq!(parts_of(&b), parts_of(&a));
-        assert!(clean(&b));
-        // A crash while the new folder was written (no journal yet): dropped, the saves as they are.
-        let half = title(&b).join(aside_name("saves", "new"));
-        fs::create_dir_all(&half).unwrap();
-        assert!(interrupted(&b, TID));
-        assert!(recover(&title(&b)));
-        assert!(!half.exists() && clean(&b));
-        // A crash right after the saves were set aside, with none in their place (an older launcher's): put back.
-        fs::rename(
-            title(&b).join("saves"),
-            title(&b).join(aside_name("saves", "old")),
-        )
-        .unwrap();
-        assert!(interrupted(&b, TID));
-        recover(&title(&b));
-        assert_eq!(parts_of(&b), parts_of(&a));
     }
 
     #[test]
@@ -2102,7 +2846,7 @@ mod tests {
 
     fn zip_of(dir: &Path, to: &Path) {
         let mut files = Vec::new();
-        walk(dir, &mut files);
+        walk(dir, &mut files).unwrap();
         let mut z = zip::ZipWriter::new(fs::File::create(to).unwrap());
         for p in files {
             let rel = p
@@ -2382,5 +3126,863 @@ mod tests {
             );
         }
         assert!(!l.slots.is_empty());
+    }
+
+    // ---------- revision 2: the review's replay cases ----------
+
+    fn rec(dir: &Path) -> bool {
+        recover(dir).is_ok()
+    }
+
+    fn with_storage(root: &Path, tag: &str) {
+        let s = title(root).join("storage");
+        fs::create_dir_all(&s).unwrap();
+        fs::write(s.join("s.bin"), format!("storage {tag}")).unwrap();
+    }
+
+    fn state(root: &Path) -> (Files, Files) {
+        (
+            snap(&title(root).join("saves")),
+            snap(&title(root).join("storage")),
+        )
+    }
+
+    fn zip_entries(to: &Path, entries: &[(&str, &[u8])]) {
+        let mut z = zip::ZipWriter::new(fs::File::create(to).unwrap());
+        for (n, b) in entries {
+            z.start_file(*n, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    fn slot_file(slot: &str, hash: &str) -> String {
+        format!("saves/{USER}/00000000-0000-0000-0000-00007952987a/{slot}~{hash}/v1/0")
+    }
+
+    #[test]
+    fn r2_an_interrupted_rollback_never_loses_the_original() {
+        let t = TempDir::new("r2-rollback").unwrap();
+        let a = t.join("a");
+        fixture(&title(&a).join("saves"), "A");
+        // Two rollbacks cut short, as the review replayed them: the storage put back and the new saves still in
+        // place, and the new saves taken away with the old ones not back yet.
+        for saves_in_place in [true, false] {
+            let b = t.join(format!("b{saves_in_place}"));
+            fixture(&title(&b).join("saves"), "B");
+            with_storage(&b, "B");
+            let original = state(&b);
+            let dir = title(&b);
+            fs::rename(dir.join("saves"), dir.join(aside_name("saves", "old"))).unwrap();
+            if saves_in_place {
+                fetch::copy_tree(
+                    &title(&a).join("saves"),
+                    &dir.join("saves"),
+                    Existing::Replace,
+                    &[],
+                )
+                .unwrap();
+            }
+            test_journal_prepared(&dir, &[("saves", true), ("storage", true)]);
+            assert!(interrupted(&b, TID));
+            rec(&dir);
+            assert_eq!(state(&b), original, "new saves in place: {saves_in_place}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r2_a_journal_that_cannot_be_read_changes_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = TempDir::new("r2-journal").unwrap();
+        let a = t.join("a");
+        fixture(&title(&a).join("saves"), "A");
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let original = snap(&title(&b).join("saves"));
+        let dir = title(&b);
+        // Cut short with the new saves in place and the old ones set aside.
+        fs::rename(dir.join("saves"), dir.join(aside_name("saves", "old"))).unwrap();
+        fetch::copy_tree(
+            &title(&a).join("saves"),
+            &dir.join("saves"),
+            Existing::Replace,
+            &[],
+        )
+        .unwrap();
+        test_journal_prepared(&dir, &[("saves", true)]);
+        let look = |dir: &Path| {
+            (
+                snap(&dir.join("saves")),
+                snap(&dir.join(aside_name("saves", "old"))),
+            )
+        };
+        let before = look(&dir);
+        {
+            // Held open by another program (a scanner): it cannot be read, so nothing may be guessed.
+            let _held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(dir.join(JOURNAL))
+                .unwrap();
+            assert!(!rec(&dir));
+            assert_eq!(look(&dir), before);
+        }
+        let good = fs::read(dir.join(JOURNAL)).unwrap();
+        fs::write(dir.join(JOURNAL), b"{").unwrap();
+        assert!(!rec(&dir));
+        assert_eq!(look(&dir), before);
+        assert!(interrupted(&b, TID));
+        fs::write(dir.join(JOURNAL), good).unwrap();
+        assert!(rec(&dir));
+        assert_eq!(snap(&dir.join("saves")), original);
+    }
+
+    #[test]
+    fn r2_a_save_written_after_the_backup_stops_the_change() {
+        let t = TempDir::new("r2-late").unwrap();
+        let a = t.join("a");
+        fixture(&title(&a).join("saves"), "A");
+        let zip = t.join("a.zip");
+        export_to(&a, TID, &zip).unwrap();
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let src = path_src(&zip);
+        let p = plan(&b, TID, &src, Mode::Full, None, None).unwrap();
+        let late = standard_container(&title(&b).join("saves"), TID)
+            .join("SARC0001~0123456789abcdef")
+            .join("v9");
+        let l2 = late.clone();
+        AFTER_BACKUP.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                fs::create_dir_all(&l2).unwrap();
+                fs::write(l2.join("0"), header("SARC0001", 1, "B late", 12.0, 120)).unwrap();
+            }))
+        });
+        let r = apply_t(&b, TID, &src, Mode::Full, None, &p.token, None);
+        AFTER_BACKUP.with(|h| *h.borrow_mut() = None);
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(
+            fs::read(late.join("0")).unwrap(),
+            header("SARC0001", 1, "B late", 12.0, 120)
+        );
+        assert!(titles(&b).contains(&"B late".to_owned()));
+    }
+
+    #[test]
+    fn r2_a_source_must_be_one_clear_set_of_saves() {
+        let t = TempDir::new("r2-roots").unwrap();
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let before = snap(&b);
+        let mk = |name: &str, files: &[(String, Vec<u8>)]| {
+            let d = t.join(name);
+            for (rel, bytes) in files {
+                let p = d.join(rel);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, bytes).unwrap();
+            }
+            d
+        };
+        let ok = |s: &str, i: u32| (slot_file(s, "0123456789abcdef"), header(s, i, s, 1.0, 1));
+        let cases: Vec<(&str, PathBuf, Mode)> = vec![
+            // Two sets of saves in different folders: they would be merged into one.
+            (
+                "two roots",
+                mk(
+                    "roots",
+                    &[
+                        (format!("x/{}", ok("SARC0001", 1).0), ok("SARC0001", 1).1),
+                        (
+                            format!("y/{}", slot_file("Player", "0123456789abcdef")),
+                            b"p".to_vec(),
+                        ),
+                    ],
+                ),
+                Mode::Full,
+            ),
+            // Two storage folders: which one goes with the saves is not clear.
+            (
+                "two storages",
+                mk(
+                    "storages",
+                    &[
+                        ok("SARC0001", 1),
+                        ("storage/s".to_owned(), b"1".to_vec()),
+                        ("other/storage/s".to_owned(), b"2".to_vec()),
+                    ],
+                ),
+                Mode::Full,
+            ),
+            // One slot in two folders side by side: which one is meant is not clear.
+            (
+                "one slot twice",
+                mk(
+                    "slottwice",
+                    &[
+                        ok("SARC0001", 1),
+                        (
+                            slot_file("SARC0001", "fedcba9876543210"),
+                            header("SARC0001", 1, "copy", 1.0, 1),
+                        ),
+                    ],
+                ),
+                Mode::Full,
+            ),
+            // A slot folder with nothing in it: it would clear every story slot here.
+            (
+                "empty slot",
+                mk(
+                    "emptyslot",
+                    &[(
+                        slot_file("SARC0003", "0123456789abcdef").replace("/v1/0", "/readme"),
+                        b"".to_vec(),
+                    )],
+                ),
+                Mode::Story,
+            ),
+            // A slot folder that holds no save the game reads.
+            (
+                "not a save",
+                mk(
+                    "notasave",
+                    &[(slot_file("SARC0003", "0123456789abcdef"), b"junk".to_vec())],
+                ),
+                Mode::Story,
+            ),
+            // A slot folder holding another slot's save.
+            (
+                "swapped header",
+                mk(
+                    "swapped",
+                    &[(
+                        slot_file("SARC0001", "0123456789abcdef"),
+                        header("SARC0002", 2, "two", 1.0, 1),
+                    )],
+                ),
+                Mode::Full,
+            ),
+        ];
+        for (what, dir, mode) in cases {
+            let r = plan(&b, TID, &path_src(&dir), mode, None, None);
+            assert!(r.is_err(), "{what}: {:?}", r.map(|p| p.changes));
+        }
+        assert_eq!(snap(&b), before);
+        // A save the game deleted (`.gone`) is not one of the saves.
+        let gone = mk(
+            "gone",
+            &[
+                (
+                    slot_file("SARC0001", "0123456789abcdef.gone"),
+                    header("SARC0001", 1, "deleted", 1.0, 1),
+                ),
+                ok("SARC0002", 2),
+            ],
+        );
+        let p = plan(&b, TID, &path_src(&gone), Mode::Full, None, None).unwrap();
+        assert_eq!(act(&p, "SARC0001"), "remove");
+        assert_eq!(act(&p, "SARC0002"), "replace");
+    }
+
+    #[test]
+    fn r2_undo_gives_back_exactly_what_was_there() {
+        let t = TempDir::new("r2-undo").unwrap();
+        let a = t.join("a");
+        fixture(&title(&a).join("saves"), "A");
+        with_storage(&a, "A");
+        let src = path_src(&title(&a));
+        // Saves deleted to start afresh, the storage kept: the backup holds only the storage.
+        let b = t.join("b");
+        fs::create_dir_all(title(&b).join("saves")).unwrap();
+        with_storage(&b, "B");
+        // No storage at all: the change adds one.
+        let c = t.join("c");
+        fixture(&title(&c).join("saves"), "C");
+        for root in [&b, &c] {
+            let before = state(root);
+            let had_storage = title(root).join("storage").exists();
+            let (_, done) = run(root, TID, &src, Mode::Full, None, None).unwrap();
+            assert_eq!(state(root), state(&a));
+            let id = done.backup.expect("a backup to undo with");
+            restore(root, TID, "own", &id).unwrap();
+            assert_eq!(state(root), before, "{}", root.display());
+            assert_eq!(title(root).join("storage").exists(), had_storage);
+        }
+    }
+
+    #[test]
+    fn r2_a_verified_backup_restores_every_file() {
+        let t = TempDir::new("r2-nested").unwrap();
+        let b = t.join("b");
+        let saves = title(&b).join("saves");
+        fixture(&saves, "B");
+        let nested = saves.join(USER).join("extras").join("storage");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("file"), b"nested").unwrap();
+        let id = make_backup(&b, TID).unwrap();
+        put(
+            &saves,
+            "SARC0001",
+            4,
+            &header("SARC0001", 1, "later", 1.0, 1),
+        );
+        let p = plan(&b, TID, &backup_src("own", &id), Mode::Full, None, None).unwrap();
+        assert_eq!(p.origin, "manifest");
+        restore(&b, TID, "own", &id).unwrap();
+        assert_eq!(fs::read(nested.join("file")).unwrap(), b"nested");
+    }
+
+    #[test]
+    fn r2_a_preview_is_bound_to_its_source_list_and_place() {
+        let t = TempDir::new("r2-token").unwrap();
+        let b = t.join("b");
+        let saves = title(&b).join("saves");
+        fixture(&saves, "B");
+        let id = make_backup(&b, TID).unwrap();
+        put(
+            &saves,
+            "SARC0001",
+            4,
+            &header("SARC0001", 1, "later", 1.0, 1),
+        );
+        let src = backup_src("own", &id);
+        let p = plan(&b, TID, &src, Mode::Full, None, None).unwrap();
+        assert_eq!(p.origin, "manifest");
+        // The backup's list damaged after the preview (the files as they were): not what was confirmed.
+        let m = title(&b).join("backups").join(&id).join(MANIFEST);
+        let text = fs::read_to_string(&m).unwrap();
+        let first = text.find("\"sha256\": \"").unwrap() + 11;
+        let mut damaged = text.clone();
+        damaged.replace_range(first..first + 64, &"0".repeat(64));
+        fs::write(&m, damaged).unwrap();
+        assert!(apply_t(&b, TID, &src, Mode::Full, None, &p.token, None).is_err());
+        fs::write(&m, text).unwrap();
+        // The same preview applied to another install with the same saves: not what was confirmed.
+        let a = t.join("a");
+        fixture(&title(&a).join("saves"), "A");
+        let zip = t.join("a.zip");
+        export_to(&a, TID, &zip).unwrap();
+        let (c, d) = (t.join("c"), t.join("d"));
+        fixture(&title(&c).join("saves"), "C");
+        fixture(&title(&d).join("saves"), "C");
+        let pc = plan(&c, TID, &path_src(&zip), Mode::Full, None, None).unwrap();
+        assert!(apply_t(&d, TID, &path_src(&zip), Mode::Full, None, &pc.token, None).is_err());
+        assert_eq!(
+            snap(&title(&d).join("saves")),
+            snap(&title(&c).join("saves"))
+        );
+    }
+
+    #[test]
+    fn r2_an_import_zip_is_unpacked_strictly() {
+        let t = TempDir::new("r2-zip").unwrap();
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let before = snap(&b);
+        let good = slot_file("SARC0001", "0123456789abcdef");
+        let save = header("SARC0001", 1, "in", 1.0, 1);
+        for (i, bad) in [
+            "saves/../../evil.txt",
+            "/abs.txt",
+            "C:/drive.txt",
+            "saves/a.txt:stream",
+            "saves/nul",
+            "saves/NUL.txt",
+            "saves/trailing. ",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let zip = t.join(format!("bad{i}.zip"));
+            zip_entries(&zip, &[(&good, &save), (bad, b"x")]);
+            let r = plan(&b, TID, &path_src(&zip), Mode::Full, None, None);
+            assert!(r.is_err(), "{bad}");
+        }
+        // A link in the zip.
+        let zip = t.join("link.zip");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+            z.start_file(good.as_str(), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(&save).unwrap();
+            z.add_symlink(
+                "saves/link",
+                "../../outside",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+        assert!(plan(&b, TID, &path_src(&zip), Mode::Full, None, None).is_err());
+        // More entries than saves have.
+        let zip = t.join("many.zip");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+            z.start_file(good.as_str(), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(&save).unwrap();
+            for i in 0..4096 {
+                z.start_file(
+                    format!("saves/junk/{i}"),
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+            }
+            z.finish().unwrap();
+        }
+        assert!(plan(&b, TID, &path_src(&zip), Mode::Full, None, None).is_err());
+        assert_eq!(snap(&b), before);
+    }
+
+    fn apply_t(
+        root: &Path,
+        tid: &str,
+        src: &Source,
+        mode: Mode,
+        slot: Option<&str>,
+        token: &str,
+        local: Option<&Path>,
+    ) -> R<Applied> {
+        apply(root, tid, src, mode, slot, token, false, local, &|| Ok(()))
+    }
+
+    fn cut(at: Option<usize>, crash: bool) {
+        CUT.with(|c| c.set((0, at, crash, false)));
+    }
+
+    fn taken() -> usize {
+        CUT.with(|c| c.get().0)
+    }
+
+    /// The content of every file under `dir` (any folder, the backups too).
+    fn contents(dir: &Path) -> BTreeSet<String> {
+        files_of(dir, &[])
+            .unwrap()
+            .into_values()
+            .map(|(_, sha)| sha)
+            .collect()
+    }
+
+    /// One story slot and a profile.
+    fn small(saves: &Path, tag: &str) {
+        put(
+            saves,
+            "SARC0001",
+            1,
+            &header("SARC0001", 1, &format!("{tag} one"), 10.0, 100),
+        );
+        put(saves, "Player", 1, format!("player {tag}").as_bytes());
+    }
+
+    /// A change cut short at every step of it, by an error (undone at once) and by a crash (the launcher gone), and
+    /// the recovery after the crash cut short at every step of its own, then run whole: no file's content is ever
+    /// lost, and the saves and storage end as they were before or as the change makes them, nothing in between.
+    #[test]
+    fn r2_a_change_cut_short_at_any_step_keeps_every_byte_and_ends_whole() {
+        let t = TempDir::new("r2-cut").unwrap();
+        let a = t.join("a");
+        small(&title(&a).join("saves"), "A");
+        with_storage(&a, "A");
+        let from_a = path_src(&title(&a));
+        // Both replaced; the storage taken away (Undo of a change that added it); added where there was nothing.
+        type Setup<'a> = &'a dyn Fn(&Path) -> (Source, Mode);
+        let setups: [(&str, Setup); 3] = [
+            ("both", &|r: &Path| {
+                small(&title(r).join("saves"), "B");
+                with_storage(r, "B");
+                (from_a.clone(), Mode::Full)
+            }),
+            ("remove", &|r: &Path| {
+                small(&title(r).join("saves"), "C");
+                let (_, done) = run(r, TID, &from_a, Mode::Full, None, None).unwrap();
+                (backup_src("own", &done.backup.unwrap()), Mode::Full)
+            }),
+            ("fresh", &|_: &Path| (from_a.clone(), Mode::Full)),
+        ];
+        let mut runs = 0;
+        for (name, setup) in setups {
+            let whole = t.join(format!("{name}-whole"));
+            let (src, mode) = setup(&whole);
+            let old = live(&title(&whole)).unwrap();
+            let p = plan(&whole, TID, &src, mode, None, None).unwrap();
+            cut(None, false);
+            apply_t(&whole, TID, &src, mode, None, &p.token, None).unwrap();
+            let steps = taken();
+            let new = live(&title(&whole)).unwrap();
+            assert_ne!(old, new, "{name}");
+            assert!(steps > 10, "{name}: {steps}");
+            eprintln!("cut short: {name}: {steps} steps");
+            for k in 0..steps {
+                for crash in [false, true] {
+                    let label = format!("{name}-{k}-{crash}");
+                    let r = t.join(&label);
+                    let (src, mode) = setup(&r);
+                    let dir = title(&r);
+                    let bytes = contents(&dir);
+                    let p = plan(&r, TID, &src, mode, None, None).unwrap();
+                    cut(Some(k), crash);
+                    let res = apply_t(&r, TID, &src, mode, None, &p.token, None);
+                    cut(None, false);
+                    runs += 1;
+                    assert!(bytes.is_subset(&contents(&dir)), "{label}: a file lost");
+                    if !crash {
+                        // An error: undone at once (or, after every folder was in place, done).
+                        let now = live(&dir).unwrap();
+                        match res {
+                            Ok(_) => assert_eq!(now, new, "{label}"),
+                            Err(_) => {
+                                assert_eq!(now, old, "{label}");
+                                assert!(!interrupted(&r, TID), "{label}");
+                            }
+                        }
+                        recover(&dir).unwrap();
+                        assert!([&old, &new].contains(&&live(&dir).unwrap()), "{label}");
+                        continue;
+                    }
+                    // The recovery cut short at each of its steps, then run whole.
+                    for j in 0.. {
+                        let r2 = t.join(format!("{label}-r{j}"));
+                        fetch::copy_tree(&r, &r2, Existing::Replace, &[]).unwrap();
+                        let d2 = title(&r2);
+                        cut(Some(j), true);
+                        let _ = recover(&d2);
+                        let reached = taken() > j;
+                        cut(None, false);
+                        runs += 1;
+                        assert!(bytes.is_subset(&contents(&d2)), "{label} r{j}: a file lost");
+                        recover(&d2).unwrap_or_else(|e| panic!("{label} r{j}: {e}"));
+                        let now = live(&d2).unwrap();
+                        assert!(now == old || now == new, "{label} r{j}: neither whole");
+                        assert!(!interrupted(&r2, TID), "{label} r{j}");
+                        assert!(bytes.is_subset(&contents(&d2)), "{label} r{j}: a file lost");
+                        fs::remove_dir_all(&r2).unwrap();
+                        if !reached {
+                            break;
+                        }
+                    }
+                    recover(&dir).unwrap();
+                    let now = live(&dir).unwrap();
+                    assert!(now == old || now == new, "{label}: neither whole");
+                }
+                fs::remove_dir_all(t.join(format!("{name}-{k}-false"))).unwrap();
+                fs::remove_dir_all(t.join(format!("{name}-{k}-true"))).unwrap();
+            }
+        }
+        eprintln!("cut short: {runs} runs");
+        assert!(runs > 200, "{runs}");
+    }
+
+    #[test]
+    fn r2_nothing_changes_the_saves_while_another_holds_them_or_the_game_starts() {
+        let t = TempDir::new("r2-busy").unwrap();
+        let a = t.join("a");
+        fixture(&title(&a).join("saves"), "A");
+        let zip = t.join("a.zip");
+        export_to(&a, TID, &zip).unwrap();
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let src = path_src(&zip);
+        let p = plan(&b, TID, &src, Mode::Full, None, None).unwrap();
+        let before = snap(&title(&b));
+        {
+            // Another launcher, or Play getting the saves ready.
+            let _held = lock(&b, TID).unwrap();
+            let e = apply_t(&b, TID, &src, Mode::Full, None, &p.token, None).unwrap_err();
+            assert_eq!(e, tr!("saves.busy"));
+        }
+        // The game started after the backup was made: the look right before the swap stops it.
+        let asked = std::cell::Cell::new(0);
+        let busy = || {
+            asked.set(asked.get() + 1);
+            if asked.get() > 2 {
+                Err("the game runs".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let e = apply(
+            &b,
+            TID,
+            &src,
+            Mode::Full,
+            None,
+            &p.token,
+            false,
+            None,
+            &busy,
+        )
+        .unwrap_err();
+        assert!(e.contains("the game runs"), "{e}");
+        assert_eq!(asked.get(), 3);
+        assert_eq!(snap(&title(&b)), before);
+        assert!(!interrupted(&b, TID));
+        apply_t(&b, TID, &src, Mode::Full, None, &p.token, None).unwrap();
+        assert_eq!(titles(&b), ["(Autosave) A", "A one", "A two"]);
+    }
+
+    #[test]
+    fn r2_a_backup_not_confirmed_whole_needs_its_own_confirmation() {
+        let t = TempDir::new("r2-ack").unwrap();
+        let b = t.join("b");
+        let saves = title(&b).join("saves");
+        fixture(&saves, "B");
+        let id = make_backup(&b, TID).unwrap();
+        put(
+            &saves,
+            "SARC0001",
+            4,
+            &header("SARC0001", 1, "later", 1.0, 1),
+        );
+        let src = backup_src("own", &id);
+        let p = plan(&b, TID, &src, Mode::Full, None, None).unwrap();
+        assert!(!p.ack && p.problems.is_empty());
+        let bk = title(&b).join("backups").join(&id);
+        // A file not on its list: counted apart from the listed ones (not "2 of 1").
+        fs::write(bk.join("stray.txt"), b"x").unwrap();
+        let p = plan(&b, TID, &src, Mode::Full, None, None).unwrap();
+        assert_eq!(
+            (p.origin.as_str(), p.checked, p.differ, p.extra),
+            ("damaged", 5, 0, 1)
+        );
+        assert_eq!(p.problems, ["stray.txt"]);
+        fs::remove_file(bk.join("stray.txt")).unwrap();
+        // A listed file changed: the normal confirmation is not enough.
+        let player = standard_container(&bk, TID)
+            .join("Player~0123456789abcdef")
+            .join("v1")
+            .join("0");
+        fs::write(&player, b"changed").unwrap();
+        let p = plan(&b, TID, &src, Mode::Full, None, None).unwrap();
+        assert!(p.ack);
+        assert_eq!((p.checked, p.differ, p.extra), (5, 1, 0));
+        assert_eq!(
+            p.problems,
+            [format!(
+                "{USER}/00000000-0000-0000-0000-00007952987a/Player~0123456789abcdef/v1/0"
+            )]
+        );
+        let now = snap(&title(&b));
+        let e = apply_t(&b, TID, &src, Mode::Full, None, &p.token, None).unwrap_err();
+        assert_eq!(e, tr!("saves.ack_needed"));
+        assert_eq!(snap(&title(&b)), now);
+        apply(
+            &b,
+            TID,
+            &src,
+            Mode::Full,
+            None,
+            &p.token,
+            true,
+            None,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(
+                standard_container(&saves, TID)
+                    .join("Player~0123456789abcdef")
+                    .join("v1")
+                    .join("0")
+            )
+            .unwrap(),
+            b"changed"
+        );
+        // A list that cannot be read, and none at all: the same.
+        let id = make_backup(&b, TID).unwrap();
+        put(
+            &saves,
+            "SARC0001",
+            6,
+            &header("SARC0001", 1, "later", 1.0, 1),
+        );
+        let src = backup_src("own", &id);
+        let m = title(&b).join("backups").join(&id).join(MANIFEST);
+        fs::write(&m, b"{").unwrap();
+        let p = plan(&b, TID, &src, Mode::Full, None, None).unwrap();
+        assert!(p.ack && p.origin == "damaged" && p.problems == [MANIFEST]);
+        fs::remove_file(&m).unwrap();
+        let p = plan(&b, TID, &src, Mode::Full, None, None).unwrap();
+        assert!(p.ack && p.origin == "legacy");
+    }
+
+    #[test]
+    fn r2_an_interrupted_change_stops_previews_and_exports_until_finished() {
+        let t = TempDir::new("r2-blocked").unwrap();
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let id = make_backup(&b, TID).unwrap();
+        fs::create_dir_all(title(&b).join(aside_name("saves", "new"))).unwrap();
+        let src = backup_src("own", &id);
+        assert_eq!(
+            plan(&b, TID, &src, Mode::Full, None, None).unwrap_err(),
+            tr!("saves.interrupted")
+        );
+        assert_eq!(
+            export_to(&b, TID, &t.join("x.zip")).unwrap_err(),
+            tr!("saves.interrupted")
+        );
+        recover_title(&b, TID).unwrap();
+        plan(&b, TID, &src, Mode::Full, None, None).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r2_links_are_never_followed() {
+        let t = TempDir::new("r2-links").unwrap();
+        let outside = t.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"not a save").unwrap();
+        let junction = |link: &Path| {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "mklink /J: {out:?}");
+        };
+        // In the saves: no export (it never leaves a folder out without a word).
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        junction(&title(&b).join("saves").join(USER).join("linked"));
+        assert!(export_to(&b, TID, &t.join("x.zip")).is_err());
+        assert!(!t.join("x.zip").exists());
+        // In a folder picked for an import: refused, nothing read through it.
+        let src = t.join("src");
+        small(&src.join("saves"), "S");
+        junction(&src.join("linked"));
+        let c = t.join("c");
+        assert!(plan(&c, TID, &path_src(&src), Mode::Full, None, None).is_err());
+        assert!(outside.join("secret.txt").is_file());
+    }
+
+    #[test]
+    fn r2_a_list_in_a_picked_folder_vouches_for_its_files_only() {
+        let t = TempDir::new("r2-listed").unwrap();
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        with_storage(&b, "B");
+        // A folder laid out as a backup, with a list that says there was no storage: an import never takes the
+        // player's storage away (only an Undo of a backup made here does).
+        let x = t.join("x");
+        fixture(&x, "X");
+        write_manifest(&x, STORAGE_ABSENT).unwrap();
+        let p = plan(&b, TID, &path_src(&x), Mode::Full, None, None).unwrap();
+        assert_eq!(
+            (p.origin.as_str(), p.storage.action.as_str()),
+            ("manifest", "keep")
+        );
+        // Its saves in two folders: refused, list or not.
+        let y = t.join("y");
+        fixture(&y, "Y");
+        put(
+            &y.join("elsewhere"),
+            "SARC0007",
+            1,
+            &header("SARC0007", 7, "Y", 1.0, 1),
+        );
+        write_manifest(&y, "").unwrap();
+        assert!(plan(&b, TID, &path_src(&y), Mode::Full, None, None).is_err());
+    }
+
+    #[test]
+    fn r2_an_older_launchers_cut_short_copy_gives_back_the_whole_saves() {
+        let t = TempDir::new("r2-older").unwrap();
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let original = snap(&title(&b).join("saves"));
+        let dir = title(&b);
+        // The released launcher renamed the saves aside, then copied the new ones in, and was cut short in the copy.
+        fs::rename(dir.join("saves"), dir.join(aside_name("saves", "old"))).unwrap();
+        put(&dir.join("saves"), "SARC0001", 1, b"half");
+        recover(&dir).unwrap();
+        assert_eq!(snap(&dir.join("saves")), original);
+        assert!(!interrupted(&b, TID));
+        // What was in their place is kept, as a backup.
+        assert!(contents(&dir.join("backups")).contains(&sha_of_bytes(b"half")));
+    }
+
+    fn sha_of_bytes(b: &[u8]) -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn r2_a_finished_change_keeps_what_it_set_aside_when_its_backup_is_damaged() {
+        let t = TempDir::new("r2-finish").unwrap();
+        let a = t.join("a");
+        fixture(&title(&a).join("saves"), "A");
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let dir = title(&b);
+        let bytes = contents(&dir.join("saves"));
+        let id = make_backup(&b, TID).unwrap();
+        // The backup changed by hand after the change was committed, before its clean-up ran.
+        fs::write(
+            standard_container(&dir.join("backups").join(&id), TID)
+                .join("Player~0123456789abcdef")
+                .join("v1")
+                .join("0"),
+            b"edited",
+        )
+        .unwrap();
+        fs::rename(dir.join("saves"), dir.join(aside_name("saves", "old"))).unwrap();
+        fetch::copy_tree(
+            &title(&a).join("saves"),
+            &dir.join("saves"),
+            Existing::Replace,
+            &[],
+        )
+        .unwrap();
+        test_journal(&dir, "committed", &[("saves", true)], &id);
+        recover(&dir).unwrap();
+        assert_eq!(snap(&dir.join("saves")), snap(&title(&a).join("saves")));
+        assert!(bytes.is_subset(&contents(&dir.join("backups"))));
+        assert!(!interrupted(&b, TID));
+    }
+
+    #[test]
+    fn r2_another_install_in_the_middle_of_a_change_is_not_read() {
+        let t = TempDir::new("r2-other").unwrap();
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let o = t.join("o");
+        fixture(&title(&o).join("saves"), "O");
+        fs::create_dir_all(title(&o).join(aside_name("saves", "new"))).unwrap();
+        let from = title(&o).display().to_string();
+        let e = import_other_in(&b, TID, &o, &from, None).unwrap_err();
+        assert_eq!(e, tr!("saves.other_interrupted", from = from));
+        // Its saves set aside with none in their place: the same, not another folder.
+        fs::remove_dir_all(title(&o).join(aside_name("saves", "new"))).unwrap();
+        fs::rename(
+            title(&o).join("saves"),
+            title(&o).join(aside_name("saves", "old")),
+        )
+        .unwrap();
+        assert!(import_other_in(&b, TID, &o, &from, None).is_err());
+        assert_eq!(titles(&b), ["(Autosave) B", "B one", "B two"]);
+    }
+
+    #[test]
+    fn r2_two_zip_names_a_file_system_may_take_for_one_are_refused() {
+        let t = TempDir::new("r2-names").unwrap();
+        let b = t.join("b");
+        fixture(&title(&b).join("saves"), "B");
+        let zip = t.join("sigma.zip");
+        let good = slot_file("SARC0001", "0123456789abcdef");
+        let save = header("SARC0001", 1, "in", 1.0, 1);
+        zip_entries(
+            &zip,
+            &[
+                (&good, &save),
+                ("saves/\u{3c3}.txt", b"1"),
+                ("saves/\u{3c2}.txt", b"2"),
+            ],
+        );
+        assert!(plan(&b, TID, &path_src(&zip), Mode::Full, None, None).is_err());
     }
 }

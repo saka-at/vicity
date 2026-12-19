@@ -621,21 +621,21 @@ async fn with_saves<T: Send + 'static>(
 async fn list_saves(handle: AppHandle) -> Reply<saves::Saves> {
     // A change of the saves cut short (the launcher closed in it) is finished or undone first, when nothing else
     // uses the saves.
+    // One that cannot be finished is said (the list would show saves half changed), and nothing else runs.
     let h = handle.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let app = h.state::<App>();
         let (root, tid) = save_place(&app)?;
         if saves::interrupted(&root, &tid) {
-            // (Looked at again under the lock: a change running now leaves the same signs until it ends.)
+            // (Looked at again under the locks: a change running now leaves the same signs until it ends.)
             let _lock = app.saves_io.lock();
             saves_free(&app)?;
-            if saves::interrupted(&root, &tid) {
-                saves::recover(&root.join("data").join(&tid));
-            }
+            saves::recover_title(&root, &tid)?;
         }
         Ok::<(), String>(())
     })
-    .await;
+    .await
+    .map_err(err)??;
     with_saves(handle, SaveUse::Look, |r, t| Ok(saves::list(r, t))).await
 }
 
@@ -666,8 +666,9 @@ async fn saves_plan(
     .await
 }
 
-/// Applies the plan the window showed (`token`): refused when the saves or the source changed since. The saves
-/// there now are kept as a backup first; its id is the Undo.
+/// Applies the plan the window showed (`token`): refused when the saves or the source changed since, or when the
+/// source cannot be confirmed complete and the second confirmation (`ack`) was not given. The saves there now are
+/// kept as a backup first; its id is the Undo.
 #[tauri::command]
 async fn saves_apply(
     handle: AppHandle,
@@ -675,8 +676,12 @@ async fn saves_apply(
     mode: saves::Mode,
     slot: Option<String>,
     token: String,
+    ack: Option<bool>,
 ) -> Reply<saves::Applied> {
+    let h = handle.clone();
     with_saves(handle, SaveUse::Saves, move |r, t| {
+        // Asked again right before the swap: the game or a benchmark started meanwhile stops it.
+        let busy = || saves_free(&h.state::<App>());
         saves::apply(
             r,
             t,
@@ -684,7 +689,9 @@ async fn saves_apply(
             mode,
             slot.as_deref(),
             &token,
+            ack.unwrap_or(false),
             saves::local_appdata().as_deref(),
+            &busy,
         )
     })
     .await

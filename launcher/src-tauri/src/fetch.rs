@@ -208,9 +208,44 @@ pub fn unzip(zip: &Path, to: &Path) -> R<()> {
 pub const SAVE_UNPACKED: u64 = 64 << 20;
 pub const SAVE_ENTRIES: usize = 512;
 
-/// Unpacks a save's zip into `to` as [`unzip`] does, refusing one that would unpack to more than `max_bytes` or has
-/// more than `max_entries` entries: the sizes it declares are checked before anything is written, and what is
-/// written is counted too (a zip may declare less than it holds).
+/// Whether a name in a zip cannot be unpacked as it is on Windows: an absolute or drive path, a part that climbs
+/// out (`..`), an alternate data stream or drive (`:`), a character or ending Windows does not keep in a name, or a
+/// device name (`NUL`, `COM1.txt`).
+pub fn bad_zip_name(name: &str) -> bool {
+    let n = name.replace('\\', "/");
+    if n.starts_with('/') || n.trim_end_matches('/').is_empty() {
+        return true;
+    }
+    n.trim_end_matches('/').split('/').any(|c| {
+        let stem = c
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
+        let numbered = |p: &str| {
+            stem.strip_prefix(p).is_some_and(|d| {
+                d.chars().count() == 1
+                    && d.chars()
+                        .all(|x| x.is_ascii_digit() || "\u{b9}\u{b2}\u{b3}".contains(x))
+            })
+        };
+        c.is_empty()
+            || c == "."
+            || c == ".."
+            || c.ends_with('.')
+            || c.ends_with(' ')
+            || c.chars().any(|x| x < ' ' || "<>:\"|?*".contains(x))
+            || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+            || numbered("COM")
+            || numbered("LPT")
+    })
+}
+
+/// Unpacks a save's zip into `to`, strictly: refused whole, before anything is written, when it would unpack to more
+/// than `max_bytes` or has more than `max_entries` entries (as declared; what is written is counted too, a zip may
+/// declare less than it holds), when a name in it is not safe to unpack ([`bad_zip_name`]), when it holds a link,
+/// or when two entries would land on one file (Windows names ignore case).
 pub fn unzip_capped(zip: &Path, to: &Path, max_bytes: u64, max_entries: usize) -> R<()> {
     let too_big = || {
         tr!(
@@ -227,8 +262,21 @@ pub fn unzip_capped(zip: &Path, to: &Path, max_bytes: u64, max_entries: usize) -
         return Err(too_big());
     }
     let mut declared = 0u64;
+    let mut names = std::collections::HashSet::new();
     for i in 0..a.len() {
-        declared = declared.saturating_add(a.by_index_raw(i).map_err(|e| bad(&e))?.size());
+        let e = a.by_index_raw(i).map_err(|e| bad(&e))?;
+        declared = declared.saturating_add(e.size());
+        let link = e.is_symlink() || e.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000);
+        let key = e
+            .name()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            // Folded both ways: some file systems take σ and ς (or ß and SS) for one name.
+            .to_uppercase()
+            .to_lowercase();
+        if link || bad_zip_name(e.name()) || !names.insert(key) {
+            return Err(tr!("fetch.zip_name", path = zip.display(), name = e.name()));
+        }
     }
     if declared > max_bytes {
         return Err(too_big());
@@ -236,10 +284,11 @@ pub fn unzip_capped(zip: &Path, to: &Path, max_bytes: u64, max_entries: usize) -
     let mut left = max_bytes;
     for i in 0..a.len() {
         let mut e = a.by_index(i).map_err(|e| bad(&e))?;
-        let Some(rel) = e.enclosed_name() else {
-            return Err(bad(&format!("{}: outside the folder", e.name())));
-        };
-        let out = to.join(rel);
+        let name = e.name().replace('\\', "/");
+        let out = name
+            .trim_end_matches('/')
+            .split('/')
+            .fold(to.to_path_buf(), |p, c| p.join(c));
         if e.is_dir() {
             fs::create_dir_all(&out).map_err(|e| bad(&e))?;
             continue;
@@ -247,7 +296,12 @@ pub fn unzip_capped(zip: &Path, to: &Path, max_bytes: u64, max_entries: usize) -
         if let Some(p) = out.parent() {
             fs::create_dir_all(p).map_err(|e| bad(&e))?;
         }
-        let mut w = fs::File::create(&out).map_err(|e| bad(&e))?;
+        // (A file there already: two names Windows takes for one, such as a short 8.3 name. Refused.)
+        let mut w = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out)
+            .map_err(|_| tr!("fetch.zip_name", path = zip.display(), name = e.name()))?;
         let n = io::copy(&mut io::Read::take(&mut e, left + 1), &mut w).map_err(|e| bad(&e))?;
         if n > left {
             return Err(too_big());

@@ -104,7 +104,7 @@ function demoPlan() {
   const [auto, , imported, night] = demoSaves().slots;
   const part = (name: string, action: string) => ({ name, action, filesBefore: 2, filesAfter: 2, sizeBefore: 41_000, sizeAfter: 41_000 });
   return {
-    token: "demo", mode: "full", origin: "manifest", checked: 9, differ: 0, from: "",
+    token: "demo", mode: "full", origin: "manifest", checked: 9, differ: 0, extra: 0, problems: [], ack: false, from: "",
     slots: [
       { slot: auto.slot, action: "replace", before: auto, after: { ...auto, percent: 6.1, saved: auto.saved - 7200 }, sizeBefore: 1_900_000, sizeAfter: 1_850_000 },
       { slot: imported.slot, action: "same", before: imported, after: imported, sizeBefore: 2_100_000, sizeAfter: 2_100_000 },
@@ -2237,6 +2237,8 @@ async function loadSaves() {
   if (JSON.stringify(next) === JSON.stringify(saves) && err === savesErr) return;
   saves = next;
   savesErr = err;
+  // An Undo whose backup is gone (deleted here or by hand) is not offered.
+  if (saveReceipt && next && !next.backups.some((b) => b.kind === "own" && b.id === saveReceipt!.backup)) saveReceipt = null;
   if (page === "saves") render();
 }
 
@@ -2421,7 +2423,7 @@ function partName(name: string): string {
 function originText(p: SavePlan): string {
   switch (p.origin) {
     case "manifest": return tn("ui.plan.origin.manifest", p.checked);
-    case "damaged": return t("ui.plan.origin.damaged", { bad: p.differ, n: p.checked });
+    case "damaged": return t("ui.plan.origin.damaged", { bad: p.differ, extra: p.extra, n: p.checked });
     case "legacy": return t("ui.plan.origin.legacy");
     case "install": return t("ui.plan.origin.install", { from: p.from });
     default: return t("ui.plan.origin.found");
@@ -2464,6 +2466,18 @@ function planBody(p: SavePlan | null, err: string, mode: SaveMode, slot: string,
     ${notes.map((n) => `<p class="fine">${esc(n)}</p>`).join("")}`;
 }
 
+/** The second confirmation of a source that cannot be confirmed complete: what is missing, changed or not listed. */
+function ackHtml(p: SavePlan): string {
+  const shownDiffer = p.problems.slice(0, Math.min(p.differ, p.problems.length));
+  const shownExtra = p.problems.slice(shownDiffer.length);
+  const list = (key: string, paths: string[], total: number) => !total ? ""
+    : `<p>${esc(t(key))}</p><ul>${paths.map((x) => `<li><code>${esc(x)}</code></li>`).join("")}${total > paths.length ? `<li>${esc(tn("ui.plan.ack.more", total - paths.length))}</li>` : ""}</ul>`;
+  return `<p><b>${esc(t("ui.plan.ack.lead"))}</b></p>
+    ${p.origin === "legacy" ? `<p>${esc(t("ui.plan.ack.legacy"))}</p>` : ""}
+    ${list("ui.plan.ack.differ", shownDiffer, p.differ)}${list("ui.plan.ack.extra", shownExtra, p.extra)}
+    <p>${esc(t("ui.plan.ack.ask"))}</p>`;
+}
+
 /** Shows what a restore or an import would change, and applies exactly that when confirmed. Whether it did. */
 async function previewSaves(source: SaveSource, kind: PlanKind, label = ""): Promise<boolean> {
   if (savesWork || modalOpen || savesLocked()) return false;
@@ -2473,8 +2487,11 @@ async function previewSaves(source: SaveSource, kind: PlanKind, label = ""): Pro
   let plan = null as SavePlan | null;
   let err = "";
   let choices: PlanSlotInfo[] = [];
+  // The second confirmation (a source that cannot be confirmed complete) was asked for this plan.
+  let acked = false;
   const fetchPlan = async () => {
     plan = null;
+    acked = false;
     try {
       plan = await call<SavePlan>("saves_plan", { source, mode, slot: mode === "slot" ? slot || null : null });
       err = "";
@@ -2498,7 +2515,12 @@ async function previewSaves(source: SaveSource, kind: PlanKind, label = ""): Pro
       b.setAttribute("aria-checked", String(on));
     });
     box.querySelector<HTMLElement>(".plan")!.innerHTML = planBody(plan, err, mode, slot, choices);
-    box.querySelector<HTMLButtonElement>('[data-m="go"]')!.disabled = !canApply(plan);
+    const ack = box.querySelector<HTMLElement>(".plan-ack")!;
+    ack.hidden = !(acked && plan);
+    ack.innerHTML = acked && plan ? ackHtml(plan) : "";
+    const go = box.querySelector<HTMLButtonElement>('[data-m="go"]')!;
+    go.disabled = !canApply(plan);
+    go.textContent = acked ? t("ui.plan.ack.go") : goLabel;
     const sel = box.querySelector<HTMLSelectElement>("[data-plan-slot]");
     if (sel) sel.onchange = async () => { slot = sel.value; await fetchPlan(); draw(box); };
   };
@@ -2506,7 +2528,7 @@ async function previewSaves(source: SaveSource, kind: PlanKind, label = ""): Pro
     icon: kind === "restore" || kind === "undo" ? ICON_BACK : ICON_IN,
     wide: true,
     title,
-    body: `${label ? `<p>${esc(label)}</p>` : ""}${modeButtons}<div class="plan" aria-live="polite"></div><div class="err" role="alert"></div>`,
+    body: `${label ? `<p>${esc(label)}</p>` : ""}${modeButtons}<div class="plan" aria-live="polite"></div><div class="plan-ack" role="alert" hidden></div><div class="err" role="alert"></div>`,
     buttons: [{ id: "cancel", label: t("ui.saves.cancel") }, { id: "go", label: goLabel, kind: "acc" }],
     onOpen: (box) => {
       box.querySelectorAll<HTMLButtonElement>("[data-plan-mode]").forEach((b) => (b.onclick = async () => {
@@ -2524,9 +2546,16 @@ async function previewSaves(source: SaveSource, kind: PlanKind, label = ""): Pro
       const p: SavePlan | null = plan;
       if (!p || !canApply(p)) return false;
       if (savesLocked()) { modalError(box, t("ui.saves.running_restore")); return false; }
+      // Not confirmed complete: a second, separate confirmation that names what is missing or changed.
+      if (p.ack && !acked) {
+        acked = true;
+        modalError(box, "");
+        draw(box);
+        return false;
+      }
       try {
         applied = await savesDo(kind === "import" || kind === "other" ? t("ui.saves.importing") : t("ui.saves.restoring"),
-          () => call<SaveApplied>("saves_apply", { source, mode, slot: mode === "slot" ? slot || null : null, token: p.token }));
+          () => call<SaveApplied>("saves_apply", { source, mode, slot: mode === "slot" ? slot || null : null, token: p.token, ack: p.ack && acked }));
       } catch (e) {
         // (The saves or the source changed since the preview: the new preview is shown with the error.)
         await fetchPlan();
