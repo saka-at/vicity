@@ -1253,6 +1253,7 @@ pub struct Ctx<'a> {
 /// swapped in for the story's slots as the Benchmark does). Nothing is changed for good: everything a start
 /// changes, the save among it, is put back before this returns (see [`Guard`]).
 pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) -> R<Report> {
+    let _prompts = crate::addons::prompt_session();
     if !(1..=MAX_TARGET).contains(&target) {
         return Err(tr!("tune.bad_target", target = target, max = MAX_TARGET));
     }

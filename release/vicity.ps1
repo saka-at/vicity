@@ -629,6 +629,7 @@ function Measure-RunFps($err, $from) {
 }
 
 function Invoke-Tune($target) {
+    $viseSession = @{}
     if (-not (Test-Ready $s)) { return }
     if (Get-Process vicity-engine, jaxe -ErrorAction SilentlyContinue) { Show-Msg 'Close the game first.' 'OK' 'Warning' | Out-Null; return }
     if (-not $script:Tune -and (Show-Msg "BENCHMARK: this runs the game as a test, not to play.`n`nThe game starts and closes by itself up to $($TuneSteps.Count) times (about 3-4 minutes each, so up to 25 minutes). Each time it presses through the menus, loads your save and turns the camera around the busiest view, to find the most world detail that holds $target fps on this PC (your profile, 1080p and upscaler anti-aliasing stay).`n`nDon't touch the mouse, keyboard or controller until the result shows. Start?" 'YesNo' 'Warning') -ne 'Yes') { return }
@@ -1145,33 +1146,68 @@ function Install-ViseSource($source, $tag) {
         $key = $file.FullName.Substring($source.Length + 1).Replace('\','/')
         if (Test-ViseLink $ViseDir $key) { throw "Linked cache path: $key" }
         $index[$key] = Get-Sha256 $file.FullName
-        if ($trusted.ContainsKey($key)) {
-            $old = Get-Sha256 (Join-Path $ViseDir $key)
-            if ($old -and $old -ne $index[$key] -and $trusted[$key] -notcontains $old) { throw "Unrecognized VISE cache file $key" }
-        }
+    }
+    foreach ($name in $trusted.Keys) {
+        if ($name -ne 'vise-bundle.json' -and !$index[$name]) { throw "Incomplete release: $name" }
     }
     foreach ($key in $index.Keys) {
+        if ($key -eq 'version.txt') { continue }
         $dest = Join-Path $ViseDir $key
         [IO.Directory]::CreateDirectory((Split-Path $dest)) | Out-Null
+        $old = Get-Sha256 $dest
+        if ($old -eq $index[$key]) { continue }
+        if ($old -and $trusted.ContainsKey($key) -and $trusted[$key] -notcontains $old) {
+            Move-ViseFile $dest "cache-$([guid]::NewGuid())" $key
+        }
         Write-ViseFile $dest (Join-Path $source $key)
     }
+    foreach ($key in $index.Keys) {
+        if ($key -ne 'version.txt' -and (Get-Sha256 (Join-Path $ViseDir $key)) -ne $index[$key]) { throw "Incomplete cache: $key" }
+    }
     Save-ViseRecord '.vicity-vise-source.json' $index
+    Write-ViseFile (Join-Path $ViseDir 'version.txt') (Join-Path $source 'version.txt')
+}
+function Move-ViseFile($from, $folder, $name) {
+    $relative = ".vicity-recovered/$folder/$name"
+    if (Test-ViseLink $Root $relative) { throw 'Linked recovery path' }
+    $to = Join-Path $Root $relative
+    [IO.Directory]::CreateDirectory((Split-Path $to)) | Out-Null
+    [IO.File]::Move($from, $to)
+}
+function Test-ViseCache {
+    if (!$ViseDir -or !(Test-Path -LiteralPath $ViseDir)) { return $false }
+    $trusted = Get-ViseHashes
+    $path = Join-Path $Root '.vicity-vise-source.json'
+    $saved = $null
+    if (Test-Path -LiteralPath $path) {
+        try { $saved = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $false }
+    }
+    if ($saved -and $saved.'version.txt' -ne (Get-Sha256 (Join-Path $ViseDir 'version.txt'))) { return $false }
+    foreach ($name in $trusted.Keys) {
+        if (Test-ViseLink $ViseDir $name) { return $false }
+        $hash = Get-Sha256 (Join-Path $ViseDir $name)
+        if (!$hash -and $name -eq 'vise-bundle.json' -and !$saved.$name) { continue }
+        if (!$hash -or ($saved -and $saved.$name -ne $hash) -or $trusted[$name] -notcontains $hash) { return $false }
+    }
+    return $true
 }
 function Vise-Text($key, $fallback) {
     if ($script:i18n) { return TL $key $fallback }
     return $fallback
 }
-function Update-Vise {
-    if ($script:viseChecked) { return }
-    $script:viseChecked = $true
+function Update-Vise($release = 'latest') {
+    if ($release -eq 'latest') {
+        if ($script:viseChecked) { return }
+        $script:viseChecked = $true
+    }
     $tmp = Join-Path $env:TEMP "vicity-vise-$(Get-Random)"
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $ProgressPreference = 'SilentlyContinue'
         $h = @{ 'User-Agent' = 'vicity-launcher' }
-        $r = Invoke-RestMethod "https://api.github.com/repos/$ViseRepo/releases/latest" -Headers $h -TimeoutSec 15
+        $r = Invoke-RestMethod "https://api.github.com/repos/$ViseRepo/releases/$release" -Headers $h -TimeoutSec 15
         $have = "$(Get-Content -LiteralPath (Join-Path $ViseDir 'version.txt') -Raw -ErrorAction SilentlyContinue)".Trim()
-        if ($have -eq $r.tag_name -and (Test-Path -LiteralPath (Join-Path $ViseDir 'vise_core.dll'))) { return }
+        if ($have -eq $r.tag_name -and (Test-ViseCache)) { return }
         $zipA = @($r.assets | Where-Object { $_.name -like 'VISE-Runner-Bundle-*-windows-x64.zip' }) | Select-Object -First 1
         $sumA = @($r.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' }) | Select-Object -First 1
         if (-not $zipA -or -not $sumA) { return }
@@ -1191,7 +1227,7 @@ function Update-Vise {
 }
 function Get-Vise {
     Update-Vise
-    if (Test-Path -LiteralPath (Join-Path $ViseDir 'vise_core.dll')) { return $true }
+    if (Test-ViseCache) { return $true }
     $tmp = Join-Path $env:TEMP "vicity-vise-$(Get-Random)"
     try {
         New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -1318,6 +1354,11 @@ function Get-ViseHashes {
     return $known
 }
 function Set-Vise($on) {
+    if ($ViseDir -and (Test-Path -LiteralPath $ViseDir) -and !(Test-ViseCache)) {
+        $have = "$(Get-Content -LiteralPath (Join-Path $ViseDir 'version.txt') -Raw -ErrorAction SilentlyContinue)".Trim()
+        if ($have -cmatch '^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$') { Update-Vise "tags/$have" }
+        if (!(Test-ViseCache)) { Update-Vise }
+    }
     $known = Get-ViseHashes
     $unknown = @{}
     $managed = @{}
@@ -1329,6 +1370,8 @@ function Set-Vise($on) {
         if ($known[$name] -contains $hash) { $managed[$name] = $hash }
         else { $unknown[$name] = $hash }
     }
+    $editedBundle = $unknown['vise-bundle.json']
+    $unknown.Remove('vise-bundle.json')
     if ($blocked.Count) {
         Show-Msg ((Vise-Text 'vise.link' 'Linked or unreadable paths left alone. They may still load') + " - $($blocked -join ', ')") 'OK' 'Warning' | Out-Null
     }
@@ -1342,7 +1385,9 @@ function Set-Vise($on) {
         $move = Vise-Text 'vise.move' 'Move aside'
         $start = Vise-Text 'vise.anyway' 'Start anyway'
         if ($NoGui -and $env:VICITY_GATE_SETTINGS) { throw "$risk $names" }
-        $choice = Show-Msg "$risk`n$names`n`nYes - $move`nNo - $start" 'YesNoCancel' 'Warning'
+        $signature = ($unknown.Keys | Sort-Object | ForEach-Object { "$_=$($unknown[$_])" }) -join ';'
+        $choice = if ($viseSession -and $viseSession.approved -eq $signature) { 'No' } else { Show-Msg "$risk`n$names`n`nYes - $move`nNo - $start" 'YesNoCancel' 'Warning' }
+        if ($viseSession -and $choice -eq 'No') { $viseSession.approved = $signature }
         if ($choice -eq 'Yes') {
             $folder = ".vicity-recovered/vise-$([guid]::NewGuid())"
             foreach ($name in $unknown.Keys) {
@@ -1352,13 +1397,13 @@ function Set-Vise($on) {
                 [IO.Directory]::CreateDirectory((Split-Path $to)) | Out-Null
                 [IO.File]::Move($live, $to)
             }
-            Show-Msg "$folder`n$names" | Out-Null
+            Show-Msg ((Vise-Text 'vise.moved' 'Moved to {folder} - {files}').Replace('{folder}', $folder).Replace('{files}', $names)) | Out-Null
         } elseif ($choice -ne 'No') { throw 'Cancelled' }
     }
     if ($on -and $blocked.Count) { return $true }
     # Keep the current live hashes across replacement of the source index.
     Save-ViseRecord '.vicity-vise.json' $managed
-    if ($on -and (Get-Vise)) {
+    if ($on -and (Get-Vise) -and (Test-ViseCache)) {
         $index = @{}
         $path = Join-Path $Root '.vicity-vise-source.json'
         if (Test-Path -LiteralPath $path) {
@@ -1370,10 +1415,17 @@ function Set-Vise($on) {
             if ((Test-ViseLink $Bin $name) -or (Test-ViseLink $ViseDir $name)) { continue }
             $h = Get-Sha256 $from
             if (!$h -or ($known[$name] -notcontains $h -and $index[$name] -ne $h)) { continue }
+            if ($name -eq 'vise-bundle.json' -and $editedBundle -and (Get-Sha256 $live) -eq $editedBundle) {
+                Move-ViseFile $live "vise-$([guid]::NewGuid())" $name
+            }
             if ((Get-Sha256 $live) -ne [string]$managed[$name]) { continue }
             [IO.Directory]::CreateDirectory((Split-Path $live)) | Out-Null
             Write-ViseFile $live $from
             $managed[$name] = $h
+        }
+        foreach ($name in $known.Keys) {
+            if ($name -eq 'vise-bundle.json') { continue }
+            if (!$managed[$name] -or (Get-Sha256 (Join-Path $Bin $name)) -ne (Get-Sha256 (Join-Path $ViseDir $name))) { throw 'Incomplete VISE install' }
         }
         Save-ViseRecord '.vicity-vise.json' $managed
         if (-not (Test-Path -LiteralPath (Join-Path $Bin 'vise.ini'))) { Copy-Item -LiteralPath (Join-Path $ViseDir 'vise.ini') $Bin -ErrorAction SilentlyContinue }
@@ -1418,6 +1470,10 @@ function Set-Vise($on) {
             }
             if ($changedIni) { [IO.File]::WriteAllText($viseIni, $iniText, [Text.UTF8Encoding]::new($false)) }
         }
+        return $true
+    }
+    if ($on -and @($managed.Keys | Where-Object { $_ -ne 'vise-bundle.json' }).Count -eq 5) {
+        Show-Msg (Vise-Text 'vise.incomplete' 'VISE could not be updated. Using the installed version.') | Out-Null
         return $true
     }
     foreach ($name in $managed.Keys) {
@@ -1786,6 +1842,21 @@ function Get-Anr {
     finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
+function Initialize-Vise($on) {
+    $lock = $null
+    try {
+        $lock = [IO.File]::Open((Join-Path $Root '.vicity-install.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+        if (Test-Path -LiteralPath (Join-Path $Root '.vicity-pending')) { throw 'Pending recovery' }
+        $ready = Set-Vise $on
+        if ($on -and !$ready) { Show-Msg (Vise-Text 'start.vise_failed' 'The mod menu is unavailable. The game will start without it.') | Out-Null }
+        return $true
+    } catch {
+        $msg = if ($_.Exception.Message -eq 'Cancelled') { Vise-Text 'vise.cancelled' 'Launch cancelled.' }
+        else { Vise-Text 'vise.failed' 'Launch stopped. Close other launchers and check the VISE files and recovery folder.' }
+        Show-Msg $msg 'OK' 'Warning' | Out-Null
+        return $false
+    } finally { if ($lock) { $lock.Dispose() } }
+}
 function Start-Game($s, $hw) {
     if (-not (Test-Ready $s)) { return }
     # A newer build put beside the exe while the game ran (it cannot be replaced then) takes its place now.
@@ -1794,8 +1865,7 @@ function Start-Game($s, $hw) {
     # The mod menu (VISE) and multiplayer (sixm) together crashed at start (VISE recursed until its stack ran out):
     # with multiplayer on the mod menu stays out.
     $viseOn = $s.ModMenu -eq 'On' -and $s.Multiplayer -ne 'On'
-    if ($viseOn -and -not (Set-Vise $true)) { Show-Msg 'The mod menu (VISE) could not be downloaded (offline?). The game starts without it.' | Out-Null }
-    if (-not $viseOn) { [void](Set-Vise $false) }
+    if (!(Initialize-Vise $viseOn)) { return }
     if ($s.Multiplayer -eq 'On' -and $s.Mods -eq 'Off') { Show-Msg 'Multiplayer needs System > Mods (mods folder) On. The game starts without it.' | Out-Null }
     elseif ($s.Multiplayer -eq 'On' -and -not (Set-Sixm $true)) { Show-Msg 'Multiplayer (sixm) could not be downloaded (offline?). The game starts without it.' | Out-Null }
     if ($s.Multiplayer -ne 'On') { [void](Set-Sixm $false) }
@@ -6891,6 +6961,61 @@ $i18n[$LangZhT]['vise.anyway'] = [regex]::Unescape('\u4ecd\u7136\u555f\u52d5')
 $i18n[$LangZhT]['vise.link'] = [regex]::Unescape('\u9023\u7d50\u6216\u7121\u6cd5\u8b80\u53d6\u7684\u8def\u5f91\u7dad\u6301\u4e0d\u8b8a\uff0c\u4ecd\u53ef\u80fd\u8f09\u5165')
 $i18n[$LangZhT]['vise.risk'] = [regex]::Unescape('\u9019\u4e9b\u6a94\u6848\u5c07\u6703\u8f09\u5165\uff0c\u53ef\u80fd\u5c0e\u81f4\u591a\u4eba\u904a\u6232\u885d\u7a81\u6216\u7576\u6a5f\u3002\u8981\u79fb\u81f3 .vicity-recovered \u55ce\uff1f')
 $i18n[$LangZhT]['vise.foreign'] = [regex]::Unescape('bin \u4e2d\u7684\u672a\u77e5\u6a94\u6848\u672a\u8b8a\u66f4\uff0c\u4ecd\u53ef\u80fd\u8f09\u5165')
+$i18n['English']['vise.cancelled'] = [regex]::Unescape('Launch cancelled.')
+$i18n['English']['vise.failed'] = [regex]::Unescape('Launch stopped. Close other launchers and check the VISE files and recovery folder.')
+$i18n['English']['vise.moved'] = [regex]::Unescape('Moved to {folder} \u2013 {files}')
+$i18n['English']['start.vise_failed'] = [regex]::Unescape('The mod menu is unavailable, so the game will start without it.')
+$i18n[$LangDe]['vise.cancelled'] = [regex]::Unescape('Start abgebrochen.')
+$i18n[$LangDe]['vise.failed'] = [regex]::Unescape('Start gestoppt. Schlie\u00dfe andere Launcher und pr\u00fcfe die VISE-Dateien und den Wiederherstellungsordner.')
+$i18n[$LangDe]['vise.moved'] = [regex]::Unescape('Verschoben nach {folder} \u2013 {files}')
+$i18n[$LangDe]['start.vise_failed'] = [regex]::Unescape('Das Spiel startet ohne das nicht verf\u00fcgbare Mod-Men\u00fc.')
+$i18n[$LangEs]['vise.cancelled'] = [regex]::Unescape('Inicio cancelado.')
+$i18n[$LangEs]['vise.failed'] = [regex]::Unescape('Inicio detenido. Cierra otros lanzadores y revisa los archivos de VISE y la carpeta de recuperaci\u00f3n.')
+$i18n[$LangEs]['vise.moved'] = [regex]::Unescape('Movidos a {folder} \u2013 {files}')
+$i18n[$LangEs]['start.vise_failed'] = [regex]::Unescape('El juego se iniciar\u00e1 sin el men\u00fa de mods porque no est\u00e1 disponible.')
+$i18n[$LangFr]['vise.cancelled'] = [regex]::Unescape('Lancement annul\u00e9.')
+$i18n[$LangFr]['vise.failed'] = [regex]::Unescape('Lancement interrompu. Fermez les autres lanceurs et v\u00e9rifiez les fichiers VISE et le dossier de r\u00e9cup\u00e9ration.')
+$i18n[$LangFr]['vise.moved'] = [regex]::Unescape('D\u00e9plac\u00e9s vers {folder} \u2013 {files}')
+$i18n[$LangFr]['start.vise_failed'] = [regex]::Unescape('Le jeu d\u00e9marrera sans le menu de mods indisponible.')
+$i18n[$LangPt]['vise.cancelled'] = [regex]::Unescape('Inicializa\u00e7\u00e3o cancelada.')
+$i18n[$LangPt]['vise.failed'] = [regex]::Unescape('Inicializa\u00e7\u00e3o interrompida. Feche os outros inicializadores e verifique os arquivos VISE e a pasta de recupera\u00e7\u00e3o.')
+$i18n[$LangPt]['vise.moved'] = [regex]::Unescape('Movidos para {folder} \u2013 {files}')
+$i18n[$LangPt]['start.vise_failed'] = [regex]::Unescape('O jogo iniciar\u00e1 sem o menu de mods indispon\u00edvel.')
+$i18n[$LangRu]['vise.cancelled'] = [regex]::Unescape('\u0417\u0430\u043f\u0443\u0441\u043a \u043e\u0442\u043c\u0435\u043d\u0451\u043d.')
+$i18n[$LangRu]['vise.failed'] = [regex]::Unescape('\u0417\u0430\u043f\u0443\u0441\u043a \u043e\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d. \u0417\u0430\u043a\u0440\u043e\u0439\u0442\u0435 \u0434\u0440\u0443\u0433\u0438\u0435 \u043f\u0440\u043e\u0433\u0440\u0430\u043c\u043c\u044b \u0437\u0430\u043f\u0443\u0441\u043a\u0430 \u0438 \u043f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0444\u0430\u0439\u043b\u044b VISE \u0438 \u043f\u0430\u043f\u043a\u0443 \u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f.')
+$i18n[$LangRu]['vise.moved'] = [regex]::Unescape('\u041f\u0435\u0440\u0435\u043c\u0435\u0449\u0435\u043d\u043e \u0432 {folder} \u2013 {files}')
+$i18n[$LangRu]['start.vise_failed'] = [regex]::Unescape('\u041c\u0435\u043d\u044e \u043c\u043e\u0434\u043e\u0432 \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u043e, \u0438\u0433\u0440\u0430 \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0441\u044f \u0431\u0435\u0437 \u043d\u0435\u0433\u043e.')
+$i18n[$LangJa]['vise.cancelled'] = [regex]::Unescape('\u8d77\u52d5\u3092\u30ad\u30e3\u30f3\u30bb\u30eb\u3057\u307e\u3057\u305f\u3002')
+$i18n[$LangJa]['vise.failed'] = [regex]::Unescape('\u8d77\u52d5\u3092\u505c\u6b62\u3057\u307e\u3057\u305f\u3002\u4ed6\u306e\u30e9\u30f3\u30c1\u30e3\u30fc\u3092\u9589\u3058\u3001VISE \u30d5\u30a1\u30a4\u30eb\u3068\u5fa9\u5143\u30d5\u30a9\u30eb\u30c0\u30fc\u3092\u78ba\u8a8d\u3057\u3066\u304f\u3060\u3055\u3044\u3002')
+$i18n[$LangJa]['vise.moved'] = [regex]::Unescape('\u79fb\u52d5\u5148 {folder} \u2013 {files}')
+$i18n[$LangJa]['start.vise_failed'] = [regex]::Unescape('Mod\u30e1\u30cb\u30e5\u30fc\u3092\u5229\u7528\u3067\u304d\u306a\u3044\u305f\u3081\u3001\u30e1\u30cb\u30e5\u30fc\u306a\u3057\u3067\u8d77\u52d5\u3057\u307e\u3059\u3002')
+$i18n[$LangKo]['vise.cancelled'] = [regex]::Unescape('\uc2e4\ud589\uc744 \ucde8\uc18c\ud588\uc2b5\ub2c8\ub2e4.')
+$i18n[$LangKo]['vise.failed'] = [regex]::Unescape('\uc2e4\ud589\uc744 \uc911\ub2e8\ud588\uc2b5\ub2c8\ub2e4. \ub2e4\ub978 \ub7f0\ucc98\ub97c \ub2eb\uace0 VISE \ud30c\uc77c\uacfc \ubcf5\uad6c \ud3f4\ub354\ub97c \ud655\uc778\ud558\uc138\uc694.')
+$i18n[$LangKo]['vise.moved'] = [regex]::Unescape('\uc774\ub3d9 \uc704\uce58 {folder} \u2013 {files}')
+$i18n[$LangKo]['start.vise_failed'] = [regex]::Unescape('\ubaa8\ub4dc \uba54\ub274\ub97c \uc0ac\uc6a9\ud560 \uc218 \uc5c6\uc5b4 \uba54\ub274 \uc5c6\uc774 \uc2e4\ud589\ud569\ub2c8\ub2e4.')
+$i18n[$LangTr]['vise.cancelled'] = [regex]::Unescape('Ba\u015flatma iptal edildi.')
+$i18n[$LangTr]['vise.failed'] = [regex]::Unescape('Ba\u015flatma durduruldu. Di\u011fer ba\u015flat\u0131c\u0131lar\u0131 kapat\u0131p VISE dosyalar\u0131n\u0131 ve kurtarma klas\u00f6r\u00fcn\u00fc kontrol edin.')
+$i18n[$LangTr]['vise.moved'] = [regex]::Unescape('Ta\u015f\u0131nd\u0131\u011f\u0131 yer {folder} \u2013 {files}')
+$i18n[$LangTr]['start.vise_failed'] = [regex]::Unescape('Mod men\u00fcs\u00fc kullan\u0131lamad\u0131\u011f\u0131 i\u00e7in oyun men\u00fcs\u00fcz ba\u015flayacak.')
+$i18n[$LangZhS]['vise.cancelled'] = [regex]::Unescape('\u5df2\u53d6\u6d88\u542f\u52a8\u3002')
+$i18n[$LangZhS]['vise.failed'] = [regex]::Unescape('\u5df2\u505c\u6b62\u542f\u52a8\u3002\u8bf7\u5173\u95ed\u5176\u4ed6\u542f\u52a8\u5668\uff0c\u5e76\u68c0\u67e5 VISE \u6587\u4ef6\u548c\u6062\u590d\u6587\u4ef6\u5939\u3002')
+$i18n[$LangZhS]['vise.moved'] = [regex]::Unescape('\u5df2\u79fb\u81f3 {folder} \u2013 {files}')
+$i18n[$LangZhS]['start.vise_failed'] = [regex]::Unescape('\u6a21\u7ec4\u83dc\u5355\u4e0d\u53ef\u7528\uff0c\u6e38\u620f\u5c06\u4e0d\u5e26\u83dc\u5355\u542f\u52a8\u3002')
+$i18n[$LangZhT]['vise.cancelled'] = [regex]::Unescape('\u5df2\u53d6\u6d88\u555f\u52d5\u3002')
+$i18n[$LangZhT]['vise.failed'] = [regex]::Unescape('\u5df2\u505c\u6b62\u555f\u52d5\u3002\u8acb\u95dc\u9589\u5176\u4ed6\u555f\u52d5\u5668\uff0c\u4e26\u6aa2\u67e5 VISE \u6a94\u6848\u548c\u5fa9\u539f\u8cc7\u6599\u593e\u3002')
+$i18n[$LangZhT]['vise.moved'] = [regex]::Unescape('\u5df2\u79fb\u81f3 {folder} \u2013 {files}')
+$i18n[$LangZhT]['start.vise_failed'] = [regex]::Unescape('\u6a21\u7d44\u9078\u55ae\u7121\u6cd5\u4f7f\u7528\uff0c\u904a\u6232\u5c07\u4e0d\u5e36\u9078\u55ae\u555f\u52d5\u3002')
+$i18n['English']['vise.incomplete'] = [regex]::Unescape('VISE could not be updated. Using the installed version.')
+$i18n[$LangDe]['vise.incomplete'] = [regex]::Unescape('VISE konnte nicht aktualisiert werden. Die installierte Version wird verwendet.')
+$i18n[$LangEs]['vise.incomplete'] = [regex]::Unescape('No se pudo actualizar VISE. Se usar\u00e1 la versi\u00f3n instalada.')
+$i18n[$LangFr]['vise.incomplete'] = [regex]::Unescape('Mise \u00e0 jour de VISE impossible. La version install\u00e9e sera utilis\u00e9e.')
+$i18n[$LangPt]['vise.incomplete'] = [regex]::Unescape('N\u00e3o foi poss\u00edvel atualizar o VISE. A vers\u00e3o instalada ser\u00e1 usada.')
+$i18n[$LangRu]['vise.incomplete'] = [regex]::Unescape('\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043e\u0431\u043d\u043e\u0432\u0438\u0442\u044c VISE. \u0411\u0443\u0434\u0435\u0442 \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u043d\u0430 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u043d\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f.')
+$i18n[$LangJa]['vise.incomplete'] = [regex]::Unescape('VISE \u3092\u66f4\u65b0\u3067\u304d\u307e\u305b\u3093\u3067\u3057\u305f\u3002\u30a4\u30f3\u30b9\u30c8\u30fc\u30eb\u6e08\u307f\u306e\u30d0\u30fc\u30b8\u30e7\u30f3\u3092\u4f7f\u7528\u3057\u307e\u3059\u3002')
+$i18n[$LangKo]['vise.incomplete'] = [regex]::Unescape('VISE\ub97c \uc5c5\ub370\uc774\ud2b8\ud558\uc9c0 \ubabb\ud588\uc2b5\ub2c8\ub2e4. \uc124\uce58\ub41c \ubc84\uc804\uc744 \uc0ac\uc6a9\ud569\ub2c8\ub2e4.')
+$i18n[$LangTr]['vise.incomplete'] = [regex]::Unescape('VISE g\u00fcncellenemedi. Y\u00fckl\u00fc s\u00fcr\u00fcm kullan\u0131lacak.')
+$i18n[$LangZhS]['vise.incomplete'] = [regex]::Unescape('\u65e0\u6cd5\u66f4\u65b0 VISE\u3002\u5c06\u4f7f\u7528\u5df2\u5b89\u88c5\u7684\u7248\u672c\u3002')
+$i18n[$LangZhT]['vise.incomplete'] = [regex]::Unescape('\u7121\u6cd5\u66f4\u65b0 VISE\u3002\u5c07\u4f7f\u7528\u5df2\u5b89\u88dd\u7684\u7248\u672c\u3002')
 function T($key) {
     $lang = ([string]$s.Language -replace '\s*\([^)]+\)$', '')
     $d = $script:i18n[$lang]

@@ -2487,7 +2487,9 @@ async function loadMods() {
   let next: ModList | null = null;
   let err = "";
   try { next = await call<ModList>("mods_list"); } catch (e) { err = String(e); }
+  const pending = !!err && !demo && await call<boolean>("recovery_pending").catch(() => false);
   if (gen !== modsGen) return;
+  boot.recoveryPending = pending;
   modList = next;
   modsErr = err;
   if (page === "mods") render();

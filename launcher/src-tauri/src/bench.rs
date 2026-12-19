@@ -1884,6 +1884,7 @@ pub fn check(root: &Path, hw: &Hardware, io: &Mutex<()>) -> Check {
 /// Runs the Benchmark: Standard, and Your settings when `yours`. Nothing is changed for good: everything a start
 /// changes is put back before this returns (see [`Guard`]).
 pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
+    let _prompts = crate::addons::prompt_session();
     let root = cx.root;
     let sc = scenario()?;
     if game::running() {

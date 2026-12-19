@@ -976,6 +976,11 @@ async fn mods_versions() -> Reply<HashMap<String, String>> {
 }
 
 #[tauri::command]
+fn recovery_pending(app: State<'_, App>) -> bool {
+    app.install()
+        .is_ok_and(|dir| dir.join(".vicity-pending").exists())
+}
+#[tauri::command]
 async fn pending_files(handle: AppHandle) -> Reply<transaction::Review> {
     with_mods(handle, |_, d| transaction::review(&d.root).map_err(err)).await
 }
@@ -2444,6 +2449,7 @@ fn main() {
             setup_open,
             setup_fix,
             mods_list,
+            recovery_pending,
             pending_files,
             resolve_files,
             clean_backups,

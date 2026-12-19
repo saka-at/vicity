@@ -136,3 +136,12 @@ test("Mods shows the configured budget and reserves recovery for pending changes
   const ci = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
   assert.match(ci, /run: .*vise-ownership\.ps1/);
 });
+
+test("Mods refreshes recovery after a failed listing", async () => {
+  const boot = { rootOk: true, recoveryPending: false };
+  await handler("loadMods", {boot, demo: false, modsGen: 0, page: "home", call: async cmd => {
+    if (cmd === "mods_list") throw Error("interrupted");
+    return true;
+  }})();
+  assert.equal(boot.recoveryPending, true);
+});

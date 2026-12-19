@@ -104,7 +104,7 @@ fn put_vise(x: &Path, d: &Dirs, tag: &str) -> R<()> {
         files.insert("version.txt".into(), String::new());
         for (n, h) in &mut files {
             let dest = Path::new("vise").join(n);
-            let have = tx::hash(&tx::checked(&d.root, &dest)?)?;
+            let mut have = tx::hash(&tx::checked(&d.root, &dest)?)?;
             let data = if n == "version.txt" {
                 *h = digest(tag.as_bytes());
                 tx::Source::Bytes(tag.as_bytes().to_vec())
@@ -113,10 +113,12 @@ fn put_vise(x: &Path, d: &Dirs, tag: &str) -> R<()> {
             };
             if !have.is_empty() && previous.get(n) != Some(&have) && !stock(n, &have) && have != *h
             {
-                return Err(io::Error::other(tr!(
-                    "addons.unrecognized_vise_cache_file_n",
-                    n = n
-                )));
+                // Preserve unverified cache bytes, including incomplete classic updates.
+                changes.push((
+                    recovery_folder("cache").join(n),
+                    String::new(),
+                    Some(tx::Source::Move(dest.clone(), std::mem::take(&mut have))),
+                ));
             }
             if have != *h {
                 changes.push((dest, have, Some(data)))
@@ -135,22 +137,73 @@ fn put_vise(x: &Path, d: &Dirs, tag: &str) -> R<()> {
 
 use crate::transaction::digest;
 
+fn recovery_folder(prefix: &str) -> PathBuf {
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    Path::new(".vicity-recovered").join(format!("{prefix}-{id}"))
+}
+
+fn complete_cache(d: &Dirs) -> bool {
+    let index = sources(d).unwrap_or_default();
+    if let Some(expected) = index.get("version.txt")
+        && tx::hash(&d.root.join("vise/version.txt")).as_ref().ok() != Some(expected)
+    {
+        return false;
+    }
+    ACTIVE.iter().all(|n| {
+        let Ok(h) = tx::checked(&d.root, &Path::new("vise").join(n)).and_then(|p| tx::hash(&p))
+        else {
+            return false;
+        };
+        if h.is_empty() {
+            return *n == "vise-bundle.json" && !index.contains_key(*n);
+        }
+        index
+            .get(*n)
+            .map_or_else(|| stock(n, &h), |expected| expected == &h)
+    })
+}
+
+// A marker selects a public release only. It never authenticates local bytes.
+fn legacy_tag(d: &Dirs) -> Option<String> {
+    let tag = read_trim(&d.root.join("vise/version.txt"));
+    let version = tag.strip_prefix('v')?;
+    (version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|s| (1..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())))
+    .then_some(tag)
+}
+
+fn verify_legacy(d: &Dirs, download: impl FnOnce(&str)) {
+    if !complete_cache(d)
+        && let Some(tag) = legacy_tag(d)
+    {
+        download(&tag);
+    }
+}
+
 /// Refresh at most once per launcher session.
 fn update_vise(d: &Dirs) {
     if VISE_CHECKED.swap(true, Ordering::SeqCst) {
         return;
     }
+    download_release(d, "latest");
+}
+fn download_release(d: &Dirs, release: &str) {
     let vise = d.root.join("vise");
     let _ = (|| -> R<()> {
         let r = fetch::json(
-            &format!("https://api.github.com/repos/{VISE_REPO}/releases/latest"),
+            &format!("https://api.github.com/repos/{VISE_REPO}/releases/{release}"),
             15,
         )?;
         let tag = r["tag_name"].as_str().unwrap_or_default();
         if tag.is_empty() {
             return Ok(());
         }
-        if read_trim(&vise.join("version.txt")) == tag && vise.join("vise_core.dll").is_file() {
+        if read_trim(&vise.join("version.txt")) == tag && complete_cache(d) {
             return Ok(());
         }
         let assets = r["assets"].as_array().cloned().unwrap_or_default();
@@ -196,8 +249,7 @@ fn update_vise(d: &Dirs) {
 /// `Get-Vise`: vise\ ready (the newest, else the pinned release).
 fn get_vise(d: &Dirs) -> bool {
     update_vise(d);
-    let vise = d.root.join("vise");
-    if vise.join("vise_core.dll").is_file() {
+    if complete_cache(d) {
         return true;
     }
     (|| -> R<()> {
@@ -359,7 +411,21 @@ fn defaults(d: &Dirs, changes: &mut Vec<tx::Operation>) -> io::Result<()> {
 }
 
 fn configure_vise(d: &Dirs, on: bool, fetch: bool) -> io::Result<String> {
-    let (previous, unknown) = adopt_live(d)?;
+    if fetch {
+        verify_legacy(d, |tag| {
+            download_release(d, &format!("tags/{tag}"));
+        });
+    }
+    let (mut previous, mut unknown) = adopt_live(d)?;
+    if fetch
+        && unknown.iter().any(|n| n != "vise-bundle.json")
+        && d.root.join("vise").is_dir()
+        && !complete_cache(d)
+    {
+        update_vise(d);
+        (previous, unknown) = adopt_live(d)?;
+    }
+    unknown.retain(|n| n != "vise-bundle.json");
     let old = tx::hash(&d.root.join(INSTALLED))?;
     // A mixed install may depend on the recognized components too.
     // Leave the entire live set alone when the player requested it.
@@ -378,13 +444,19 @@ fn configure_vise(d: &Dirs, on: bool, fetch: bool) -> io::Result<String> {
             cache.is_dir()
         };
         if !ready && ACTIVE[..5].iter().all(|n| previous.contains_key(*n)) {
-            return Ok(tr!("addons.prepared_from_verified_install_offline"));
+            return Ok(if cache.is_dir() {
+                tr!("addons.prepared_from_verified_install_cache_incomplete")
+            } else {
+                tr!("addons.prepared_from_verified_install_offline")
+            });
         }
         let recorded = sources(d).unwrap_or_default();
         for n in ACTIVE {
             let path = tx::checked(&d.root, &Path::new("vise").join(n))?;
             let h = tx::hash(&path)?;
-            if n == "vise-bundle.json" && h.is_empty() {
+            if n == "vise-bundle.json"
+                && (h.is_empty() || (recorded.get(n) != Some(&h) && !stock(n, &h)))
+            {
                 continue;
             }
             if h.is_empty() || (recorded.get(n) != Some(&h) && !stock(n, &h)) {
@@ -401,6 +473,21 @@ fn configure_vise(d: &Dirs, on: bool, fetch: bool) -> io::Result<String> {
             next.insert(n.to_owned(), h);
         }
         defaults(d, &mut changes)?;
+        let bundle = "vise-bundle.json";
+        if next.contains_key(bundle)
+            && !previous.contains_key(bundle)
+            && let Some(h) = snapshot(d)?.remove(bundle)
+        {
+            if h.is_empty() {
+                next.remove(bundle);
+            } else {
+                changes.push((
+                    recovery_folder("vise").join(bundle),
+                    String::new(),
+                    Some(tx::Source::Move(Path::new("bin").join(bundle), h)),
+                ));
+            }
+        }
     }
     for n in ACTIVE {
         if previous.get(n) == next.get(n) {
@@ -425,7 +512,10 @@ fn configure_vise(d: &Dirs, on: bool, fetch: bool) -> io::Result<String> {
     if !changes.is_empty() {
         tx::execute(&d.root, changes, "vise", || Ok(()))?;
     }
-    let actual = snapshot(d)?;
+    let mut actual = snapshot(d)?;
+    if !next.contains_key("vise-bundle.json") {
+        actual.remove("vise-bundle.json");
+    }
     if !unknown.is_empty() {
         return Ok(tr!("vise.foreign", files = unknown.join(", ")));
     }
@@ -478,8 +568,22 @@ fn choose_move(message: &str) -> R<bool> {
         {
             MessageDialogResult::Custom(s) if s == aside => Ok(true),
             MessageDialogResult::Custom(s) if s == start => Ok(false),
-            _ => Err(tr!("ui.dlg.cancel")),
+            _ => Err(tr!("vise.cancelled")),
         }
+    }
+}
+
+thread_local! {
+    static APPROVED:std::cell::RefCell<Option<Installed>>=const{std::cell::RefCell::new(None)};
+}
+pub struct PromptSession;
+pub fn prompt_session() -> PromptSession {
+    APPROVED.with_borrow_mut(|v| *v = Some(Installed::new()));
+    PromptSession
+}
+impl Drop for PromptSession {
+    fn drop(&mut self) {
+        APPROVED.with_borrow_mut(|v| *v = None);
     }
 }
 
@@ -498,7 +602,15 @@ fn review_foreign(
         .collect::<Vec<_>>()
         .join(", ");
     let message = tr!("vise.risk", files = files);
+    if APPROVED.with_borrow(|v| v.as_ref() == Some(live)) {
+        return Ok(Some((message, false)));
+    }
     if !ask(&message)? {
+        APPROVED.with_borrow_mut(|v| {
+            if v.is_some() {
+                *v = Some(live.clone())
+            }
+        });
         return Ok(Some((message, false)));
     }
     let id = std::time::SystemTime::now()
@@ -546,13 +658,19 @@ pub fn recovered(root: &Path) -> Vec<String> {
 }
 
 pub fn prepare(d: &Dirs, mods: &str, menu: bool, multi: bool) -> R<Prepared> {
-    prepare_with(d, mods, menu, multi, true)
+    prepare_with(d, mods, menu, multi, !cfg!(test))
 }
 fn prepare_with(d: &Dirs, mods: &str, menu: bool, multi: bool, download: bool) -> R<Prepared> {
     let on = menu && !multi;
     let mut warnings = vec![];
     let mut result = configure_vise(d, on, download)
         .map_err(|e| tr!("addons.vise_preparation_failed_close_the", e = e));
+    if result
+        .as_ref()
+        .is_ok_and(|s| s == &tr!("addons.prepared_from_verified_install_cache_incomplete"))
+    {
+        warnings.push(tr!("vise.incomplete"));
+    }
     // Missing optional menu is safe only once any recognized loader has been
     // taken out. A failed deactivation still stops a conflicting launch.
     if let Err(why) = &result
@@ -568,7 +686,7 @@ fn prepare_with(d: &Dirs, mods: &str, menu: bool, multi: bool, download: bool) -
         let managed = installed(d).map_err(|e| e.to_string())?;
         let foreign: Installed = live
             .iter()
-            .filter(|(n, h)| managed.get(*n) != Some(*h))
+            .filter(|(n, h)| n.as_str() != "vise-bundle.json" && managed.get(*n) != Some(*h))
             .map(|(n, h)| (n.clone(), h.clone()))
             .collect();
         let blocked = foreign
@@ -1566,6 +1684,98 @@ mod tests {
     }
 
     #[test]
+    fn r5_prompt_scope() {
+        let t = TempDir::new("prompt").unwrap();
+        let d = Dirs::new(&t.0);
+        let live = Installed::from([(ACTIVE[0].to_owned(), digest(b"custom"))]);
+        let mut calls = 0;
+        for _ in 0..2 {
+            let _session = prompt_session();
+            for _ in 0..3 {
+                crate::i18n::with_english(|| {
+                    review_foreign(&d, &live, |_| {
+                        calls += 1;
+                        Ok(false)
+                    })
+                    .unwrap()
+                });
+            }
+        }
+        assert_eq!(calls, 2);
+    }
+    #[test]
+    fn r5_legacy_and_partial_cache() {
+        let t = TempDir::new("repair").unwrap();
+        let d = Dirs::new(&t.0);
+        for n in ACTIVE {
+            for dir in [t.join("vise"), d.bin.clone(), t.join("verified")] {
+                let p = dir.join(n);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "future").unwrap();
+            }
+        }
+        fs::write(t.join("vise/version.txt"), "v9.0.0\r\n").unwrap();
+        verify_legacy(&d, |tag| {
+            assert_eq!(tag, "v9.0.0");
+            put_vise(&t.join("verified"), &d, tag).unwrap();
+        });
+        assert!(complete_cache(&d));
+        assert!(
+            prepare_with(&d, "On", false, false, false)
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+        assert!(snapshot(&d).unwrap().is_empty());
+        fs::write(t.join("vise/vise_core.dll"), "interrupted").unwrap();
+        fs::write(t.join("vise/version.txt"), "v9.1.0").unwrap();
+        assert!(!complete_cache(&d));
+        for n in ACTIVE {
+            fs::write(t.join("verified").join(n), "current").unwrap();
+        }
+        put_vise(&t.join("verified"), &d, "v9.2.0").unwrap();
+        prepare_with(&d, "On", true, false, false).unwrap();
+        for n in ACTIVE {
+            assert_eq!(fs::read(d.bin.join(n)).unwrap(), b"current");
+        }
+    }
+    #[test]
+    fn r5_bundle_data() {
+        let t = TempDir::new("data").unwrap();
+        let d = Dirs::new(&t.0);
+        fs::create_dir_all(&d.bin).unwrap();
+        let p = d.bin.join("vise-bundle.json");
+        fs::write(&p, "edit").unwrap();
+        assert!(
+            prepare_with(&d, "On", true, true, false)
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+        assert_eq!(fs::read(&p).unwrap(), b"edit");
+        for n in ACTIVE {
+            let q = t.join("src").join(n);
+            fs::create_dir_all(q.parent().unwrap()).unwrap();
+            fs::write(q, "new").unwrap();
+        }
+        put_vise(&t.join("src"), &d, "new").unwrap();
+        prepare_with(&d, "On", true, false, false).unwrap();
+        assert_eq!(fs::read(p).unwrap(), b"new");
+        assert_eq!(fs::read(t.join(&recovered(&t.0)[0])).unwrap(), b"edit");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn r5_long_aside() {
+        let t = TempDir::new("long").unwrap();
+        let root = t.join("z".repeat(194 - t.0.to_string_lossy().len()));
+        let d = Dirs::new(&root);
+        fs::create_dir_all(&d.bin).unwrap();
+        fs::write(d.bin.join(ACTIVE[0]), "custom").unwrap();
+        review_foreign(&d, &snapshot(&d).unwrap(), |_| Ok(true)).unwrap();
+        drop(tx::lock(&root).unwrap());
+        assert_eq!(recovered(&root).len(), 1);
+    }
+    #[test]
     fn r4_download_repair_and_deactivate() {
         let t = TempDir::new("repair").unwrap();
         let d = Dirs::new(&t.0);
@@ -1724,7 +1934,7 @@ mod tests {
         let p = d.bin.join("vise_core.dll");
         fs::write(&p, "foreign").unwrap();
         assert!(check_prepared(&d, &prepared).is_err());
-        let state = prepare(&d, "Off", true, true).unwrap();
+        let state = prepare_with(&d, "Off", true, true, false).unwrap();
         assert!(state.warnings[0].contains("vise_core.dll"));
         assert!(last(&d.root).contains("suppressed for multiplayer"));
         assert_eq!(fs::read(&p).unwrap(), b"foreign");
@@ -1744,7 +1954,7 @@ mod tests {
             assert!(configure_vise(&d, false, false).is_err());
             assert!(d.bin.join("xinput1_4.dll").exists());
         }
-        prepare(&d, "Off", true, true).unwrap();
+        prepare_with(&d, "Off", true, true, false).unwrap();
         assert!(last(&d.root).contains("Runtime loaded unknown"));
         assert!(!p.exists());
         assert!(!d.bin.join("xinput1_4.dll").exists());
