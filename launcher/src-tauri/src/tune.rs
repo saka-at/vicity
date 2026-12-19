@@ -1310,11 +1310,31 @@ impl RunData {
             title: title_id.to_owned(),
         };
         if let Err(e) = rd.fill(preset) {
-            // Only copies, made a moment ago: no run has played in it.
-            let _ = remove_no_follow(&rd.dir);
+            rd.drop_copies();
             return Err(tr!("tune.run_data_failed", error = e));
         }
         Ok(rd)
+    }
+
+    /// A folder whose making failed (no run played in it): each copy of a save goes only where the player's own
+    /// file is the same (that proves it a copy), the folder only once none is left. What stays is kept as a backup
+    /// by the next recovery ([`keep_run`]).
+    fn drop_copies(&self) {
+        let live = self.root.join("data").join(&self.title);
+        let t = self.dir.join(&self.title);
+        let mut clean = true;
+        for n in ["saves", "storage"] {
+            let p = t.join(n);
+            if fs::symlink_metadata(&p).is_err() {
+                continue;
+            }
+            let proof = crate::saves::listing(&live.join(n)).unwrap_or_default();
+            clean &= crate::saves::remove_listed(&p, &proof).is_ok_and(|left| left.is_empty())
+                && fs::symlink_metadata(&p).is_err();
+        }
+        if clean {
+            let _ = remove_no_follow(&self.dir);
+        }
     }
 
     fn fill(&self, preset: Option<&Path>) -> R<()> {
@@ -3369,6 +3389,30 @@ mod tests {
         assert!(!data.exists());
         assert_eq!(files(&live), before);
         assert!(backups(&root, "backups").is_empty());
+    }
+
+    /// A run folder whose making failed: the copies of the player's saves go as the player's own files prove them
+    /// copies, then the folder; nothing of the live data changes.
+    #[test]
+    fn a_run_folder_that_failed_goes_only_as_its_copies_are_proven() {
+        let t = tmp("tune-rundata-failed");
+        let root = t.0.join("install");
+        install(&root);
+        with_storage(&root);
+        let live = root.join("data").join("ABC");
+        let before = files(&live);
+        let zip = t.0.join("empty.zip");
+        {
+            use std::io::Write as _;
+            let mut z = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+            z.start_file("readme.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"no slots").unwrap();
+            z.finish().unwrap();
+        }
+        assert!(RunData::make(&root, "ABC", Some(&zip)).is_err());
+        assert!(run_dirs(&root).is_empty());
+        assert_eq!(files(&live), before);
     }
 
     #[test]
