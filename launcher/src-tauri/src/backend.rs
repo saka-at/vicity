@@ -14,8 +14,12 @@ mod remove_addon;
 #[path = "../../../crates/vicity-core/src/renamed.rs"]
 mod renamed;
 mod reports;
+/// The file-system calls of Saves' Compare, Back up, Add and Undo (`savesafe`): the only ones that change anything.
+mod safefs;
 mod savecat;
 mod saves;
+/// Saves' Compare, Back up, Add and Undo (#142).
+mod savesafe;
 mod settings;
 mod shaders;
 mod start;
@@ -704,6 +708,54 @@ async fn export_saves(handle: AppHandle) -> Reply<String> {
     .await
 }
 
+// ---- Compare, Back up, Add and Undo (see `savesafe`): the title is the one the launcher has selected ----
+
+/// A source compared with the saves; nothing is written.
+#[tauri::command]
+async fn saves_compare(handle: AppHandle, kind: String, path: String) -> Reply<savesafe::Preview> {
+    with_saves(handle, SaveUse::Look, move |r, t| {
+        savesafe::compare(r, t, &kind, &path)
+    })
+    .await
+}
+
+/// The backups made for Add, the versions Add put in, and leftovers; nothing is written.
+#[tauri::command]
+async fn saves_safe_list(handle: AppHandle) -> Reply<savesafe::SafeList> {
+    with_saves(handle, SaveUse::Look, savesafe::list).await
+}
+
+/// A new backup of the saves and storage (copied, read back).
+#[tauri::command]
+async fn saves_safe_backup(handle: AppHandle) -> Reply<savesafe::SafeBackup> {
+    with_saves(handle, SaveUse::Saves, savesafe::backup).await
+}
+
+/// The chosen story slots put in as new versions, after the compare `token` and with the backup `backup`.
+#[tauri::command]
+async fn saves_add(
+    handle: AppHandle,
+    kind: String,
+    path: String,
+    slots: Vec<String>,
+    token: String,
+    backup: String,
+) -> Reply<savesafe::AddResult> {
+    with_saves(handle, SaveUse::Saves, move |r, t| {
+        savesafe::add(r, t, &kind, &path, &slots, &token, &backup)
+    })
+    .await
+}
+
+/// A version Add put in moved out again (kept beside the backups).
+#[tauri::command]
+async fn saves_undo_add(handle: AppHandle, id: String) -> Reply<String> {
+    with_saves(handle, SaveUse::Saves, move |r, t| {
+        savesafe::undo(r, t, &id)
+    })
+    .await
+}
+
 /// Opens one of the install's folders: logs, mods, data, saves (the title's), install, game, cache.
 #[tauri::command]
 fn open_folder(app: State<'_, App>, which: String, extra: Option<String>) -> Reply<()> {
@@ -720,6 +772,13 @@ fn open_folder(app: State<'_, App>, which: String, extra: Option<String>) -> Rep
         "saves" => {
             let (root, tid) = save_place(&app)?;
             root.join("data").join(tid)
+        }
+        // The backups Add needs (the title's folder while there are none).
+        "save-backups" => {
+            let (root, tid) = save_place(&app)?;
+            let dir = root.join("data").join(tid);
+            let area = dir.join(savesafe::AREA);
+            if area.is_dir() { area } else { dir }
         }
         "game" => PathBuf::from(
             extra
@@ -2255,6 +2314,86 @@ fn bench_cli(app: &App, root: &Path, args: &[String]) -> i32 {
     }
 }
 
+/// The classic launcher's Compare, Back up, Add, List and Undo (`savesafe`) as a command line. The title is always
+/// the one it names (`--title`, the one selected in its window), never the saved one. One JSON line on the output;
+/// exit code 0, 1 when refused (`{"error": ...}`), 2 for wrong arguments or no install. Nothing else runs.
+fn saves_cli(root: Option<&Path>) -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    let ops = [
+        "--saves-compare",
+        "--saves-backup",
+        "--saves-add",
+        "--saves-list",
+        "--saves-undo",
+    ];
+    let op = args.iter().find(|a| ops.contains(&a.as_str()))?.clone();
+    let val = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let say = |v: serde_json::Value| println!("{v}");
+    let refuse = |code: i32, e: String| {
+        say(serde_json::json!({ "error": e }));
+        Some(code)
+    };
+    let Some(root) = root else {
+        return refuse(2, tr!("main.no_install"));
+    };
+    if let Ok(entries) = settings::load(&root.join("vicity.ini"))
+        && let Some((_, lang)) = entries.iter().find(|(k, _)| k == "Language")
+    {
+        i18n::set_language(lang);
+    }
+    let Some(title) = val("--title") else {
+        return refuse(2, tr!("savesafe.cli_title"));
+    };
+    let changes = op != "--saves-compare" && op != "--saves-list";
+    if changes {
+        if game::running() {
+            return refuse(1, tr!("main.saves.game"));
+        }
+        if tune::running_elsewhere(root) || tune::pending(root) {
+            return refuse(1, tr!("main.play_cli.tune"));
+        }
+    }
+    let need = |name: &str| val(name).ok_or_else(|| tr!("savesafe.cli_missing", name = name));
+    let out: Result<serde_json::Value, String> = (|| match op.as_str() {
+        "--saves-compare" => savesafe::compare(root, &title, &need("--kind")?, &need("--from")?)
+            .map(|p| serde_json::json!(p)),
+        "--saves-backup" => savesafe::backup(root, &title).map(|b| serde_json::json!(b)),
+        "--saves-list" => savesafe::list(root, &title).map(|l| serde_json::json!(l)),
+        "--saves-undo" => savesafe::undo(root, &title, &need("--id")?)
+            .map(|m| serde_json::json!({ "message": m })),
+        _ => {
+            let slots: Vec<String> = need("--slots")?
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            savesafe::add(
+                root,
+                &title,
+                &need("--kind")?,
+                &need("--from")?,
+                &slots,
+                &need("--token")?,
+                &need("--backup")?,
+            )
+            .map(|r| serde_json::json!(r))
+        }
+    })();
+    match out {
+        Ok(v) => {
+            say(v);
+            Some(0)
+        }
+        Err(e) => refuse(1, e),
+    }
+}
+
 fn main() {
     // Before anything reads a variable: the old names of the launcher's own (`JAXE_REPORT_URL`) too.
     switches::apply();
@@ -2311,6 +2450,10 @@ fn main() {
             serde_json::to_string_pretty(&plan).unwrap_or_default()
         );
         return;
+    }
+    // The classic launcher's save commands (`saves_cli`): before anything else below changes a file.
+    if let Some(code) = saves_cli(app.root.as_deref()) {
+        std::process::exit(code);
     }
     // An install from before the rename to ViCity: its settings, old programs and desktop shortcut under the new
     // names (`names::migrate_install`), before anything reads them.
@@ -2466,6 +2609,11 @@ fn main() {
             delete_backup,
             import_saves,
             export_saves,
+            saves_compare,
+            saves_safe_list,
+            saves_safe_backup,
+            saves_add,
+            saves_undo_add,
             open_folder,
             update_check,
             update_kept,

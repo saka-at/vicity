@@ -56,7 +56,8 @@ interface VerifyProgress { done: number; total: number; filesDone: number; files
 // The browser and macOS preview share mock data. Both Tauri shells have native window controls.
 // ?demo=running, ?demo=preparing, ?demo=compiling, ?demo=crash and ?demo=nofolder show those states; ?demo=update a
 // newer release, ?demo=update-error a failed check, ?demo=kept an update's previous version kept and ?demo=nomods
-// an empty mods folder; ?demo=files game files that differ, ?demo=fullcheck the full check running.
+// an empty mods folder; ?demo=files game files that differ, ?demo=fullcheck the full check running; ?demo=add-error
+// the Saves page's Compare and add refused after its safe backup.
 // ?support=0: no PayPal link set (no Support button).
 const nativeWindow = isTauri();
 const demo = !nativeWindow || "__VICITY_PREVIEW__" in window;
@@ -121,6 +122,46 @@ function demoSaves() {
       { id: `save-${stamp(86400)}`, kind: "play", note: "", stamp: stamp(86400), slots: slots.slice(1) },
       { id: stamp(5 * 86400), kind: "own", note: "", stamp: stamp(5 * 86400), slots: slots.slice(2) },
     ],
+  };
+}
+/** Made-up answers of the Saves page's Compare and add: two safe backups, two added versions, a leftover. */
+function demoSafe() {
+  const s = demoSaves().slots;
+  const area = "D:\\Games\\ViCity\\data\\1A2B3C4D\\save-backups";
+  return {
+    area,
+    backups: [
+      { id: "20261218-201500", path: `${area}\\20261218-201500`, files: 14, bytes: 9_400_000, slots: s },
+      { id: "20261210-101500", path: `${area}\\20261210-101500`, files: 9, bytes: 6_100_000, slots: s.slice(1, 3) },
+    ],
+    added: [
+      { id: "add-20261218-201502", container: "SARC0002~0123456789abcdef", version: "v4", slot: s[3], backup: "20261218-201500", status: "active", canUndo: true, reason: "Added by the launcher and still the newest version of this slot: it can be undone." },
+      { id: "add-20261210-101502", container: "SARC0001~0123456789abcdef", version: "v3", slot: s[2], backup: "20261210-101500", status: "notNewest", canUndo: false, reason: "The game saved a newer version of this slot since, so the added one stays." },
+    ],
+    leftovers: ["20261217-093000.part"],
+  };
+}
+/** A made-up compare: one slot the same, one different, one only in yours, one only in the source. */
+function demoPreview() {
+  const s = demoSaves().slots;
+  const f = (path: string, state: string, here: number | null, there: number | null) => ({ path, state, here, there });
+  return {
+    title: "1A2B3C4D", dest: "D:\\Games\\ViCity\\data\\1A2B3C4D", source: "C:\\Users\\you\\Downloads\\saves.zip", kind: "zip", token: "demo-1",
+    slots: [
+      { container: "SARC0000~0123456789abcdef", state: "same", here: { slot: s[1], version: "v5" }, there: { slot: s[1], version: "v5" },
+        files: [f("v5/data.sav", "same", 2_097_152, 2_097_152)], add: false, reason: "The same as yours: nothing to add.", newVersion: null, dropsHere: [] },
+      { container: "SARC0001~0123456789abcdef", state: "different", here: { slot: s[2], version: "v3" }, there: { slot: { ...s[2], title: "Back in Town", percent: 74.1 }, version: "v2" },
+        files: [f("v3/data.sav", "onlyHere", 2_310_144, null), f("v2/data.sav", "onlyThere", null, 2_402_304)], add: true, reason: "The source's save is added as v4 next to your v3.", newVersion: "v4", dropsHere: ["v3"] },
+      { container: "SARC0002~0123456789abcdef", state: "onlyHere", here: { slot: s[3], version: "v4" }, there: null,
+        files: [f("v4/data.sav", "onlyHere", 1_980_416, null)], add: false, reason: "Only in your saves: it stays as it is.", newVersion: null, dropsHere: [] },
+      { container: "SARC0004~0123456789abcdef", state: "onlyThere", here: null, there: { slot: { ...s[2], slot: "SARC0004", index: 4, title: "Night Market", percent: 55.0 }, version: "v1" },
+        files: [f("v1/data.sav", "onlyThere", null, 2_150_400)], add: true, reason: "Not in your saves: it is added as v1.", newVersion: "v1", dropsHere: [] },
+    ],
+    profiles: [{ name: "Player~0123456789abcdef", state: "different", files: [f("v9/data.sav", "different", 65_536, 61_440)], reason: "Profiles hold your controls and stats: they are never imported." }],
+    storage: [f("settings.bin", "different", 4_096, 3_980)],
+    storageNote: "Storage holds this PC's game settings, so it is never imported.",
+    ignored: ["readme.txt", "screenshots\\1.png"],
+    problems: ["Two folders for slot SARC0005 in the source: it is left out."],
   };
 }
 const demoUpdate: UpdateInfo = {
@@ -194,6 +235,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     else demoDownloads[id] = !args?.remove;
     if (cmd === "play") return { warnings: [] } as T;
   }
+  if (demoState === "add-error" && cmd === "saves_add") throw "Your saves changed since the compare. Compare again.";
   const fake: Record<string, unknown> = {
     boot: demoBoot(), status: ["running", "preparing", "compiling"].includes(demoState) ? demoState : "idle", save_settings: null, play: null, open_folder: null,
     compile_shaders: null, stop_compile: null,
@@ -203,6 +245,12 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     check_game_dir: { exe: "game.exe", titleId: "1A2B3C4D" },
     list_saves: demoSaves(), backup_saves: "20261210-101500", restore_backup: null, delete_backup: null, import_saves: 3,
     export_saves: "C:\\Users\\you\\Desktop\\ViCity-saves-20261210-101500.zip",
+    saves_safe_list: demoSafe(), saves_compare: demoPreview(), saves_safe_backup: { ...demoSafe().backups[0], id: "20261219-101500" },
+    saves_add: {
+      added: [{ id: "add-20261219-101502", container: "SARC0001~0123456789abcdef", version: "v4", slot: demoSaves().slots[2], backup: "20261219-101500", status: "active", canUndo: true, reason: "Added by the launcher and still the newest version of this slot: it can be undone." }],
+      refused: [{ container: "SARC0004~0123456789abcdef", reason: "The source changed since the compare: compare again." }], backup: "20261219-101500",
+    },
+    saves_undo_add: "Version v4 of Slot 3 removed. Your other versions stay as they were.",
     update_kept: demoState === "kept" ? { from: "2026.12.09.2", to: "2026.12.09.3", state: "started" } : null,
     update_page: null, update_install: null, update_go_back: null,
     setup_checks: demoChecks(), setup_open: null, setup_fix: t("pcsetup.fix.done", { file: "pagefile-before-20261210-101500.txt" }),
@@ -2197,6 +2245,9 @@ interface Saves { slots: Slot[]; backups: Backup[] }
 
 let saves: Saves | null = null;
 let savesErr = "";
+/** The safe backups, the versions added from a compare and the leftovers (`saves_safe_list`), read with the saves. */
+let safe: SafeList | null = null;
+let safeErr = "";
 /** What a save action is doing ("" for none): the page's buttons wait meanwhile. */
 let savesWork = "";
 let savesGen = 0;
@@ -2238,15 +2289,20 @@ const savesLocked = () => running || starting();
 
 /** Reads the slots and backups again (they change while the game runs, and by the buttons here). */
 async function loadSaves() {
-  if (!ready()) { saves = null; savesErr = ""; return; }
+  if (!ready()) { saves = null; savesErr = ""; safe = null; safeErr = ""; return; }
   const gen = ++savesGen;
   let next: Saves | null = null;
   let err = "";
   try { next = await call<Saves>("list_saves"); } catch (e) { err = String(e); }
+  let nextSafe: SafeList | null = null;
+  let safeE = "";
+  try { nextSafe = await call<SafeList>("saves_safe_list"); } catch (e) { safeE = String(e); }
   if (gen !== savesGen) return;
-  if (JSON.stringify(next) === JSON.stringify(saves) && err === savesErr) return;
+  if (JSON.stringify(next) === JSON.stringify(saves) && err === savesErr && JSON.stringify(nextSafe) === JSON.stringify(safe) && safeE === safeErr) return;
   saves = next;
   savesErr = err;
+  safe = nextSafe;
+  safeErr = safeE;
   if (page === "saves") render();
 }
 
@@ -2336,7 +2392,7 @@ function savesPage(): string {
       ? group(t("ui.saves.your_backups"), t("ui.saves.your_backups_desc"), own) + group(t("ui.saves.before_play"), t("ui.saves.before_play_desc"), play)
       : `<p class="desc">${esc(t("ui.saves.backups_none"))}</p>`}
   </section>`;
-  return `${head}${overview}${catCard(2)}${slots}${backups}`;
+  return `${head}${overview}${catCard(2)}${slots}${backups}${safeCard(4)}`;
 }
 
 /** Runs a save action: its buttons wait meanwhile, the page is read again after. */
@@ -2448,6 +2504,327 @@ async function deleteBackup(id: string) {
       }
     },
   });
+}
+
+// -- saves: compare and add (#142) --
+// A source (a folder, a zip, another install, a safe backup) is compared with the saves, read only. A slot picked
+// from the compare is added as a new version beside the player's own, after a fresh safe backup; nothing is
+// replaced or deleted, and an add can be undone while its version is still the newest. Profiles and storage are shown,
+// never imported. The launcher never deletes a safe backup: the player does that in the folder.
+
+/** How an item or a file of the source stands against the player's saves. */
+type SaveState = "same" | "different" | "onlyHere" | "onlyThere";
+type CompareKind = "folder" | "zip" | "install" | "backup";
+/** A file of an item, sizes in bytes (null: not on that side). */
+interface FileDiff { path: string; state: SaveState; here: number | null; there: number | null }
+/** One side of a story slot: its newest version folder ("v7") and the slot it holds. */
+interface SlotSide { slot: Slot | null; version: string }
+interface SlotDiff {
+  container: string; state: SaveState; here: SlotSide | null; there: SlotSide | null; files: FileDiff[];
+  /** It can be added as a new version (the player may pick it). */
+  add: boolean;
+  /** What adding does, or why it cannot be added (in the picked language). */
+  reason: string;
+  newVersion: string | null;
+  /** The player's versions the game removes once it reads the added one (the safe backup keeps them). */
+  dropsHere: string[];
+}
+/** A profile container: shown, never imported. */
+interface ItemDiff { name: string; state: SaveState; files: FileDiff[]; reason: string }
+interface Preview {
+  title: string; dest: string; source: string; kind: CompareKind; token: string;
+  slots: SlotDiff[]; profiles: ItemDiff[]; storage: FileDiff[]; storageNote: string; ignored: string[]; problems: string[];
+}
+interface SafeBackup { id: string; path: string; files: number; bytes: number; slots: Slot[] }
+interface Added {
+  id: string; container: string; version: string; slot: Slot | null; backup: string;
+  status: "active" | "notNewest" | "changed" | "gone" | "notPlaced"; canUndo: boolean; reason: string;
+}
+interface SafeList { area: string; backups: SafeBackup[]; added: Added[]; leftovers: string[] }
+interface AddResult { added: Added[]; refused: { container: string; reason: string }[]; backup: string }
+
+function stateBadge(s: SaveState): string {
+  const [cls, text] = s === "same" ? ["dim", t("ui.savesafe.state_same")]
+    : s === "different" ? ["bad", t("ui.savesafe.state_different")]
+      : s === "onlyHere" ? ["dim", t("ui.savesafe.state_only_here")]
+        : ["ok", t("ui.savesafe.state_only_there")];
+  return `<span class="bbadge ${cls}">${esc(text)}</span>`;
+}
+
+function addedBadge(s: Added["status"]): string {
+  const [cls, text] = s === "active" ? ["ok", t("ui.savesafe.status_active")]
+    : s === "notNewest" ? ["dim", t("ui.savesafe.status_not_newest")]
+      : s === "changed" ? ["bad", t("ui.savesafe.status_changed")]
+        : s === "gone" ? ["dim", t("ui.savesafe.status_gone")]
+          : ["bad", t("ui.savesafe.status_not_placed")];
+  return `<span class="bbadge ${cls}">${esc(text)}</span>`;
+}
+
+/** The slot a compared container holds (the source's, else the player's). */
+const slotOf = (d: SlotDiff) => d.there?.slot ?? d.here?.slot ?? null;
+/** "Slot 3 · Night Shift", or the container's name without a readable slot. */
+const slotLabel = (slot: Slot | null, container: string) => (slot ? `${slotName(slot)} · ${mission(slot)}` : container);
+const sideSize = (b: number | null) => (b === null ? "–" : size(b));
+
+function fileList(files: FileDiff[]): string {
+  if (!files.length) return "";
+  return `<details class="sfiles"><summary>${esc(tn("ui.savesafe.files", files.length))}</summary><ul>${files.map((f) =>
+    `<li><code>${esc(f.path)}</code>${stateBadge(f.state)}<span>${esc(t("ui.savesafe.sizes", { here: sideSize(f.here), there: sideSize(f.there) }))}</span></li>`).join("")}</ul></details>`;
+}
+
+function slotDiffRow(d: SlotDiff): string {
+  const s = slotOf(d);
+  const vers = [
+    d.here ? t("ui.savesafe.ver_here", { version: d.here.version }) : "",
+    d.there ? t("ui.savesafe.ver_there", { version: d.there.version }) : "",
+    s ? pctText(s.percent) : "",
+    d.container,
+  ].filter(Boolean).join(" · ");
+  const pick = d.add
+    ? `<label class="check"><input type="checkbox" data-add="${esc(d.container)}"><i></i><span>${esc(d.newVersion ? t("ui.savesafe.add_as", { version: d.newVersion }) : t("ui.savesafe.add_slot"))}</span></label>`
+    : "";
+  const drop = d.add && d.dropsHere.length
+    ? `<p class="sd-drop" hidden>${esc(t("ui.savesafe.drops", { versions: d.dropsHere.join(", ") }))}</p>`
+    : "";
+  return `<div class="sd">
+    <div class="sd-h"><span class="tag ${s?.autosave ? "auto" : ""}">${esc(s ? slotName(s) : "–")}</span>
+      <div class="si"><b title="${esc(s?.title ?? d.container)}">${esc(s ? mission(s) : d.container)}</b><small title="${esc(vers)}">${esc(vers)}</small></div>
+      ${stateBadge(d.state)}</div>
+    <p class="sd-why">${esc(d.reason)}</p>${pick}${drop}${fileList(d.files)}
+  </div>`;
+}
+
+function itemRow(i: ItemDiff): string {
+  return `<div class="sd"><div class="sd-h"><div class="si"><b title="${esc(i.name)}">${esc(i.name)}</b></div>${stateBadge(i.state)}</div>
+    <p class="sd-why">${esc(i.reason)}</p>${fileList(i.files)}</div>`;
+}
+
+/** The Saves page's Compare and add card. */
+function safeCard(i: number): string {
+  const lock = savesLocked();
+  const busy = !!savesWork;
+  const s = safe;
+  const backupRow = (b: SafeBackup) => {
+    const top = newest(b.slots);
+    const furthest = b.slots.reduce((m, x) => Math.max(m, x.percent), 0);
+    const line = [
+      top ? tn("ui.saves.backup_line", b.slots.length, { mission: mission(top), furthest: pctText(furthest) }) : "",
+      tn("ui.savesafe.backup_files", b.files, { size: size(b.bytes) }),
+    ].filter(Boolean).join(" · ");
+    // A backup named by its time (yyyyMMdd-HHmmss) says when, as the other backups do.
+    const when = /^\d{8}-\d{6}/.test(b.id) ? ago(stampAt(b.id)) : "";
+    return `<div class="bk">
+      <span class="bi own">${ICON_SHIELD}</span>
+      <div class="si"><b title="${esc(b.path)}">${esc(t("ui.savesafe.backup_name", { id: b.id }))}${when ? ` <em>${esc(when)}</em>` : ""}</b><small title="${esc(line)}">${esc(line)}</small></div>
+      <div class="bb"><button class="btn sm" data-safe-cmp="${esc(b.id)}" ${busy ? "disabled" : ""}>${esc(t("ui.savesafe.compare"))}</button></div>
+    </div>`;
+  };
+  const addedRow = (a: Added) => `<div class="bk">
+      <span class="tag ${a.slot?.autosave ? "auto" : ""}">${esc(a.slot ? slotName(a.slot) : "–")}</span>
+      <div class="si"><b title="${esc(a.container)}">${esc(a.slot ? mission(a.slot) : a.container)} <em>${esc(a.version)}</em></b><small title="${esc(a.reason)}">${esc(a.reason)}</small></div>
+      ${addedBadge(a.status)}
+      <div class="bb">${a.canUndo ? `<button class="btn sm" data-safe-undo="${esc(a.id)}" ${lock || busy ? "disabled" : ""}>${ICON_BACK}${esc(t("ui.savesafe.undo"))}</button>` : ""}</div>
+    </div>`;
+  const backups = s?.backups.length
+    ? `<div class="bks">${s.backups.map(backupRow).join("")}</div>`
+    : `<p class="desc">${esc(t("ui.savesafe.backups_none"))}</p>`;
+  const added = s?.added.length
+    ? `<div class="bg-h"><b>${esc(t("ui.savesafe.added"))}</b><span>${esc(t("ui.savesafe.added_desc"))}</span></div><div class="bks">${s.added.map(addedRow).join("")}</div>`
+    : "";
+  const left = s?.leftovers.length
+    ? `<div class="safe-left"><p class="bproblem">${esc(tn("ui.savesafe.leftovers", s.leftovers.length))}</p>
+        <ul>${s.leftovers.map((l) => `<li><code>${esc(l)}</code></li>`).join("")}</ul>
+        <button class="btn sm" data-open="save-backups">${ICON_OPEN}${esc(t("ui.savesafe.open_backups"))}</button></div>`
+    : "";
+  return `<section class="card safe reveal" style="--i:${i}"><div class="ch"><div><h2>${esc(t("ui.savesafe.title"))}</h2><p class="desc">${esc(t("ui.savesafe.desc"))}</p></div></div>
+    <div class="btns">
+      <button class="btn" data-safe="folder" ${busy ? "disabled" : ""}>${ICON_FOLDER}${esc(t("ui.savesafe.compare_folder"))}</button>
+      <button class="btn" data-safe="zip" ${busy ? "disabled" : ""}>${ICON_IN}${esc(t("ui.savesafe.compare_zip"))}</button>
+      <button class="btn" data-safe="install" ${busy ? "disabled" : ""}>${ICON_IN}${esc(t("ui.savesafe.compare_install"))}</button>
+      <button class="btn" data-safe="backup" ${lock || busy ? "disabled" : ""}>${ICON_SHIELD}${esc(t("ui.savesafe.back_up"))}</button>
+      <button class="btn" data-open="save-backups">${ICON_OPEN}${esc(t("ui.savesafe.open_backups"))}</button>
+    </div>
+    ${safeErr ? `<p class="bproblem">${esc(t("ui.savesafe.read_failed", { error: safeErr }))}</p>` : ""}
+    <div class="bg-h safe-h"><b>${esc(t("ui.savesafe.backups"))}</b><span>${esc(t("ui.savesafe.backups_desc"))}</span></div>
+    ${backups}${left}${added}
+  </section>`;
+}
+
+async function safeAct(a: string) {
+  if (savesWork || modalOpen) return;
+  if (a === "folder" || a === "zip" || a === "install") await safeCompare(a);
+  else if (a === "backup") await safeBackupNow();
+}
+
+/** "Back up now (safe)": a new verified copy of the saves and storage, kept until the player deletes it. */
+async function safeBackupNow() {
+  if (savesWork || modalOpen || savesLocked()) return;
+  await savesDo(t("ui.savesafe.backing_up"), () => call<SafeBackup>("saves_safe_backup"))
+    .then((b) => toast(t("ui.savesafe.backed_up", { id: b.id })), (e) => toast(String(e), true));
+}
+
+/** Compares `path` (asked for when not given) with the player's saves, then offers to add the slots picked. */
+async function safeCompare(kind: CompareKind, given?: string) {
+  if (savesWork || modalOpen) return;
+  let path = given;
+  if (!path) {
+    const picked = demo
+      ? (kind === "zip" ? "C:\\Users\\you\\Downloads\\saves.zip" : "D:\\Games\\vicity-old") // i18n-ignore: the preview's made-up pick
+      : await openDialog(kind === "zip"
+        ? { title: t("ui.saves.pick_zip"), filters: [{ name: t("ui.saves.zip_filter"), extensions: ["zip"] }] }
+        : { directory: true, title: kind === "install" ? t("ui.other.pick_title") : t("ui.saves.pick_dir") });
+    if (typeof picked !== "string") return;
+    path = picked;
+  }
+  const from = path;
+  let p: Preview;
+  try {
+    p = await savesDo(t("ui.savesafe.comparing"), () => call<Preview>("saves_compare", { kind, path: from }));
+  } catch (e) { toast(String(e), true); return; }
+  // The slots picked, kept when the player goes back from the question to the compare.
+  const chosen = new Set<string>();
+  for (;;) {
+    if (await previewModal(p, chosen) !== "add" || !chosen.size) return;
+    if (await confirmAdd(p, kind, from, p.slots.filter((d) => d.add && chosen.has(d.container))) !== "back") return;
+  }
+}
+
+/** The compare: where it would go, what is different, the slots that can be added (none picked at first). */
+function previewModal(p: Preview, chosen: Set<string>): Promise<string | null> {
+  const problems = p.problems.length
+    ? `<div class="warnbox safe-problems" role="alert"><b>${esc(t("ui.savesafe.problems"))}</b><ul>${p.problems.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`
+    : "";
+  const slots = p.slots.length ? `<div class="sds">${p.slots.map(slotDiffRow).join("")}</div>` : `<p class="fine">${esc(t("ui.savesafe.slots_none"))}</p>`;
+  const profiles = p.profiles.length
+    ? `<h3 class="sp-h">${esc(t("ui.savesafe.profiles"))}</h3><p class="fine">${esc(t("ui.savesafe.profiles_desc"))}</p><div class="sds">${p.profiles.map(itemRow).join("")}</div>`
+    : "";
+  const storage = p.storage.length || p.storageNote
+    ? `<h3 class="sp-h">${esc(t("ui.savesafe.storage"))}</h3><p class="fine">${esc(p.storageNote || t("ui.savesafe.storage_desc"))}</p>${fileList(p.storage)}`
+    : "";
+  const ignored = p.ignored.length
+    ? `<details class="sfiles"><summary>${esc(tn("ui.savesafe.ignored", p.ignored.length))}</summary><ul>${p.ignored.map((x) => `<li><code>${esc(x)}</code></li>`).join("")}</ul></details>`
+    : "";
+  return modal({
+    icon: ICON_IN,
+    wide: true,
+    title: t("ui.savesafe.preview_title"),
+    body: `<p>${th("ui.savesafe.dest", { title: `<b>${esc(p.title)}</b>`, dest: `<code class="path">${esc(p.dest)}</code>` })}</p>
+      <p>${th("ui.savesafe.source", { source: `<code class="path">${esc(p.source)}</code>` })}</p>
+      ${problems}<h3 class="sp-h">${esc(t("ui.savesafe.slots"))}</h3>${slots}${profiles}${storage}${ignored}
+      <p class="fine">${esc(t("ui.savesafe.preview_fine"))}</p><div class="err" role="alert"></div>`,
+    buttons: [{ id: "close", label: t("ui.savesafe.close") }, { id: "add", label: t("ui.savesafe.add_selected"), kind: "acc" }],
+    onOpen: (box) => {
+      const go = box.querySelector<HTMLButtonElement>('[data-m="add"]')!;
+      const boxes = [...box.querySelectorAll<HTMLInputElement>("input[data-add]")];
+      const sync = () => {
+        chosen.clear();
+        for (const c of boxes) {
+          if (c.checked) chosen.add(c.dataset.add!);
+          c.closest(".sd")?.querySelector<HTMLElement>(".sd-drop")?.toggleAttribute("hidden", !c.checked);
+        }
+        go.disabled = !chosen.size;
+      };
+      for (const c of boxes) { c.checked = chosen.has(c.dataset.add!); c.onchange = sync; }
+      sync();
+    },
+    onAction: (id, box) => {
+      if (id !== "add") return;
+      if (!chosen.size) return false;
+      if (savesLocked()) { modalError(box, t("ui.savesafe.running")); return false; }
+    },
+  });
+}
+
+/** The question before an add (it names where, what, and what the game drops), then the safe backup and the add.
+ *  "back" returns to the compare. */
+async function confirmAdd(p: Preview, kind: CompareKind, path: string, picked: SlotDiff[]): Promise<"back" | "done"> {
+  const drops = picked.filter((d) => d.dropsHere.length).map((d) =>
+    `<li>${esc(t("ui.savesafe.drops_slot", { slot: slotLabel(slotOf(d), d.container), versions: d.dropsHere.join(", ") }))}</li>`).join("");
+  const out: { result?: AddResult; failed?: string; backup?: string } = {};
+  const r = await modal({
+    icon: ICON_SHIELD,
+    title: t("ui.savesafe.confirm_title"),
+    body: `<p>${th("ui.savesafe.confirm_body", { title: `<b>${esc(p.title)}</b>`, dest: `<code class="path">${esc(p.dest)}</code>` })}</p>
+      <ul class="changes">${picked.map((d) => `<li>${esc(d.newVersion
+        ? t("ui.savesafe.confirm_slot", { slot: slotLabel(slotOf(d), d.container), version: d.newVersion })
+        : slotLabel(slotOf(d), d.container))}</li>`).join("")}</ul>
+      ${drops ? `<div class="warnbox"><b>${esc(t("ui.savesafe.drops_title"))}</b><ul>${drops}</ul></div>` : ""}
+      <p class="fine">${esc(t("ui.savesafe.confirm_fine"))}</p><div class="err" role="alert"></div>`,
+    buttons: [{ id: "back", label: t("ui.savesafe.back") }, { id: "add", label: t("ui.savesafe.confirm_add"), kind: "acc" }],
+    onAction: async (id, box) => {
+      if (id !== "add") return;
+      if (savesLocked()) { modalError(box, t("ui.savesafe.running")); return false; }
+      modalError(box, "");
+      try {
+        out.result = await savesDo(t("ui.savesafe.adding"), async () => {
+          const b = await call<SafeBackup>("saves_safe_backup");
+          out.backup = b.id;
+          return call<AddResult>("saves_add", { kind, path, slots: picked.map((d) => d.container), token: p.token, backup: b.id });
+        });
+      } catch (e) {
+        // Without its safe backup nothing was added: the question stays, with why.
+        if (!out.backup) { modalError(box, t("ui.savesafe.backup_failed", { error: String(e) })); return false; }
+        out.failed = String(e);
+      }
+    },
+  });
+  if (r === "back") return "back";
+  if (r !== "add") return "done";
+  if (out.failed !== undefined) {
+    const again = await modal({
+      icon: ICON_IN,
+      title: t("ui.savesafe.add_failed_title"),
+      body: `<p>${esc(out.failed)}</p><p class="fine">${esc(t("ui.savesafe.add_failed_fine", { id: out.backup ?? "" }))}</p>`,
+      buttons: [{ id: "close", label: t("ui.savesafe.close") }, { id: "again", label: t("ui.savesafe.compare_again"), kind: "acc" }],
+    });
+    if (again === "again") await safeCompare(kind, path);
+    return "done";
+  }
+  if (out.result) await addResultModal(out.result);
+  return "done";
+}
+
+/** What an add did: the versions added and the slots it refused, with why. */
+async function addResultModal(res: AddResult) {
+  const added = res.added.length
+    ? `<p>${esc(tn("ui.savesafe.result_added", res.added.length))}</p><ul class="changes">${res.added.map((a) =>
+      `<li>${esc(t("ui.savesafe.confirm_slot", { slot: slotLabel(a.slot, a.container), version: a.version }))}</li>`).join("")}</ul>`
+    : "";
+  const refused = res.refused.length
+    ? `<div class="warnbox"><b>${esc(tn("ui.savesafe.result_refused", res.refused.length))}</b><ul>${res.refused.map((x) =>
+      `<li><b>${esc(x.container)}</b>: ${esc(x.reason)}</li>`).join("")}</ul></div>`
+    : "";
+  await modal({
+    icon: ICON_SHIELD,
+    title: res.added.length ? t("ui.savesafe.result_title") : t("ui.savesafe.result_none_title"),
+    body: `${added}${refused}<p class="fine">${esc(t("ui.savesafe.result_backup", { id: res.backup }))}</p>`,
+    buttons: [{ id: "close", label: t("ui.savesafe.close"), kind: "acc" }],
+  });
+}
+
+/** Removes a version the launcher added (the backend proves it is still its own, newest and unchanged). */
+async function safeUndo(id: string) {
+  const a = safe?.added.find((x) => x.id === id);
+  if (!a || !a.canUndo || savesLocked() || savesWork || modalOpen) return;
+  let msg = "";
+  const r = await modal({
+    icon: ICON_BACK,
+    title: t("ui.savesafe.undo_title"),
+    body: `<p>${th("ui.savesafe.undo_body", { version: `<b>${esc(a.version)}</b>`, slot: `<b>${esc(slotLabel(a.slot, a.container))}</b>` })}</p>
+      <p class="fine">${esc(t("ui.savesafe.undo_fine", { backup: a.backup }))}</p><div class="err" role="alert"></div>`,
+    buttons: [{ id: "cancel", label: t("ui.saves.cancel") }, { id: "undo", label: t("ui.savesafe.undo"), kind: "acc" }],
+    onAction: async (x, box) => {
+      if (x !== "undo") return;
+      if (savesLocked()) { modalError(box, t("ui.savesafe.running_undo")); return false; }
+      try {
+        msg = await savesDo(t("ui.savesafe.undoing"), () => call<string>("saves_undo_add", { id }));
+      } catch (e) {
+        modalError(box, String(e));
+        return false;
+      }
+    },
+  });
+  if (r === "undo") toast(msg || t("ui.savesafe.undone"));
 }
 
 // ---- mods -------------------------------------------------------------------------
@@ -3953,6 +4330,9 @@ function wire(m: HTMLElement) {
     restoreBackup(kind, id.join(":"));
   }));
   m.querySelectorAll<HTMLButtonElement>("[data-delete]").forEach((b) => (b.onclick = () => deleteBackup(b.dataset.delete!)));
+  m.querySelectorAll<HTMLButtonElement>("[data-safe]").forEach((b) => (b.onclick = () => void safeAct(b.dataset.safe!)));
+  m.querySelectorAll<HTMLButtonElement>("[data-safe-cmp]").forEach((b) => (b.onclick = () => void safeCompare("backup", b.dataset.safeCmp!)));
+  m.querySelectorAll<HTMLButtonElement>("[data-safe-undo]").forEach((b) => (b.onclick = () => void safeUndo(b.dataset.safeUndo!)));
   if (page === "mods") bindCatalog(m);
   m.querySelectorAll<HTMLButtonElement>("[data-mods]").forEach((b) => (b.onclick = () => modsAct(b.dataset.mods!)));
   m.querySelectorAll<HTMLButtonElement>("[data-mod-sw]").forEach((b) => (b.onclick = () => modToggle(b.dataset.modSw!)));

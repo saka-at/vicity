@@ -24,7 +24,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::fetch::{self, Existing, R, TempDir};
 use crate::i18n::tr;
@@ -51,7 +51,7 @@ fn note_shown(note: &str) -> String {
 }
 
 /// One story slot as the game's load menu shows it.
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Slot {
     pub slot: String,
@@ -86,7 +86,7 @@ pub struct Saves {
 }
 
 /// The slot a container file holds, if it is a story save.
-fn parse(raw: &[u8]) -> Option<Slot> {
+pub(crate) fn parse(raw: &[u8]) -> Option<Slot> {
     if raw.len() < HEADER || &raw[..4] != b"ASAV" {
         return None;
     }
@@ -152,7 +152,7 @@ fn read_slot(dir: &Path) -> Option<Slot> {
     })
 }
 
-fn is_slot_dir(name: &str) -> bool {
+pub(crate) fn is_slot_dir(name: &str) -> bool {
     name.split_once('~').is_some_and(|(n, _)| {
         n.len() == 8 && n.starts_with("SARC") && n[4..].bytes().all(|b| b.is_ascii_digit())
     })
@@ -593,7 +593,12 @@ pub struct Other {
 /// The data folder of this title in the install `picked` names (its folder, or a file in it such as its
 /// `bin\vicity-engine.exe`): `<folder>\data\<id>`, the one above it, or `%LOCALAPPDATA%\vicity\data\<id>` (`local`), the first
 /// with saves that is not this install's own (as `Import-SaveFrom` looks).
-fn other_data(root: &Path, title_id: &str, picked: &Path, local: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn other_data(
+    root: &Path,
+    title_id: &str,
+    picked: &Path,
+    local: Option<&Path>,
+) -> Option<PathBuf> {
     let base = if picked.is_file() {
         picked.parent()?
     } else {
@@ -614,7 +619,7 @@ fn other_data(root: &Path, title_id: &str, picked: &Path, local: Option<&Path>) 
     })
 }
 
-fn local_appdata() -> Option<PathBuf> {
+pub(crate) fn local_appdata() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
