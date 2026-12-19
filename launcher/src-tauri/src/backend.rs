@@ -24,6 +24,7 @@ mod start;
 #[path = "../../../crates/vicity-core/src/switches.rs"]
 mod switches;
 mod tools;
+mod transaction;
 mod tune;
 mod update;
 mod verify;
@@ -131,6 +132,7 @@ impl App {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Boot {
+    restored: bool,
     root: String,
     root_ok: bool,
     root_problem: Option<String>,
@@ -171,7 +173,15 @@ fn boot(app: State<'_, App>) -> Boot {
 
 fn boot_of(app: &App) -> Boot {
     let root = app.root.clone().unwrap_or_default();
+    let mut restored = false;
     let (root_ok, root_problem) = match app.install() {
+        Ok(dir) if dir.join(".vicity-pending").exists() => match transaction::lock(dir) {
+            Ok(_) => {
+                restored = true;
+                (true, None)
+            }
+            Err(e) => (false, Some(e)),
+        },
         Ok(_) => (true, None),
         Err(e) => (false, Some(e)),
     };
@@ -191,6 +201,7 @@ fn boot_of(app: &App) -> Boot {
         .get("GameDir")
         .and_then(|d| game::read_title(Path::new(d)));
     Boot {
+        restored,
         version: game::version(&root),
         root: root.display().to_string(),
         root_ok,
@@ -942,9 +953,12 @@ async fn mods_versions() -> Reply<HashMap<String, String>> {
 #[tauri::command]
 async fn mods_list(handle: AppHandle) -> Reply<mods::Listing> {
     let root = handle.state::<App>().install()?.to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || mods::list(&mods::Dirs::new(&root)))
-        .await
-        .map_err(err)
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = transaction::lock(&root)?;
+        Ok(mods::list(&mods::Dirs::new(&root)))
+    })
+    .await
+    .map_err(err)?
 }
 
 /// Turns a mod on or off: moves it with its companion files (the ones the window showed) out of or into
@@ -1016,7 +1030,7 @@ async fn mods_add(
         let st = slot
             .take_if(|s| s.plan.token == token)
             .ok_or_else(|| tr!("main.mods.pick_again"))?;
-        let r = mods::commit(&st, d, enable, replace, &mods::to_recycle_bin);
+        let r = mods::commit(&st, d, enable, replace);
         // A refusal that may be answered (tick Replace) keeps the copy for a second try.
         if r.is_err() {
             *slot = Some(st);
