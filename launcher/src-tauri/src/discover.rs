@@ -81,14 +81,13 @@ fn cards() -> &'static [Card] {
     })
 }
 
-/// The file named `name` (any case) directly in `dir`.
+/// The file named `name` (any case) directly in `dir`, as the engine's loader takes it (`apps/vicity/src/mods.rs`
+/// `load_mods`: `Path::is_file`, which follows a link to a file; a link that leads nowhere is no file).
 fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
     fs::read_dir(dir)
         .ok()?
         .flatten()
-        .find(|e| {
-            e.file_type().is_ok_and(|t| t.is_file()) && e.file_name().eq_ignore_ascii_case(name)
-        })
+        .find(|e| e.file_name().eq_ignore_ascii_case(name) && e.path().is_file())
         .map(|e| e.path())
 }
 
@@ -313,6 +312,45 @@ mod tests {
                 "{r}"
             );
         }
+    }
+
+    /// A linked copy in `mods\` is the one the engine loads (it takes the first folder's), not the regular one in
+    /// `bin\mods\`. (Windows lets only an administrator or Developer Mode make a file link: else this says so and
+    /// checks nothing.)
+    #[test]
+    fn a_linked_copy_is_found_where_the_loader_finds_it() {
+        let t = TempDir::new("discover-link").unwrap();
+        let root = t.join("install");
+        let d = Dirs {
+            root: root.clone(),
+            user: None,
+        };
+        let real = t.join("elsewhere").join("fp_drivecam.dll");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, b"x").unwrap();
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::create_dir_all(root.join("bin").join("mods")).unwrap();
+        fs::write(root.join("bin").join("mods").join("fp_drivecam.dll"), b"x").unwrap();
+        let link = root.join("mods").join("fp_drivecam.dll");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&real, &link);
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(&real, &link);
+        if let Err(e) = made {
+            eprintln!("skipped: no file link could be made here ({e})");
+            return;
+        }
+        let got = installed_with(&d, |p| {
+            (p.display().to_string(), String::new(), String::new())
+        });
+        let fp = &got["fp-drivecam"];
+        assert_eq!(fp.folder, "mods", "{fp:?}");
+        // One that leads nowhere is not loaded: the next folder's is.
+        fs::remove_file(&real).unwrap();
+        let got = installed_with(&d, |p| {
+            (p.display().to_string(), String::new(), String::new())
+        });
+        assert_eq!(got["fp-drivecam"].folder, "bin\\mods");
     }
 
     #[test]

@@ -2693,6 +2693,8 @@ let releaseData: Releases | null = null;
 let releasesBusy = false;
 let installedMods: Record<string, Installed> | null = null;
 let installedReading = false;
+/** The last read of the install's mods failed: nothing is known of what is installed. */
+let installedFailed = false;
 const compat = compatData as Compat;
 const categories = ["all", "native", "plugins", "scripts"] as const;
 function categoryName(kind: string) {
@@ -2721,7 +2723,7 @@ async function checkReleases() {
 async function readInstalled() {
   if (installedReading || !boot.rootOk) return;
   installedReading = true;
-  try { installedMods = await call<Record<string, Installed>>("mods_installed"); } catch { installedMods = {}; }
+  try { installedMods = await call<Record<string, Installed>>("mods_installed"); installedFailed = false; } catch { installedMods = {}; installedFailed = true; }
   installedReading = false;
   if (page === "mods" && discover) render();
 }
@@ -2737,14 +2739,16 @@ function cardStatus(item: (typeof catalog)[number]): string {
     : up.source === "portwatch" ? t("ui.discover.up_portwatch", { version: up.version, time: timeText(up.checked) })
       : t("ui.discover.up_noted", { version: up.version, date: up.noted });
   const where = inst?.folder ?? "";
-  const instText = state === "unread" ? t("ui.discover.reading")
+  // Not read yet, or the read failed: nothing is said of the installed copy, nor of a test of it.
+  const unread = installedFailed ? t("ui.discover.read_failed") : t("ui.discover.reading");
+  const instText = state === "unread" ? unread
     : state === "missing" ? t("ui.discover.not_found")
       : state === "unknown" ? t("ui.discover.version_unknown", { folder: where })
         : state === "matches" ? t("ui.discover.inst_matches", { version: inst!.version, folder: where })
           : state === "differs" ? t("ui.discover.inst_differs", { version: inst!.version, folder: where })
             : t("ui.discover.inst_known", { version: inst!.version, folder: where });
   const rec = testedWith(item.id, testVersion(inst, up), boot.version ?? "", item.loader, compat.tested);
-  const testText = !rec ? t("ui.discover.not_tested")
+  const testText = state === "unread" ? unread : !rec ? t("ui.discover.not_tested")
     : rec.result === "works" ? t("ui.discover.tested_works", { vicity: rec.vicity, date: rec.date, version: rec.version })
       : t("ui.discover.tested_fails", { vicity: rec.vicity, date: rec.date, version: rec.version });
   const fact = (k: string, v: string) => `<div><dt>${esc(k)}</dt><dd title="${esc(v)}">${esc(v)}</dd></div>`;

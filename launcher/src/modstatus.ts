@@ -36,9 +36,11 @@ export function installState(inst: Installed | undefined, upstream: Upstream): I
 }
 
 /** The mod version a test record must name: the installed copy's when there is one (an installed copy of unknown
- *  version is never tested, whatever upstream says), else upstream's release (what installing it gives). */
+ *  version is never tested, whatever upstream says), upstream's release when the install surely has none (what
+ *  installing it gives), and none while the install is not read (or could not be): nothing is known then. */
 export function testVersion(inst: Installed | undefined, upstream: Upstream): string {
-  if (inst?.found) return inst.version;
+  if (!inst) return "";
+  if (inst.found) return inst.version;
   return upstream?.version ?? "";
 }
 

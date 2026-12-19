@@ -57,6 +57,16 @@ test("an installed copy of unknown version is never tested, whatever upstream sa
   const { testVersion } = await import("../src/modstatus.ts");
   assert.equal(testVersion({ found: true, folder: "bin\\scripts", enabled: true, version: "" }, { version: "v1.3.0", source: "noted", noted: "2026-12-19", checked: 0 }), "");
   assert.equal(testVersion({ found: true, folder: "mods", enabled: true, version: "1.2.0" }, { version: "v1.3.0", source: "noted", noted: "2026-12-19", checked: 0 }), "1.2.0");
-  assert.equal(testVersion(undefined, { version: "v1.3.0", source: "noted", noted: "2026-12-19", checked: 0 }), "v1.3.0");
+  assert.equal(testVersion({ found: false, folder: "", enabled: false, version: "" }, { version: "v1.3.0", source: "noted", noted: "2026-12-19", checked: 0 }), "v1.3.0");
   assert.equal(testVersion({ found: false, folder: "", enabled: false, version: "" }, null), "");
+});
+
+test("nothing is attributed to a test while the install is not read, or could not be", async () => {
+  const { testVersion, testedWith } = await import("../src/modstatus.ts");
+  const up = { version: "v1.3.0", source: "noted", noted: "2026-12-19", checked: 0 };
+  const records = [{ id: "fp-drivecam", version: "v1.3.0", vicity: "2026.12.19.1", loader: "native", date: "2026-12-19", result: "works" }];
+  assert.equal(testVersion(undefined, up), "");
+  assert.equal(testedWith("fp-drivecam", testVersion(undefined, up), "2026.12.19.1", "native", records), null);
+  // Read, and surely not installed: what installing gives is what a test names.
+  assert.equal(testedWith("fp-drivecam", testVersion({ found: false, folder: "", enabled: false, version: "" }, up), "2026.12.19.1", "native", records)?.result, "works");
 });
