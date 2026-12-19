@@ -119,6 +119,7 @@ mod race;
 pub(crate) use race::{at_fault as race_at_fault, at_hang as race_at_hang, mark as race_mark};
 mod prebuild_cache;
 mod build_pool;
+pub(crate) use build_pool::ListBuffers;
 mod stream;
 
 /// The pool's size, `VICITY_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -687,11 +688,16 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    numbered_buffer(size, state, what).map(|(resource, _)| resource)
+}
+
+#[track_caller]
+fn numbered_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<(ID3D12Resource, Option<usize>)> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
-    if let Some(made) = crate::heaps::buffer(
+    if let Some((made, number)) = crate::heaps::numbered_buffer(
         &host.device,
         crate::heaps::Kind::Card,
         crate::hostmem::Pool::RayTracing,
@@ -700,7 +706,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     ) {
         crate::host::note_buffer(what, &made, size);
-        return Some(made);
+        return Some((made, Some(number)));
     }
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -725,7 +731,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
             crate::host::note_buffer(what, b, size);
-        }),
+        }).map(|b| (b, None)),
         Err(e) => {
             C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
             tracing::warn!(error = %e, size, "host ray tracing: no buffer");
@@ -1420,6 +1426,7 @@ struct Slab {
     resource: ID3D12Resource,
     // A Shown TLAS can outlive its lease. Recycle BLAS-only slabs.
     bottom_only: bool,
+    heap: Option<usize>,
     gpu: u64,
     len: u64,
     free: Runs,
@@ -1485,7 +1492,7 @@ impl Lease {
             Some(f) => f,
             None => {
                 let whole = if len > SLAB_OWN { len } else { SLAB };
-                let resource = build_pool::slab(whole, top)?;
+                let (resource, heap) = build_pool::slab(whole, top)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
@@ -1493,7 +1500,7 @@ impl Lease {
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, bottom_only: true, gpu, len: whole, free, used: 0 });
+                s.by_id.insert(id, Slab { resource, heap, bottom_only: true, gpu, len: whole, free, used: 0 });
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
                 (id, at)
             }
@@ -1604,6 +1611,12 @@ const ASIDE_MOST: usize = 16;
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
 /// met the range.
 fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
+    numbered_structure(size, what, reserved).map(|(r, s, _)| (r, s))
+}
+
+fn numbered_structure(
+    size: u64, what: &'static str, reserved: bool,
+) -> Option<(ID3D12Resource, Option<Arc<Sparse>>, Option<usize>)> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
@@ -1611,13 +1624,14 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
         let made = match sparse {
             Some(s) => {
                 crate::host::note_buffer(what, s.resource(), size);
-                (s.resource().clone(), Some(s))
+                (s.resource().clone(), Some(s), None)
             }
             None => {
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                (buffer(size, STATE, what)?, None)
+                let (resource, heap) = numbered_buffer(size, STATE, what)?;
+                (resource, None, heap)
             }
         };
         // SAFETY: a live buffer.
@@ -2601,9 +2615,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // A copy may still be unsubmitted when the source leaves the map.
         // Pin its range too, so no empty slab can be recycled under it.
         if let Some(lease) = &from.lease
-            && ready.buffers.is_some()
+            && ready.buffers.as_ref().is_some_and(|p| p.slabs_enabled())
         {
-            l.hold(Box::new(lease.clone()));
+            l.rt_buffers(|buffers| buffers.keep(lease.clone()));
         }
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -3728,7 +3742,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // (a prebuilt structure's range: not handed out again before this list has run,
             // should its memory be taken back first)
             if let Some(lease) = &lease {
-                l.hold(Box::new(lease.clone()));
+                if ready.buffers.is_some() {
+                    l.rt_buffers(|buffers| buffers.keep(lease.clone()));
+                } else {
+                    l.hold(Box::new(lease.clone()));
+                }
             }
             let holds = instances.map(|t| t.1.clone());
             if let Some(h) = &holds {

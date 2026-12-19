@@ -60,7 +60,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
-const HEAP: u64 = 128 << 20;
+pub(crate) const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -93,9 +93,82 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    rt_idle: [u64; 2],
+}
+
+/// Both RT pools together may hold idle pieces of ONE Card heap.
+/// A live piece keeps the slot number stable. Admission is serialized
+/// with all allocator changes. No calls back into RT under POOLS.
+#[derive(Clone, Copy)]
+pub(crate) enum RtPool { Scratch, Slab }
+
+static PINNED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PEAK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl RtPool {
+    pub(crate) fn pins(self) -> (u64, u64) {
+        (PINNED[self as usize].load(Ordering::Relaxed), PEAK[self as usize].load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn idle(self, number: usize, bytes: u64, entering: bool) -> bool {
+        let mut pools = pools();
+        let card = &mut pools[Kind::Card as usize];
+        if !admits(card.rt_home, number) {
+            debug_assert!(entering);
+            return false;
+        }
+        let h = card.heaps[number].as_mut().expect("live RT piece");
+        let counter = &mut h.rt_idle[self as usize];
+        if entering {
+            *counter += bytes;
+        } else {
+            *counter -= bytes;
+            if *counter == 0 {
+                PINNED[self as usize].store(0, Ordering::Relaxed);
+            }
+        }
+        h.refresh_pins();
+        card.rt_home = (h.rt_idle != [0; 2]).then_some(number);
+        true
+    }
+}
+
+fn admits(home: Option<usize>, number: usize) -> bool {
+    home.is_none_or(|id| id == number)
+}
+
+// Attribute a jointly pinned heap to each contributing pool (not additive).
+fn pins(free: u64, idle: [u64; 2]) -> [bool; 2] {
+    let only_idle = free + idle[0] + idle[1] == HEAP;
+    idle.map(|bytes| only_idle && bytes != 0)
+}
+
+#[test]
+fn rt_idle_heap_budget_and_joint_pin() {
+    assert!(admits(None, 0));
+    assert!(admits(Some(0), 0));
+    assert!(!admits(Some(0), 1));
+    assert_eq!(pins(HEAP - 3 * STEP, [STEP, STEP]), [false, false]);
+    assert_eq!(pins(HEAP - 2 * STEP, [STEP, STEP]), [true, true]);
+    assert_eq!(pins(HEAP - STEP, [0, STEP]), [false, true]);
+    assert_eq!(pins(HEAP, [0, 0]), [false, false]);
 }
 
 impl Heap {
+    fn refresh_pins(&self) {
+        if self.rt_idle == [0; 2] {
+            return;
+        }
+        for (i, pinned) in pins(self.free_bytes, self.rt_idle).into_iter().enumerate() {
+            if self.rt_idle[i] != 0 {
+                PINNED[i].store(u64::from(pinned), Ordering::Relaxed);
+                if pinned {
+                    PEAK[i].store(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     fn empty(&self) -> bool {
         self.free_bytes == HEAP
     }
@@ -105,6 +178,7 @@ impl Heap {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
+    rt_home: Option<usize>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
     /// The one empty spare heap and the timestamp (`now_ms`) when its final piece was returned.
@@ -114,10 +188,10 @@ struct Pool {
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false, spare: None },
-    Pool { heaps: Vec::new(), refused: false, spare: None },
-    Pool { heaps: Vec::new(), refused: false, spare: None },
-    Pool { heaps: Vec::new(), refused: false, spare: None },
+    Pool { heaps: Vec::new(), rt_home: None, refused: false, spare: None },
+    Pool { heaps: Vec::new(), rt_home: None, refused: false, spare: None },
+    Pool { heaps: Vec::new(), rt_home: None, refused: false, spare: None },
+    Pool { heaps: Vec::new(), rt_home: None, refused: false, spare: None },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -170,6 +244,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.refresh_pins();
             let heap = h.heap.clone();
             if pool.spare.is_some_and(|(slot, _)| slot == i) {
                 pool.spare = None;
@@ -222,7 +297,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, rt_idle: [0; 2] };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -254,6 +329,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
+        h.refresh_pins();
         if let Some((&before, &n)) = h.free.range(..at).next_back()
             && before + n == at
         {
@@ -448,6 +524,18 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    numbered_buffer(device, kind, pool, size, state, flags).map(|(resource, _)| resource)
+}
+
+#[track_caller]
+pub(crate) fn numbered_buffer(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<(ID3D12Resource, usize)> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
         return None;
@@ -504,7 +592,7 @@ pub(crate) fn buffer(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, number))
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved

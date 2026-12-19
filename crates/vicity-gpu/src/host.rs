@@ -4413,6 +4413,7 @@ struct Deferred {
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
+    rt_buffers: crate::rt::ListBuffers,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -4499,6 +4500,7 @@ impl Deferred {
             kept_ids,
             copies_held,
             held,
+            rt_buffers,
             refreshed,
             textures,
             writes,
@@ -4527,6 +4529,7 @@ impl Deferred {
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
+        rt_buffers.clear();
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
@@ -12487,6 +12490,7 @@ impl HostList {
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
+                && deferred.rt_buffers.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -13264,6 +13268,11 @@ impl HostList {
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
     pub(crate) fn first(&self, id: usize) -> bool {
         self.deferred().kept_ids.insert(id)
+    }
+
+    /// Typed RT holds follow the same reset/discard rule as hold.
+    pub(crate) fn rt_buffers(&self, add: impl FnOnce(&mut crate::rt::ListBuffers)) {
+        add(&mut self.deferred().rt_buffers);
     }
 
     /// Keeps `thing` until the list is reset (after it has run, or without
