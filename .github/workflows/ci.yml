@@ -134,6 +134,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: pnpm build
         run: pnpm build
+      - name: Launcher front-end tests
+        run: node --test tools/
       - name: cargo fmt --check
         working-directory: launcher/src-tauri
         run: cargo fmt --check
@@ -165,13 +167,21 @@ jobs:
         shell: powershell
         run: |
           $bad = 0
-          foreach ($f in 'release\vicity.ps1', 'tools\package\package.ps1', 'tools\gate\gate.ps1', 'launcher\tools\parity.ps1', 'launcher\tools\e2e-play.ps1', 'launcher\tools\renamed.ps1', 'launcher\tools\pending.ps1', 'launcher\tools\preset.ps1', 'launcher\tools\card-defaults.ps1', 'tools\port\port.ps1', 'tools\port\test.ps1', 'tools\saves\make-manifest.ps1') {
+          foreach ($f in 'release\vicity.ps1', 'tools\package\package.ps1', 'tools\gate\gate.ps1', 'tools\gate\cleanup.test.ps1', 'tools\gate\suite.ps1', 'tools\gate\suite.test.ps1', 'launcher\tools\parity.ps1', 'launcher\tools\e2e-play.ps1', 'launcher\tools\renamed.ps1', 'launcher\tools\pending.ps1', 'launcher\tools\preset.ps1', 'launcher\tools\card-defaults.ps1', 'tools\port\port.ps1', 'tools\port\test.ps1', 'tools\saves\make-manifest.ps1') {
             $tokens = $null; $errors = $null
             [void][Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
             foreach ($e in $errors) { Write-Host "::error file=$f,line=$($e.Extent.StartLineNumber)::$($e.Message)"; $bad++ }
             Write-Host "$f : $($errors.Count) errors"
           }
           if ($bad) { exit 1 }
+      - name: Gate process ownership and recovery (cleanup.test.ps1)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\gate\cleanup.test.ps1
+      - name: Gate scene diagnostics (offline)
+        shell: powershell
+        run: |
+          .\tools\gate\checks.test.ps1
+          .\tools\gate\suite.test.ps1
       # The classic launcher's take-over of the names from before the rename to ViCity, in the cases the engine's
       # own rule is tested with (crates/vicity-core/src/renamed.rs).
       - name: Classic launcher migration (renamed.ps1)

@@ -1,0 +1,27 @@
+name s93-v1-sunset
+save progress-70
+set Intro=Skip
+set Controls=Controller only
+set Profile=Ultra
+set DetailPreset=Ultra
+set Console=Series X
+set RayTracing=Profile
+set Resolution=1440p
+set Upscaler=Off
+set UpscaleQuality=Native
+set FrameRate=Uncapped
+set FrameGen=Off
+set Compile=Complete
+set Overlay=Off
+set Mods=Off
+set Multiplayer=Off
+set FirstPerson=Off
+set DepthOfField=On
+set Vignette=On
+set Extra=
+warmup 10
+segment sunset 30
+teleport -1111 798 6 240
+time 18 45
+weather CLEAR
+settle 10

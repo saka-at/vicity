@@ -10,3 +10,4 @@ node_modules/
 # Frame captures (VICITY_FRAME_CAPTURE, vicity-replay) hold the game's data: never in the repository.
 *.jxcap
 *.jxcap.png
+suite-lane.local.json

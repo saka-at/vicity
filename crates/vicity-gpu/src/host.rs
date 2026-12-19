@@ -13834,6 +13834,48 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if title_dst {
         crate::regions::into(dst as usize, len);
     }
+    copy_mapped_bytes(dst, src, len, title_dst);
+}
+
+/// Refresh only the CPU-owned slices of a mirror. The range walker holds
+/// the ownership read lock, so do not call copy_mapped's lookup again.
+pub(super) fn refresh_mirror(
+    dst: *mut u8,
+    from: usize,
+    to: usize,
+    mut changed: impl FnMut(usize, usize),
+) -> usize {
+    let _zone = vicity_tracy::zone_fine!("refresh of title memory");
+    // Reservation diagnostics can take REGIONS before OWNED. Report
+    // reads after dropping OWNED, saving the ranges only on a split.
+    #[cfg(feature = "diagnostics")]
+    let mut parts = Vec::new();
+    let copied = crate::regions::refresh_mirror(from, to, |a, b| {
+        copy_mapped_bytes(dst.wrapping_add(a - from), a as *const u8, b - a, false);
+        changed(a, b);
+        #[cfg(feature = "diagnostics")]
+        if (a, b) != (from, to) {
+            parts.push((a, b));
+        }
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        let report = |a, b| {
+            crate::regions::read(a, b);
+            crate::regions::read_any(a, b - a);
+        };
+        if copied == to - from {
+            report(from, to);
+        } else {
+            for (a, b) in parts {
+                report(a, b);
+            }
+        }
+    }
+    copied
+}
+
+fn copy_mapped_bytes(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is
@@ -14834,6 +14876,7 @@ fn pipeline_waits_line() {
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
+    readback_counts: [u64; 4],
     since: std::time::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
@@ -14863,6 +14906,7 @@ impl Meter {
         crate::dropwhy::restart();
         PRESENTED.store(0, Ordering::Relaxed);
         Meter {
+            readback_counts: [0; 4],
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -14913,7 +14957,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, output: [u32; 2]) {
         let now = std::time::Instant::now();
         let interval = self.presented.replace(now)
             .map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
@@ -15390,6 +15434,15 @@ impl Meter {
                     to_ms(dd[10]),
                 );
             }
+            let counts = crate::copyback::readbacks::upload_snapshots();
+            if counts != self.readback_counts {
+                self.readback_counts = counts;
+                let [retried, exhausted, unsettled, resent] = counts;
+                tracing::info!(
+                    "readback uploads since the start: upload snapshot retried {retried}, exhausted {exhausted}, unsettled \
+                     {unsettled}, resends {resent}"
+                );
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -15420,10 +15473,12 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
+        let (upscaler, resolution) = crate::caption::picture_now(output);
         let facts = crate::caption::Facts {
             console: crate::console::current(),
             rt: crate::rt::state(),
-            upscaler: crate::caption::upscaler_now(),
+            upscaler,
+            resolution,
             note: crate::caption::note_of_run().to_owned(),
             fps,
             ms,
@@ -15731,7 +15786,7 @@ impl Host {
             format,
             plain,
         ) {
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, [width, height]);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -16004,7 +16059,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, [width, height]);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]

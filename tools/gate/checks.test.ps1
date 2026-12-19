@@ -34,6 +34,16 @@ Assert-GateTest ([bool](Test-GateRender Fsr1440 $fsr @($b, $b.Replace('1088','10
 Assert-GateTest ([bool](Test-GateRender Fsr1440 ($fsr + 'VICITY_UPSCALER=dlss') $b).Error) 'wrong upscaler'
 Assert-GateTest ([bool](Test-GateRender Fsr1440 ($fsr + 'VICITY_UPSCALER_SCALE=0.5') $b).Error) 'wrong scale'
 
+$qhd = $native -replace '1920x1080','2560x1440'
+$q = $a.Replace('1920x1080','2560x1440')
+Assert-GateTest ((Test-GateRender Native1440 $qhd $q).Scene -eq '2560x1440 to 2560x1440') 'native 1440'
+Assert-GateTest ([bool](Test-GateRender Native1440 $qhd @()).Error) 'missing native'
+Assert-GateTest ([bool](Test-GateRender Native1440 $qhd @($q,$a)).Error) 'mixed native'
+Assert-GateTest ([bool](Test-GateRender Native1440 $fsr $q).Error) 'FSR'
+Assert-GateTest ([bool](Test-GateRender Native1440 $qhd ($q.Replace('false','true'))).Error) 'host scaler'
+Assert-GateTest ([bool](Test-GateRender Native1440 ($qhd + 'game: frame_generation = on') $q).Error) 'FG'
+Assert-GateTest ([bool](Test-GateRender Native1440 ($qhd + 'game: scaling_mode = 1/2') $q).Error) 'scale'
+
 $before = @(400, 800, 200, 300)
 Assert-GateTest ((Measure-GateOutsideCpu $before @(440, 860, 240, 350)) -eq 10) 'CPU outside game'
 Assert-GateTest ((Measure-GateOutsideCpu $before @(440, 860, 240, 361)) -eq 0) 'counter skew'
@@ -51,4 +61,10 @@ Assert-GateTest ([bool](Get-GateCpuProblem ($high + (New-GateSample 2 11)) 10)) 
 Assert-GateTest ([bool](Get-GateCpuProblem @((New-GateSample 0 11 1.51), (New-GateSample 1.51 11 1.51)) 10)) 'actual elapsed time'
 Assert-GateTest ([bool](Get-GateCpuProblem @() 10)) 'no samples'
 Assert-GateTest ([bool](Get-GateCpuProblem @((New-GateSample 0 $null)) 10)) 'failed sample'
+$previous=@{1=@{Start=1;Ticks=15};2=@{Start=1;Ticks=20};3=@{Start=1;Ticks=10}}
+$current=@{1=@{Start=1;Ticks=25;Name='host'};2=@{Start=2;Ticks=100};3=@{Start=1;Ticks=30;Name='worker'}}
+$top=@(Get-GateTopCpu $previous $current 100)
+Assert-GateTest ($top.Count -eq 2 -and $top[0].Name -eq 'worker' -and $top[1].Percent -eq 10) 'CPU ranking and PID reuse'
+Assert-GateTest (!@(Get-GateTopCpu $null $current 100).Count) 'no invented baseline'
+Assert-GateTest (!(Get-GateProcessCpu $PID).ContainsKey($PID)) 'exclude game process'
 'Gate checks passed'

@@ -1,0 +1,32 @@
+{
+  "schema": "vicity-diagnostic/2",
+  "suite": "full7-v2",
+  "revision": 13,
+  "rain_stable_ms": 10000,
+  "rain_warmup_limit_ms": 120000,
+  "rain_settle_limit_ms": 60000,
+  "unscored_before": "wet-street",
+  "validated": false,
+  "render_policy": "native",
+  "render": "2560x1440",
+  "output": "2560x1440",
+  "preset": "Ultra",
+  "rt": true,
+  "fg": false,
+  "duration_ms": 30000,
+  "guard_ms": 3000,
+  "checkpoints_ms": [10000, 20000],
+  "scenario_sha256": "a8e956e0367eafb488757b3f71ae74af720c8cbbb01ee07faf49e4fd2a40045b",
+  "dry_sha256": "8808e07c9c931c08c1a781ee7b8b7ae358e00b4d6f97965171b5ec7a77f69f70",
+  "source": "Camera survey: AIM and PINS (camera XYZ, yaw, pitch, FOV), FLAGS and WORLD by visit. Flight pins are rendered XYZ at +10 and +20.",
+  "scenes": [
+    {"id":"yard", "visit":"yard", "camera":[-1118,791,6.412,90,-8,60], "interior":0, "water":0, "oncar":0},
+    {"id":"wet-street", "visit":"wet-short", "camera":[-1108,820,5.823,180,-8,60], "interior":0, "water":0, "oncar":0},
+    {"id":"metro", "visit":"metro-negative", "camera":[-487.923,1251.923,6.358,90,-8,60], "interior":0, "water":0, "oncar":0},
+    {"id":"mixer", "visit":"mixer", "camera":[-1102.213,789.837,8.824,180,-8,60], "interior":0, "water":0, "oncar":1},
+    {"id":"underwater", "visit":"water-surface", "camera":[1.041,790,-1.841,270,-8,60], "interior":0, "water":1, "oncar":0},
+    {"id":"interior", "visit":"interior-spawn", "camera":[2004.827,1593.852,27.218,25.49,-8,60], "interior":126465, "water":0, "oncar":0},
+    {"id":"low-flyover", "visit":"low-flyover", "camera":[-1100,700,49.5,0,-8,60], "interior":0, "water":0, "oncar":0,
+     "flight_pins":[[-1100,753.555,49.5],[-1100,793.550,49.5]]}
+  ]
+}

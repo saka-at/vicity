@@ -1,0 +1,29 @@
+name s93-v1-streaming
+save progress-70
+set Intro=Skip
+set Controls=Controller only
+set Profile=Ultra
+set DetailPreset=Ultra
+set Console=Series X
+set RayTracing=Profile
+set Resolution=1440p
+set Upscaler=Off
+set UpscaleQuality=Native
+set FrameRate=Uncapped
+set FrameGen=Off
+set Compile=Complete
+set Overlay=Off
+set Mods=Off
+set Multiplayer=Off
+set FirstPerson=Off
+set DepthOfField=On
+set Vignette=On
+set Extra=
+warmup 10
+segment streaming 30
+teleport <straight-X Y Z yaw>
+time 12 0
+weather CLEAR
+settle 10
+0 trigger r 1
+<recorded steering and speed control>

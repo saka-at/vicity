@@ -1,0 +1,110 @@
+{
+  "_comment": "Invented fixture, placeholder coordinates, counters and hashes. Not a shipped route.",
+  "schema": "vicity-suite/1", "suite": "full7-v1", "validated": false,
+  "lane": "warm", "traversal": "first",
+  "title_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "save": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "settings_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "render_policy": "native", "render": "2560x1440", "output": "2560x1440",
+  "fg": false, "rt": true, "preset": "Ultra",
+  "scenes": [
+    {
+      "id": "house", "kind": "on-foot", "camera": "third-person",
+      "scenario_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "weather": "CLEAR", "minute_of_day": 720, "indoors": true,
+      "duration_ms": 10000, "min_scored_ms": 8000, "min_draws": 1500, "min_streamed_triangles": 100,
+      "start": [0, 0, 0], "heading_deg": 0, "heading_tolerance_deg": 5,
+      "position_tolerance_m": 2, "distance_tolerance_m": 3,
+      "steps": ["neutral"],
+      "checkpoints": [
+        {"id": "early", "from_ms": 1500, "to_ms": 2500, "position": [0, 0, 0], "distance_m": 0},
+        {"id": "late", "from_ms": 7500, "to_ms": 8500, "position": [0, 0, 0], "distance_m": 0}
+      ],
+      "end": [0, 0, 0], "end_distance_m": 0
+    },
+    {
+      "id": "city", "kind": "drive", "camera": "third-person",
+      "scenario_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "weather": "CLEAR", "minute_of_day": 720, "indoors": false,
+      "duration_ms": 10000, "min_scored_ms": 8000, "min_draws": 1500, "min_streamed_triangles": 100,
+      "start": [0, 1, 0], "heading_deg": 0, "heading_tolerance_deg": 5,
+      "position_tolerance_m": 2, "distance_tolerance_m": 3,
+      "steps": ["accelerate-1", "neutral"],
+      "checkpoints": [
+        {"id": "early", "from_ms": 1500, "to_ms": 2500, "position": [30, 1, 0], "distance_m": 30},
+        {"id": "late", "from_ms": 7500, "to_ms": 8500, "position": [120, 1, 0], "distance_m": 120}
+      ],
+      "end": [150, 1, 0], "end_distance_m": 150
+    },
+    {
+      "id": "streaming", "kind": "drive", "camera": "third-person",
+      "scenario_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "weather": "CLEAR", "minute_of_day": 720, "indoors": false,
+      "duration_ms": 10000, "min_scored_ms": 8000, "min_draws": 1500, "min_streamed_triangles": 100,
+      "start": [0, 2, 0], "heading_deg": 0, "heading_tolerance_deg": 5,
+      "position_tolerance_m": 2, "distance_tolerance_m": 3,
+      "steps": ["accelerate-1", "neutral"],
+      "checkpoints": [
+        {"id": "early", "from_ms": 1500, "to_ms": 2500, "position": [100, 2, 0], "distance_m": 100},
+        {"id": "late", "from_ms": 7500, "to_ms": 8500, "position": [400, 2, 0], "distance_m": 400}
+      ],
+      "end": [500, 2, 0], "end_distance_m": 500
+    },
+    {
+      "id": "sunset", "kind": "on-foot", "camera": "third-person",
+      "scenario_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "weather": "CLEAR", "minute_of_day": 1110, "indoors": false,
+      "duration_ms": 10000, "min_scored_ms": 8000, "min_draws": 1500, "min_streamed_triangles": 100,
+      "start": [0, 3, 0], "heading_deg": 0, "heading_tolerance_deg": 5,
+      "position_tolerance_m": 2, "distance_tolerance_m": 3,
+      "steps": ["neutral"],
+      "checkpoints": [
+        {"id": "early", "from_ms": 1500, "to_ms": 2500, "position": [0, 3, 0], "distance_m": 0},
+        {"id": "late", "from_ms": 7500, "to_ms": 8500, "position": [0, 3, 0], "distance_m": 0}
+      ],
+      "end": [0, 3, 0], "end_distance_m": 0
+    },
+    {
+      "id": "wet-night", "kind": "on-foot", "camera": "third-person",
+      "scenario_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "weather": "RAIN", "minute_of_day": 1380, "indoors": false,
+      "duration_ms": 10000, "min_scored_ms": 8000, "min_draws": 1500, "min_streamed_triangles": 100,
+      "start": [0, 4, 0], "heading_deg": 0, "heading_tolerance_deg": 5,
+      "position_tolerance_m": 2, "distance_tolerance_m": 3,
+      "steps": ["neutral"],
+      "checkpoints": [
+        {"id": "early", "from_ms": 1500, "to_ms": 2500, "position": [0, 4, 0], "distance_m": 0},
+        {"id": "late", "from_ms": 7500, "to_ms": 8500, "position": [0, 4, 0], "distance_m": 0}
+      ],
+      "end": [0, 4, 0], "end_distance_m": 0
+    },
+    {
+      "id": "low-flyover", "kind": "flyover", "camera": "scripted",
+      "scenario_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "weather": "CLEAR", "minute_of_day": 720, "indoors": false,
+      "duration_ms": 10000, "min_scored_ms": 8000, "min_draws": 1500, "min_streamed_triangles": 100,
+      "start": [0, 5, 0], "heading_deg": 0, "heading_tolerance_deg": 5,
+      "position_tolerance_m": 2, "distance_tolerance_m": 3,
+      "steps": ["neutral"],
+      "checkpoints": [
+        {"id": "early", "from_ms": 1500, "to_ms": 2500, "position": [60, 5, 0], "distance_m": 60},
+        {"id": "late", "from_ms": 7500, "to_ms": 8500, "position": [240, 5, 0], "distance_m": 240}
+      ],
+      "end": [300, 5, 0], "end_distance_m": 300
+    },
+    {
+      "id": "water", "kind": "boat", "camera": "third-person",
+      "scenario_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+      "weather": "CLEAR", "minute_of_day": 720, "indoors": false,
+      "duration_ms": 10000, "min_scored_ms": 8000, "min_draws": 1500, "min_streamed_triangles": 100,
+      "start": [0, 6, 0], "heading_deg": 0, "heading_tolerance_deg": 5,
+      "position_tolerance_m": 2, "distance_tolerance_m": 3,
+      "steps": ["accelerate-1", "neutral"],
+      "checkpoints": [
+        {"id": "early", "from_ms": 1500, "to_ms": 2500, "position": [20, 6, 0], "distance_m": 20},
+        {"id": "late", "from_ms": 7500, "to_ms": 8500, "position": [80, 6, 0], "distance_m": 80}
+      ],
+      "end": [100, 6, 0], "end_distance_m": 100
+    }
+  ]
+}

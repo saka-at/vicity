@@ -25,6 +25,39 @@ counters. No KV, R2 or paid feature is used.
 
 The numbers are the `[vars]` of `wrangler.toml`.
 
+## Report replies
+
+`POST /v1/report` keeps the HTTP status and legacy fields. HTTP 200 has `ok: true`, `id` and `duplicate`.
+Errors keep `ok: false` and `error`. Both include `outcome` and the existing eight-hex-digit report `id`
+(`null` on errors before assignment). Only full report messages include the reference in the channel.
+
+```json
+{"ok":true,"id":"a1b2c3d4","duplicate":false,"outcome":{"version":1,"state":"posted-text","logs":"dropped"}}
+```
+
+In version 1, `posted-*` means the chat service returned HTTP 2xx directly for that request. This gives no evidence
+that a maintainer received or read anything. Treat missing or unfamiliar outcomes and versions as unknown.
+
+| `outcome.state` | Meaning |
+| --- | --- |
+| `posted-with-logs` | The service accepted the report request with the zip (`logs: "accepted"`). |
+| `posted-text` | The service accepted the text. `logs: "omitted"` means no file reached the relay. `"dropped"` means a direct 4xx on the upload led to a successful text-only retry. A redirected upload leaves logs `"unknown"`. |
+| `counted-only` | The relay counted a repeat and made no webhook request (`duplicateKind: "quiet"`). |
+| `posted-milestone` | The service accepted only a one-line count (`duplicateKind: "milestone"`). |
+| `rejected` | The relay declined the request or the last webhook attempt returned a direct 4xx. |
+| `unknown` | The webhook result was inconclusive, including 5xx, a network error or a redirect. A redirect can change POST to GET, so even legacy success can have this outcome. |
+
+Both successful repeat paths keep `duplicate: true`. A failed milestone still has `outcome.duplicateKind`.
+Full report attempts include `outcome.logs` even on failure. A refused upload stays `"dropped"` if the retry
+fails. An inconclusive upload is `"unknown"`. Only upload 4xx responses other than 429 trigger one text-only
+retry. Webhook failures keep HTTP 502 and `error: "upstream"`. Relay limits keep HTTP 429.
+
+If the webhook returns HTTP 429 directly on upload, the relay skips the retry and returns HTTP 502 with
+`error: "upstream"`, `state: "rejected"` and `logs: "dropped"`. This rejection can be temporary.
+
+`outcome.version` versions this reply independently. The owner decision on the incident-signature version
+shared with both launchers is pending. Signature handling and repeat counting are unchanged.
+
 ## Deploy
 
 Needs Node.js and a Cloudflare account (free).
