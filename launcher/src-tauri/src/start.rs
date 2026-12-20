@@ -599,6 +599,9 @@ pub fn start_observed(
     let title = game::read_title(&game_dir)
         .filter(|t| !s.get("GameDir").is_empty() && game_dir.join(&t.exe).is_file())
         .ok_or_else(|| tr!("start.pick_game_dir"))?;
+    // The save-change lock (`savesafe::SaveLock`) from here up to the game's start: no Compare, Back up or Add of
+    // either launcher runs meanwhile, and while one runs the game is not started. Nothing else changes here.
+    let _saves = crate::savesafe::SaveLock::take_for_start()?;
     let on = |k: &str| s.get(k).eq_ignore_ascii_case("On");
 
     say(&tr!("start.checking_mods"));

@@ -13,13 +13,22 @@
           error }
     -Slots: container names, comma-separated; empty: every slot the compare offers. Exit code 0: every vicity.exe call
     exited 0. Windows PowerShell 5.1 or PowerShell 7.
+
+    -Mode (default add, the above) runs another of vicity.ps1's own functions the same way, for the tests of the
+    save-change lock and of Open Safe Backups Folder; -Out gets { mode, prompts, started, opened, held, error }:
+        play  Start-Game with the game's start itself (Start-GameNow) and Test-Ready replaced: started says whether the
+              start went ahead.
+        open  Open-SavesBackupFolder with Start-Process replaced: opened is what Explorer would have been given.
+        hold  Enter-SaveLock, -Out written (held), then the lock kept until the file <-Out>.release appears (60 s at
+              most) and let go.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Root,
-    [Parameter(Mandatory = $true)][string]$GameDir,
-    [Parameter(Mandatory = $true)][string]$Kind,
-    [Parameter(Mandatory = $true)][string]$From,
+    [string]$GameDir = '',
+    [string]$Kind = '',
+    [string]$From = '',
     [string]$Slots = '',
+    [ValidateSet('add', 'play', 'open', 'hold')][string]$Mode = 'add',
     [Parameter(Mandatory = $true)][string]$Out
 )
 $ErrorActionPreference = 'Stop'
@@ -31,7 +40,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path -Literal
 if ($errors.Count) { throw "vicity.ps1 does not parse: $($errors[0].Message)" }
 $want = 'Read-TitleInfo', 'Set-Title', 'TL', 'Invoke-SavesCli', 'ConvertTo-CliArg', 'Test-SavesOk', 'Expand-SavesText',
     'Get-SavesCliError', 'Get-SavesTarget', 'Compare-SavesFrom', 'Get-SavesStateText', 'Format-SavesSlot', 'Format-SavesSide',
-    'Format-SavesPreview', 'Format-SavesConfirm', 'Format-SavesAddResult', 'Invoke-SavesAddFlow'
+    'Format-SavesPreview', 'Format-SavesConfirm', 'Format-SavesAddResult', 'Invoke-SavesAddFlow', 'Enter-SaveLock',
+    'Exit-SaveLock', 'Start-Game', 'Open-SavesBackupFolder', 'Show-SavesNoGame'
 foreach ($name in $want) {
     $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }.GetNewClosure(), $true)
     if (-not $fn) { throw "vicity.ps1 has no $name" }
@@ -59,6 +69,36 @@ function Invoke-SavesCli([string[]]$CliArgs) {
     $r = Invoke-SavesCliReal $CliArgs
     $script:calls.Add([pscustomobject]@{ args = @($CliArgs); exit = $r.Exit; missing = $r.Missing; timedOut = $r.TimedOut })
     $r
+}
+
+# The other modes: one function each, as the classic launcher runs it.
+if ($Mode -ne 'add') {
+    Remove-TypeData System.Array -ErrorAction SilentlyContinue
+    $r = [ordered]@{ mode = $Mode; prompts = $null; started = $false; opened = $null; held = $false; error = $null }
+    $script:started = $false; $script:opened = $null
+    if ($Mode -eq 'play') {
+        function Test-Ready($s) { $true }
+        function Start-GameNow($s, $hw) { $script:started = $true }
+    }
+    if ($Mode -eq 'open') {
+        function Start-Process { param($FilePath, $ArgumentList) $script:opened = [string]$ArgumentList }
+    }
+    try {
+        if ($Mode -eq 'play') { Start-Game $s $null | Out-Null }
+        elseif ($Mode -eq 'open') { Open-SavesBackupFolder }
+        else {
+            $m = Enter-SaveLock
+            $r.held = [bool]$m
+            [IO.File]::WriteAllText($outPath, (ConvertTo-Json -InputObject ([pscustomobject]$r) -Depth 4), (New-Object Text.UTF8Encoding $false))
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Test-Path -LiteralPath "$outPath.release") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+            Exit-SaveLock $m
+            exit 0
+        }
+    } catch { $r.error = $_.Exception.Message }
+    $r.started = $script:started; $r.opened = $script:opened; $r.prompts = [object[]]$script:said.ToArray()
+    [IO.File]::WriteAllText($outPath, (ConvertTo-Json -InputObject ([pscustomobject]$r) -Depth 4), (New-Object Text.UTF8Encoding $false))
+    exit 0
 }
 
 $title = $null; $dest = $null; $preview = $null; $backup = $null; $add = $null; $fail = $null

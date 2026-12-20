@@ -710,14 +710,16 @@ async fn export_saves(handle: AppHandle) -> Reply<String> {
 
 // ---- Compare, Back up and Add (see `savesafe`) ----
 
-/// Runs a Compare, Back up or Add off the window's thread, for the title the launcher has selected. It only refuses
-/// (`savesafe::gate`): while the Benchmark, a Tune or Play's preparing runs, while work another part of the
-/// launcher left (a Tune's copy, an install) waits, or, for `changes`, while the game runs. Nothing is recovered or
-/// finished from here.
+/// Runs a Compare, Back up or Add off the window's thread, for the title the launcher has selected, holding the
+/// save-change lock (`savesafe::SaveLock`, the same in both launchers and every start of the game) for its whole
+/// run. It only refuses (`savesafe::gate`, asked under the lock): while the Benchmark, a Tune or Play's preparing
+/// runs, while another save change or a start of the game holds the lock, while work another part of the launcher
+/// left (a Tune's copy, an install) waits, or, for `changes`, while the game runs. Nothing is recovered or finished
+/// from here. `f` gets whether the game runs, to ask again just before a move.
 async fn with_safe<T: Send + 'static>(
     handle: AppHandle,
     changes: bool,
-    f: impl FnOnce(&Path, &str) -> Reply<T> + Send + 'static,
+    f: impl FnOnce(&Path, &str, &dyn Fn() -> bool) -> Reply<T> + Send + 'static,
 ) -> Reply<T> {
     tauri::async_runtime::spawn_blocking(move || {
         let app = handle.state::<App>();
@@ -731,12 +733,11 @@ async fn with_safe<T: Send + 'static>(
         if app.preparing.load(Ordering::SeqCst) {
             return Err(tr!("main.saves.starting"));
         }
+        let _saves = savesafe::SaveLock::take()?;
         let (root, tid) = save_place(&app)?;
-        savesafe::gate(
-            &root,
-            changes && game::running() && !app.compiling.load(Ordering::SeqCst),
-        )?;
-        f(&root, &tid)
+        let game_runs = || game::running() && !app.compiling.load(Ordering::SeqCst);
+        savesafe::gate(&root, changes && game_runs())?;
+        f(&root, &tid, &game_runs)
     })
     .await
     .map_err(err)?
@@ -754,7 +755,7 @@ fn selected(tid: &str, title: &str) -> Reply<()> {
 /// A source compared with the saves; nothing is written.
 #[tauri::command]
 async fn saves_compare(handle: AppHandle, kind: String, path: String) -> Reply<savesafe::Preview> {
-    with_safe(handle, false, move |r, t| {
+    with_safe(handle, false, move |r, t, _| {
         savesafe::compare(r, t, &kind, &path)
     })
     .await
@@ -778,7 +779,7 @@ async fn saves_safe_backup(
     title: String,
     dest: String,
 ) -> Reply<savesafe::SafeBackup> {
-    with_safe(handle, true, move |r, t| {
+    with_safe(handle, true, move |r, t, _| {
         selected(t, &title)?;
         savesafe::backup(r, &title, &dest)
     })
@@ -799,9 +800,11 @@ async fn saves_add(
     token: String,
     backup: String,
 ) -> Reply<savesafe::AddResult> {
-    with_safe(handle, true, move |r, t| {
+    with_safe(handle, true, move |r, t, game_runs| {
         selected(t, &title)?;
-        savesafe::add(r, &title, &dest, &kind, &path, &slots, &token, &backup)
+        savesafe::add(
+            r, &title, &dest, &kind, &path, &slots, &token, &backup, game_runs,
+        )
     })
     .await
 }
@@ -2402,12 +2405,20 @@ fn saves_cli(root: Option<&Path>) -> Option<i32> {
     let Some(title) = val("--title") else {
         return refuse(2, tr!("savesafe.cli_title"));
     };
-    if op != "--saves-list" {
+    // Compare, Back up and Add hold the save-change lock to the end (the gate is asked under it); the list reads only.
+    let _saves = if op != "--saves-list" {
+        let lock = match savesafe::SaveLock::take() {
+            Ok(l) => l,
+            Err(e) => return refuse(1, e),
+        };
         let changes = op != "--saves-compare";
         if let Err(e) = savesafe::gate(root, changes && game::running()) {
             return refuse(1, e);
         }
-    }
+        Some(lock)
+    } else {
+        None
+    };
     let need = |name: &str| val(name).ok_or_else(|| tr!("savesafe.cli_missing", name = name));
     let out: Result<serde_json::Value, String> = (|| match op.as_str() {
         "--saves-compare" => savesafe::compare(root, &title, &need("--kind")?, &need("--from")?)
@@ -2432,6 +2443,7 @@ fn saves_cli(root: Option<&Path>) -> Option<i32> {
                 &slots,
                 &need("--token")?,
                 &need("--backup")?,
+                &game::running,
             )
             .map(|r| serde_json::json!(r))
         }

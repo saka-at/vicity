@@ -1887,8 +1887,38 @@ function Initialize-Vise($on) {
         return $false
     } finally { if ($lock) { $lock.Dispose() } }
 }
+# The save-change lock, the same as vicity.exe's (savesafe::LOCK_NAME, a named mutex for the Windows session): held by
+# every Compare, Back up and Add of either launcher (vicity.exe's --saves-* take it) and by a start of the game from its
+# own preparing up to the game's start. The mutex when taken; $null when another holds it.
+function Enter-SaveLock {
+    $m = New-Object Threading.Mutex -ArgumentList $false, 'Local\ViCity.SaveChange'
+    $got = $false
+    # (Taken from a process that ended holding it: WaitOne says so by throwing, and it is taken all the same.)
+    try { $got = $m.WaitOne(0) } catch {
+        $e = $_.Exception
+        if ($e -is [Threading.AbandonedMutexException] -or $e.InnerException -is [Threading.AbandonedMutexException]) { $got = $true } else { $m.Dispose(); throw }
+    }
+    if ($got) { return $m }
+    $m.Dispose()
+    $null
+}
+function Exit-SaveLock($m) {
+    if (-not $m) { return }
+    try { $m.ReleaseMutex() } catch { }
+    $m.Dispose()
+}
+# Play: while a save change holds the lock the game is not started; else the lock is held up to the start (everything
+# else is the start itself, unchanged).
 function Start-Game($s, $hw) {
     if (-not (Test-Ready $s)) { return }
+    $saveLock = Enter-SaveLock
+    if (-not $saveLock) {
+        Show-Msg (TL 'msg.saveChangeBusy' 'A save change (Compare, Back up or Add) is in progress. The game was not started: wait for it to finish, then try again.') 'OK' 'Warning' | Out-Null
+        return
+    }
+    try { Start-GameNow $s $hw } finally { Exit-SaveLock $saveLock }
+}
+function Start-GameNow($s, $hw) {
     # A newer build put beside the exe while the game ran (it cannot be replaced then) takes its place now.
     if (Test-Path -LiteralPath "$Exe.new") { Move-Item -LiteralPath "$Exe.new" $Exe -Force }
     Remove-OldMods
@@ -2437,15 +2467,23 @@ function Backup-SavesSafe {
     if (Test-SavesOk $l) { $left = Format-SavesOthers $l.Json; if ($left) { $text += "`n`n" + $left } }
     Show-Msg $text | Out-Null
 }
-# Tools > Open Safe Backups Folder: data\<title id>\save-backups when it is there (a real folder, not a link). Creates
-# nothing; without it, says so.
+# Tools > Open Safe Backups Folder: data\<title id>\save-backups when it is there, a real folder reached through no link
+# (neither it nor any folder above it a reparse point, as vicity.exe's checks). Creates nothing; without it, says so.
 function Open-SavesBackupFolder {
     $t = Get-SavesTarget
     if (-not $t) { Show-SavesNoGame; return }
     $dir = Join-Path $t.Dir 'save-backups'
     $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
-    if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    if (-not $item -or -not $item.PSIsContainer) {
         Show-Msg (Expand-SavesText (TL 'msg.safeNoBackups' 'There is no safe backup of the saves of title {0} yet.') $t.Id) | Out-Null; return
+    }
+    $p = $item.FullName
+    while ($p) {
+        $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if (-not $i -or -not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Show-Msg (Expand-SavesText (TL 'msg.safeFolderLinked' 'The safe backups folder {0} is reached through a link (a junction or symbolic link), so it is not opened.') $dir) 'OK' 'Warning' | Out-Null; return
+        }
+        $p = [IO.Path]::GetDirectoryName($p)
     }
     Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $dir + '"')
 }
@@ -3327,6 +3365,8 @@ msg.safeConfirmNote|Primero se hace una copia segura nueva de estas partidas. No
 msg.safeUnknown|Carpetas que no se pudieron leer como copia segura (desconocidas: no las borres):
 msg.safeUnfinished|Carpetas sin terminar (una copia o un a\u00f1adido interrumpido; el launcher las deja como est\u00e1n):
 msg.safeFinal|Una versi\u00f3n a\u00f1adida es definitiva: el launcher nunca la quita. Tus versiones anteriores quedan en la copia segura; para volver atr\u00e1s, usa Abrir carpeta de copias seguras.
+msg.saveChangeBusy|Hay un cambio de partidas en curso (Comparar, Copia segura o A\u00f1adir). El juego no se ha iniciado: espera a que termine y vuelve a intentarlo.
+msg.safeFolderLinked|A la carpeta de copias seguras {0} se llega a trav\u00e9s de un enlace (una uni\u00f3n o un enlace simb\u00f3lico), as\u00ed que no se abre.
 msg.safeNothing|No hay nada en ese origen que se pueda a\u00f1adir a las partidas del t\u00edtulo {0}. No se ha cambiado nada.
 msg.safeBackupFailed|No se pudo hacer la copia segura, as\u00ed que no se ha a\u00f1adido nada:\n{0}
 msg.safeAdded|A\u00f1adido:
@@ -3825,6 +3865,8 @@ msg.safeConfirmNote|Une nouvelle copie s\u00fbre de ces sauvegardes est d'abord 
 msg.safeUnknown|Dossiers qui n'ont pas pu \u00eatre lus comme copie s\u00fbre (inconnus : ne les supprimez pas) :
 msg.safeUnfinished|Dossiers inachev\u00e9s (une copie ou un ajout interrompu ; le launcher les laisse tels quels) :
 msg.safeFinal|Une version ajout\u00e9e est d\u00e9finitive : le launcher ne la retire jamais. Vos versions pr\u00e9c\u00e9dentes restent dans la copie s\u00fbre ; pour revenir en arri\u00e8re, utilisez Ouvrir le dossier des copies s\u00fbres.
+msg.saveChangeBusy|Une modification des sauvegardes est en cours (Comparer, Copie s\u00fbre ou Ajouter). Le jeu n'a pas \u00e9t\u00e9 lanc\u00e9 : attendez qu'elle se termine, puis r\u00e9essayez.
+msg.safeFolderLinked|Le dossier des copies s\u00fbres {0} passe par un lien (une jonction ou un lien symbolique) : il n'est pas ouvert.
 msg.safeNothing|Rien dans cette source ne peut \u00eatre ajout\u00e9 aux sauvegardes du titre {0}. Rien n'a \u00e9t\u00e9 modifi\u00e9.
 msg.safeBackupFailed|La copie s\u00fbre n'a pas pu \u00eatre cr\u00e9\u00e9e, donc rien n'a \u00e9t\u00e9 ajout\u00e9 :\n{0}
 msg.safeAdded|Ajout\u00e9 :
@@ -4323,6 +4365,8 @@ msg.safeConfirmNote|Primeiro \u00e9 feita uma nova c\u00f3pia segura destes save
 msg.safeUnknown|Pastas que n\u00e3o puderam ser lidas como c\u00f3pia segura (desconhecidas: n\u00e3o as apagues):
 msg.safeUnfinished|Pastas inacabadas (uma c\u00f3pia ou adi\u00e7\u00e3o interrompida; o launcher deixa-as como est\u00e3o):
 msg.safeFinal|Uma vers\u00e3o adicionada \u00e9 definitiva: o launcher nunca a remove. As tuas vers\u00f5es anteriores ficam na c\u00f3pia segura; para voltar atr\u00e1s, usa Abrir pasta das c\u00f3pias seguras.
+msg.saveChangeBusy|H\u00e1 uma altera\u00e7\u00e3o dos saves em curso (Comparar, C\u00f3pia segura ou Adicionar). O jogo n\u00e3o foi iniciado: espera que termine e tenta de novo.
+msg.safeFolderLinked|A pasta das c\u00f3pias seguras {0} passa por uma liga\u00e7\u00e3o (uma jun\u00e7\u00e3o ou liga\u00e7\u00e3o simb\u00f3lica), por isso n\u00e3o \u00e9 aberta.
 msg.safeNothing|Nada nessa origem pode ser adicionado aos saves do t\u00edtulo {0}. Nada foi alterado.
 msg.safeBackupFailed|N\u00e3o foi poss\u00edvel fazer a c\u00f3pia segura, ent\u00e3o nada foi adicionado:\n{0}
 msg.safeAdded|Adicionado:
@@ -4825,6 +4869,8 @@ msg.safeConfirmNote|\u4f1a\u5148\u4e3a\u8fd9\u4e9b\u5b58\u6863\u521b\u5efa\u65b0
 msg.safeUnknown|\u65e0\u6cd5\u4f5c\u4e3a\u5b89\u5168\u5907\u4efd\u8bfb\u53d6\u7684\u6587\u4ef6\u5939\uff08\u672a\u77e5\uff1a\u8bf7\u52ff\u5220\u9664\uff09\uff1a
 msg.safeUnfinished|\u672a\u5b8c\u6210\u7684\u6587\u4ef6\u5939\uff08\u88ab\u4e2d\u65ad\u7684\u5907\u4efd\u6216\u6dfb\u52a0\uff1b\u542f\u52a8\u5668\u4fdd\u6301\u539f\u6837\uff09\uff1a
 msg.safeFinal|\u6dfb\u52a0\u7684\u7248\u672c\u662f\u6700\u7ec8\u7684\uff1a\u542f\u52a8\u5668\u7edd\u4e0d\u4f1a\u79fb\u9664\u5b83\u3002\u4f60\u4e4b\u524d\u7684\u7248\u672c\u4fdd\u7559\u5728\u5b89\u5168\u5907\u4efd\u4e2d\uff1b\u5982\u9700\u56de\u9000\uff0c\u8bf7\u4f7f\u7528\u201c\u6253\u5f00\u5b89\u5168\u5907\u4efd\u6587\u4ef6\u5939\u201d\u3002
+msg.saveChangeBusy|\u5b58\u6863\u66f4\u6539\uff08\u6bd4\u8f83\u3001\u5b89\u5168\u5907\u4efd\u6216\u6dfb\u52a0\uff09\u6b63\u5728\u8fdb\u884c\u3002\u6e38\u620f\u672a\u542f\u52a8\uff1a\u8bf7\u7b49\u5f85\u5176\u5b8c\u6210\u540e\u518d\u8bd5\u3002
+msg.safeFolderLinked|\u5b89\u5168\u5907\u4efd\u6587\u4ef6\u5939 {0} \u7ecf\u7531\u94fe\u63a5\uff08\u8054\u63a5\u6216\u7b26\u53f7\u94fe\u63a5\uff09\u8bbf\u95ee\uff0c\u56e0\u6b64\u4e0d\u4f1a\u6253\u5f00\u3002
 msg.safeNothing|\u8be5\u6765\u6e90\u4e2d\u6ca1\u6709\u53ef\u6dfb\u52a0\u5230\u6807\u9898 {0} \u5b58\u6863\u7684\u5185\u5bb9\u3002\u6ca1\u6709\u505a\u4efb\u4f55\u66f4\u6539\u3002
 msg.safeBackupFailed|\u65e0\u6cd5\u521b\u5efa\u5b89\u5168\u5907\u4efd\uff0c\u56e0\u6b64\u6ca1\u6709\u6dfb\u52a0\u4efb\u4f55\u5185\u5bb9\uff1a\n{0}
 msg.safeAdded|\u5df2\u6dfb\u52a0\uff1a
@@ -5326,6 +5372,8 @@ msg.safeConfirmNote|\u6703\u5148\u70ba\u9019\u4e9b\u5b58\u6a94\u5efa\u7acb\u65b0
 msg.safeUnknown|\u7121\u6cd5\u4f5c\u70ba\u5b89\u5168\u5099\u4efd\u8b80\u53d6\u7684\u8cc7\u6599\u593e\uff08\u672a\u77e5\uff1a\u8acb\u52ff\u522a\u9664\uff09\uff1a
 msg.safeUnfinished|\u672a\u5b8c\u6210\u7684\u8cc7\u6599\u593e\uff08\u88ab\u4e2d\u65b7\u7684\u5099\u4efd\u6216\u52a0\u5165\uff1b\u555f\u52d5\u5668\u4fdd\u6301\u539f\u6a23\uff09\uff1a
 msg.safeFinal|\u52a0\u5165\u7684\u7248\u672c\u662f\u6700\u7d42\u7684\uff1a\u555f\u52d5\u5668\u7d55\u4e0d\u6703\u79fb\u9664\u5b83\u3002\u4f60\u5148\u524d\u7684\u7248\u672c\u4fdd\u7559\u5728\u5b89\u5168\u5099\u4efd\u4e2d\uff1b\u5982\u9700\u5fa9\u539f\uff0c\u8acb\u4f7f\u7528\u300c\u958b\u555f\u5b89\u5168\u5099\u4efd\u8cc7\u6599\u593e\u300d\u3002
+msg.saveChangeBusy|\u5b58\u6a94\u8b8a\u66f4\uff08\u6bd4\u8f03\u3001\u5b89\u5168\u5099\u4efd\u6216\u52a0\u5165\uff09\u6b63\u5728\u9032\u884c\u3002\u904a\u6232\u672a\u555f\u52d5\uff1a\u8acb\u7b49\u5f85\u5176\u5b8c\u6210\u5f8c\u518d\u8a66\u3002
+msg.safeFolderLinked|\u5b89\u5168\u5099\u4efd\u8cc7\u6599\u593e {0} \u7d93\u7531\u9023\u7d50\uff08\u9023\u63a5\u9ede\u6216\u7b26\u865f\u9023\u7d50\uff09\u5b58\u53d6\uff0c\u56e0\u6b64\u4e0d\u6703\u958b\u555f\u3002
 msg.safeNothing|\u8a72\u4f86\u6e90\u4e2d\u6c92\u6709\u53ef\u52a0\u5165\u6a19\u984c {0} \u5b58\u6a94\u7684\u5167\u5bb9\u3002\u6c92\u6709\u505a\u4efb\u4f55\u8b8a\u66f4\u3002
 msg.safeBackupFailed|\u7121\u6cd5\u5efa\u7acb\u5b89\u5168\u5099\u4efd\uff0c\u56e0\u6b64\u6c92\u6709\u52a0\u5165\u4efb\u4f55\u5167\u5bb9\uff1a\n{0}
 msg.safeAdded|\u5df2\u52a0\u5165\uff1a
@@ -5828,6 +5876,8 @@ msg.safeConfirmNote|\uba3c\uc800 \uc774 \uc138\uc774\ube0c\uc758 \uc0c8 \uc548\u
 msg.safeUnknown|\uc548\uc804 \ubc31\uc5c5\uc73c\ub85c \uc77d\uc9c0 \ubabb\ud55c \ud3f4\ub354(\uc54c \uc218 \uc5c6\uc74c: \uc0ad\uc81c\ud558\uc9c0 \ub9c8\uc138\uc694):
 msg.safeUnfinished|\ub05d\ub098\uc9c0 \uc54a\uc740 \ud3f4\ub354(\uc911\ub2e8\ub41c \ubc31\uc5c5 \ub610\ub294 \ucd94\uac00, \ub7f0\ucc98\ub294 \uadf8\ub300\ub85c \ub461\ub2c8\ub2e4):
 msg.safeFinal|\ucd94\uac00\ud55c \ubc84\uc804\uc740 \ucd5c\uc885\uc785\ub2c8\ub2e4: \ub7f0\ucc98\ub294 \uc808\ub300 \uc9c0\uc6b0\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4. \uc774\uc804 \ubc84\uc804\uc740 \uc548\uc804 \ubc31\uc5c5\uc5d0 \ub0a8\uc2b5\ub2c8\ub2e4. \ub418\ub3cc\ub9ac\ub824\uba74 \uc548\uc804 \ubc31\uc5c5 \ud3f4\ub354 \uc5f4\uae30\ub97c \uc0ac\uc6a9\ud558\uc138\uc694.
+msg.saveChangeBusy|\uc138\uc774\ube0c \ubcc0\uacbd(\ube44\uad50, \uc548\uc804 \ubc31\uc5c5 \ub610\ub294 \ucd94\uac00)\uc774 \uc9c4\ud589 \uc911\uc785\ub2c8\ub2e4. \uac8c\uc784\uc744 \uc2dc\uc791\ud558\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4. \ub05d\ub0a0 \ub54c\uae4c\uc9c0 \uae30\ub2e4\ub9b0 \ud6c4 \ub2e4\uc2dc \uc2dc\ub3c4\ud558\uc138\uc694.
+msg.safeFolderLinked|\uc548\uc804 \ubc31\uc5c5 \ud3f4\ub354 {0}\uc774(\uac00) \ub9c1\ud06c(\uc815\uc158 \ub610\ub294 \uc2ec\ubcfc\ub9ad \ub9c1\ud06c)\ub97c \uac70\uce58\ubbc0\ub85c \uc5f4\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4.
 msg.safeNothing|\uc774 \uc6d0\ubcf8\uc5d0\ub294 \ud0c0\uc774\ud2c0 {0}\uc758 \uc138\uc774\ube0c\uc5d0 \ucd94\uac00\ud560 \uc218 \uc788\ub294 \uac83\uc774 \uc5c6\uc2b5\ub2c8\ub2e4. \uc544\ubb34\uac83\ub3c4 \ubc14\ub00c\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4.
 msg.safeBackupFailed|\uc548\uc804 \ubc31\uc5c5\uc744 \ub9cc\ub4e4 \uc218 \uc5c6\uc5b4 \uc544\ubb34\uac83\ub3c4 \ucd94\uac00\ud558\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4:\n{0}
 msg.safeAdded|\ucd94\uac00\ub428:
@@ -6329,6 +6379,8 @@ msg.safeConfirmNote|\u6700\u521d\u306b\u3053\u306e\u30bb\u30fc\u30d6\u306e\u65b0
 msg.safeUnknown|\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3068\u3057\u3066\u8aad\u3081\u306a\u304b\u3063\u305f\u30d5\u30a9\u30eb\u30c0\u30fc (\u4e0d\u660e: \u524a\u9664\u3057\u306a\u3044\u3067\u304f\u3060\u3055\u3044):
 msg.safeUnfinished|\u672a\u5b8c\u4e86\u306e\u30d5\u30a9\u30eb\u30c0\u30fc (\u4e2d\u65ad\u3057\u305f\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u307e\u305f\u306f\u8ffd\u52a0\u3002\u30e9\u30f3\u30c1\u30e3\u30fc\u306f\u305d\u306e\u307e\u307e\u306b\u3057\u307e\u3059):
 msg.safeFinal|\u8ffd\u52a0\u3057\u305f\u30d0\u30fc\u30b8\u30e7\u30f3\u306f\u78ba\u5b9a\u3067\u3059: \u30e9\u30f3\u30c1\u30e3\u30fc\u304c\u524a\u9664\u3059\u308b\u3053\u3068\u306f\u3042\u308a\u307e\u305b\u3093\u3002\u4ee5\u524d\u306e\u30d0\u30fc\u30b8\u30e7\u30f3\u306f\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306b\u6b8b\u308a\u307e\u3059\u3002\u5143\u306b\u623b\u3059\u306b\u306f\u300c\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306e\u30d5\u30a9\u30eb\u30c0\u30fc\u3092\u958b\u304f\u300d\u3092\u4f7f\u3063\u3066\u304f\u3060\u3055\u3044\u3002
+msg.saveChangeBusy|\u30bb\u30fc\u30d6\u306e\u5909\u66f4\uff08\u6bd4\u8f03\u3001\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3001\u8ffd\u52a0\uff09\u304c\u9032\u884c\u4e2d\u3067\u3059\u3002\u30b2\u30fc\u30e0\u306f\u8d77\u52d5\u3057\u3066\u3044\u307e\u305b\u3093\u3002\u7d42\u308f\u308b\u307e\u3067\u5f85\u3063\u3066\u304b\u3089\u3001\u3082\u3046\u4e00\u5ea6\u304a\u8a66\u3057\u304f\u3060\u3055\u3044\u3002
+msg.safeFolderLinked|\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306e\u30d5\u30a9\u30eb\u30c0\u30fc {0} \u306f\u30ea\u30f3\u30af\uff08\u30b8\u30e3\u30f3\u30af\u30b7\u30e7\u30f3\u307e\u305f\u306f\u30b7\u30f3\u30dc\u30ea\u30c3\u30af\u30ea\u30f3\u30af\uff09\u3092\u7d4c\u7531\u3057\u3066\u3044\u308b\u305f\u3081\u3001\u958b\u304d\u307e\u305b\u3093\u3002
 msg.safeNothing|\u3053\u306e\u6bd4\u8f03\u5143\u306b\u306f\u3001\u30bf\u30a4\u30c8\u30eb {0} \u306e\u30bb\u30fc\u30d6\u306b\u8ffd\u52a0\u3067\u304d\u308b\u3082\u306e\u304c\u3042\u308a\u307e\u305b\u3093\u3002\u4f55\u3082\u5909\u66f4\u3057\u3066\u3044\u307e\u305b\u3093\u3002
 msg.safeBackupFailed|\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3092\u4f5c\u6210\u3067\u304d\u306a\u304b\u3063\u305f\u305f\u3081\u3001\u4f55\u3082\u8ffd\u52a0\u3057\u3066\u3044\u307e\u305b\u3093:\n{0}
 msg.safeAdded|\u8ffd\u52a0\u3057\u307e\u3057\u305f:
@@ -6831,6 +6883,8 @@ msg.safeConfirmNote|\u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0441\u043e\u043
 msg.safeUnknown|\u041f\u0430\u043f\u043a\u0438, \u043a\u043e\u0442\u043e\u0440\u044b\u0435 \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u0442\u044c \u043a\u0430\u043a \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0443\u044e \u043a\u043e\u043f\u0438\u044e (\u043d\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043d\u043e: \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0439\u0442\u0435 \u0438\u0445):
 msg.safeUnfinished|\u041d\u0435\u0437\u0430\u0432\u0435\u0440\u0448\u0451\u043d\u043d\u044b\u0435 \u043f\u0430\u043f\u043a\u0438 (\u043f\u0440\u0435\u0440\u0432\u0430\u043d\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f \u0438\u043b\u0438 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u0438\u0435; \u043b\u0430\u0443\u043d\u0447\u0435\u0440 \u043e\u0441\u0442\u0430\u0432\u043b\u044f\u0435\u0442 \u0438\u0445 \u043a\u0430\u043a \u0435\u0441\u0442\u044c):
 msg.safeFinal|\u0414\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043d\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f \u043e\u043a\u043e\u043d\u0447\u0430\u0442\u0435\u043b\u044c\u043d\u0430: \u043b\u0430\u0443\u043d\u0447\u0435\u0440 \u043d\u0438\u043a\u043e\u0433\u0434\u0430 \u0435\u0451 \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0435\u0442. \u0412\u0430\u0448\u0438 \u043f\u0440\u0435\u0436\u043d\u0438\u0435 \u0432\u0435\u0440\u0441\u0438\u0438 \u043e\u0441\u0442\u0430\u044e\u0442\u0441\u044f \u0432 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u043e\u0439 \u043a\u043e\u043f\u0438\u0438; \u0447\u0442\u043e\u0431\u044b \u0432\u0435\u0440\u043d\u0443\u0442\u044c\u0441\u044f, \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u0443\u0439\u0442\u0435 \u00ab\u041e\u0442\u043a\u0440\u044b\u0442\u044c \u043f\u0430\u043f\u043a\u0443 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u0445 \u043a\u043e\u043f\u0438\u0439\u00bb.
+msg.saveChangeBusy|\u0418\u0434\u0451\u0442 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0435 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439 (\u0441\u0440\u0430\u0432\u043d\u0435\u043d\u0438\u0435, \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f \u0438\u043b\u0438 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u0438\u0435). \u0418\u0433\u0440\u0430 \u043d\u0435 \u0437\u0430\u043f\u0443\u0449\u0435\u043d\u0430: \u0434\u043e\u0436\u0434\u0438\u0442\u0435\u0441\u044c \u043e\u043a\u043e\u043d\u0447\u0430\u043d\u0438\u044f \u0438 \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0441\u043d\u043e\u0432\u0430.
+msg.safeFolderLinked|\u041f\u0430\u043f\u043a\u0430 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u0445 \u043a\u043e\u043f\u0438\u0439 {0} \u043d\u0430\u0445\u043e\u0434\u0438\u0442\u0441\u044f \u0437\u0430 \u0441\u0441\u044b\u043b\u043a\u043e\u0439 (\u0442\u043e\u0447\u043a\u043e\u0439 \u0441\u043e\u0435\u0434\u0438\u043d\u0435\u043d\u0438\u044f \u0438\u043b\u0438 \u0441\u0438\u043c\u0432\u043e\u043b\u0438\u0447\u0435\u0441\u043a\u043e\u0439 \u0441\u0441\u044b\u043b\u043a\u043e\u0439), \u043f\u043e\u044d\u0442\u043e\u043c\u0443 \u043e\u043d\u0430 \u043d\u0435 \u043e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442\u0441\u044f.
 msg.safeNothing|\u0418\u0437 \u044d\u0442\u043e\u0433\u043e \u0438\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u0430 \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435\u043b\u044c\u0437\u044f \u0434\u043e\u0431\u0430\u0432\u0438\u0442\u044c \u0432 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u0438\u0433\u0440\u044b {0}. \u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u043e.
 msg.safeBackupFailed|\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0437\u0434\u0430\u0442\u044c \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0443\u044e \u043a\u043e\u043f\u0438\u044e, \u043f\u043e\u044d\u0442\u043e\u043c\u0443 \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043e:\n{0}
 msg.safeAdded|\u0414\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043e:
@@ -7332,6 +7386,8 @@ msg.safeConfirmNote|Zuerst wird ein neues sicheres Backup dieser Saves angelegt.
 msg.safeUnknown|Ordner, die nicht als sicheres Backup gelesen werden konnten (unbekannt: nicht l\u00f6schen):
 msg.safeUnfinished|Unfertige Ordner (ein abgebrochenes Backup oder Hinzuf\u00fcgen; der Launcher l\u00e4sst sie, wie sie sind):
 msg.safeFinal|Eine hinzugef\u00fcgte Version ist endg\u00fcltig: Der Launcher entfernt sie nie. Deine fr\u00fcheren Versionen bleiben im sicheren Backup; zum Zur\u00fcckgehen nutze Ordner der sicheren Backups \u00f6ffnen.
+msg.saveChangeBusy|Eine \u00c4nderung der Spielst\u00e4nde l\u00e4uft (Vergleichen, sicheres Backup oder Hinzuf\u00fcgen). Das Spiel wurde nicht gestartet: Warte, bis sie fertig ist, und versuche es dann erneut.
+msg.safeFolderLinked|Der Ordner der sicheren Backups {0} liegt hinter einer Verkn\u00fcpfung (Junction oder symbolischer Link) und wird daher nicht ge\u00f6ffnet.
 msg.safeNothing|Aus dieser Quelle kann nichts zu den Saves von Titel {0} hinzugef\u00fcgt werden. Nichts wurde ge\u00e4ndert.
 msg.safeBackupFailed|Das sichere Backup konnte nicht angelegt werden, daher wurde nichts hinzugef\u00fcgt:\n{0}
 msg.safeAdded|Hinzugef\u00fcgt:
@@ -7831,6 +7887,8 @@ msg.safeConfirmNote|\u00d6nce bu kay\u0131tlar\u0131n yeni bir g\u00fcvenli yede
 msg.safeUnknown|G\u00fcvenli yedek olarak okunamayan klas\u00f6rler (bilinmiyor: silme):
 msg.safeUnfinished|Yar\u0131m klas\u00f6rler (yar\u0131da kalan bir yedek ya da ekleme; ba\u015flat\u0131c\u0131 onlar\u0131 oldu\u011fu gibi b\u0131rak\u0131r):
 msg.safeFinal|Eklenen bir s\u00fcr\u00fcm kesindir: ba\u015flat\u0131c\u0131 onu asla kald\u0131rmaz. \u00d6nceki s\u00fcr\u00fcmlerin g\u00fcvenli yedekte kal\u0131r; geri d\u00f6nmek i\u00e7in G\u00fcvenli yedek klas\u00f6r\u00fcn\u00fc a\u00e7'\u0131 kullan.
+msg.saveChangeBusy|Bir kay\u0131t de\u011fi\u015fikli\u011fi s\u00fcr\u00fcyor (Kar\u015f\u0131la\u015ft\u0131r, G\u00fcvenli yedek veya Ekle). Oyun ba\u015flat\u0131lmad\u0131: bitmesini bekleyip tekrar dene.
+msg.safeFolderLinked|G\u00fcvenli yedek klas\u00f6r\u00fc {0} bir ba\u011flant\u0131 (birle\u015fim noktas\u0131 veya sembolik ba\u011flant\u0131) \u00fczerinden a\u00e7\u0131l\u0131yor, bu y\u00fczden a\u00e7\u0131lmad\u0131.
 msg.safeNothing|Bu kaynaktaki hi\u00e7bir \u015fey {0} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131na eklenemez. Hi\u00e7bir \u015fey de\u011fi\u015ftirilmedi.
 msg.safeBackupFailed|G\u00fcvenli yedek al\u0131namad\u0131, bu y\u00fczden hi\u00e7bir \u015fey eklenmedi:\n{0}
 msg.safeAdded|Eklendi:

@@ -25,6 +25,8 @@ pub enum Fail {
     HardLinked(PathBuf),
     /// The name is taken.
     Exists(PathBuf),
+    /// Larger than the limit the caller gave: not read.
+    TooBig(PathBuf),
     /// Not what was checked or written (or not a folder/file where one was expected).
     Changed(PathBuf),
     /// The path is not a plain absolute one (`.`, `..`, a stream, a relative path).
@@ -213,10 +215,57 @@ pub fn read_file(p: &Path, max: u64) -> F<(Vec<u8>, Info)> {
     Ok((data, h.info))
 }
 
-/// [`read_file`] with the file kept open: until the handle is dropped nobody writes, renames or removes it (it is
-/// shared for reading only). What was read stays what is there.
-pub fn hold_file(p: &Path, max: u64) -> F<(Vec<u8>, Handle)> {
-    read_open(p, max, imp::SHARE_READ)
+/// The file `p` (its folders pinned by the caller) opened and held, not read yet: until the handle is dropped nobody
+/// writes, renames or removes it (it is shared for reading only). A reparse point or folder there is refused.
+pub fn hold_open(p: &Path) -> F<Handle> {
+    let f = imp::open(p, imp::READ, imp::SHARE_READ, imp::OPEN_EXISTING, 0)?;
+    let info = imp::info(&f, p)?;
+    if info.reparse() {
+        return Err(Fail::Linked(p.to_path_buf()));
+    }
+    if info.dir() {
+        return Err(Fail::Changed(p.to_path_buf()));
+    }
+    Ok(Handle {
+        file: f,
+        info,
+        path: p.to_path_buf(),
+    })
+}
+
+/// The bytes of the held file `h` from its start, given to `each` a piece of at most 1 MiB at a time (never the
+/// whole file at once); refused unless they are exactly its size.
+pub fn stream(h: &Handle, each: &mut dyn FnMut(&[u8])) -> F<()> {
+    let io = |e| Fail::Io(h.path.clone(), e);
+    let mut f = &h.file;
+    f.rewind().map_err(io)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > h.info.size {
+            return Err(Fail::Changed(h.path.clone()));
+        }
+        each(&buf[..n]);
+    }
+    if total != h.info.size {
+        return Err(Fail::Changed(h.path.clone()));
+    }
+    Ok(())
+}
+
+/// The bytes of the held file `h` (at most `max`: larger is refused before anything is read).
+pub fn read_held(h: &Handle, max: u64) -> F<Vec<u8>> {
+    if h.info.size > max {
+        return Err(Fail::TooBig(h.path.clone()));
+    }
+    let mut data = Vec::with_capacity(h.info.size as usize);
+    stream(h, &mut |b| data.extend_from_slice(b))?;
+    Ok(data)
 }
 
 fn read_open(p: &Path, max: u64, share: u32) -> F<(Vec<u8>, Handle)> {
@@ -225,8 +274,11 @@ fn read_open(p: &Path, max: u64, share: u32) -> F<(Vec<u8>, Handle)> {
     if info.reparse() {
         return Err(Fail::Linked(p.to_path_buf()));
     }
-    if info.dir() || info.size > max {
+    if info.dir() {
         return Err(Fail::Changed(p.to_path_buf()));
+    }
+    if info.size > max {
+        return Err(Fail::TooBig(p.to_path_buf()));
     }
     let mut data = Vec::with_capacity(info.size as usize);
     (&f).take(max + 1)
@@ -338,17 +390,29 @@ pub fn move_dir_no_replace(h: &Handle, to: &Path) -> F<()> {
     if !h.info.dir() || h.info.reparse() {
         return Err(Fail::Changed(h.path.clone()));
     }
-    // A virus scanner or the search indexer may hold a file just written for a moment, and a folder with an open
-    // file in it cannot move: tried again a few times (the move never replaces, so trying again is safe).
-    let mut tries = 0;
-    loop {
-        match imp::rename(&h.file, to) {
-            Err(Fail::Io(_, e)) if tries < 20 && matches!(e.raw_os_error(), Some(5 | 32)) => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            r => return r,
-        }
+    // One attempt: when anything holds a file in it (another program, a scanner), the move fails and the caller
+    // refuses. It is never tried again without checking everything again.
+    imp::rename(&h.file, to)
+}
+
+/// A lock by name for the whole Windows session, across processes (a named mutex): taken only when nobody holds it,
+/// held until dropped, and let go by Windows when the process holding it ends. Dropped on the thread that took it.
+pub struct NamedLock {
+    handle: isize,
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+/// The lock `name` taken now, or None when another holds it (another process, or another thread of this one).
+pub fn named_lock(name: &str) -> Option<NamedLock> {
+    imp::mutex_take(name).map(|handle| NamedLock {
+        handle,
+        _here: std::marker::PhantomData,
+    })
+}
+
+impl Drop for NamedLock {
+    fn drop(&mut self) {
+        imp::mutex_let_go(self.handle);
     }
 }
 
@@ -435,6 +499,41 @@ mod imp {
             volume: i.dwVolumeSerialNumber,
             index: (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow),
         })
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(attrs: *const core::ffi::c_void, owner: i32, name: *const u16) -> HANDLE;
+        fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
+        fn ReleaseMutex(h: HANDLE) -> i32;
+        fn CloseHandle(h: HANDLE) -> i32;
+    }
+
+    pub fn mutex_take(name: &str) -> Option<isize> {
+        let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `w` is NUL-terminated; the handle is closed below or by `mutex_let_go`.
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, w.as_ptr()) };
+        if h.is_null() {
+            return None;
+        }
+        // Taken (0), or taken from a process that ended holding it (0x80).
+        // SAFETY: a valid handle.
+        match unsafe { WaitForSingleObject(h, 0) } {
+            0 | 0x80 => Some(h as isize),
+            _ => {
+                // SAFETY: a valid handle, not used again.
+                unsafe { CloseHandle(h) };
+                None
+            }
+        }
+    }
+
+    pub fn mutex_let_go(h: isize) {
+        // SAFETY: the handle `mutex_take` gave, held by this thread.
+        unsafe {
+            ReleaseMutex(h as HANDLE);
+            CloseHandle(h as HANDLE);
+        }
     }
 
     pub fn create_dir(p: &Path) -> F<()> {
@@ -631,6 +730,12 @@ mod imp {
     pub fn info(_: &File, p: &Path) -> F<Info> {
         Err(no(p))
     }
+    pub fn mutex_take(_: &str) -> Option<isize> {
+        Some(0)
+    }
+
+    pub fn mutex_let_go(_: isize) {}
+
     pub fn create_dir(p: &Path) -> F<()> {
         Err(no(p))
     }
