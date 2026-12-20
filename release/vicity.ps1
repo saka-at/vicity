@@ -1930,7 +1930,6 @@ function Start-GameNow($s, $hw) {
     elseif ($s.Multiplayer -eq 'On' -and -not (Set-Sixm $true)) { Show-Msg 'Multiplayer (sixm) could not be downloaded (offline?). The game starts without it.' | Out-Null }
     if ($s.Multiplayer -ne 'On') { [void](Set-Sixm $false) }
     Initialize-Cache
-    Install-BundledSave
     $l = Get-Launch $hw $s
     if ($l.Env.VICITY_ULTRAWIDE_DLL -and -not (Get-UltrawideMod (Get-UltrawideSize $s.Ultrawide))) {
         Show-Msg "The ultrawide mod could not be downloaded (offline?). The game starts at the profile's own size, with bars." | Out-Null
@@ -2023,101 +2022,16 @@ function Reset-Shaders {
     Show-Msg "Shader cache moved to $old. The next start compiles everything again (20 to 30 minutes, once)." | Out-Null
 }
 
-# A save shipped with the release (saves\*.zip): put in place at the first start of an install that has none.
-function Install-BundledSave {
-    if (-not $TitleId) { return }
-    $saves = Join-Path $Root "data\$TitleId\saves"
-    if (Test-Path -LiteralPath $saves) { if (@(Get-ChildItem -LiteralPath $saves -Recurse -Directory | Where-Object Name -match '^(SARC\d+|Player)~').Count) { return } }
-    $zip = @(Get-ChildItem -LiteralPath (Join-Path $Root 'saves') -Filter '*.zip' -ErrorAction SilentlyContinue) | Select-Object -First 1
-    if ($zip) { Import-SaveFrom $zip.FullName $true }
-}
-
-# Save presets shipped in saves\presets\ (zips): picked by name, put in place (the save there now is backed up).
-function Load-SavePreset {
-    if (-not (Set-Title $s.GameDir)) { Show-Msg "Pick the game folder first (the one with MicrosoftGame.Config and the game's .exe)." 'OK' 'Warning' | Out-Null; return }
-    $dir = Join-Path $Root 'saves\presets'
-    $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Filter = 'Save preset|*.zip'; Title = 'Pick a save to start from'; InitialDirectory = $dir }
-    if ($d.ShowDialog() -ne 'OK') { return }
-    if ((Show-Msg "Load the save '$([IO.Path]::GetFileNameWithoutExtension($d.FileName))'? The save you have now is backed up first." 'YesNo' 'Question') -ne 'Yes') { return }
-    Import-SaveFrom $d.FileName $false $true
-}
-
-function Import-Save {
-    if (-not (Set-Title $s.GameDir)) { Show-Msg "Pick the game folder first (the one with MicrosoftGame.Config and the game's .exe)." 'OK' 'Warning' | Out-Null; return }
-    $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Filter = 'Save zip or another install (vicity-engine.exe)|*.zip;vicity-engine.exe'; Title = 'Pick a save zip (SARCxxxx~...zip) or the vicity-engine.exe of another install' }
-    if ($d.ShowDialog() -ne 'OK') { return }
-    Import-SaveFrom $d.FileName $false
-}
-
-# Whether a save's zip unpacks to a save's size (saves are 0.5 to 2 MB): at most 64 MB and 512 entries, as the
-# zip's directory declares them.
-function Test-SaveZipSize($zip) {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $z = [IO.Compression.ZipFile]::OpenRead($zip)
-    try { $z.Entries.Count -le 512 -and ([long]($z.Entries | Measure-Object -Property Length -Sum).Sum) -le 64MB }
-    finally { $z.Dispose() }
-}
-
-# $preset: a save preset (Load Save Preset), story slots only: unpacked within a save's size, and with no profile of
-# its own the player's (Player~, SettingsProfileSettings~) stays, else the game opens with its first-start screens.
-function Import-SaveFrom($file, $quiet, $preset) {
-    $data = Join-Path $Root 'data'; $id = $TitleId
-    $d = [pscustomobject]@{ FileName = $file }
-    $here = Join-Path $data $id
-    $backup = Join-Path $data "save-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-    $tmp = Join-Path $env:TEMP "vicity-save-$(Get-Random)"
-    $replace = {
-        param($src, $part)
-        $to = Join-Path $here $part
-        if (Test-Path -LiteralPath $to) { New-Item -ItemType Directory -Force $backup | Out-Null; Move-Item -LiteralPath $to (Join-Path $backup (Split-Path $part -Leaf)) }
-        New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
-        Copy-Item -LiteralPath $src $to -Recurse
-    }
-    try {
-        if ($d.FileName -like '*.exe') {
-            $dir = Split-Path $d.FileName
-            $mine = [IO.Path]::GetFullPath($here).TrimEnd('\')
-            $from = @((Join-Path $dir "data\$id"), (Join-Path (Split-Path $dir) "data\$id"), (Join-Path $env:LOCALAPPDATA "vicity\data\$id"), (Join-Path $env:LOCALAPPDATA "jaxe\data\$id")) |
-                Where-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') -ne $mine -and (Test-Path -LiteralPath (Join-Path $_ 'saves')) } | Select-Object -First 1
-            if (-not $from) { Show-Msg 'No save for this game found for that install. Nothing was imported.' 'OK' 'Error' | Out-Null; return }
-            foreach ($part in 'saves', 'storage') { if (Test-Path -LiteralPath (Join-Path $from $part)) { & $replace (Join-Path $from $part) $part } }
-            $what = "the save from $from"
-        } else {
-            # A save folder as it is (not zipped) is copied the same way as a zip's contents.
-            if (Test-Path -LiteralPath $d.FileName -PathType Container) { New-Item -ItemType Directory -Force $tmp | Out-Null; Copy-Item -LiteralPath $d.FileName (Join-Path $tmp 'in') -Recurse }
-            else {
-                if ($preset -and -not (Test-SaveZipSize $d.FileName)) { Show-Msg "That save preset would unpack to more than a save holds (over 64 MB or 512 files). Nothing was imported." 'OK' 'Error' | Out-Null; return }
-                Expand-Archive -LiteralPath $d.FileName -DestinationPath $tmp
-            }
-            $dirs = @(Get-ChildItem -LiteralPath $tmp -Directory -Recurse | Where-Object Name -match '^(SARC\d+|Player)~')
-            if (-not $dirs.Count) { Show-Msg 'No save slots found in that zip (expected SARC...~ or Player~ folders). Nothing was imported.' 'OK' 'Error' | Out-Null; return }
-            $slot = Join-Path $tmp 'slot'
-            New-Item -ItemType Directory -Force $slot | Out-Null
-            foreach ($x in $dirs) { Copy-Item -LiteralPath $x.FullName (Join-Path $slot $x.Name) -Recurse }
-            if ($preset -and -not @($dirs | Where-Object Name -match '^(Player|SettingsProfileSettings)~').Count) {
-                # The player's profile, copied before the slot is moved to the backup.
-                $own = Join-Path $here "saves\0009000000000001\00000000-0000-0000-0000-0000$($id.ToLower())"
-                Get-ChildItem -LiteralPath $own -Directory -ErrorAction SilentlyContinue | Where-Object Name -match '^(Player|SettingsProfileSettings)~' |
-                    ForEach-Object { Copy-Item -LiteralPath $_.FullName (Join-Path $slot $_.Name) -Recurse }
-            }
-            & $replace $slot "saves\0009000000000001\00000000-0000-0000-0000-0000$($id.ToLower())"
-            $storage = @(Get-ChildItem -LiteralPath $tmp -Directory -Recurse | Where-Object Name -eq 'storage') | Select-Object -First 1
-            if ($storage) { & $replace $storage.FullName 'storage' }
-            $what = "$($dirs.Count) save folder(s)$(if ($storage) { ' and storage' })"
-        }
-        $kept = if (Test-Path -LiteralPath $backup) { "`nThe previous save was moved to $backup." } else { '' }
-        if (-not $quiet) { Show-Msg "Imported $what.$kept" | Out-Null }
-    } catch { if (-not $quiet) { Show-Msg "Import failed: $($_.Exception.Message)" 'OK' 'Error' | Out-Null } }
-    finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
-}
-
 # ---- Compare and add saves (#142) ----
 # The saves of the title SELECTED in the form (data\<title id>\saves and storage) are read and changed here only by
 # vicity.exe's saves command line: --saves-compare (read-only), --saves-backup (a new safe backup, a copy checked file
 # by file), --saves-add (each chosen story slot as a new version beside the ones there, only after a fresh safe backup;
-# nothing there is replaced; an added version is final) and --saves-list. Back up and add name the title and its folder
-# as the player was shown them (--title, --dest): vicity.exe refuses any other. This launcher copies, moves or deletes
-# nothing of the saves itself. launcher\tools\savesmin-classic.ps1 runs the same functions with the dialogs answered.
+# nothing there is replaced; an added version is final), --saves-list and --saves-older (the older backups, made by the
+# retired Back up now, Restore and Import or before a Play: kept as they are, only read, a Compare source). Back up and
+# add name the title and its folder as the player was shown them (--title, --dest): vicity.exe refuses any other. This
+# launcher copies, moves or deletes nothing of the saves itself (its old Import Save, Import Save Folder, Load Save
+# Preset and the bundled save on Play are gone). launcher\tools\savesmin-classic.ps1 runs the same functions with the
+# dialogs answered.
 
 # One command of vicity.exe's saves command line. Gives Exit (its exit code), Json (its answer: the last line that reads
 # as JSON, $null when none does), Missing ($true: no vicity.exe beside this script, nothing was run) and TimedOut (no
@@ -2390,6 +2304,7 @@ function Show-SavesSource($t) {
         zip = (TL 'msg.safeSrcZip' 'A save zip')
         install = (TL 'msg.safeSrcInstall' 'Another install (its vicity-engine.exe)')
         backup = (TL 'msg.safeSrcBackup' 'A safe backup of these saves')
+        older = (TL 'msg.safeSrcOlder' 'An older backup of these saves (read only)')
     }
     $y = 72
     foreach ($k in $kinds.Keys) {
@@ -2439,6 +2354,10 @@ function Open-SavesCompare {
             $pick = @(Show-SavesPick (T 'tool.Compare Saves') (Expand-SavesText (TL 'msg.safePickBackup' 'Pick a safe backup of the saves of title {0}:') $t.Id) $items $false (TL 'msg.safeOk' 'OK'))
             if ($pick.Count) { $from = [string]$bk[$pick[0]].id }
         }
+        'older' {
+            $o = Select-SavesOlder $t
+            if ($o) { $kind = [string]$o.kind; $from = [string]$o.id }
+        }
     }
     if (-not $from) { return }
     $r = Compare-SavesFrom $kind $from $t
@@ -2482,6 +2401,36 @@ function Open-SavesBackupFolder {
         $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
         if (-not $i -or -not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             Show-Msg (Expand-SavesText (TL 'msg.safeFolderLinked' 'The safe backups folder {0} is reached through a link (a junction or symbolic link), so it is not opened.') $dir) 'OK' 'Warning' | Out-Null; return
+        }
+        $p = [IO.Path]::GetDirectoryName($p)
+    }
+    Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $dir + '"')
+}
+# Pick one older backup of $t (vicity.exe --saves-older: data\<title id>\backups\<stamp> as kind own,
+# auto-backups\save-<stamp> as kind play). Gives the picked entry (kind, id, ...) or $null; says so when there are none.
+function Select-SavesOlder($t) {
+    $l = Invoke-SavesCli @('--saves-older', '--title', [string]$t.Id)
+    if (-not (Test-SavesOk $l)) { Show-Msg (Get-SavesCliError $l) 'OK' 'Error' | Out-Null; return $null }
+    $ob = @($l.Json.backups | Where-Object { $null -ne $_ -and $_.id })
+    if (-not $ob.Count) { Show-Msg (Expand-SavesText (TL 'msg.safeNoOlder' 'There is no older backup of the saves of title {0}.') $t.Id) | Out-Null; return $null }
+    $items = @($ob | ForEach-Object { "$($_.id)  ($($_.kind)$(if ($_.note) { ': ' + $_.note }), $(@($_.slots).Count))" })
+    $pick = @(Show-SavesPick (TL 'tool.Compare Saves' 'Compare Saves') (Expand-SavesText (TL 'msg.safePickOlder' 'Pick an older backup of the saves of title {0} (only read):') $t.Id) $items $false (TL 'msg.safeOk' 'OK'))
+    if ($pick.Count) { $ob[$pick[0]] } else { $null }
+}
+# Tools > Open Older Backup Folder: one older backup's folder (data\<title id>\backups\<id> or auto-backups\<id>) when it
+# is there, a real folder reached through no link, as Open-SavesBackupFolder. Creates, moves and deletes nothing.
+function Open-SavesOlderFolder {
+    $t = Get-SavesTarget
+    if (-not $t) { Show-SavesNoGame; return }
+    $o = Select-SavesOlder $t
+    if (-not $o) { return }
+    $area = if ([string]$o.kind -eq 'play') { 'auto-backups' } else { 'backups' }
+    $dir = Join-Path (Join-Path $t.Dir $area) ([IO.Path]::GetFileName([string]$o.id))
+    $p = $dir
+    while ($p) {
+        $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if (-not $i -or -not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Show-Msg (Expand-SavesText (TL 'msg.safeOlderLinked' 'The older backup {0} is not a folder reached without a link (a junction or symbolic link), so it is not opened.') $dir) 'OK' 'Warning' | Out-Null; return
         }
         $p = [IO.Path]::GetDirectoryName($p)
     }
@@ -3178,14 +3127,8 @@ tool.Fix Shaders|Reparar shaders
 tooldesc.Fix Shaders|Aparta la cach\u00e9 de shaders cuando la imagen se ve rota o el juego se cierra al cargar. El pr\u00f3ximo inicio compila todo de nuevo.
 tool.Shader Cache Folder|Carpeta de cach\u00e9
 tooldesc.Shader Cache Folder|D\u00f3nde se guardan los shaders compilados (varios GB). Predeterminado: %LOCALAPPDATA%\\vicity\\cache en C:. Elige una carpeta en otra unidad para mover all\u00ed la cach\u00e9; se mueve, no se compila nada de nuevo.
-tool.Import Save Folder|Importar carpeta de partida
-tooldesc.Import Save Folder|Elige una carpeta (sin comprimir) con tu partida: las carpetas SARC0000~... o una carpeta superior (sirve la carpeta de datos de una instalaci\u00f3n antigua completa). Antes se hace una copia de seguridad de tu partida actual.
-tool.Import Save|Importar partida
-tooldesc.Import Save|Elige un zip con tu partida (las carpetas SARC0000~..., a cualquier profundidad), o el vicity-engine.exe de otra instalaci\u00f3n para copiar su partida. Antes se hace una copia de seguridad de tu partida actual.
 tool.Reset All Settings|Reiniciar todo
 tooldesc.Reset All Settings|Todos los ajustes del launcher vuelven a sus valores predeterminados (la carpeta del juego, la de cach\u00e9 y el tema se mantienen). En el juego, F10 > Controls > Reset restablece tambi\u00e9n los ajustes propios del juego.
-tool.Load Save Preset|Cargar partida predefinida
-tooldesc.Load Save Preset|Empieza desde una de las partidas incluidas con ViCity (saves\\presets): dos partidas del inicio de la historia, una al 70% o una al 100%. Antes se hace una copia de seguridad de tu partida actual.
 tool.Open Mods Folder|Abrir carpeta de mods
 tooldesc.Open Mods Folder|Mods: pon aqu\u00ed el .dll o .asi de un mod; se carga la pr\u00f3xima vez que inicies el juego (Sistema > Mods los desactiva todos). Comparte los mods como estos archivos.
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -3338,6 +3281,8 @@ tool.Back Up Saves (safe)|Copia segura de partidas
 tooldesc.Back Up Saves (safe)|Copia las partidas del juego elegido en una copia segura nueva, comprobada archivo por archivo. No se cambia ni se borra nada; las copias se quedan hasta que las borres en su carpeta.
 tool.Open Safe Backups Folder|Abrir carpeta de copias seguras
 tooldesc.Open Safe Backups Folder|Abre la carpeta con las copias seguras del juego elegido, si las hay. Borra all\u00ed a mano las copias antiguas cuando ya no las necesites.
+tool.Open Older Backup Folder|Abrir carpeta de copia antigua
+tooldesc.Open Older Backup Folder|Abre la carpeta de una copia antigua del juego elegido (hecha con Copia de seguridad, Restaurar, Importar o antes de Jugar). Solo se abre; no se cambia nada.
 msg.safeNoGame|Elige antes la carpeta del juego (la que tiene MicrosoftGame.Config y el .exe del juego).
 msg.safeNoExe|Falta vicity.exe junto a este launcher ({0}). No se ha cambiado nada.
 msg.safeTimeout|vicity.exe no respondi\u00f3 en 15 minutos.
@@ -3380,6 +3325,10 @@ msg.safeSrcFolder|Una carpeta de partida
 msg.safeSrcZip|Un zip de partida
 msg.safeSrcInstall|Otra instalaci\u00f3n (su vicity-engine.exe)
 msg.safeSrcBackup|Una copia segura de estas partidas
+msg.safeSrcOlder|Una copia antigua de estas partidas (solo lectura)
+msg.safePickOlder|Elige una copia antigua de las partidas del t\u00edtulo {0} (solo se lee):
+msg.safeNoOlder|No hay ninguna copia antigua de las partidas del t\u00edtulo {0}.
+msg.safeOlderLinked|La copia antigua {0} no es una carpeta a la que se llegue sin un enlace (una uni\u00f3n o un enlace simb\u00f3lico), as\u00ed que no se abre.
 msg.safePickFolder|La carpeta que contiene la partida (con carpetas SARC... dentro)
 msg.safePickZip|Elige un zip de partida
 msg.safePickInstall|Elige el vicity-engine.exe de la otra instalaci\u00f3n
@@ -3678,14 +3627,8 @@ tool.Fix Shaders|R\u00e9parer les shaders
 tooldesc.Fix Shaders|Met le cache de shaders de c\u00f4t\u00e9 quand l'image semble cass\u00e9e ou que le jeu plante au chargement. Le prochain lancement recompile tout.
 tool.Shader Cache Folder|Dossier du cache
 tooldesc.Shader Cache Folder|O\u00f9 sont conserv\u00e9s les shaders compil\u00e9s (plusieurs Go). Par d\u00e9faut : %LOCALAPPDATA%\\vicity\\cache sur C:. Choisissez un dossier sur un autre disque pour y d\u00e9placer le cache ; il est d\u00e9plac\u00e9, rien n'est recompil\u00e9.
-tool.Import Save Folder|Importer un dossier de sauvegarde
-tooldesc.Import Save Folder|Choisissez un dossier (non compress\u00e9) contenant votre sauvegarde : les dossiers SARC0000~... ou un dossier au-dessus (le dossier data d'une ancienne installation enti\u00e8re convient). Votre sauvegarde actuelle est d'abord sauvegard\u00e9e.
-tool.Import Save|Importer une sauvegarde
-tooldesc.Import Save|Choisissez un zip contenant votre sauvegarde (les dossiers SARC0000~..., \u00e0 n'importe quelle profondeur), ou le vicity-engine.exe d'une autre installation pour copier sa sauvegarde. Votre sauvegarde actuelle est d'abord sauvegard\u00e9e.
 tool.Reset All Settings|Tout r\u00e9initialiser
 tooldesc.Reset All Settings|Tous les r\u00e9glages du launcher reviennent par d\u00e9faut (le dossier du jeu, celui du cache et le th\u00e8me sont conserv\u00e9s). En jeu, F10 > Controls > Reset remet aussi les r\u00e9glages du jeu.
-tool.Load Save Preset|Charger une sauvegarde pr\u00eate
-tooldesc.Load Save Preset|Partez d'une des sauvegardes fournies avec ViCity (saves\\presets) : deux sauvegardes du d\u00e9but de l'histoire, une \u00e0 70 % ou une \u00e0 100 %. Votre sauvegarde actuelle est d'abord sauvegard\u00e9e.
 tool.Open Mods Folder|Ouvrir le dossier des mods
 tooldesc.Open Mods Folder|Mods : placez ici le .dll ou .asi d'un mod ; il se charge au prochain d\u00e9marrage du jeu (Syst\u00e8me > Mods les d\u00e9sactive tous). Partagez les mods sous forme de ces fichiers.
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -3838,6 +3781,8 @@ tool.Back Up Saves (safe)|Copie s\u00fbre des sauvegardes
 tooldesc.Back Up Saves (safe)|Copie les sauvegardes du jeu choisi dans une nouvelle copie s\u00fbre, v\u00e9rifi\u00e9e fichier par fichier. Rien n'est modifi\u00e9 ni supprim\u00e9 ; les copies restent jusqu'\u00e0 ce que vous les supprimiez dans leur dossier.
 tool.Open Safe Backups Folder|Dossier des copies s\u00fbres
 tooldesc.Open Safe Backups Folder|Ouvre le dossier des copies s\u00fbres du jeu choisi, s'il y en a. Supprimez-y \u00e0 la main les anciennes copies quand vous n'en avez plus besoin.
+tool.Open Older Backup Folder|Dossier d'une ancienne copie
+tooldesc.Open Older Backup Folder|Ouvre le dossier d'une ancienne copie du jeu choisi (faite par Sauvegarder maintenant, Restaurer, Importer ou avant de Jouer). Il est seulement ouvert ; rien n'est modifi\u00e9.
 msg.safeNoGame|Choisissez d'abord le dossier du jeu (celui avec MicrosoftGame.Config et le .exe du jeu).
 msg.safeNoExe|vicity.exe manque \u00e0 c\u00f4t\u00e9 de ce launcher ({0}). Rien n'a \u00e9t\u00e9 modifi\u00e9.
 msg.safeTimeout|vicity.exe n'a pas r\u00e9pondu en 15 minutes.
@@ -3880,6 +3825,10 @@ msg.safeSrcFolder|Un dossier de sauvegarde
 msg.safeSrcZip|Un zip de sauvegarde
 msg.safeSrcInstall|Une autre installation (son vicity-engine.exe)
 msg.safeSrcBackup|Une copie s\u00fbre de ces sauvegardes
+msg.safeSrcOlder|Une ancienne copie de ces sauvegardes (lecture seule)
+msg.safePickOlder|Choisissez une ancienne copie des sauvegardes du titre {0} (lue seulement) :
+msg.safeNoOlder|Il n'y a aucune ancienne copie des sauvegardes du titre {0}.
+msg.safeOlderLinked|L'ancienne copie {0} n'est pas un dossier atteint sans lien (jonction ou lien symbolique), elle n'est donc pas ouverte.
 msg.safePickFolder|Le dossier qui contient la sauvegarde (avec des dossiers SARC... dedans)
 msg.safePickZip|Choisissez un zip de sauvegarde
 msg.safePickInstall|Choisissez le vicity-engine.exe de l'autre installation
@@ -4178,14 +4127,8 @@ tool.Fix Shaders|Corrigir shaders
 tooldesc.Fix Shaders|Move o cache de shaders para o lado quando a imagem parece quebrada ou o jogo fecha ao carregar. A pr\u00f3xima inicializa\u00e7\u00e3o compila tudo de novo.
 tool.Shader Cache Folder|Pasta do cache
 tooldesc.Shader Cache Folder|Onde os shaders compilados ficam guardados (v\u00e1rios GB). Padr\u00e3o: %LOCALAPPDATA%\\vicity\\cache no C:. Escolha uma pasta em outra unidade para mover o cache para l\u00e1; ele \u00e9 movido, nada \u00e9 compilado de novo.
-tool.Import Save Folder|Importar pasta de save
-tooldesc.Import Save Folder|Escolha uma pasta (sem compactar) com o seu save: as pastas SARC0000~... ou uma pasta acima delas (serve a pasta de dados de uma instala\u00e7\u00e3o antiga inteira). Antes \u00e9 feito um backup do seu save atual.
-tool.Import Save|Importar save
-tooldesc.Import Save|Escolha um zip com o seu save (as pastas SARC0000~..., em qualquer profundidade), ou o vicity-engine.exe de outra instala\u00e7\u00e3o para copiar o save dela. Antes \u00e9 feito um backup do seu save atual.
 tool.Reset All Settings|Redefinir tudo
 tooldesc.Reset All Settings|Todos os ajustes do launcher voltam ao padr\u00e3o (a pasta do jogo, a do cache e o tema continuam). No jogo, F10 > Controls > Reset tamb\u00e9m restaura os ajustes do pr\u00f3prio jogo.
-tool.Load Save Preset|Carregar save pronto
-tooldesc.Load Save Preset|Comece de um dos saves que v\u00eam com o ViCity (saves\\presets): dois saves do in\u00edcio da hist\u00f3ria, um com 70% ou um com 100%. Antes \u00e9 feito um backup do seu save atual.
 tool.Open Mods Folder|Abrir pasta de mods
 tooldesc.Open Mods Folder|Mods: coloque aqui o .dll ou .asi de um mod; ele carrega na pr\u00f3xima vez que o jogo iniciar (Sistema > Mods desliga todos). Compartilhe mods como esses arquivos.
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -4338,6 +4281,8 @@ tool.Back Up Saves (safe)|C\u00f3pia segura dos saves
 tooldesc.Back Up Saves (safe)|Copia os saves do jogo escolhido para uma nova c\u00f3pia segura, verificada arquivo por arquivo. Nada \u00e9 alterado nem apagado; as c\u00f3pias ficam at\u00e9 voc\u00ea apag\u00e1-las na pasta delas.
 tool.Open Safe Backups Folder|Abrir pasta de c\u00f3pias seguras
 tooldesc.Open Safe Backups Folder|Abre a pasta com as c\u00f3pias seguras do jogo escolhido, se houver. Apaga l\u00e1, \u00e0 m\u00e3o, as c\u00f3pias antigas quando j\u00e1 n\u00e3o precisares delas.
+tool.Open Older Backup Folder|Abrir pasta de c\u00f3pia antiga
+tooldesc.Open Older Backup Folder|Abre a pasta de uma c\u00f3pia antiga do jogo escolhido (feita por Fazer backup agora, Restaurar, Importar ou antes de Jogar). S\u00f3 \u00e9 aberta; nada \u00e9 alterado.
 msg.safeNoGame|Escolha antes a pasta do jogo (a que tem o MicrosoftGame.Config e o .exe do jogo).
 msg.safeNoExe|O vicity.exe n\u00e3o est\u00e1 ao lado deste launcher ({0}). Nada foi alterado.
 msg.safeTimeout|O vicity.exe n\u00e3o respondeu em 15 minutos.
@@ -4380,6 +4325,10 @@ msg.safeSrcFolder|Uma pasta de save
 msg.safeSrcZip|Um zip de save
 msg.safeSrcInstall|Outra instala\u00e7\u00e3o (o vicity-engine.exe dela)
 msg.safeSrcBackup|Uma c\u00f3pia segura destes saves
+msg.safeSrcOlder|Uma c\u00f3pia antiga destes saves (s\u00f3 leitura)
+msg.safePickOlder|Escolha uma c\u00f3pia antiga dos saves do t\u00edtulo {0} (s\u00f3 \u00e9 lida):
+msg.safeNoOlder|N\u00e3o h\u00e1 nenhuma c\u00f3pia antiga dos saves do t\u00edtulo {0}.
+msg.safeOlderLinked|A c\u00f3pia antiga {0} n\u00e3o \u00e9 uma pasta alcan\u00e7ada sem um link (uma jun\u00e7\u00e3o ou link simb\u00f3lico), por isso n\u00e3o \u00e9 aberta.
 msg.safePickFolder|A pasta que cont\u00e9m o save (com pastas SARC... dentro)
 msg.safePickZip|Escolha um zip de save
 msg.safePickInstall|Escolha o vicity-engine.exe da outra instala\u00e7\u00e3o
@@ -4692,14 +4641,8 @@ tool.Fix Shaders|\u4fee\u590d\u7740\u8272\u5668
 tooldesc.Fix Shaders|\u5f53\u753b\u9762\u5f02\u5e38\u6216\u6e38\u620f\u5728\u52a0\u8f7d\u65f6\u5d29\u6e83\u65f6\uff0c\u628a\u7740\u8272\u5668\u7f13\u5b58\u79fb\u5230\u4e00\u8fb9\u3002\u4e0b\u6b21\u542f\u52a8\u4f1a\u91cd\u65b0\u7f16\u8bd1\u6240\u6709\u7740\u8272\u5668\u3002
 tool.Shader Cache Folder|\u7740\u8272\u5668\u7f13\u5b58\u6587\u4ef6\u5939
 tooldesc.Shader Cache Folder|\u5df2\u7f16\u8bd1\u7740\u8272\u5668\u7684\u5b58\u653e\u4f4d\u7f6e\uff08\u6570 GB\uff09\u3002\u9ed8\u8ba4\uff1aC \u76d8\u7684 %LOCALAPPDATA%\\vicity\\cache\u3002\u9009\u62e9\u53e6\u4e00\u4e2a\u9a71\u52a8\u5668\u4e0a\u7684\u6587\u4ef6\u5939\u5373\u53ef\u628a\u7f13\u5b58\u79fb\u8fc7\u53bb\uff1b\u662f\u79fb\u52a8\uff0c\u4e0d\u4f1a\u91cd\u65b0\u7f16\u8bd1\u3002
-tool.Import Save Folder|\u5bfc\u5165\u5b58\u6863\u6587\u4ef6\u5939
-tooldesc.Import Save Folder|\u9009\u62e9\u4e00\u4e2a\u5305\u542b\u4f60\u5b58\u6863\u7684\u6587\u4ef6\u5939\uff08\u672a\u538b\u7f29\uff09\uff1aSARC0000~... \u6587\u4ef6\u5939\uff0c\u6216\u5176\u4e0a\u5c42\u6587\u4ef6\u5939\uff08\u6574\u4e2a\u65e7\u5b89\u88c5\u7684 data \u6587\u4ef6\u5939\u4e5f\u53ef\u4ee5\uff09\u3002\u5f53\u524d\u5b58\u6863\u4f1a\u5148\u5907\u4efd\u3002
-tool.Import Save|\u5bfc\u5165\u5b58\u6863
-tooldesc.Import Save|\u9009\u62e9\u4e00\u4e2a\u5305\u542b\u4f60\u5b58\u6863\u7684 zip\uff08SARC0000~... \u6587\u4ef6\u5939\uff0c\u4efb\u610f\u5c42\u7ea7\uff09\uff0c\u6216\u53e6\u4e00\u4e2a\u5b89\u88c5\u7684 vicity-engine.exe \u4ee5\u590d\u5236\u5176\u5b58\u6863\u3002\u5f53\u524d\u5b58\u6863\u4f1a\u5148\u5907\u4efd\u3002
 tool.Reset All Settings|\u91cd\u7f6e\u6240\u6709\u8bbe\u7f6e
 tooldesc.Reset All Settings|\u628a\u6240\u6709\u542f\u52a8\u5668\u8bbe\u7f6e\u6062\u590d\u4e3a\u9ed8\u8ba4\u503c\uff08\u6e38\u620f\u6587\u4ef6\u5939\u3001\u7f13\u5b58\u6587\u4ef6\u5939\u548c\u4e3b\u9898\u4fdd\u6301\u4e0d\u53d8\uff09\u3002\u5728\u6e38\u620f\u4e2d\uff0cF10 > Controls > Reset \u4e5f\u4f1a\u6062\u590d\u6e38\u620f\u81ea\u8eab\u7684\u8bbe\u7f6e\u3002
-tool.Load Save Preset|\u8f7d\u5165\u9884\u8bbe\u5b58\u6863
-tooldesc.Load Save Preset|\u4ece ViCity \u9644\u5e26\u7684\u5b58\u6863\u5f00\u59cb\uff08saves\\presets\uff09\uff1a\u4e24\u4e2a\u524d\u671f\u5267\u60c5\u5b58\u6863\u3001\u4e00\u4e2a 70% \u5b58\u6863\u6216\u4e00\u4e2a 100% \u5b58\u6863\u3002\u5f53\u524d\u5b58\u6863\u4f1a\u5148\u5907\u4efd\u3002
 tool.Open Mods Folder|\u6253\u5f00 Mods \u6587\u4ef6\u5939
 tooldesc.Open Mods Folder|Mods\uff1a\u628a\u6a21\u7ec4\u7684 .dll \u6216 .asi \u653e\u5728\u8fd9\u91cc\uff1b\u4e0b\u6b21\u542f\u52a8\u6e38\u620f\u65f6\u52a0\u8f7d\uff08\u7cfb\u7edf > Mods \u53ef\u5168\u90e8\u5173\u95ed\uff09\u3002\u8bf7\u4ee5\u8fd9\u4e9b\u6587\u4ef6\u7684\u5f62\u5f0f\u5206\u4eab\u6a21\u7ec4\u3002
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -4842,6 +4785,8 @@ tool.Back Up Saves (safe)|\u5b89\u5168\u5907\u4efd\u5b58\u6863
 tooldesc.Back Up Saves (safe)|\u5c06\u6240\u9009\u6e38\u620f\u7684\u5b58\u6863\u590d\u5236\u5230\u65b0\u7684\u5b89\u5168\u5907\u4efd\u4e2d\uff0c\u5e76\u9010\u4e2a\u6587\u4ef6\u6821\u9a8c\u3002\u4e0d\u4f1a\u66f4\u6539\u6216\u5220\u9664\u4efb\u4f55\u5185\u5bb9\uff1b\u5907\u4efd\u4f1a\u4e00\u76f4\u4fdd\u7559\uff0c\u76f4\u5230\u4f60\u5728\u5176\u6587\u4ef6\u5939\u4e2d\u5220\u9664\u3002
 tool.Open Safe Backups Folder|\u6253\u5f00\u5b89\u5168\u5907\u4efd\u6587\u4ef6\u5939
 tooldesc.Open Safe Backups Folder|\u6253\u5f00\u6240\u9009\u6e38\u620f\u7684\u5b89\u5168\u5907\u4efd\u6240\u5728\u7684\u6587\u4ef6\u5939\uff08\u5982\u679c\u6709\uff09\u3002\u4e0d\u518d\u9700\u8981\u7684\u65e7\u5907\u4efd\u8bf7\u5728\u90a3\u91cc\u624b\u52a8\u5220\u9664\u3002
+tool.Open Older Backup Folder|\u6253\u5f00\u65e7\u5907\u4efd\u6587\u4ef6\u5939
+tooldesc.Open Older Backup Folder|\u6253\u5f00\u6240\u9009\u6e38\u620f\u7684\u4e00\u4e2a\u65e7\u5907\u4efd\u7684\u6587\u4ef6\u5939\uff08\u7531\u201c\u7acb\u5373\u5907\u4efd\u201d\u3001\u201c\u6062\u590d\u201d\u3001\u201c\u5bfc\u5165\u201d\u6216\u5728\u5f00\u59cb\u6e38\u620f\u524d\u521b\u5efa\uff09\u3002\u53ea\u4f1a\u6253\u5f00\uff0c\u4e0d\u4f1a\u66f4\u6539\u4efb\u4f55\u5185\u5bb9\u3002
 msg.safeNoGame|\u8bf7\u5148\u9009\u62e9\u6e38\u620f\u6587\u4ef6\u5939\uff08\u5305\u542b MicrosoftGame.Config \u548c\u6e38\u620f .exe \u7684\u6587\u4ef6\u5939\uff09\u3002
 msg.safeNoExe|\u6b64\u542f\u52a8\u5668\u65c1\u8fb9\u7f3a\u5c11 vicity.exe\uff08{0}\uff09\u3002\u6ca1\u6709\u505a\u4efb\u4f55\u66f4\u6539\u3002
 msg.safeTimeout|vicity.exe \u5728 15 \u5206\u949f\u5185\u6ca1\u6709\u54cd\u5e94\u3002
@@ -4884,6 +4829,10 @@ msg.safeSrcFolder|\u5b58\u6863\u6587\u4ef6\u5939
 msg.safeSrcZip|\u5b58\u6863 zip
 msg.safeSrcInstall|\u5176\u4ed6\u5b89\u88c5\uff08\u5176 vicity-engine.exe\uff09
 msg.safeSrcBackup|\u8fd9\u4e9b\u5b58\u6863\u7684\u5b89\u5168\u5907\u4efd
+msg.safeSrcOlder|\u8fd9\u4e9b\u5b58\u6863\u7684\u65e7\u5907\u4efd\uff08\u53ea\u8bfb\uff09
+msg.safePickOlder|\u9009\u62e9\u6807\u9898 {0} \u5b58\u6863\u7684\u4e00\u4e2a\u65e7\u5907\u4efd\uff08\u53ea\u8bfb\u53d6\uff09\uff1a
+msg.safeNoOlder|\u6807\u9898 {0} \u7684\u5b58\u6863\u6ca1\u6709\u65e7\u5907\u4efd\u3002
+msg.safeOlderLinked|\u65e7\u5907\u4efd {0} \u4e0d\u662f\u4e00\u4e2a\u4e0d\u7ecf\u94fe\u63a5\uff08\u8054\u63a5\u6216\u7b26\u53f7\u94fe\u63a5\uff09\u5c31\u80fd\u5230\u8fbe\u7684\u6587\u4ef6\u5939\uff0c\u56e0\u6b64\u4e0d\u4f1a\u6253\u5f00\u3002
 msg.safePickFolder|\u5305\u542b\u5b58\u6863\u7684\u6587\u4ef6\u5939\uff08\u5185\u542b SARC... \u6587\u4ef6\u5939\uff09
 msg.safePickZip|\u9009\u62e9\u5b58\u6863 zip
 msg.safePickInstall|\u9009\u62e9\u5176\u4ed6\u5b89\u88c5\u7684 vicity-engine.exe
@@ -5195,14 +5144,8 @@ tool.Fix Shaders|\u4fee\u5fa9\u8457\u8272\u5668
 tooldesc.Fix Shaders|\u7576\u756b\u9762\u7570\u5e38\u6216\u904a\u6232\u5728\u8f09\u5165\u6642\u5d29\u6f70\u6642\uff0c\u628a\u8457\u8272\u5668\u5feb\u53d6\u79fb\u5230\u4e00\u908a\u3002\u4e0b\u6b21\u555f\u52d5\u6703\u91cd\u65b0\u7de8\u8b6f\u6240\u6709\u8457\u8272\u5668\u3002
 tool.Shader Cache Folder|\u8457\u8272\u5668\u5feb\u53d6\u8cc7\u6599\u593e
 tooldesc.Shader Cache Folder|\u5df2\u7de8\u8b6f\u8457\u8272\u5668\u7684\u5b58\u653e\u4f4d\u7f6e\uff08\u6578 GB\uff09\u3002\u9810\u8a2d\uff1aC \u69fd\u7684 %LOCALAPPDATA%\\vicity\\cache\u3002\u9078\u64c7\u53e6\u4e00\u500b\u78c1\u789f\u6a5f\u4e0a\u7684\u8cc7\u6599\u593e\u5373\u53ef\u628a\u5feb\u53d6\u79fb\u904e\u53bb\uff1b\u662f\u79fb\u52d5\uff0c\u4e0d\u6703\u91cd\u65b0\u7de8\u8b6f\u3002
-tool.Import Save Folder|\u532f\u5165\u5b58\u6a94\u8cc7\u6599\u593e
-tooldesc.Import Save Folder|\u9078\u64c7\u4e00\u500b\u5305\u542b\u4f60\u5b58\u6a94\u7684\u8cc7\u6599\u593e\uff08\u672a\u58d3\u7e2e\uff09\uff1aSARC0000~... \u8cc7\u6599\u593e\uff0c\u6216\u5176\u4e0a\u5c64\u8cc7\u6599\u593e\uff08\u6574\u500b\u820a\u5b89\u88dd\u7684 data \u8cc7\u6599\u593e\u4e5f\u53ef\u4ee5\uff09\u3002\u76ee\u524d\u5b58\u6a94\u6703\u5148\u5099\u4efd\u3002
-tool.Import Save|\u532f\u5165\u5b58\u6a94
-tooldesc.Import Save|\u9078\u64c7\u4e00\u500b\u5305\u542b\u4f60\u5b58\u6a94\u7684 zip\uff08SARC0000~... \u8cc7\u6599\u593e\uff0c\u4efb\u610f\u5c64\u7d1a\uff09\uff0c\u6216\u53e6\u4e00\u500b\u5b89\u88dd\u7684 vicity-engine.exe \u4ee5\u8907\u88fd\u5176\u5b58\u6a94\u3002\u76ee\u524d\u5b58\u6a94\u6703\u5148\u5099\u4efd\u3002
 tool.Reset All Settings|\u91cd\u8a2d\u6240\u6709\u8a2d\u5b9a
 tooldesc.Reset All Settings|\u628a\u6240\u6709\u555f\u52d5\u5668\u8a2d\u5b9a\u6062\u5fa9\u70ba\u9810\u8a2d\u503c\uff08\u904a\u6232\u8cc7\u6599\u593e\u3001\u5feb\u53d6\u8cc7\u6599\u593e\u548c\u4e3b\u984c\u4fdd\u6301\u4e0d\u8b8a\uff09\u3002\u5728\u904a\u6232\u4e2d\uff0cF10 > Controls > Reset \u4e5f\u6703\u6062\u5fa9\u904a\u6232\u81ea\u8eab\u7684\u8a2d\u5b9a\u3002
-tool.Load Save Preset|\u8f09\u5165\u5b58\u6a94\u7bc4\u672c
-tooldesc.Load Save Preset|\u5f9e ViCity \u9644\u5e36\u7684\u5b58\u6a94\u958b\u59cb\uff08saves\\presets\uff09\uff1a\u5169\u500b\u524d\u671f\u5287\u60c5\u5b58\u6a94\u3001\u4e00\u500b 70% \u5b58\u6a94\u6216\u4e00\u500b 100% \u5b58\u6a94\u3002\u76ee\u524d\u5b58\u6a94\u6703\u5148\u5099\u4efd\u3002
 tool.Open Mods Folder|\u958b\u555f Mods \u8cc7\u6599\u593e
 tooldesc.Open Mods Folder|Mods\uff1a\u628a\u6a21\u7d44\u7684 .dll \u6216 .asi \u653e\u5728\u9019\u88e1\uff1b\u4e0b\u6b21\u555f\u52d5\u904a\u6232\u6642\u8f09\u5165\uff08\u7cfb\u7d71 > Mods \u53ef\u5168\u90e8\u95dc\u9589\uff09\u3002\u8acb\u4ee5\u9019\u4e9b\u6a94\u6848\u7684\u5f62\u5f0f\u5206\u4eab\u6a21\u7d44\u3002
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -5345,6 +5288,8 @@ tool.Back Up Saves (safe)|\u5b89\u5168\u5099\u4efd\u5b58\u6a94
 tooldesc.Back Up Saves (safe)|\u5c07\u6240\u9078\u904a\u6232\u7684\u5b58\u6a94\u8907\u88fd\u5230\u65b0\u7684\u5b89\u5168\u5099\u4efd\u4e2d\uff0c\u4e26\u9010\u4e00\u6a94\u6848\u9a57\u8b49\u3002\u4e0d\u6703\u8b8a\u66f4\u6216\u522a\u9664\u4efb\u4f55\u5167\u5bb9\uff1b\u5099\u4efd\u6703\u4e00\u76f4\u4fdd\u7559\uff0c\u76f4\u5230\u4f60\u5728\u5176\u8cc7\u6599\u593e\u4e2d\u522a\u9664\u3002
 tool.Open Safe Backups Folder|\u958b\u555f\u5b89\u5168\u5099\u4efd\u8cc7\u6599\u593e
 tooldesc.Open Safe Backups Folder|\u958b\u555f\u6240\u9078\u904a\u6232\u7684\u5b89\u5168\u5099\u4efd\u6240\u5728\u7684\u8cc7\u6599\u593e\uff08\u5982\u679c\u6709\uff09\u3002\u4e0d\u518d\u9700\u8981\u7684\u820a\u5099\u4efd\u8acb\u5728\u90a3\u88e1\u624b\u52d5\u522a\u9664\u3002
+tool.Open Older Backup Folder|\u958b\u555f\u820a\u5099\u4efd\u8cc7\u6599\u593e
+tooldesc.Open Older Backup Folder|\u958b\u555f\u6240\u9078\u904a\u6232\u7684\u4e00\u500b\u820a\u5099\u4efd\u7684\u8cc7\u6599\u593e\uff08\u7531\u300c\u7acb\u5373\u5099\u4efd\u300d\u3001\u300c\u9084\u539f\u300d\u3001\u300c\u532f\u5165\u300d\u6216\u5728\u958b\u59cb\u904a\u6232\u524d\u5efa\u7acb\uff09\u3002\u53ea\u6703\u958b\u555f\uff0c\u4e0d\u6703\u8b8a\u66f4\u4efb\u4f55\u5167\u5bb9\u3002
 msg.safeNoGame|\u8acb\u5148\u9078\u64c7\u904a\u6232\u8cc7\u6599\u593e\uff08\u5305\u542b MicrosoftGame.Config \u548c\u904a\u6232 .exe \u7684\u8cc7\u6599\u593e\uff09\u3002
 msg.safeNoExe|\u6b64\u555f\u52d5\u5668\u65c1\u908a\u7f3a\u5c11 vicity.exe\uff08{0}\uff09\u3002\u6c92\u6709\u505a\u4efb\u4f55\u8b8a\u66f4\u3002
 msg.safeTimeout|vicity.exe \u5728 15 \u5206\u9418\u5167\u6c92\u6709\u56de\u61c9\u3002
@@ -5387,6 +5332,10 @@ msg.safeSrcFolder|\u5b58\u6a94\u8cc7\u6599\u593e
 msg.safeSrcZip|\u5b58\u6a94 zip
 msg.safeSrcInstall|\u5176\u4ed6\u5b89\u88dd\uff08\u5176 vicity-engine.exe\uff09
 msg.safeSrcBackup|\u9019\u4e9b\u5b58\u6a94\u7684\u5b89\u5168\u5099\u4efd
+msg.safeSrcOlder|\u9019\u4e9b\u5b58\u6a94\u7684\u820a\u5099\u4efd\uff08\u552f\u8b80\uff09
+msg.safePickOlder|\u9078\u64c7\u6a19\u984c {0} \u5b58\u6a94\u7684\u4e00\u500b\u820a\u5099\u4efd\uff08\u53ea\u8b80\u53d6\uff09\uff1a
+msg.safeNoOlder|\u6a19\u984c {0} \u7684\u5b58\u6a94\u6c92\u6709\u820a\u5099\u4efd\u3002
+msg.safeOlderLinked|\u820a\u5099\u4efd {0} \u4e0d\u662f\u4e0d\u7d93\u9023\u7d50\uff08\u9023\u63a5\u9ede\u6216\u7b26\u865f\u9023\u7d50\uff09\u5c31\u80fd\u5230\u9054\u7684\u8cc7\u6599\u593e\uff0c\u56e0\u6b64\u4e0d\u6703\u958b\u555f\u3002
 msg.safePickFolder|\u5305\u542b\u5b58\u6a94\u7684\u8cc7\u6599\u593e\uff08\u5167\u542b SARC... \u8cc7\u6599\u593e\uff09
 msg.safePickZip|\u9078\u64c7\u5b58\u6a94 zip
 msg.safePickInstall|\u9078\u64c7\u5176\u4ed6\u5b89\u88dd\u7684 vicity-engine.exe
@@ -5699,14 +5648,8 @@ tool.Fix Shaders|\uc170\uc774\ub354 \ubcf5\uad6c
 tooldesc.Fix Shaders|\ud654\uba74\uc774 \uae68\uc838 \ubcf4\uc774\uac70\ub098 \uac8c\uc784\uc774 \ub85c\ub529 \uc911 \ud06c\ub798\uc2dc\ud560 \ub54c \uc170\uc774\ub354 \uce90\uc2dc\ub97c \ub530\ub85c \uce58\uc6cc \ub461\ub2c8\ub2e4. \ub2e4\uc74c \uc2e4\ud589 \ub54c \ubaa8\ub4e0 \uc170\uc774\ub354\ub97c \ub2e4\uc2dc \ucef4\ud30c\uc77c\ud569\ub2c8\ub2e4.
 tool.Shader Cache Folder|\uc170\uc774\ub354 \uce90\uc2dc \ud3f4\ub354
 tooldesc.Shader Cache Folder|\ucef4\ud30c\uc77c\ub41c \uc170\uc774\ub354\uac00 \uc800\uc7a5\ub418\ub294 \uc704\uce58\uc785\ub2c8\ub2e4(\uc218 GB). \uae30\ubcf8\uac12: C:\uc758 %LOCALAPPDATA%\\vicity\\cache. \ub2e4\ub978 \ub4dc\ub77c\uc774\ube0c\uc758 \ud3f4\ub354\ub97c \uace0\ub974\uba74 \uce90\uc2dc\uac00 \uadf8\ucabd\uc73c\ub85c \uc774\ub3d9\ud569\ub2c8\ub2e4. \uc774\ub3d9\ub9cc \ud558\uba70 \ub2e4\uc2dc \ucef4\ud30c\uc77c\ud558\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4.
-tool.Import Save Folder|\uc138\uc774\ube0c \ud3f4\ub354 \uac00\uc838\uc624\uae30
-tooldesc.Import Save Folder|\uc138\uc774\ube0c\uac00 \ub4e4\uc5b4 \uc788\ub294 \ud3f4\ub354(\uc555\ucd95\ud558\uc9c0 \uc54a\uc740 \uac83)\ub97c \uace0\ub985\ub2c8\ub2e4. SARC0000~... \ud3f4\ub354\uc774\uac70\ub098 \uadf8 \uc0c1\uc704 \ud3f4\ub354\uba74 \ub429\ub2c8\ub2e4(\uc608\uc804 \uc124\uce58\ubcf8\uc758 data \ud3f4\ub354 \uc804\uccb4\ub3c4 \uac00\ub2a5). \ud604\uc7ac \uc138\uc774\ube0c\ub294 \uba3c\uc800 \ubc31\uc5c5\ub429\ub2c8\ub2e4.
-tool.Import Save|\uc138\uc774\ube0c \uac00\uc838\uc624\uae30
-tooldesc.Import Save|\uc138\uc774\ube0c\uac00 \ub4e4\uc5b4 \uc788\ub294 zip(SARC0000~... \ud3f4\ub354\uac00 \uc5b4\ub290 \uae4a\uc774\uc5d0 \uc788\uc5b4\ub3c4 \ub428) \ub610\ub294 \ub2e4\ub978 \uc124\uce58\ubcf8\uc758 vicity-engine.exe\ub97c \uace8\ub77c \uadf8 \uc138\uc774\ube0c\ub97c \ubcf5\uc0ac\ud569\ub2c8\ub2e4. \ud604\uc7ac \uc138\uc774\ube0c\ub294 \uba3c\uc800 \ubc31\uc5c5\ub429\ub2c8\ub2e4.
 tool.Reset All Settings|\uc804\uccb4 \uc124\uc815 \ucd08\uae30\ud654
 tooldesc.Reset All Settings|\ubaa8\ub4e0 \ub7f0\ucc98 \uc124\uc815\uc744 \uae30\ubcf8\uac12\uc73c\ub85c \ub418\ub3cc\ub9bd\ub2c8\ub2e4(\uac8c\uc784 \ud3f4\ub354, \uce90\uc2dc \ud3f4\ub354, \ud14c\ub9c8\ub294 \uc720\uc9c0). \uac8c\uc784\uc5d0\uc11c F10 > Controls > Reset\uc744 \ub204\ub974\uba74 \uac8c\uc784 \uc790\uccb4 \uc124\uc815\ub3c4 \ub418\ub3cc\uc544\uac11\ub2c8\ub2e4.
-tool.Load Save Preset|\uc138\uc774\ube0c \ud504\ub9ac\uc14b
-tooldesc.Load Save Preset|ViCity\uc5d0 \ud3ec\ud568\ub41c \uc138\uc774\ube0c(saves\\presets) \uc911 \ud558\ub098\ub85c \uc2dc\uc791\ud569\ub2c8\ub2e4. \ucd08\ubc18 \uc2a4\ud1a0\ub9ac \uc138\uc774\ube0c 2\uac1c, \uc9c4\ud589\ub3c4 70% \uc138\uc774\ube0c, 100% \uc138\uc774\ube0c\uac00 \uc788\uc2b5\ub2c8\ub2e4. \ud604\uc7ac \uc138\uc774\ube0c\ub294 \uba3c\uc800 \ubc31\uc5c5\ub429\ub2c8\ub2e4.
 tool.Open Mods Folder|\ubaa8\ub4dc \ud3f4\ub354 \uc5f4\uae30
 tooldesc.Open Mods Folder|Mods: \ubaa8\ub4dc\uc758 .dll \ub610\ub294 .asi \ud30c\uc77c\uc744 \uc5ec\uae30\uc5d0 \ub123\uc73c\uc138\uc694. \ub2e4\uc74c\uc5d0 \uac8c\uc784\uc744 \uc2dc\uc791\ud560 \ub54c \ub85c\ub4dc\ub429\ub2c8\ub2e4(\uc2dc\uc2a4\ud15c > Mods\uc5d0\uc11c \uc804\ubd80 \ub04c \uc218 \uc788\uc74c). \ubaa8\ub4dc\ub294 \uc774 \ud30c\uc77c \ud615\ud0dc\ub85c \uacf5\uc720\ud558\uc138\uc694.
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -5849,6 +5792,8 @@ tool.Back Up Saves (safe)|\uc138\uc774\ube0c \uc548\uc804 \ubc31\uc5c5
 tooldesc.Back Up Saves (safe)|\uc120\ud0dd\ud55c \uac8c\uc784\uc758 \uc138\uc774\ube0c\ub97c \uc0c8 \uc548\uc804 \ubc31\uc5c5\uc5d0 \ubcf5\uc0ac\ud558\uace0 \ud30c\uc77c\ub9c8\ub2e4 \ud655\uc778\ud569\ub2c8\ub2e4. \uc544\ubb34\uac83\ub3c4 \ubc14\uafb8\uac70\ub098 \uc0ad\uc81c\ud558\uc9c0 \uc54a\uc73c\uba70, \ubc31\uc5c5\uc740 \ud3f4\ub354\uc5d0\uc11c \uc9c1\uc811 \uc0ad\uc81c\ud560 \ub54c\uae4c\uc9c0 \ub0a8\uc2b5\ub2c8\ub2e4.
 tool.Open Safe Backups Folder|\uc548\uc804 \ubc31\uc5c5 \ud3f4\ub354 \uc5f4\uae30
 tooldesc.Open Safe Backups Folder|\uc120\ud0dd\ud55c \uac8c\uc784\uc758 \uc548\uc804 \ubc31\uc5c5\uc774 \uc788\uc73c\uba74 \uadf8 \ud3f4\ub354\ub97c \uc5fd\ub2c8\ub2e4. \ub354 \uc774\uc0c1 \ud544\uc694 \uc5c6\ub294 \uc624\ub798\ub41c \ubc31\uc5c5\uc740 \uadf8\uacf3\uc5d0\uc11c \uc9c1\uc811 \uc0ad\uc81c\ud558\uc138\uc694.
+tool.Open Older Backup Folder|\uc774\uc804 \ubc31\uc5c5 \ud3f4\ub354 \uc5f4\uae30
+tooldesc.Open Older Backup Folder|\uc120\ud0dd\ud55c \uac8c\uc784\uc758 \uc774\uc804 \ubc31\uc5c5 \ud558\ub098\uc758 \ud3f4\ub354\ub97c \uc5fd\ub2c8\ub2e4 (\uc9c0\uae08 \ubc31\uc5c5, \ubcf5\uc6d0, \uac00\uc838\uc624\uae30 \ub610\ub294 \ud50c\ub808\uc774 \uc804\uc5d0 \ub9cc\ub4e4\uc5b4\uc9d0). \uc5f4\uae30\ub9cc \ud558\uba70 \uc544\ubb34\uac83\ub3c4 \ubc14\uafb8\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4.
 msg.safeNoGame|\uba3c\uc800 \uac8c\uc784 \ud3f4\ub354(MicrosoftGame.Config\uc640 \uac8c\uc784 .exe\uac00 \uc788\ub294 \ud3f4\ub354)\ub97c \uace0\ub974\uc138\uc694.
 msg.safeNoExe|\uc774 \ub7f0\ucc98 \uc606\uc5d0 vicity.exe\uac00 \uc5c6\uc2b5\ub2c8\ub2e4({0}). \uc544\ubb34\uac83\ub3c4 \ubc14\ub00c\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4.
 msg.safeTimeout|vicity.exe\uac00 15\ubd84 \uc548\uc5d0 \uc751\ub2f5\ud558\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4.
@@ -5891,6 +5836,10 @@ msg.safeSrcFolder|\uc138\uc774\ube0c \ud3f4\ub354
 msg.safeSrcZip|\uc138\uc774\ube0c zip
 msg.safeSrcInstall|\ub2e4\ub978 \uc124\uce58\ubcf8(\uadf8 vicity-engine.exe)
 msg.safeSrcBackup|\uc774 \uc138\uc774\ube0c\uc758 \uc548\uc804 \ubc31\uc5c5
+msg.safeSrcOlder|\uc774 \uc138\uc774\ube0c\uc758 \uc774\uc804 \ubc31\uc5c5 (\uc77d\uae30 \uc804\uc6a9)
+msg.safePickOlder|\ud0c0\uc774\ud2c0 {0} \uc138\uc774\ube0c\uc758 \uc774\uc804 \ubc31\uc5c5\uc744 \uc120\ud0dd\ud558\uc138\uc694 (\uc77d\uae30\ub9cc \ud568):
+msg.safeNoOlder|\ud0c0\uc774\ud2c0 {0} \uc138\uc774\ube0c\uc758 \uc774\uc804 \ubc31\uc5c5\uc774 \uc5c6\uc2b5\ub2c8\ub2e4.
+msg.safeOlderLinked|\uc774\uc804 \ubc31\uc5c5 {0}\uc740(\ub294) \ub9c1\ud06c(\uc815\uc158 \ub610\ub294 \uc2ec\ubcfc\ub9ad \ub9c1\ud06c) \uc5c6\uc774 \ub3c4\ub2ec\ud558\ub294 \ud3f4\ub354\uac00 \uc544\ub2c8\ubbc0\ub85c \uc5f4\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4.
 msg.safePickFolder|\uc138\uc774\ube0c\uac00 \ub4e4\uc5b4 \uc788\ub294 \ud3f4\ub354(\uc548\uc5d0 SARC... \ud3f4\ub354)
 msg.safePickZip|\uc138\uc774\ube0c zip \uace0\ub974\uae30
 msg.safePickInstall|\ub2e4\ub978 \uc124\uce58\ubcf8\uc758 vicity-engine.exe \uace0\ub974\uae30
@@ -6202,14 +6151,8 @@ tool.Fix Shaders|\u30b7\u30a7\u30fc\u30c0\u30fc\u3092\u4fee\u5fa9
 tooldesc.Fix Shaders|\u6620\u50cf\u304c\u5d29\u308c\u3066\u898b\u3048\u308b\u3068\u304d\u3084\u3001\u30b2\u30fc\u30e0\u304c\u8aad\u307f\u8fbc\u307f\u4e2d\u306b\u30af\u30e9\u30c3\u30b7\u30e5\u3059\u308b\u3068\u304d\u306b\u3001\u30b7\u30a7\u30fc\u30c0\u30fc\u30ad\u30e3\u30c3\u30b7\u30e5\u3092\u8107\u306b\u9000\u907f\u3057\u307e\u3059\u3002\u6b21\u56de\u8d77\u52d5\u6642\u306b\u3059\u3079\u3066\u3092\u518d\u30b3\u30f3\u30d1\u30a4\u30eb\u3057\u307e\u3059\u3002
 tool.Shader Cache Folder|\u30ad\u30e3\u30c3\u30b7\u30e5\u306e\u4fdd\u5b58\u5148
 tooldesc.Shader Cache Folder|\u30b3\u30f3\u30d1\u30a4\u30eb\u6e08\u307f\u30b7\u30a7\u30fc\u30c0\u30fc\u306e\u4fdd\u5b58\u5834\u6240\u3067\u3059\uff08\u6570 GB\uff09\u3002\u65e2\u5b9a: C: \u306e %LOCALAPPDATA%\\vicity\\cache\u3002\u5225\u306e\u30c9\u30e9\u30a4\u30d6\u306e\u30d5\u30a9\u30eb\u30c0\u3092\u9078\u3076\u3068\u30ad\u30e3\u30c3\u30b7\u30e5\u304c\u305d\u3053\u3078\u79fb\u52d5\u3057\u307e\u3059\u3002\u79fb\u52d5\u3059\u308b\u3060\u3051\u3067\u3001\u518d\u30b3\u30f3\u30d1\u30a4\u30eb\u306f\u3057\u307e\u305b\u3093\u3002
-tool.Import Save Folder|\u30bb\u30fc\u30d6\u30d5\u30a9\u30eb\u30c0\u3092\u53d6\u8fbc
-tooldesc.Import Save Folder|\u30bb\u30fc\u30d6\u304c\u5165\u3063\u3066\u3044\u308b\u30d5\u30a9\u30eb\u30c0\uff08zip \u3067\u306f\u306a\u3044\u3082\u306e\uff09\u3092\u9078\u3073\u307e\u3059\u3002SARC0000~... \u30d5\u30a9\u30eb\u30c0\u3001\u307e\u305f\u306f\u305d\u306e\u4e0a\u4f4d\u306e\u30d5\u30a9\u30eb\u30c0\u3067\u304b\u307e\u3044\u307e\u305b\u3093\uff08\u53e4\u3044\u30a4\u30f3\u30b9\u30c8\u30fc\u30eb\u306e data \u30d5\u30a9\u30eb\u30c0\u5168\u4f53\u3067\u3082\u53ef\uff09\u3002\u73fe\u5728\u306e\u30bb\u30fc\u30d6\u306f\u5148\u306b\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3055\u308c\u307e\u3059\u3002
-tool.Import Save|\u30bb\u30fc\u30d6\u3092\u53d6\u308a\u8fbc\u3080
-tooldesc.Import Save|\u30bb\u30fc\u30d6\u304c\u5165\u3063\u3066\u3044\u308b zip\uff08SARC0000~... \u30d5\u30a9\u30eb\u30c0\u306f\u3069\u306e\u968e\u5c64\u3067\u3082\u53ef\uff09\u3001\u307e\u305f\u306f\u5225\u306e\u30a4\u30f3\u30b9\u30c8\u30fc\u30eb\u306e vicity-engine.exe \u3092\u9078\u3093\u3067\u3001\u305d\u306e\u30bb\u30fc\u30d6\u3092\u30b3\u30d4\u30fc\u3057\u307e\u3059\u3002\u73fe\u5728\u306e\u30bb\u30fc\u30d6\u306f\u5148\u306b\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3055\u308c\u307e\u3059\u3002
 tool.Reset All Settings|\u5168\u8a2d\u5b9a\u3092\u30ea\u30bb\u30c3\u30c8
 tooldesc.Reset All Settings|\u30e9\u30f3\u30c1\u30e3\u30fc\u306e\u3059\u3079\u3066\u306e\u8a2d\u5b9a\u3092\u521d\u671f\u5024\u306b\u623b\u3057\u307e\u3059\uff08\u30b2\u30fc\u30e0\u30d5\u30a9\u30eb\u30c0\u3001\u30ad\u30e3\u30c3\u30b7\u30e5\u30d5\u30a9\u30eb\u30c0\u3001\u30c6\u30fc\u30de\u306f\u7dad\u6301\uff09\u3002\u30b2\u30fc\u30e0\u5185\u3067 F10 > Controls > Reset \u3092\u62bc\u3059\u3068\u3001\u30b2\u30fc\u30e0\u81ea\u8eab\u306e\u8a2d\u5b9a\u3082\u5143\u306b\u623b\u308a\u307e\u3059\u3002
-tool.Load Save Preset|\u30d7\u30ea\u30bb\u30c3\u30c8\u30bb\u30fc\u30d6
-tooldesc.Load Save Preset|ViCity \u306b\u540c\u68b1\u3055\u308c\u3066\u3044\u308b\u30bb\u30fc\u30d6\uff08saves\\presets\uff09\u304b\u3089\u59cb\u3081\u307e\u3059\u3002\u5e8f\u76e4\u30b9\u30c8\u30fc\u30ea\u30fc\u306e\u30bb\u30fc\u30d62\u3064\u3001\u9032\u884c\u5ea670%\u306e\u30bb\u30fc\u30d6\u3001100%\u306e\u30bb\u30fc\u30d6\u304c\u3042\u308a\u307e\u3059\u3002\u73fe\u5728\u306e\u30bb\u30fc\u30d6\u306f\u5148\u306b\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3055\u308c\u307e\u3059\u3002
 tool.Open Mods Folder|Mods\u30d5\u30a9\u30eb\u30c0\u3092\u958b\u304f
 tooldesc.Open Mods Folder|Mods: Mod \u306e .dll \u307e\u305f\u306f .asi \u30d5\u30a1\u30a4\u30eb\u3092\u3053\u3053\u306b\u7f6e\u3044\u3066\u304f\u3060\u3055\u3044\u3002\u6b21\u56de\u30b2\u30fc\u30e0\u3092\u8d77\u52d5\u3057\u305f\u3068\u304d\u306b\u8aad\u307f\u8fbc\u307e\u308c\u307e\u3059\uff08\u30b7\u30b9\u30c6\u30e0 > Mod \u3067\u3059\u3079\u3066\u30aa\u30d5\u306b\u3067\u304d\u307e\u3059\uff09\u3002Mod \u306f\u3053\u308c\u3089\u306e\u30d5\u30a1\u30a4\u30eb\u306e\u5f62\u3067\u5171\u6709\u3057\u3066\u304f\u3060\u3055\u3044\u3002
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -6352,6 +6295,8 @@ tool.Back Up Saves (safe)|\u30bb\u30fc\u30d6\u3092\u5b89\u5168\u30d0\u30c3\u30af
 tooldesc.Back Up Saves (safe)|\u9078\u629e\u4e2d\u306e\u30b2\u30fc\u30e0\u306e\u30bb\u30fc\u30d6\u3092\u65b0\u3057\u3044\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306b\u30b3\u30d4\u30fc\u3057\u3001\u30d5\u30a1\u30a4\u30eb\u3054\u3068\u306b\u78ba\u8a8d\u3057\u307e\u3059\u3002\u4f55\u3082\u5909\u66f4\u30fb\u524a\u9664\u3057\u307e\u305b\u3093\u3002\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306f\u30d5\u30a9\u30eb\u30c0\u3067\u524a\u9664\u3059\u308b\u307e\u3067\u6b8b\u308a\u307e\u3059\u3002
 tool.Open Safe Backups Folder|\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u30d5\u30a9\u30eb\u30c0\u3092\u958b\u304f
 tooldesc.Open Safe Backups Folder|\u9078\u629e\u4e2d\u306e\u30b2\u30fc\u30e0\u306e\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u304c\u3042\u308b\u30d5\u30a9\u30eb\u30c0\u30fc\u3092\u3001\u3042\u308c\u3070\u958b\u304d\u307e\u3059\u3002\u4e0d\u8981\u306b\u306a\u3063\u305f\u53e4\u3044\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306f\u305d\u3053\u3067\u624b\u52d5\u3067\u524a\u9664\u3057\u3066\u304f\u3060\u3055\u3044\u3002
+tool.Open Older Backup Folder|\u53e4\u3044\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306e\u30d5\u30a9\u30eb\u30c0\u30fc\u3092\u958b\u304f
+tooldesc.Open Older Backup Folder|\u9078\u629e\u4e2d\u306e\u30b2\u30fc\u30e0\u306e\u53e4\u3044\u30d0\u30c3\u30af\u30a2\u30c3\u30d7 1 \u3064\u306e\u30d5\u30a9\u30eb\u30c0\u30fc\u3092\u958b\u304d\u307e\u3059\uff08\u4eca\u3059\u3050\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3001\u5fa9\u5143\u3001\u30a4\u30f3\u30dd\u30fc\u30c8\u3001\u307e\u305f\u306f\u30d7\u30ec\u30a4\u524d\u306b\u4f5c\u6210\uff09\u3002\u958b\u304f\u3060\u3051\u3067\u3001\u4f55\u3082\u5909\u66f4\u3057\u307e\u305b\u3093\u3002
 msg.safeNoGame|\u5148\u306b\u30b2\u30fc\u30e0\u30d5\u30a9\u30eb\u30c0\uff08MicrosoftGame.Config \u3068\u30b2\u30fc\u30e0\u306e .exe \u304c\u3042\u308b\u30d5\u30a9\u30eb\u30c0\uff09\u3092\u9078\u3093\u3067\u304f\u3060\u3055\u3044\u3002
 msg.safeNoExe|\u3053\u306e\u30e9\u30f3\u30c1\u30e3\u30fc\u306e\u6a2a\u306b vicity.exe \u304c\u3042\u308a\u307e\u305b\u3093\uff08{0}\uff09\u3002\u4f55\u3082\u5909\u66f4\u3057\u3066\u3044\u307e\u305b\u3093\u3002
 msg.safeTimeout|vicity.exe \u304c 15 \u5206\u4ee5\u5185\u306b\u5fdc\u7b54\u3057\u307e\u305b\u3093\u3067\u3057\u305f\u3002
@@ -6394,6 +6339,10 @@ msg.safeSrcFolder|\u30bb\u30fc\u30d6\u30d5\u30a9\u30eb\u30c0
 msg.safeSrcZip|\u30bb\u30fc\u30d6\u306e zip
 msg.safeSrcInstall|\u5225\u306e\u30a4\u30f3\u30b9\u30c8\u30fc\u30eb\uff08\u305d\u306e vicity-engine.exe\uff09
 msg.safeSrcBackup|\u3053\u306e\u30bb\u30fc\u30d6\u306e\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7
+msg.safeSrcOlder|\u3053\u306e\u30bb\u30fc\u30d6\u306e\u53e4\u3044\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\uff08\u8aad\u307f\u53d6\u308a\u306e\u307f\uff09
+msg.safePickOlder|\u30bf\u30a4\u30c8\u30eb {0} \u306e\u30bb\u30fc\u30d6\u306e\u53e4\u3044\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3092\u9078\u3093\u3067\u304f\u3060\u3055\u3044\uff08\u8aad\u307f\u53d6\u308b\u3060\u3051\u3067\u3059\uff09\uff1a
+msg.safeNoOlder|\u30bf\u30a4\u30c8\u30eb {0} \u306e\u30bb\u30fc\u30d6\u306e\u53e4\u3044\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306f\u3042\u308a\u307e\u305b\u3093\u3002
+msg.safeOlderLinked|\u53e4\u3044\u30d0\u30c3\u30af\u30a2\u30c3\u30d7 {0} \u306f\u30ea\u30f3\u30af\uff08\u30b8\u30e3\u30f3\u30af\u30b7\u30e7\u30f3\u307e\u305f\u306f\u30b7\u30f3\u30dc\u30ea\u30c3\u30af\u30ea\u30f3\u30af\uff09\u3092\u7d4c\u7531\u305b\u305a\u306b\u305f\u3069\u308a\u7740\u3051\u308b\u30d5\u30a9\u30eb\u30c0\u30fc\u3067\u306f\u306a\u3044\u305f\u3081\u3001\u958b\u304d\u307e\u305b\u3093\u3002
 msg.safePickFolder|\u30bb\u30fc\u30d6\u304c\u5165\u3063\u305f\u30d5\u30a9\u30eb\u30c0\uff08\u4e2d\u306b SARC... \u30d5\u30a9\u30eb\u30c0\uff09
 msg.safePickZip|\u30bb\u30fc\u30d6\u306e zip \u3092\u9078\u629e
 msg.safePickInstall|\u5225\u306e\u30a4\u30f3\u30b9\u30c8\u30fc\u30eb\u306e vicity-engine.exe \u3092\u9078\u629e
@@ -6706,14 +6655,8 @@ tool.Fix Shaders|\u0418\u0441\u043f\u0440\u0430\u0432\u0438\u0442\u044c \u0448\u
 tooldesc.Fix Shaders|\u041e\u0442\u043a\u043b\u0430\u0434\u044b\u0432\u0430\u0435\u0442 \u043a\u044d\u0448 \u0448\u0435\u0439\u0434\u0435\u0440\u043e\u0432 \u0432 \u0441\u0442\u043e\u0440\u043e\u043d\u0443, \u0435\u0441\u043b\u0438 \u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0430 \u0432\u044b\u0433\u043b\u044f\u0434\u0438\u0442 \u0441\u043b\u043e\u043c\u0430\u043d\u043d\u043e\u0439 \u0438\u043b\u0438 \u0438\u0433\u0440\u0430 \u0432\u044b\u043b\u0435\u0442\u0430\u0435\u0442 \u043f\u0440\u0438 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0435. \u0421\u043b\u0435\u0434\u0443\u044e\u0449\u0438\u0439 \u0437\u0430\u043f\u0443\u0441\u043a \u043a\u043e\u043c\u043f\u0438\u043b\u0438\u0440\u0443\u0435\u0442 \u0432\u0441\u0451 \u0437\u0430\u043d\u043e\u0432\u043e.
 tool.Shader Cache Folder|\u041f\u0430\u043f\u043a\u0430 \u043a\u044d\u0448\u0430 \u0448\u0435\u0439\u0434\u0435\u0440\u043e\u0432
 tooldesc.Shader Cache Folder|\u0413\u0434\u0435 \u0445\u0440\u0430\u043d\u044f\u0442\u0441\u044f \u0441\u043a\u043e\u043c\u043f\u0438\u043b\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0435 \u0448\u0435\u0439\u0434\u0435\u0440\u044b (\u043d\u0435\u0441\u043a\u043e\u043b\u044c\u043a\u043e \u0413\u0411). \u041f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e: %LOCALAPPDATA%\\vicity\\cache \u043d\u0430 \u0434\u0438\u0441\u043a\u0435 C:. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043f\u0430\u043f\u043a\u0443 \u043d\u0430 \u0434\u0440\u0443\u0433\u043e\u043c \u0434\u0438\u0441\u043a\u0435, \u0447\u0442\u043e\u0431\u044b \u043f\u0435\u0440\u0435\u043d\u0435\u0441\u0442\u0438 \u043a\u044d\u0448 \u0442\u0443\u0434\u0430; \u043e\u043d \u043f\u0435\u0440\u0435\u043d\u043e\u0441\u0438\u0442\u0441\u044f, \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043a\u043e\u043c\u043f\u0438\u043b\u0438\u0440\u0443\u0435\u0442\u0441\u044f \u0437\u0430\u043d\u043e\u0432\u043e.
-tool.Import Save Folder|\u0418\u043c\u043f\u043e\u0440\u0442 \u043f\u0430\u043f\u043a\u0438 \u0441\u0435\u0439\u0432\u043e\u0432
-tooldesc.Import Save Folder|\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043f\u0430\u043f\u043a\u0443 (\u043d\u0435 \u0430\u0440\u0445\u0438\u0432) \u0441 \u0432\u0430\u0448\u0438\u043c \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435\u043c: \u043f\u0430\u043f\u043a\u0438 SARC0000~... \u0438\u043b\u0438 \u043f\u0430\u043f\u043a\u0443 \u0432\u044b\u0448\u0435 \u043d\u0438\u0445 (\u043f\u043e\u0434\u043e\u0439\u0434\u0451\u0442 \u043f\u0430\u043f\u043a\u0430 data \u0446\u0435\u043b\u043e\u0439 \u0441\u0442\u0430\u0440\u043e\u0439 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0438). \u0422\u0435\u043a\u0443\u0449\u0435\u0435 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435 \u0441\u043d\u0430\u0447\u0430\u043b\u0430 \u043a\u043e\u043f\u0438\u0440\u0443\u0435\u0442\u0441\u044f \u0432 \u0440\u0435\u0437\u0435\u0440\u0432.
-tool.Import Save|\u0418\u043c\u043f\u043e\u0440\u0442 \u0441\u0435\u0439\u0432\u0430
-tooldesc.Import Save|\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 zip \u0441 \u0432\u0430\u0448\u0438\u043c \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435\u043c (\u043f\u0430\u043f\u043a\u0438 SARC0000~... \u043d\u0430 \u043b\u044e\u0431\u043e\u0439 \u0433\u043b\u0443\u0431\u0438\u043d\u0435) \u0438\u043b\u0438 vicity-engine.exe \u0434\u0440\u0443\u0433\u043e\u0439 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0438, \u0447\u0442\u043e\u0431\u044b \u0441\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u0435\u0451 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435. \u0422\u0435\u043a\u0443\u0449\u0435\u0435 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435 \u0441\u043d\u0430\u0447\u0430\u043b\u0430 \u043a\u043e\u043f\u0438\u0440\u0443\u0435\u0442\u0441\u044f \u0432 \u0440\u0435\u0437\u0435\u0440\u0432.
 tool.Reset All Settings|\u0421\u0431\u0440\u043e\u0441 \u0432\u0441\u0435\u0445 \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a
 tooldesc.Reset All Settings|\u0412\u0441\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043b\u0430\u0443\u043d\u0447\u0435\u0440\u0430 \u0432\u043e\u0437\u0432\u0440\u0430\u0449\u0430\u044e\u0442\u0441\u044f \u043f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e (\u043f\u0430\u043f\u043a\u0430 \u0438\u0433\u0440\u044b, \u043f\u0430\u043f\u043a\u0430 \u043a\u044d\u0448\u0430 \u0438 \u0442\u0435\u043c\u0430 \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u044e\u0442\u0441\u044f). \u0412 \u0438\u0433\u0440\u0435 F10 > Controls > Reset \u0432\u043e\u0437\u0432\u0440\u0430\u0449\u0430\u0435\u0442 \u0438 \u0441\u043e\u0431\u0441\u0442\u0432\u0435\u043d\u043d\u044b\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u0438\u0433\u0440\u044b.
-tool.Load Save Preset|\u0413\u043e\u0442\u043e\u0432\u044b\u0435 \u0441\u0435\u0439\u0432\u044b
-tooldesc.Load Save Preset|\u041d\u0430\u0447\u043d\u0438\u0442\u0435 \u0441 \u043e\u0434\u043d\u043e\u0433\u043e \u0438\u0437 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439, \u043f\u043e\u0441\u0442\u0430\u0432\u043b\u044f\u0435\u043c\u044b\u0445 \u0441 ViCity (saves\\presets): \u0434\u0432\u0430 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u043d\u0430\u0447\u0430\u043b\u0430 \u0438\u0441\u0442\u043e\u0440\u0438\u0438, \u043d\u0430 70% \u0438\u043b\u0438 \u043d\u0430 100%. \u0422\u0435\u043a\u0443\u0449\u0435\u0435 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435 \u0441\u043d\u0430\u0447\u0430\u043b\u0430 \u043a\u043e\u043f\u0438\u0440\u0443\u0435\u0442\u0441\u044f \u0432 \u0440\u0435\u0437\u0435\u0440\u0432.
 tool.Open Mods Folder|\u041e\u0442\u043a\u0440\u044b\u0442\u044c \u043f\u0430\u043f\u043a\u0443 \u043c\u043e\u0434\u043e\u0432
 tooldesc.Open Mods Folder|\u041c\u043e\u0434\u044b: \u043f\u043e\u043b\u043e\u0436\u0438\u0442\u0435 \u0441\u044e\u0434\u0430 .dll \u0438\u043b\u0438 .asi \u043c\u043e\u0434\u0430; \u043e\u043d \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u0441\u044f \u043f\u0440\u0438 \u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0435\u043c \u0437\u0430\u043f\u0443\u0441\u043a\u0435 \u0438\u0433\u0440\u044b (\u0421\u0438\u0441\u0442\u0435\u043c\u0430 > \u041c\u043e\u0434\u044b \u043e\u0442\u043a\u043b\u044e\u0447\u0430\u0435\u0442 \u0432\u0441\u0435). \u0414\u0435\u043b\u0438\u0442\u0435\u0441\u044c \u043c\u043e\u0434\u0430\u043c\u0438 \u0432 \u0432\u0438\u0434\u0435 \u044d\u0442\u0438\u0445 \u0444\u0430\u0439\u043b\u043e\u0432.
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -6856,6 +6799,8 @@ tool.Back Up Saves (safe)|\u0411\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0430
 tooldesc.Back Up Saves (safe)|\u041a\u043e\u043f\u0438\u0440\u0443\u0435\u0442 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u0439 \u0438\u0433\u0440\u044b \u0432 \u043d\u043e\u0432\u0443\u044e \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0443\u044e \u043a\u043e\u043f\u0438\u044e, \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u043d\u0443\u044e \u0444\u0430\u0439\u043b \u0437\u0430 \u0444\u0430\u0439\u043b\u043e\u043c. \u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f \u0438 \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0435\u0442\u0441\u044f; \u043a\u043e\u043f\u0438\u0438 \u043e\u0441\u0442\u0430\u044e\u0442\u0441\u044f, \u043f\u043e\u043a\u0430 \u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u0438\u0442\u0435 \u0438\u0445 \u0432 \u0438\u0445 \u043f\u0430\u043f\u043a\u0435.
 tool.Open Safe Backups Folder|\u041f\u0430\u043f\u043a\u0430 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u0445 \u043a\u043e\u043f\u0438\u0439
 tooldesc.Open Safe Backups Folder|\u041e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442 \u043f\u0430\u043f\u043a\u0443 \u0441 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u043c\u0438 \u043a\u043e\u043f\u0438\u044f\u043c\u0438 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u0439 \u0438\u0433\u0440\u044b, \u0435\u0441\u043b\u0438 \u043e\u043d\u0438 \u0435\u0441\u0442\u044c. \u0421\u0442\u0430\u0440\u044b\u0435 \u043a\u043e\u043f\u0438\u0438 \u0443\u0434\u0430\u043b\u044f\u0439\u0442\u0435 \u0442\u0430\u043c \u0432\u0440\u0443\u0447\u043d\u0443\u044e, \u043a\u043e\u0433\u0434\u0430 \u043e\u043d\u0438 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0435 \u043d\u0443\u0436\u043d\u044b.
+tool.Open Older Backup Folder|\u041f\u0430\u043f\u043a\u0430 \u0441\u0442\u0430\u0440\u043e\u0439 \u043a\u043e\u043f\u0438\u0438
+tooldesc.Open Older Backup Folder|\u041e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442 \u043f\u0430\u043f\u043a\u0443 \u043e\u0434\u043d\u043e\u0439 \u0441\u0442\u0430\u0440\u043e\u0439 \u0440\u0435\u0437\u0435\u0440\u0432\u043d\u043e\u0439 \u043a\u043e\u043f\u0438\u0438 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u0439 \u0438\u0433\u0440\u044b (\u0441\u043e\u0437\u0434\u0430\u043d\u043d\u043e\u0439 \u043a\u043d\u043e\u043f\u043a\u0430\u043c\u0438 \u00ab\u0421\u043e\u0437\u0434\u0430\u0442\u044c \u043a\u043e\u043f\u0438\u044e\u00bb, \u00ab\u0412\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c\u00bb, \u00ab\u0418\u043c\u043f\u043e\u0440\u0442\u00bb \u0438\u043b\u0438 \u043f\u0435\u0440\u0435\u0434 \u0438\u0433\u0440\u043e\u0439). \u0422\u043e\u043b\u044c\u043a\u043e \u043e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442, \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043c\u0435\u043d\u044f\u0435\u0442.
 msg.safeNoGame|\u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0432\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043f\u0430\u043f\u043a\u0443 \u0438\u0433\u0440\u044b (\u0442\u0443, \u0433\u0434\u0435 MicrosoftGame.Config \u0438 .exe \u0438\u0433\u0440\u044b).
 msg.safeNoExe|\u0420\u044f\u0434\u043e\u043c \u0441 \u044d\u0442\u0438\u043c \u043b\u0430\u0443\u043d\u0447\u0435\u0440\u043e\u043c \u043d\u0435\u0442 vicity.exe ({0}). \u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u043e.
 msg.safeTimeout|vicity.exe \u043d\u0435 \u043e\u0442\u0432\u0435\u0442\u0438\u043b \u0437\u0430 15 \u043c\u0438\u043d\u0443\u0442.
@@ -6898,6 +6843,10 @@ msg.safeSrcFolder|\u041f\u0430\u043f\u043a\u0430 \u0441\u043e\u0445\u0440\u0430\
 msg.safeSrcZip|Zip \u0441 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435\u043c
 msg.safeSrcInstall|\u0414\u0440\u0443\u0433\u0430\u044f \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0430 (\u0435\u0451 vicity-engine.exe)
 msg.safeSrcBackup|\u0411\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f \u044d\u0442\u0438\u0445 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439
+msg.safeSrcOlder|\u0421\u0442\u0430\u0440\u0430\u044f \u0440\u0435\u0437\u0435\u0440\u0432\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f \u044d\u0442\u0438\u0445 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439 (\u0442\u043e\u043b\u044c\u043a\u043e \u0447\u0442\u0435\u043d\u0438\u0435)
+msg.safePickOlder|\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u0441\u0442\u0430\u0440\u0443\u044e \u0440\u0435\u0437\u0435\u0440\u0432\u043d\u0443\u044e \u043a\u043e\u043f\u0438\u044e \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439 \u0438\u0433\u0440\u044b {0} (\u0442\u043e\u043b\u044c\u043a\u043e \u0447\u0442\u0435\u043d\u0438\u0435):
+msg.safeNoOlder|\u0421\u0442\u0430\u0440\u044b\u0445 \u0440\u0435\u0437\u0435\u0440\u0432\u043d\u044b\u0445 \u043a\u043e\u043f\u0438\u0439 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439 \u0438\u0433\u0440\u044b {0} \u043d\u0435\u0442.
+msg.safeOlderLinked|\u0421\u0442\u0430\u0440\u0430\u044f \u0440\u0435\u0437\u0435\u0440\u0432\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f {0} \u2014 \u043d\u0435 \u043f\u0430\u043f\u043a\u0430, \u0434\u043e\u0441\u0442\u0443\u043f\u043d\u0430\u044f \u0431\u0435\u0437 \u0441\u0441\u044b\u043b\u043a\u0438 (\u0441\u043e\u0435\u0434\u0438\u043d\u0435\u043d\u0438\u044f \u0438\u043b\u0438 \u0441\u0438\u043c\u0432\u043e\u043b\u0438\u0447\u0435\u0441\u043a\u043e\u0439 \u0441\u0441\u044b\u043b\u043a\u0438), \u043f\u043e\u044d\u0442\u043e\u043c\u0443 \u043e\u043d\u0430 \u043d\u0435 \u043e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442\u0441\u044f.
 msg.safePickFolder|\u041f\u0430\u043f\u043a\u0430 \u0441 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435\u043c (\u0432\u043d\u0443\u0442\u0440\u0438 \u043f\u0430\u043f\u043a\u0438 SARC...)
 msg.safePickZip|\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 zip \u0441 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435\u043c
 msg.safePickInstall|\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 vicity-engine.exe \u0434\u0440\u0443\u0433\u043e\u0439 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0438
@@ -7209,14 +7158,8 @@ tool.Fix Shaders|Shader reparieren
 tooldesc.Fix Shaders|Legt den Shader-Cache beiseite, wenn das Bild kaputt aussieht oder das Spiel beim Laden abst\u00fcrzt. Der n\u00e4chste Start kompiliert alles neu.
 tool.Shader Cache Folder|Shader-Cache-Ordner
 tooldesc.Shader Cache Folder|Wo die kompilierten Shader liegen (mehrere GB). Standard: %LOCALAPPDATA%\\vicity\\cache auf C:. W\u00e4hle einen Ordner auf einem anderen Laufwerk, um den Cache dorthin zu verschieben; er wird verschoben, nichts wird neu kompiliert.
-tool.Import Save Folder|Save-Ordner-Import
-tooldesc.Import Save Folder|W\u00e4hle einen Ordner (nicht gezippt) mit deinem Save: die SARC0000~...-Ordner oder einen Ordner dar\u00fcber (der Datenordner einer ganzen alten Installation geht auch). Dein jetziger Save wird vorher gesichert.
-tool.Import Save|Save importieren
-tooldesc.Import Save|W\u00e4hle eine zip mit deinem Save (die SARC0000~...-Ordner, in beliebiger Tiefe) oder die vicity-engine.exe einer anderen Installation, um deren Save zu kopieren. Dein aktueller Save wird vorher gesichert.
 tool.Reset All Settings|Alles zur\u00fccksetzen
 tooldesc.Reset All Settings|Jede Launcher-Einstellung zur\u00fcck auf Standard (Spielordner, Cache-Ordner und Design bleiben). Im Spiel setzt F10 > Controls > Reset auch die eigenen Einstellungen des Spiels zur\u00fcck.
-tool.Load Save Preset|Save-Preset laden
-tooldesc.Load Save Preset|Starte mit einem der mit ViCity gelieferten Saves (saves\\presets): zwei Saves vom Story-Anfang, ein 70-%-Save oder ein 100-%-Save. Dein jetziger Save wird vorher gesichert.
 tool.Open Mods Folder|Mods-Ordner \u00f6ffnen
 tooldesc.Open Mods Folder|Mods: Leg die .dll oder .asi einer Mod hier ab; sie l\u00e4dt beim n\u00e4chsten Spielstart (System > Mods schaltet alle aus). Teile Mods als diese Dateien.
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -7359,6 +7302,8 @@ tool.Back Up Saves (safe)|Saves sicher sichern
 tooldesc.Back Up Saves (safe)|Kopiert die Saves des gew\u00e4hlten Spiels in ein neues sicheres Backup, Datei f\u00fcr Datei gepr\u00fcft. Nichts wird ge\u00e4ndert oder gel\u00f6scht; die Backups bleiben, bis du sie in ihrem Ordner l\u00f6schst.
 tool.Open Safe Backups Folder|Ordner der sicheren Backups
 tooldesc.Open Safe Backups Folder|\u00d6ffnet den Ordner mit den sicheren Backups des gew\u00e4hlten Spiels, wenn es welche gibt. L\u00f6sche dort alte Backups von Hand, wenn du sie nicht mehr brauchst.
+tool.Open Older Backup Folder|Ordner eines \u00e4lteren Backups
+tooldesc.Open Older Backup Folder|\u00d6ffnet den Ordner eines \u00e4lteren Backups des gew\u00e4hlten Spiels (erstellt von Jetzt sichern, Wiederherstellen, Importieren oder vor dem Spielen). Er wird nur ge\u00f6ffnet; nichts wird ge\u00e4ndert.
 msg.safeNoGame|W\u00e4hle zuerst den Spielordner (den mit MicrosoftGame.Config und der .exe des Spiels).
 msg.safeNoExe|vicity.exe fehlt neben diesem Launcher ({0}). Nichts wurde ge\u00e4ndert.
 msg.safeTimeout|vicity.exe hat innerhalb von 15 Minuten nicht geantwortet.
@@ -7401,6 +7346,10 @@ msg.safeSrcFolder|Ein Save-Ordner
 msg.safeSrcZip|Eine Save-zip
 msg.safeSrcInstall|Eine andere Installation (ihre vicity-engine.exe)
 msg.safeSrcBackup|Ein sicheres Backup dieser Saves
+msg.safeSrcOlder|Ein \u00e4lteres Backup dieser Saves (nur lesen)
+msg.safePickOlder|W\u00e4hle ein \u00e4lteres Backup der Saves von Titel {0} (wird nur gelesen):
+msg.safeNoOlder|Es gibt kein \u00e4lteres Backup der Saves von Titel {0}.
+msg.safeOlderLinked|Das \u00e4ltere Backup {0} ist kein Ordner, der ohne Verkn\u00fcpfung (Junction oder symbolischer Link) erreicht wird, und wird daher nicht ge\u00f6ffnet.
 msg.safePickFolder|Der Ordner mit dem Save (SARC...-Ordner darin)
 msg.safePickZip|W\u00e4hle eine Save-zip
 msg.safePickInstall|W\u00e4hle die vicity-engine.exe der anderen Installation
@@ -7703,14 +7652,8 @@ tool.Fix Shaders|Shader'lar\u0131 Onar
 tooldesc.Fix Shaders|G\u00f6r\u00fcnt\u00fc bozuk g\u00f6r\u00fcnd\u00fc\u011f\u00fcnde veya oyun y\u00fcklenirken \u00e7\u00f6kt\u00fc\u011f\u00fcnde shader \u00f6nbelle\u011fini kenara ta\u015f\u0131r. Sonraki a\u00e7\u0131l\u0131\u015f her \u015feyi yeniden derler.
 tool.Shader Cache Folder|Shader \u00d6nbelle\u011fi
 tooldesc.Shader Cache Folder|Derlenmi\u015f shader'lar\u0131n sakland\u0131\u011f\u0131 yer (birka\u00e7 GB). Varsay\u0131lan: C: \u00fczerinde %LOCALAPPDATA%\\vicity\\cache. \u00d6nbelle\u011fi ta\u015f\u0131mak i\u00e7in ba\u015fka bir s\u00fcr\u00fcc\u00fcde klas\u00f6r se\u00e7; ta\u015f\u0131n\u0131r, hi\u00e7bir \u015fey yeniden derlenmez.
-tool.Import Save Folder|Kay\u0131t Klas\u00f6r\u00fc Al
-tooldesc.Import Save Folder|Kayd\u0131n\u0131 i\u00e7eren bir klas\u00f6r se\u00e7 (zip de\u011fil): SARC0000~... klas\u00f6rleri ya da bunlar\u0131n \u00fcst\u00fcndeki bir klas\u00f6r (eski bir kurulumun t\u00fcm veri klas\u00f6r\u00fc de olur). \u015eu anki kayd\u0131n \u00f6nce yedeklenir.
-tool.Import Save|Kay\u0131t \u0130\u00e7e Aktar
-tooldesc.Import Save|Kayd\u0131n\u0131 i\u00e7eren bir zip (SARC0000~... klas\u00f6rleri, herhangi bir derinlikte) ya da kayd\u0131n\u0131 kopyalamak i\u00e7in ba\u015fka bir kurulumun vicity-engine.exe dosyas\u0131n\u0131 se\u00e7. Mevcut kayd\u0131n \u00f6nce yedeklenir.
 tool.Reset All Settings|T\u00fcm Ayarlar\u0131 S\u0131f\u0131rla
 tooldesc.Reset All Settings|Her ba\u015flat\u0131c\u0131 ayar\u0131 varsay\u0131lana d\u00f6ner (oyun klas\u00f6r\u00fc, \u00f6nbellek klas\u00f6r\u00fc ve tema kal\u0131r). Oyunda F10 > Controls > Reset oyunun kendi ayarlar\u0131n\u0131 da geri getirir.
-tool.Load Save Preset|Haz\u0131r Kay\u0131t Y\u00fckle
-tooldesc.Load Save Preset|ViCity ile gelen kay\u0131tlardan birinden ba\u015fla (saves\\presets): iki erken hik\u00e2ye kayd\u0131, bir %70 kay\u0131t veya bir %100 kay\u0131t. \u015eu anki kayd\u0131n \u00f6nce yedeklenir.
 tool.Open Mods Folder|Mod Klas\u00f6r\u00fcn\u00fc A\u00e7
 tooldesc.Open Mods Folder|Modlar: bir modun .dll veya .asi dosyas\u0131n\u0131 buraya koy; oyun bir sonraki a\u00e7\u0131l\u0131\u015f\u0131nda y\u00fcklenir (Sistem > Modlar hepsini kapat\u0131r). Modlar\u0131 bu dosyalar olarak payla\u015f.
 tool.AMD Fluid Motion Frames|AMD Fluid Motion Frames
@@ -7860,6 +7803,8 @@ tool.Back Up Saves (safe)|Kay\u0131tlar\u0131 g\u00fcvenli yedekle
 tooldesc.Back Up Saves (safe)|Se\u00e7ili oyunun kay\u0131tlar\u0131n\u0131 dosya dosya do\u011frulanan yeni bir g\u00fcvenli yede\u011fe kopyalar. Hi\u00e7bir \u015fey de\u011fi\u015ftirilmez veya silinmez; yedekler siz klas\u00f6r\u00fcnde silene kadar kal\u0131r.
 tool.Open Safe Backups Folder|G\u00fcvenli yedekler klas\u00f6r\u00fc
 tooldesc.Open Safe Backups Folder|Se\u00e7ili oyunun g\u00fcvenli yedeklerinin bulundu\u011fu klas\u00f6r\u00fc, varsa, a\u00e7ar. Art\u0131k gerekmeyen eski yedekleri orada elle sil.
+tool.Open Older Backup Folder|Eski yedek klas\u00f6r\u00fcn\u00fc a\u00e7
+tooldesc.Open Older Backup Folder|Se\u00e7ili oyunun eski bir yede\u011finin klas\u00f6r\u00fcn\u00fc a\u00e7ar (\u015eimdi yedekle, Geri y\u00fckle, \u0130\u00e7e aktar ile veya oynamadan \u00f6nce olu\u015fturulmu\u015f). Yaln\u0131zca a\u00e7\u0131l\u0131r; hi\u00e7bir \u015fey de\u011fi\u015ftirilmez.
 msg.safeNoGame|\u00d6nce oyun klas\u00f6r\u00fcn\u00fc se\u00e7in (MicrosoftGame.Config ve oyunun .exe dosyas\u0131n\u0131n bulundu\u011fu klas\u00f6r).
 msg.safeNoExe|vicity.exe bu ba\u015flat\u0131c\u0131n\u0131n yan\u0131nda yok ({0}). Hi\u00e7bir \u015fey de\u011fi\u015ftirilmedi.
 msg.safeTimeout|vicity.exe 15 dakika i\u00e7inde yan\u0131t vermedi.
@@ -7902,6 +7847,10 @@ msg.safeSrcFolder|Bir kay\u0131t klas\u00f6r\u00fc
 msg.safeSrcZip|Bir kay\u0131t zip'i
 msg.safeSrcInstall|Ba\u015fka bir kurulum (onun vicity-engine.exe dosyas\u0131)
 msg.safeSrcBackup|Bu kay\u0131tlar\u0131n g\u00fcvenli bir yede\u011fi
+msg.safeSrcOlder|Bu kay\u0131tlar\u0131n eski bir yede\u011fi (salt okunur)
+msg.safePickOlder|{0} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131ndan eski bir yedek se\u00e7in (yaln\u0131zca okunur):
+msg.safeNoOlder|{0} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131n\u0131n eski bir yede\u011fi yok.
+msg.safeOlderLinked|Eski yedek {0}, ba\u011flant\u0131 (ba\u011flant\u0131 noktas\u0131 veya sembolik ba\u011flant\u0131) olmadan ula\u015f\u0131lan bir klas\u00f6r de\u011fil, bu y\u00fczden a\u00e7\u0131lm\u0131yor.
 msg.safePickFolder|Kayd\u0131 i\u00e7eren klas\u00f6r (i\u00e7inde SARC... klas\u00f6rleri)
 msg.safePickZip|Bir kay\u0131t zip'i se\u00e7in
 msg.safePickInstall|Di\u011fer kurulumun vicity-engine.exe dosyas\u0131n\u0131 se\u00e7in
@@ -9934,13 +9883,11 @@ Add-Tool $pTo 'Shader Cache Folder' "Where the compiled shaders are kept (severa
     Show-Msg "The shader cache is now in $new." | Out-Null
     Update-Status $true
 }
-Add-Tool $pTo 'Import Save Folder' "Pick a folder (not zipped) that holds your save: the SARC0000~... folders, or a folder above them (a whole old install's data folder works). The save you have now is backed up first." { Read-Form; if (-not (Set-Title $s.GameDir)) { Show-Msg 'Pick the game folder first.' 'OK' 'Warning' | Out-Null; return }; $fd = New-Object Windows.Forms.FolderBrowserDialog -Property @{ Description = 'The folder that holds your save (SARC... folders inside)' }; if ($fd.ShowDialog() -eq 'OK') { Import-SaveFrom $fd.SelectedPath $false } }
-Add-Tool $pTo 'Import Save' "Pick a zip holding your save (the SARC0000~... folders, at any depth), or the vicity-engine.exe of another install to copy its save. Your current save is backed up first." { Read-Form; Import-Save }
 Add-Tool $pTo 'Compare Saves' "Compare a save folder, a zip, another install or a safe backup with the saves of the selected game. Nothing changes until you tick story slots and confirm: they are then added as new versions beside yours, after a new safe backup. Nothing is replaced or deleted." { Read-Form; Open-SavesCompare }
 Add-Tool $pTo 'Back Up Saves (safe)' "Copy the saves of the selected game into a new safe backup, checked file by file. Nothing is changed or deleted; the backups stay until you delete them in their folder." { Read-Form; Backup-SavesSafe }
 Add-Tool $pTo 'Open Safe Backups Folder' "Open the folder with the safe backups of the selected game, when there are any. Delete old backups there by hand when you no longer need them." { Read-Form; Open-SavesBackupFolder }
+Add-Tool $pTo 'Open Older Backup Folder' "Open the folder of one older backup of the selected game (made by Back up now, Restore, Import or before a Play). It is only opened; nothing is changed." { Read-Form; Open-SavesOlderFolder }
 Add-Tool $pTo 'Reset All Settings' "Every launcher setting back to its default (the game folder, cache folder and theme stay). In the game, F10 > Controls > Reset puts the game's own settings back too." { if ((Show-Msg (TL 'msg.resetAll' 'Put every launcher setting back to its default? (Game folder, cache folder and theme stay.)') 'YesNo' 'Question') -ne 'Yes') { return }; $keepK = 'GameDir', 'CacheDir', 'Shortcut', 'SmoothOnce', 'CrashSeen', 'Theme', 'Language', 'ShaderOptSeen'; foreach ($k in $Defaults.Keys) { if ($keepK -notcontains $k) { $s[$k] = $Defaults[$k] } }; if ($boxes) { foreach ($k in @($boxes.Keys)) { if ($s.Contains($k)) { Set-Val $k } } }; if ($xt) { $xt.Text = $s.Extra }; Save-Settings $s; Show-Tier; Show-Msg (TL 'msg.resetAllDone' 'All launcher settings are back to their defaults.') | Out-Null }
-Add-Tool $pTo 'Load Save Preset' "Start from one of the saves shipped with ViCity (saves\presets): two early-story saves, a 70% save or a 100% save. Your save now is backed up first." { Read-Form; Load-SavePreset }
 Add-Tool $pTo 'Open Mods Folder' "Mods: put a mod's .dll or .asi here; it loads the next time the game starts (System > Mods turns them all off). Share mods as these files." { New-Item -ItemType Directory -Force "$Root\mods" | Out-Null; Start-Process "$Root\mods" }
 Add-Tool $pTo 'AMD Fluid Motion Frames' "AMD Fluid Motion Frames is the graphics driver's own frame generation: only AMD Software (Adrenalin) turns it on (Gaming > Graphics > AMD Fluid Motion Frames). This opens AMD Software. Set Frame generation Off here while it is on (two generators at once smear)." { $a = @("$env:ProgramFiles\AMD\CNext\CNext\RadeonSoftware.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1; if ($a) { Start-Process $a } else { Show-Msg 'AMD Software (Adrenalin) was not found. Install it from amd.com to use AMD Fluid Motion Frames.' 'OK' 'Information' | Out-Null } }
 Add-Tool $pTo 'Open Logs' "Every run writes a log and the exact settings it used. Attach these when reporting a problem." { New-Item -ItemType Directory -Force "$Root\logs" | Out-Null; Start-Process "$Root\logs" }

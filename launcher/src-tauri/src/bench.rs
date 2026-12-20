@@ -227,7 +227,7 @@ pub fn is_story_slot(name: &str) -> bool {
 }
 
 /// `Player~...` or `SettingsProfileSettings~...`: the player's profile beside the story's slots. A save preset
-/// holds story slots only, so the profile is always the player's own (the Benchmark, Tune and Load Save Preset).
+/// holds story slots only, so the profile is always the player's own (the Benchmark and Tune).
 pub fn is_profile(name: &str) -> bool {
     name.starts_with("Player~") || name.starts_with("SettingsProfileSettings~")
 }

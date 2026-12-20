@@ -1,5 +1,4 @@
-//! Saves: what each story slot holds, read from the game's own save files,
-//! and backups the player can make, restore and delete; import and export.
+//! Saves: what each story slot holds, read from the game's own save files, and the older backups (read only).
 //!
 //! A slot is a connected-storage container folder (`SARC0003~<hash>`) with
 //! numbered versions (`v7`), each holding "Save Game Data" as file `0`: the
@@ -17,25 +16,23 @@
 //!   0x15C  u32 the slot's number (0-14 manual saves, 15 the Autosave)
 //! ```
 //!
-//! Nothing here writes into a save: backups, restores and imports copy whole
-//! folders, and every restore or import keeps what it replaces as a backup.
+//! Nothing here writes anything. The older backups (`backups\<time>`, made by the Back up now the launcher had
+//! before Compare, Back up and Add, and `auto-backups\save-<time>`, made by Play) are listed here and compared or
+//! shown in their folder through `savesafe`; restoring, importing, exporting and deleting were retired with them.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fetch::{self, Existing, R, TempDir};
 use crate::i18n::tr;
 
 const HEADER: usize = 0x170;
 const STORY: u32 = 1;
-/// The one player of the title's saves (as the engine keeps them).
-const USER: &str = "0009000000000001";
-/// The note an own backup keeps beside the saves (what it was made for).
+/// The note an older own backup keeps beside the saves (what it was made for).
 const NOTE: &str = "vicity-backup.txt";
-/// The notes the launcher writes there (English in the file; the window gets them in the player's language).
+/// The notes the launcher wrote there (English in the file; the window gets them in the player's language).
 const NOTE_RESTORE: &str = "Before restoring"; // i18n-ignore
 const NOTE_IMPORT: &str = "Before an import"; // i18n-ignore
 const NOTE_PRESET: &str = "Before loading a preset"; // i18n-ignore
@@ -63,13 +60,13 @@ pub struct Slot {
     pub saved: u64,
 }
 
-/// A copy of the saves.
+/// An older copy of the saves (read only: compared, or shown in its folder).
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Backup {
-    /// The folder's name, what restore and delete name it by.
+    /// The folder's name, what Compare and Open folder name it by.
     pub id: String,
-    /// "play": made before a Play (the newest 3 are kept); "own": made here (kept until deleted).
+    /// "play": made before a Play (the newest 3 are kept); "own": made by the older Back up now, Restore or Import.
     pub kind: String,
     /// What it was made for ("Before restoring", ...); "" for none.
     pub note: String,
@@ -158,13 +155,19 @@ pub(crate) fn is_slot_dir(name: &str) -> bool {
     })
 }
 
-/// Folders kept beside the saves that hold other copies of them: the backups,
-/// and what a restore or import set aside. A folder of a title's data (what
+/// Folders kept beside the saves that hold other copies of them: the backups (older and safe ones, and what is
+/// being made in `save-backups`), and what an older restore or import set aside. A folder of a title's data (what
 /// Open folder shows) holds them; only its `saves` are the saves.
 fn beside_saves(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     // (`.jaxe-`: set aside by a launcher from before the rename to ViCity.)
-    n == "backups" || n == "auto-backups" || n.contains(".vicity-") || n.contains(".jaxe-")
+    n == "backups"
+        || n == "auto-backups"
+        || n == crate::savesafe::AREA
+        || n == "vicity-tune"
+        || n.starts_with("save-backup-")
+        || n.contains(".vicity-")
+        || n.contains(".jaxe-")
 }
 
 /// The save folders (`SARC0003~...`, `Player~...`) under `dir`, a few levels
@@ -217,7 +220,8 @@ fn title_dir(root: &Path, title_id: &str) -> PathBuf {
     root.join("data").join(title_id)
 }
 
-fn is_stamp(s: &str) -> bool {
+/// `yyyyMMdd-HHmmss`: an older backup's name (with `save-` before it for Play's).
+pub(crate) fn is_stamp(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 15
         && b[8] == b'-'
@@ -226,7 +230,17 @@ fn is_stamp(s: &str) -> bool {
             .all(|(i, c)| i == 8 || c.is_ascii_digit())
 }
 
-/// The saves and every backup, newest backup first.
+/// The folder (beside `saves`) an older backup of `kind` named `id` is kept in, when `id` is such a name: `backups`
+/// for "own", `auto-backups` for "play". Nothing else can be named.
+pub(crate) fn older_area(kind: &str, id: &str) -> Option<&'static str> {
+    match kind {
+        "own" if is_stamp(id) => Some("backups"),
+        "play" if id.strip_prefix("save-").is_some_and(is_stamp) => Some("auto-backups"),
+        _ => None,
+    }
+}
+
+/// The saves and every older backup, newest backup first. Reads only.
 pub fn list(root: &Path, title_id: &str) -> Saves {
     let dir = title_dir(root, title_id);
     let mut backups = Vec::new();
@@ -237,7 +251,7 @@ pub fn list(root: &Path, title_id: &str) -> Saves {
         for e in rd.flatten() {
             let id = e.file_name().to_string_lossy().into_owned();
             let stamp = id.strip_prefix("save-").unwrap_or(&id).to_owned();
-            if !e.file_type().is_ok_and(|t| t.is_dir()) || !is_stamp(&stamp) {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) || older_area(kind, &id) != Some(folder) {
                 continue;
             }
             backups.push(Backup {
@@ -260,270 +274,11 @@ pub fn list(root: &Path, title_id: &str) -> Saves {
     }
 }
 
-/// The folder of one backup, checked to be one (no other path can be named).
-fn backup_dir(root: &Path, title_id: &str, kind: &str, id: &str) -> R<PathBuf> {
-    let (folder, ok) = match kind {
-        "play" => (
-            "auto-backups",
-            id.strip_prefix("save-").is_some_and(is_stamp),
-        ),
-        "own" => ("backups", is_stamp(id)),
-        _ => ("", false),
-    };
-    let p = title_dir(root, title_id).join(folder).join(id);
-    if !ok || !p.is_dir() {
-        return Err(tr!("saves.backup_gone"));
-    }
-    Ok(p)
-}
-
-/// A backup of the saves as they are now (and of the game's storage, with
-/// `storage`), kept until deleted. Its id; None when there is nothing to keep.
-fn backup_now(root: &Path, title_id: &str, note: &str, storage: bool) -> R<Option<String>> {
-    let dir = title_dir(root, title_id);
-    let saves = dir.join("saves");
-    let full = |p: &Path| fs::read_dir(p).is_ok_and(|mut rd| rd.next().is_some());
-    // The storage alone is kept, too (saves deleted to start afresh): an import replaces it.
-    if !full(&saves) && !(storage && full(&dir.join("storage"))) {
-        return Ok(None);
-    }
-    let mut id = crate::start::stamp();
-    // Two in one second (a backup, then a restore): the next free second.
-    while dir.join("backups").join(&id).exists() {
-        id = next_second(&id);
-    }
-    let to = dir.join("backups").join(&id);
-    let made = fetch::copy_tree(&saves, &to, Existing::Replace, &[]).and_then(|()| {
-        if storage && dir.join("storage").is_dir() {
-            fetch::copy_tree(
-                &dir.join("storage"),
-                &to.join("storage"),
-                Existing::Replace,
-                &[],
-            )?;
-        }
-        if note.is_empty() {
-            Ok(())
-        } else {
-            fs::create_dir_all(&to)?;
-            fs::write(to.join(NOTE), note)
-        }
-    });
-    if let Err(e) = made {
-        let _ = fs::remove_dir_all(&to);
-        return Err(tr!("saves.backup_not_made", error = e));
-    }
-    Ok(Some(id))
-}
-
-/// `yyyyMMdd-HHmmss` one second on (a name, not a date: 59 goes to 60).
-fn next_second(id: &str) -> String {
-    let n: u64 = id[9..].parse().unwrap_or(0) + 1;
-    format!("{}-{n:06}", &id[..8])
-}
-
-pub fn make_backup(root: &Path, title_id: &str) -> R<String> {
-    backup_now(root, title_id, "", false)?.ok_or_else(|| tr!("saves.nothing_to_back_up"))
-}
-
-pub fn delete_backup(root: &Path, title_id: &str, id: &str) -> R<()> {
-    let p = backup_dir(root, title_id, "own", id)?;
-    fs::remove_dir_all(&p).map_err(|e| tr!("saves.backup_not_deleted", error = e))
-}
-
-/// Puts `from` (a full saves folder) in place of the saves, the saves there
-/// now kept as a backup first. `storage` in `from` replaces the game's storage.
-fn put_in_place(root: &Path, title_id: &str, from: &Path, note: &str) -> R<Option<String>> {
-    let dir = title_dir(root, title_id);
-    let has_storage = from.join("storage").is_dir();
-    let kept = backup_now(root, title_id, note, has_storage)?;
-    let mut names = vec!["saves"];
-    if has_storage {
-        names.push("storage");
-    }
-    // What is there now, set aside (renamed: nothing is copied or lost) until the new ones are in.
-    let mut aside: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    for n in names {
-        let cur = dir.join(n);
-        let old = dir.join(format!("{n}.vicity-old"));
-        // A leftover of a change that could not be put back: it is in that change's backup.
-        let set = fs::remove_dir_all(&old)
-            .or_else(|e| if old.exists() { Err(e) } else { Ok(()) })
-            .and_then(|()| {
-                if cur.exists() {
-                    fs::rename(&cur, &old).map(|()| Some(old))
-                } else {
-                    Ok(None)
-                }
-            });
-        match set {
-            Ok(old) => aside.push((cur, old)),
-            Err(e) => {
-                return Err(undo(&aside, &kept, &tr!("saves.not_replaced", error = e)));
-            }
-        }
-    }
-    let copied = fetch::copy_tree(from, &dir.join("saves"), Existing::Replace, &["storage"])
-        .and_then(|()| {
-            let _ = fs::remove_file(dir.join("saves").join(NOTE));
-            if has_storage {
-                fetch::copy_tree(
-                    &from.join("storage"),
-                    &dir.join("storage"),
-                    Existing::Replace,
-                    &[],
-                )?;
-            }
-            Ok(())
-        });
-    if let Err(e) = copied {
-        return Err(undo(
-            &aside,
-            &kept,
-            &tr!("saves.not_put_in_place", error = e),
-        ));
-    }
-    for (_, old) in aside {
-        if let Some(old) = old {
-            let _ = fs::remove_dir_all(old);
-        }
-    }
-    Ok(kept)
-}
-
-/// Puts what `put_in_place` set aside back; the error to show, saying whether that worked.
-fn undo(aside: &[(PathBuf, Option<PathBuf>)], kept: &Option<String>, what: &str) -> String {
-    let mut ok = true;
-    for (cur, old) in aside.iter().rev() {
-        // The part of the new ones copied so far goes (aside, if it cannot be deleted: a file held open).
-        if cur.exists() && fs::remove_dir_all(cur).is_err() {
-            let failed = cur.with_extension(format!("vicity-failed-{}", crate::start::stamp()));
-            ok &= fs::rename(cur, failed).is_ok();
-        }
-        if let Some(old) = old {
-            ok &= !cur.exists() && fs::rename(old, cur).is_ok();
-        }
-    }
-    match (ok, kept) {
-        (true, _) => tr!("saves.undo.as_they_were", what = what),
-        (false, Some(id)) => tr!(
-            "saves.undo.restore_backup",
-            what = what,
-            when = stamp_text(id)
-        ),
-        (false, None) => tr!("saves.undo.incomplete", what = what),
-    }
-}
-
-/// `yyyyMMdd-HHmmss` as `yyyy-MM-dd HH:mm:ss`.
-fn stamp_text(id: &str) -> String {
-    if !is_stamp(id) {
-        return id.to_owned();
-    }
-    format!(
-        "{}-{}-{} {}:{}:{}",
-        &id[..4],
-        &id[4..6],
-        &id[6..8],
-        &id[9..11],
-        &id[11..13],
-        &id[13..15]
-    )
-}
-
-/// Restores a backup; the id of the backup made of the saves it replaced.
-pub fn restore(root: &Path, title_id: &str, kind: &str, id: &str) -> R<Option<String>> {
-    let from = backup_dir(root, title_id, kind, id)?;
-    // Copied out first: the backup made of the saves now could otherwise replace it (Play's keep only 3).
-    let tmp = TempDir::new("restore")?;
-    fetch::copy_tree(&from, &tmp.join("saves"), Existing::Replace, &[])
-        .map_err(|e| tr!("saves.backup_unreadable", error = e))?;
-    put_in_place(root, title_id, &tmp.join("saves"), NOTE_RESTORE)
-}
-
-/// `Import-SaveFrom` for a zip or a folder: its save folders (`SARC...~`,
-/// `Player~...`) become the title's saves, its `storage` the game's storage.
-/// The number of save folders and the backup of what was there.
-pub fn import(root: &Path, title_id: &str, path: &Path) -> R<(usize, Option<String>)> {
-    import_noted(root, title_id, path, NOTE_IMPORT, false)
-}
-
-/// `preset`: a save preset (Load Save Preset), which holds the story's slots only: unpacked within a save's size
-/// ([`fetch::SAVE_UNPACKED`]), and with no profile of its own the player's (`Player~`, `SettingsProfileSettings~`)
-/// stays, as for the Benchmark and Tune ([`crate::bench::is_profile`]); without one the game opens with its
-/// first-start screens.
-fn import_noted(
-    root: &Path,
-    title_id: &str,
-    path: &Path,
-    note: &str,
-    preset: bool,
-) -> R<(usize, Option<String>)> {
-    let tmp = TempDir::new("import")?;
-    let inp = tmp.join("in");
-    if path.is_dir() {
-        fetch::copy_tree(path, &inp, Existing::Replace, &[]).map_err(|e| e.to_string())?;
-    } else if preset {
-        fetch::unzip_capped(path, &inp, fetch::SAVE_UNPACKED, fetch::SAVE_ENTRIES)?;
-    } else {
-        fetch::unzip(path, &inp)?;
-    }
-    let mut dirs = Vec::new();
-    container_dirs(&inp, 6, &mut dirs);
-    // A slot twice (two copies of the saves in it): their versions would mix into one.
-    let mut seen = std::collections::HashSet::new();
-    if let Some(d) = dirs
-        .iter()
-        .find(|d| !seen.insert(d.file_name().unwrap_or_default().to_ascii_lowercase()))
-    {
-        return Err(tr!(
-            "saves.twice",
-            name = d.file_name().unwrap_or_default().to_string_lossy()
-        ));
-    }
-    if dirs.is_empty() {
-        return Err(tr!("saves.no_slots"));
-    }
-    let container = tmp.join("saves").join(USER).join(format!(
-        "00000000-0000-0000-0000-0000{}",
-        title_id.to_ascii_lowercase()
-    ));
-    for d in &dirs {
-        let name = d.file_name().unwrap_or_default();
-        fetch::copy_tree(d, &container.join(name), Existing::Replace, &[])
-            .map_err(|e| e.to_string())?;
-    }
-    let named = |d: &PathBuf| {
-        d.file_name()
-            .is_some_and(|n| crate::bench::is_profile(&n.to_string_lossy()))
-    };
-    if preset && !dirs.iter().any(named) {
-        // The player's profile, copied (the saves there now are still kept whole as a backup first).
-        for p in crate::bench::profile_dirs(root, title_id) {
-            let to = container.join(p.file_name().unwrap_or_default());
-            fetch::copy_tree(&p, &to, Existing::Replace, &[]).map_err(|e| e.to_string())?;
-        }
-    }
-    let mut storage = Vec::new();
-    find_named(&inp, "storage", 6, &mut storage);
-    if let Some(st) = storage.first() {
-        fetch::copy_tree(
-            st,
-            &tmp.join("saves").join("storage"),
-            Existing::Replace,
-            &[],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let kept = put_in_place(root, title_id, &tmp.join("saves"), note)?;
-    Ok((dirs.len(), kept))
-}
-
-/// A save shipped with the release in `saves\presets` (Load Save Preset).
+/// A save preset in the install's `saves\presets` (what Tune and the Benchmark can play on).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Preset {
-    /// The zip's file name, what loading names it by.
+    /// The zip's file name.
     pub file: String,
     /// Its name without `.zip`.
     pub name: String,
@@ -535,7 +290,8 @@ fn presets_dir(root: &Path) -> PathBuf {
 }
 
 /// The save presets in the install's `saves\presets\*.zip`, by name: downloaded from the saves catalogue
-/// ([`crate::savecat`]; never in the release zip) or put there by the player.
+/// ([`crate::savecat`]; never in the release zip) or put there by the player. Tune offers them to play on; they are
+/// never put in place of the player's saves.
 pub fn presets(root: &Path) -> Vec<Preset> {
     let Ok(rd) = fs::read_dir(presets_dir(root)) else {
         return Vec::new();
@@ -563,36 +319,9 @@ pub fn presets(root: &Path) -> Vec<Preset> {
     out
 }
 
-/// Load Save Preset (`Load-SavePreset`): one of `presets` (named by its file name, nothing else) put in place of
-/// the saves, which are kept as a backup first. As `import`, but the player's profile stays when the preset has
-/// none (catalogue presets never do), and the zip may unpack to a save's size only.
-pub fn load_preset(root: &Path, title_id: &str, file: &str) -> R<(usize, Option<String>)> {
-    if !presets(root).iter().any(|p| p.file == file) {
-        return Err(tr!("saves.preset_gone"));
-    }
-    import_noted(
-        root,
-        title_id,
-        &presets_dir(root).join(file),
-        NOTE_PRESET,
-        true,
-    )
-}
-
-/// Saves found in another install (Import Save with another install's vicity-engine.exe).
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct Other {
-    /// The other install's folder of this title's data (`...\data\<title id>`).
-    pub from: String,
-    pub slots: Vec<Slot>,
-    /// It has the game's storage, too (it replaces this install's).
-    pub storage: bool,
-}
-
 /// The data folder of this title in the install `picked` names (its folder, or a file in it such as its
 /// `bin\vicity-engine.exe`): `<folder>\data\<id>`, the one above it, or `%LOCALAPPDATA%\vicity\data\<id>` (`local`), the first
-/// with saves that is not this install's own (as `Import-SaveFrom` looks).
+/// with saves that is not this install's own (Compare's source "another install").
 pub(crate) fn other_data(
     root: &Path,
     title_id: &str,
@@ -623,119 +352,14 @@ pub(crate) fn local_appdata() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
-/// What another install holds (for the question before its saves are taken).
-pub fn other_install(root: &Path, title_id: &str, picked: &Path) -> R<Other> {
-    other_in(root, title_id, picked, local_appdata().as_deref())
-}
-
-fn other_in(root: &Path, title_id: &str, picked: &Path, local: Option<&Path>) -> R<Other> {
-    let from = other_data(root, title_id, picked, local).ok_or_else(|| tr!("saves.other_none"))?;
-    Ok(Other {
-        slots: slots_in(&from.join("saves")),
-        storage: from.join("storage").is_dir(),
-        from: from.display().to_string(),
-    })
-}
-
-/// Import Save from another install (`Import-SaveFrom` with a vicity-engine.exe): its saves (and the game's storage, when
-/// it has some) in place of this install's, which are kept as a backup first. `expect` is the folder the window
-/// showed: another one found now is refused. The folder the saves came from.
-pub fn import_other(root: &Path, title_id: &str, picked: &Path, expect: &str) -> R<String> {
-    import_other_in(root, title_id, picked, expect, local_appdata().as_deref())
-}
-
-fn import_other_in(
-    root: &Path,
-    title_id: &str,
-    picked: &Path,
-    expect: &str,
-    local: Option<&Path>,
-) -> R<String> {
-    let o = other_in(root, title_id, picked, local)?;
-    if o.from != expect {
-        return Err(tr!("saves.other_changed"));
-    }
-    let from = PathBuf::from(&o.from);
-    // Copied out first, as a backup is: this install's own backup could otherwise be what is read.
-    let tmp = TempDir::new("other")?;
-    let saves = tmp.join("saves");
-    fetch::copy_tree(&from.join("saves"), &saves, Existing::Replace, &[])
-        .and_then(|()| {
-            if o.storage {
-                fetch::copy_tree(
-                    &from.join("storage"),
-                    &saves.join("storage"),
-                    Existing::Replace,
-                    &[],
-                )
-            } else {
-                Ok(())
-            }
-        })
-        .map_err(|e| tr!("saves.other_unreadable", error = e))?;
-    put_in_place(root, title_id, &saves, NOTE_IMPORT)?;
-    Ok(o.from)
-}
-
-fn find_named(dir: &Path, name: &str, depth: u32, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        if !e.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        if e.file_name().eq_ignore_ascii_case(name) {
-            out.push(e.path());
-        } else if depth > 0 && !beside_saves(&e.file_name().to_string_lossy()) {
-            find_named(&e.path(), name, depth - 1, out);
-        }
-    }
-}
-
-/// Every save in one zip on the desktop (`saves\...` as the title keeps
-/// them), which the import here and the classic launcher's take. Its path.
-pub fn export(root: &Path, title_id: &str) -> R<PathBuf> {
-    let saves = title_dir(root, title_id).join("saves");
-    let mut files = Vec::new();
-    walk(&saves, &mut files);
-    if files.is_empty() {
-        return Err(tr!("saves.nothing_to_export"));
-    }
-    let dest =
-        crate::reports::desktop().join(format!("ViCity-saves-{}.zip", crate::start::stamp()));
-    let write = || -> R<()> {
-        let f = fs::File::create(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-        let mut z = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for p in files {
-            let rel = p.strip_prefix(&saves).map_err(|e| e.to_string())?;
-            let name = format!("saves/{}", rel.to_string_lossy().replace('\\', "/"));
-            z.start_file(name, opts).map_err(|e| e.to_string())?;
-            z.write_all(&fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?)
-                .map_err(|e| e.to_string())?;
-        }
-        z.finish().map(drop).map_err(|e| e.to_string())
-    };
-    write().inspect_err(|_| {
-        let _ = fs::remove_file(&dest);
-    })?;
-    Ok(dest)
-}
-
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        match e.file_type() {
-            Ok(t) if t.is_dir() => walk(&e.path(), out),
-            Ok(t) if t.is_file() => out.push(e.path()),
-            _ => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::{self, TempDir};
+    use std::io::Write;
+
+    /// The one player of the title's saves (as the engine keeps them).
+    const USER: &str = "0009000000000001";
 
     fn header(slot: &str, index: u32, title: &str, pct: f32, saved: u64) -> Vec<u8> {
         let mut h = vec![0u8; HEADER + 64];
@@ -783,12 +407,15 @@ mod tests {
         assert!(parse(&player).is_none());
     }
 
+    /// The slots and the older backups as the Saves page lists them, read only: their names are the only ones that
+    /// can be named, and the copies kept beside the saves (older, safe, set aside) are never read as the saves.
     #[test]
-    fn backup_restore_import_and_export() {
-        let root = std::env::temp_dir().join(format!("vicity-saves-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    fn the_saves_and_the_older_backups_are_listed() {
+        let t = TempDir::new("saves-list").unwrap();
+        let root = t.join("install");
         let tid = "7952987A";
-        let saves = root.join("data").join(tid).join("saves");
+        let title = root.join("data").join(tid);
+        let saves = title.join("saves");
         put(
             &saves,
             "SARC0015",
@@ -803,251 +430,90 @@ mod tests {
             1,
             &header("SARC0002", 2, "B", 20.0, 200),
         );
+        let own = title.join("backups").join("20260101-000000");
+        put(&own, "SARC0003", 9, &header("SARC0003", 3, "Old", 5.0, 50));
+        fs::write(own.join(NOTE), NOTE_IMPORT).unwrap();
+        let play = title.join("auto-backups").join("save-20260102-000000");
+        put(&play, "SARC0004", 1, &header("SARC0004", 4, "Older", 6.0, 60));
+        // Not an older backup: other names, a file, the safe backups' folder.
+        fs::create_dir_all(title.join("backups").join("save-20260103-000000")).unwrap();
+        fs::create_dir_all(title.join("auto-backups").join("20260103-000000")).unwrap();
+        fs::write(title.join("backups").join("20260104-000000"), b"x").unwrap();
+        put(
+            &title.join(crate::savesafe::AREA).join("x").join("saves"),
+            "SARC0009",
+            1,
+            &header("SARC0009", 9, "Safe", 9.0, 9),
+        );
         let l = list(&root, tid);
-        assert_eq!(l.slots.len(), 2);
-        assert_eq!(l.slots[0].slot, "SARC0015");
-        assert_eq!(l.slots[0].title, "(Autosave) A");
-
-        let id = make_backup(&root, tid).unwrap();
-        // Progress after the backup, then the backup restored.
-        put(
-            &saves,
-            "SARC0015",
-            5,
-            &header("SARC0015", 15, "(Autosave) C", 30.0, 300),
-        );
-        assert_eq!(list(&root, tid).slots[0].title, "(Autosave) C");
-        let kept = restore(&root, tid, "own", &id).unwrap().unwrap();
-        let l = list(&root, tid);
-        assert_eq!(l.slots[0].title, "(Autosave) A");
-        let before = l.backups.iter().find(|b| b.id == kept).unwrap();
-        assert_eq!(before.note, "Before restoring");
-        assert_eq!(before.slots[0].title, "(Autosave) C");
-        // Nothing but a backup's own folders can be named.
-        assert!(restore(&root, tid, "own", "..\\..\\x").is_err());
-        assert!(delete_backup(&root, tid, "save-20000101-000000").is_err());
-
-        // An import: a zip of another install's saves.
-        let other = root.join("other");
-        put(
-            &other.join("saves"),
-            "SARC0007",
-            1,
-            &header("SARC0007", 7, "Imported", 55.0, 400),
-        );
-        let (n, _) = import(&root, tid, &other).unwrap();
-        assert_eq!(n, 1);
-        let l = list(&root, tid);
-        assert_eq!(l.slots.len(), 1);
-        assert_eq!(l.slots[0].title, "Imported");
-        assert!(l.backups.iter().any(|b| b.note == "Before an import"));
-        assert!(
-            import(
-                &root,
-                tid,
-                &root.join("data").join(tid).join("backups").join("nothing")
-            )
-            .is_err()
-        );
-
-        // A title's whole data folder (what Open folder shows): its saves, not the older copies in its backups.
-        let data = root.join("other2").join(tid);
-        put(
-            &data.join("saves"),
-            "SARC0003",
-            2,
-            &header("SARC0003", 3, "Now", 60.0, 500),
-        );
-        put(
-            &data.join("backups").join("20260101-000000"),
-            "SARC0003",
-            9,
-            &header("SARC0003", 3, "Old", 5.0, 50),
-        );
-        put(
-            &data.join("auto-backups").join("save-20260101-000000"),
-            "SARC0003",
-            8,
-            &header("SARC0003", 3, "Old", 5.0, 50),
-        );
-        fs::create_dir_all(data.join("storage")).unwrap();
-        fs::write(data.join("storage").join("now"), b"1").unwrap();
-        fs::create_dir_all(data.join("backups").join("20260101-000000").join("storage")).unwrap();
-        fs::write(
-            data.join("backups")
-                .join("20260101-000000")
-                .join("storage")
-                .join("old"),
-            b"1",
-        )
-        .unwrap();
-        let (n, _) = import(&root, tid, &data).unwrap();
-        assert_eq!(n, 1);
-        let l = list(&root, tid);
-        assert_eq!(l.slots[0].title, "Now");
-        let title = root.join("data").join(tid);
-        assert!(title.join("storage").join("now").is_file());
-        assert!(!title.join("storage").join("old").exists());
-        assert!(
-            !title.join("saves.vicity-old").exists() && !title.join("storage.vicity-old").exists()
-        );
-        // Two copies of a slot (a folder of backups): refused, nothing changed.
-        let twice = root.join("other3");
-        put(
-            &twice.join("a"),
-            "SARC0003",
-            1,
-            &header("SARC0003", 3, "X", 1.0, 1),
-        );
-        put(
-            &twice.join("b"),
-            "SARC0003",
-            1,
-            &header("SARC0003", 3, "Y", 1.0, 1),
-        );
-        assert!(import(&root, tid, &twice).unwrap_err().contains("twice"));
-        assert_eq!(list(&root, tid).slots[0].title, "Now");
-
-        delete_backup(&root, tid, &id).unwrap();
-        assert!(!list(&root, tid).backups.iter().any(|b| b.id == id));
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn storage_alone_is_kept_before_an_import() {
-        let root = std::env::temp_dir().join(format!("vicity-storage-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let tid = "7952987A";
-        let title = root.join("data").join(tid);
-        fs::create_dir_all(title.join("saves")).unwrap();
-        fs::create_dir_all(title.join("storage")).unwrap();
-        fs::write(title.join("storage").join("mine"), b"1").unwrap();
-        let other = root.join("other");
-        put(
-            &other.join("saves"),
-            "SARC0001",
-            1,
-            &header("SARC0001", 1, "In", 9.0, 9),
-        );
-        fs::create_dir_all(other.join("storage")).unwrap();
-        fs::write(other.join("storage").join("theirs"), b"1").unwrap();
-        let (_, kept) = import(&root, tid, &other).unwrap();
-        let kept = title.join("backups").join(kept.unwrap());
-        assert!(kept.join("storage").join("mine").is_file());
-        assert!(title.join("storage").join("theirs").is_file());
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    fn zip_of(dir: &Path, to: &Path) {
-        let mut files = Vec::new();
-        walk(dir, &mut files);
-        let mut z = zip::ZipWriter::new(fs::File::create(to).unwrap());
-        for p in files {
-            let rel = p
-                .strip_prefix(dir)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            z.start_file(rel, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            z.write_all(&fs::read(&p).unwrap()).unwrap();
-        }
-        z.finish().unwrap();
-    }
-
-    #[test]
-    fn presets_load_only_from_their_folder() {
-        let t = TempDir::new("saves-presets").unwrap();
-        let root = t.join("install");
-        let tid = "7952987A";
-        let mine = root.join("data").join(tid).join("saves");
-        put(
-            &mine,
-            "SARC0001",
-            1,
-            &header("SARC0001", 1, "Mine", 12.0, 1),
-        );
-        put(&mine, "Player", 1, b"my profile");
-        put(&mine, "SettingsProfileSettings", 1, b"my settings");
-        assert!(presets(&root).is_empty());
-        let src = t.join("src");
-        put(
-            &src.join("saves"),
-            "SARC0015",
-            1,
-            &header("SARC0015", 15, "(Autosave) Late", 70.0, 2),
-        );
-        let dir = root.join("saves").join("presets");
-        fs::create_dir_all(dir.join("folder.zip")).unwrap();
-        zip_of(&src, &dir.join("70 percent.zip"));
-        fs::write(dir.join("notes.txt"), "x").unwrap();
-        // Elsewhere, not a preset.
-        zip_of(&src, &root.join("saves").join("outside.zip"));
-        let p = presets(&root);
-        assert_eq!(p.len(), 1);
-        assert_eq!(
-            (p[0].file.as_str(), p[0].name.as_str()),
-            ("70 percent.zip", "70 percent")
-        );
-        for bad in [
-            "..\\outside.zip",
-            "../outside.zip",
-            "folder.zip",
-            "notes.txt",
-            "missing.zip",
-            "",
-        ] {
-            assert!(load_preset(&root, tid, bad).is_err(), "{bad}");
-        }
-        assert_eq!(list(&root, tid).slots[0].title, "Mine");
-        let (n, kept) = load_preset(&root, tid, "70 percent.zip").unwrap();
-        assert_eq!(n, 1);
-        let l = list(&root, tid);
-        assert_eq!(l.slots.len(), 1);
-        assert_eq!(l.slots[0].title, "(Autosave) Late");
-        let b = l
+        let names: Vec<&str> = l.slots.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(names, ["(Autosave) A", "B"]);
+        let older: Vec<(&str, &str, &str)> = l
             .backups
             .iter()
-            .find(|b| Some(&b.id) == kept.as_ref())
-            .unwrap();
-        assert_eq!(b.note, "Before loading a preset");
-        assert_eq!(b.slots[0].title, "Mine");
-        // The preset holds story slots only: the player's profile stays (else the game opens on its first-start
-        // screens), and is in the backup too.
-        let c = mine.join(USER).join("00000000-0000-0000-0000-00007952987a");
-        let read = |d: &Path, n: &str| {
-            fs::read(d.join(format!("{n}~0123456789abcdef")).join("v1").join("0"))
-        };
-        assert_eq!(read(&c, "Player").unwrap(), b"my profile");
-        assert_eq!(read(&c, "SettingsProfileSettings").unwrap(), b"my settings");
-        let bc = backup_dir(&root, tid, "own", kept.as_ref().unwrap())
-            .unwrap()
-            .join(USER)
-            .join("00000000-0000-0000-0000-00007952987a");
-        assert_eq!(read(&bc, "Player").unwrap(), b"my profile");
-        // A preset with a profile of its own: that one is taken, as Import takes it.
-        put(&src.join("saves"), "Player", 1, b"the preset's profile");
-        zip_of(&src, &dir.join("full.zip"));
-        load_preset(&root, tid, "full.zip").unwrap();
-        assert_eq!(read(&c, "Player").unwrap(), b"the preset's profile");
-        assert_eq!(list(&root, tid).slots[0].title, "(Autosave) Late");
-        fs::remove_file(dir.join("full.zip")).unwrap();
-        // A preset that would unpack to more than a save holds is refused before anything changes.
-        let mut z = zip::ZipWriter::new(fs::File::create(dir.join("many.zip")).unwrap());
-        for i in 0..=fetch::SAVE_ENTRIES {
-            z.start_file(
-                format!("saves/SARC0002~x/v{i}/0"),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            z.write_all(b"x").unwrap();
+            .map(|b| (b.kind.as_str(), b.id.as_str(), b.stamp.as_str()))
+            .collect();
+        assert_eq!(
+            older,
+            [
+                ("play", "save-20260102-000000", "20260102-000000"),
+                ("own", "20260101-000000", "20260101-000000")
+            ]
+        );
+        assert_eq!(l.backups[1].note, "Before an import");
+        assert_eq!(l.backups[1].slots[0].title, "Old");
+        assert_eq!(l.backups[0].slots[0].title, "Older");
+        for (kind, id, ok) in [
+            ("own", "20260101-000000", Some("backups")),
+            ("play", "save-20260102-000000", Some("auto-backups")),
+            ("own", "save-20260102-000000", None),
+            ("play", "20260101-000000", None),
+            ("own", "..\\..\\x", None),
+            ("own", "20260101-000000\\..", None),
+            ("safe", "20260101-000000", None),
+        ] {
+            assert_eq!(older_area(kind, id), ok, "{kind} {id}");
         }
-        z.finish().unwrap();
-        let before = list(&root, tid).backups.len();
-        let e = load_preset(&root, tid, "many.zip").unwrap_err();
-        assert!(e.contains("many.zip"), "{e}");
-        assert_eq!(list(&root, tid).backups.len(), before);
-        assert_eq!(read(&c, "Player").unwrap(), b"the preset's profile");
+        // A title's whole data folder: its saves, not the copies kept beside them.
+        let found = slots_in(&title);
+        let names: Vec<&str> = found.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(names, ["(Autosave) A", "B"]);
+        for n in [
+            "backups",
+            "auto-backups",
+            "save-backups",
+            "Save-Backups",
+            "save-backup-20260101-000000",
+            "saves.vicity-old",
+            "storage.jaxe-old",
+        ] {
+            assert!(beside_saves(n), "{n}");
+        }
+        assert!(!beside_saves("saves") && !beside_saves("storage"));
+    }
+
+    #[test]
+    fn presets_are_the_zips_in_their_folder() {
+        let t = TempDir::new("saves-presets").unwrap();
+        let root = t.join("install");
+        assert!(presets(&root).is_empty());
+        let dir = root.join("saves").join("presets");
+        fs::create_dir_all(dir.join("folder.zip")).unwrap();
+        fs::write(dir.join("70 percent.zip"), b"PK").unwrap();
+        fs::write(dir.join("Early.ZIP"), b"PK..").unwrap();
+        fs::write(dir.join("notes.txt"), "x").unwrap();
+        fs::write(dir.join(".zip"), "x").unwrap();
+        // Elsewhere, not a preset.
+        fs::write(root.join("saves").join("outside.zip"), b"PK").unwrap();
+        let p = presets(&root);
+        let got: Vec<(&str, &str, u64)> = p
+            .iter()
+            .map(|p| (p.file.as_str(), p.name.as_str(), p.size))
+            .collect();
+        assert_eq!(
+            got,
+            [("70 percent.zip", "70 percent", 2), ("Early.ZIP", "Early", 4)]
+        );
     }
 
     #[test]
@@ -1105,8 +571,9 @@ mod tests {
         );
     }
 
+    /// Compare's source "another install": the data folder of this title the picked folder or file names.
     #[test]
-    fn saves_from_another_install() {
+    fn another_install_is_found() {
         let t = TempDir::new("saves-other").unwrap();
         let tid = "7952987A";
         let root = t.join("mine");
@@ -1116,12 +583,6 @@ mod tests {
             1,
             &header("SARC0001", 1, "Mine", 1.0, 1),
         );
-        fs::create_dir_all(root.join("data").join(tid).join("storage")).unwrap();
-        fs::write(
-            root.join("data").join(tid).join("storage").join("mine"),
-            b"1",
-        )
-        .unwrap();
         let other = t.join("old install");
         let data = other.join("data").join(tid);
         put(
@@ -1130,8 +591,6 @@ mod tests {
             2,
             &header("SARC0004", 4, "Theirs", 44.0, 4),
         );
-        fs::create_dir_all(data.join("storage")).unwrap();
-        fs::write(data.join("storage").join("theirs"), b"1").unwrap();
         fs::create_dir_all(other.join("bin")).unwrap();
         fs::write(other.join("bin").join("vicity-engine.exe"), b"MZ").unwrap();
         let local = t.join("local");
@@ -1141,50 +600,14 @@ mod tests {
             other.join("bin").join("vicity-engine.exe"),
             other.join("bin"),
         ] {
-            let o = other_in(&root, tid, &picked, Some(&local)).unwrap();
-            assert_eq!(o.from, data.display().to_string());
-            assert_eq!(o.slots[0].title, "Theirs");
-            assert!(o.storage);
+            assert_eq!(
+                other_data(&root, tid, &picked, Some(&local)),
+                Some(data.clone())
+            );
         }
-        // This install itself is not another one; a folder with nothing is refused.
-        assert!(other_in(&root, tid, &root, Some(&local)).is_err());
-        assert!(other_in(&root, tid, &t.join("empty"), Some(&local)).is_err());
-        // The window showed another folder: refused, nothing changed.
-        assert!(import_other_in(&root, tid, &other, "C:\\elsewhere", Some(&local)).is_err());
-        assert_eq!(list(&root, tid).slots[0].title, "Mine");
-        let from = import_other_in(
-            &root,
-            tid,
-            &other,
-            &data.display().to_string(),
-            Some(&local),
-        )
-        .unwrap();
-        assert_eq!(from, data.display().to_string());
-        let title = root.join("data").join(tid);
-        let l = list(&root, tid);
-        assert_eq!(l.slots[0].title, "Theirs");
-        assert!(
-            title.join("storage").join("theirs").is_file()
-                && !title.join("storage").join("mine").exists()
-        );
-        let b = l
-            .backups
-            .iter()
-            .find(|b| b.note == "Before an import")
-            .unwrap();
-        assert_eq!(b.slots[0].title, "Mine");
-        assert!(
-            title
-                .join("backups")
-                .join(&b.id)
-                .join("storage")
-                .join("mine")
-                .is_file()
-        );
-        // The other install is only read.
-        assert!(data.join("storage").join("theirs").is_file());
-        assert_eq!(slots_in(&data.join("saves"))[0].title, "Theirs");
+        // This install itself is not another one; a folder with nothing is none.
+        assert_eq!(other_data(&root, tid, &root, Some(&local)), None);
+        assert_eq!(other_data(&root, tid, &t.join("empty"), Some(&local)), None);
         // The fallback under %LOCALAPPDATA%\vicity when the picked folder has none.
         let shared = local.join("vicity").join("data").join(tid);
         put(
@@ -1193,9 +616,10 @@ mod tests {
             1,
             &header("SARC0009", 9, "Shared", 9.0, 9),
         );
-        let o = other_in(&root, tid, &t.join("empty"), Some(&local)).unwrap();
-        assert_eq!(o.from, shared.display().to_string());
-        assert!(!o.storage);
+        assert_eq!(
+            other_data(&root, tid, &t.join("empty"), Some(&local)),
+            Some(shared)
+        );
     }
 
     /// Reads a real install's saves (nothing is written): `VICITY_ROOT=D:\Games\ViCity cargo test real_saves -- --ignored --nocapture`.

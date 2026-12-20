@@ -2508,7 +2508,8 @@ fn one_lock_for_every_save_change_and_every_start() {
     let start = fn_body(&read("start.rs"), "pub fn start_observed(");
     let at = |body: &str, s: &str| body.find(s).unwrap_or_else(|| panic!("{s} is missing"));
     let lock = at(&start, "SaveLock::take_for_start()");
-    assert!(lock < at(&start, "install_bundled_save("));
+    // (Play brings no save in any more: `retired::play_never_brings_a_save_in`.)
+    assert!(!start.contains("install_bundled_save("));
     assert!(lock < at(&start, "backup_saves("));
     assert!(lock < at(&start, ".spawn()"));
     let backend = read("backend.rs");
@@ -2793,3 +2794,7 @@ fn open_folder_opens_only_a_real_backups_folder_with_no_link_above() {
     );
     assert!(backups_folder(&root, TITLE).is_err());
 }
+
+// ---- the retired save actions ----
+
+mod retired;

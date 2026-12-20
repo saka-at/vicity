@@ -21,6 +21,11 @@
         open  Open-SavesBackupFolder with Start-Process replaced: opened is what Explorer would have been given.
         hold  Enter-SaveLock, -Out written (held), then the lock kept until the file <-Out>.release appears (60 s at
               most) and let go.
+        older Open-SavesOlderFolder (Tools > Open Older Backup Folder), the older backup named -From picked (the first
+              one without -From) and Start-Process replaced: opened is what Explorer would have been given.
+        startnow  The real Start-GameNow (what Play runs once the checks passed) with everything around the saves
+              replaced: no download, no mods, no settings written to the game, and Start-Process recording the engine
+              start instead of starting it (started). For the test that Play brings no save in.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Root,
@@ -28,7 +33,7 @@ param(
     [string]$Kind = '',
     [string]$From = '',
     [string]$Slots = '',
-    [ValidateSet('add', 'play', 'open', 'hold')][string]$Mode = 'add',
+    [ValidateSet('add', 'play', 'open', 'hold', 'older', 'startnow')][string]$Mode = 'add',
     [Parameter(Mandatory = $true)][string]$Out
 )
 $ErrorActionPreference = 'Stop'
@@ -41,7 +46,8 @@ if ($errors.Count) { throw "vicity.ps1 does not parse: $($errors[0].Message)" }
 $want = 'Read-TitleInfo', 'Set-Title', 'TL', 'Invoke-SavesCli', 'ConvertTo-CliArg', 'Test-SavesOk', 'Expand-SavesText',
     'Get-SavesCliError', 'Get-SavesTarget', 'Compare-SavesFrom', 'Get-SavesStateText', 'Format-SavesSlot', 'Format-SavesSide',
     'Format-SavesPreview', 'Format-SavesConfirm', 'Format-SavesAddResult', 'Invoke-SavesAddFlow', 'Enter-SaveLock',
-    'Exit-SaveLock', 'Start-Game', 'Open-SavesBackupFolder', 'Show-SavesNoGame'
+    'Exit-SaveLock', 'Start-Game', 'Open-SavesBackupFolder', 'Show-SavesNoGame', 'Select-SavesOlder', 'Open-SavesOlderFolder',
+    'Start-GameNow'
 foreach ($name in $want) {
     $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }.GetNewClosure(), $true)
     if (-not $fn) { throw "vicity.ps1 has no $name" }
@@ -80,12 +86,36 @@ if ($Mode -ne 'add') {
         function Test-Ready($s) { $true }
         function Start-GameNow($s, $hw) { $script:started = $true }
     }
-    if ($Mode -eq 'open') {
+    if ($Mode -eq 'open' -or $Mode -eq 'older') {
         function Start-Process { param($FilePath, $ArgumentList) $script:opened = [string]$ArgumentList }
+    }
+    if ($Mode -eq 'older') {
+        # The player picks the older backup named -From (the first one listed without it).
+        function Show-SavesPick($caption, $note, [string[]]$items, [bool]$multi, $okText) {
+            $script:said.Add([string]$note)
+            for ($i = 0; $i -lt $items.Count; $i++) { if (-not $From -or $items[$i].StartsWith("$From ")) { return , $i } }
+            @()
+        }
+    }
+    if ($Mode -eq 'startnow') {
+        # What Start-GameNow finds set in vicity.ps1, and everything it calls but the saves: nothing downloaded, nothing
+        # installed, nothing written to the game; the engine start recorded, not made.
+        if (-not (Set-Title $s.GameDir)) { throw "No MicrosoftGame.Config with a title id in $GameDir" }
+        $Bin = Join-Path $Root 'bin'; $Exe = Join-Path $Bin 'vicity-engine.exe'; $Cache = Join-Path $Root 'cache'; $GateRun = $null
+        function Remove-OldMods { }
+        function Initialize-Vise($on) { $true }
+        function Set-Sixm($on) { $true }
+        function Initialize-Cache { }
+        function Get-Launch($hw, $s) { [pscustomobject]@{ Env = [ordered]@{}; Game = @{}; Cmd = @(); Summary = 'test'; Opti = $null } }
+        function Set-OptiScaler($o) { $true }
+        function Set-GameSettings($g) { }
+        function Start-Process { param($FilePath, $WorkingDirectory, $ArgumentList, $WindowStyle, $RedirectStandardOutput, $RedirectStandardError, [switch]$PassThru) $script:started = $true }
     }
     try {
         if ($Mode -eq 'play') { Start-Game $s $null | Out-Null }
         elseif ($Mode -eq 'open') { Open-SavesBackupFolder }
+        elseif ($Mode -eq 'older') { Open-SavesOlderFolder }
+        elseif ($Mode -eq 'startnow') { Start-GameNow $s ([pscustomobject]@{ Cpu = 'cpu'; Threads = 1; RamGB = 1; Gpu = 'gpu'; Gen = 'RDNA4'; VramGB = 1 }) | Out-Null }
         else {
             $m = Enter-SaveLock
             $r.held = [bool]$m

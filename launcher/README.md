@@ -58,7 +58,7 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
   game's own settings file (a value changed in the game's <kbd>F10</kbd> menu is kept and shown under Graphics), the mod
   menu (VISE) and multiplayer (sixm), DLSS / XeSS / Apex ANR / the ultrawide mod fetched when a pick needs them
   (pinned and hash-checked; a failed download falls back as the classic launcher does and says so), OptiScaler, the
-  shader cache, a bundled save, a save backup and the logs (`logs\run-*.log`, `logs\settings-*.txt`). The window
+  shader cache, a save backup and the logs (`logs\run-*.log`, `logs\settings-*.txt`). The window
   shows each step; a game already running asks to end it first. **Profile slots** 1-4 under the profile cards keep a
   whole setup in `profiles.json` (the classic launcher's Load / Save Slot, same file); loading or saving over a slot
   asks first.
@@ -72,9 +72,10 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
   Settings opens the **Switches guide** (selected switches by short name, with its stock value and the value the
   next Play passes, from `launch.rs`; Insert replaces an earlier entry of the same switch in any spelling) and the
   **Controls guide** (the classic launcher's controls and hotkeys, `src/guides.json` and the language tables).
-- **Saves:** besides backups, restore, import and export, **Load preset** puts one of the saves in
-  `saves\presets` in place, and Import › **Another install** takes the saves (and the game's storage) of another
-  Jaxe or ViCity install on this PC; both keep the saves there now as a backup first and refuse while the game runs.
+- **Saves:** the story slots and the older backups (made by the retired Back up now, Restore and Import, and before
+  each Play), listed and only read. **Compare**, **Back up** and **Add** are the only save actions in both launchers:
+  a folder, a zip, another install, a safe backup or an older backup is compared read-only, and chosen story slots are
+  added as new versions beside the player's own after a fresh safe backup; nothing there is replaced or deleted.
   Saves are never in the release zip: **Saves to download** lists the saves catalogue (a manifest and zips on this
   repository's `saves-1` release, `src-tauri/src/savecat.rs`, `tools/saves/README.md`) with Download, Downloaded
   and Remove; a download goes to `saves\presets` and is kept only with the manifest's SHA-256. The Benchmark's card
@@ -267,7 +268,7 @@ Put `vicity.exe` in the install folder, beside `vicity.ps1` and `bin\`. It finds
   OptiScaler's and VISE's ini files, the mods page (listing, turning off and on, adding, removing), the game files' check, the updater (versions, checksums, downloads cut short or changed, the package's
   entries, putting it in place and going back), the PC setup checks, and the Tools ports on temporary folders (both
   resets, settings export and import, profile slots, moving the shader cache and putting it back when a file fails,
-  save presets, another install's saves, sixm's checksums), and Tune (`cargo test tune`: reading made-up log lines
+  save presets, sixm's checksums), and Tune (`cargo test tune`: reading made-up log lines
   in the engine's format, the classic median's rounding, the choice and the suggestion, and on temporary folders
   putting everything back, after a run, after the launcher stopped mid-run, with a file still in use, a game running,
   another window's Tune running, an unreadable journal, a missing copy, new folders with logs, and a junction), and

@@ -1,8 +1,9 @@
 //! Saves: Compare, Back up and Add (#142, kept small on purpose).
 //!
-//! - **Compare** reads a source (a folder, a zip, another install's saves or one of the backups made here) and the
-//!   title's saves and says, per story slot, profile and storage file, what is the same, different or only on one
-//!   side. It writes nothing (a zip is read into memory).
+//! - **Compare** reads a source (a folder, a zip, another install's saves, one of the backups made here, or one of
+//!   the older backups the launcher made before: `backups\<time>`, `auto-backups\save-<time>`) and the title's saves
+//!   and says, per story slot, profile and storage file, what is the same, different or only on one side. It writes
+//!   nothing (a zip is read into memory).
 //! - **Back up** copies the title's `saves` and `storage` into a new folder `save-backups\<title>-<time>` beside
 //!   them, with a `manifest.json` (path, size, SHA-256 of every file), read back before it gets its name.
 //! - **Add** puts the chosen story slots in as a NEW version of each (`v<highest + 1>`), as the game writes one: a
@@ -419,12 +420,17 @@ fn is_container(name: &str) -> bool {
     is_story(name) || is_profile(name)
 }
 
-/// Folders beside the saves that hold other copies of them: never looked into.
+/// Folders beside the saves that hold other copies of them: never looked into. (`save-backup-<time>`: what an older
+/// import moved aside in the install's `data`; `vicity-tune`: Tune's copy of the saves, in `data` too.) A backup is
+/// compared only when picked as one; what is being made (`.part`, `.add.part`, inside `AREA`) never.
 fn beside(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n == "backups"
         || n == "auto-backups"
         || n == AREA
+        || n == "vicity-tune"
+        || n.starts_with("save-backup-")
+        || n.ends_with(PART)
         || n.contains(".vicity-")
         || n.contains(".jaxe-")
 }
@@ -896,6 +902,16 @@ fn open_source(root: &Path, title: &str, tdir: &Path, kind: &str, from: &str) ->
                 tree: Tree::Dir(dir),
                 _held: None,
                 _backup: Some(held),
+            })
+        }
+        "own" | "play" => {
+            // An older backup, read only: held with every folder above it (none a link) while it is compared.
+            let (dir, held) = older(root, title, kind, from)?;
+            Ok(Source {
+                shown: dir.display().to_string(),
+                tree: Tree::Dir(dir),
+                _held: Some(held),
+                _backup: None,
             })
         }
         _ => Err(tr!("savesafe.bad_kind", kind = kind)),
@@ -2274,6 +2290,33 @@ pub fn backups_folder(root: &Path, title: &str) -> R<PathBuf> {
         }
     })?;
     Ok(area)
+}
+
+/// An older backup (`saves::older_area`: the older Back up now's `backups\<time>`, "own", or Play's
+/// `auto-backups\save-<time>`, "play") of `title`, when it is there: its folder, held with every folder above it,
+/// each a real folder and no link. Nothing is made.
+fn older(root: &Path, title: &str, kind: &str, id: &str) -> R<(PathBuf, safefs::Pin)> {
+    let area = saves::older_area(kind, id).ok_or_else(|| tr!("savesafe.no_older", id = id))?;
+    let dir = title_dir(root, title)?.join(area).join(id);
+    let held = safefs::pin(&dir).map_err(|e| {
+        if e.not_found() {
+            tr!("savesafe.no_older", id = id)
+        } else {
+            why(e)
+        }
+    })?;
+    Ok((dir, held))
+}
+
+/// The older backups of `title` (`saves::list`), newest first: read only, to compare or show in their folder.
+pub fn older_list(root: &Path, title: &str) -> R<Vec<saves::Backup>> {
+    title_dir(root, title)?;
+    Ok(saves::list(root, title).backups)
+}
+
+/// An older backup's folder to show the player (Open folder), when it is there (it is never made for that).
+pub fn older_folder(root: &Path, title: &str, kind: &str, id: &str) -> R<PathBuf> {
+    Ok(older(root, title, kind, id)?.0)
 }
 
 #[cfg(test)]
