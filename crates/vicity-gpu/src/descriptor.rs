@@ -1390,12 +1390,9 @@ fn read_words<const N: usize>(handle: u64) -> [u32; N] {
 /// making of their slot; ends of a linger refused at the null because the
 /// slot was held, shown or made again since (`host::HostHeap::unmake_shown`);
 /// slots made again whatever their record ([`remake`]), and of them those
-/// kept on what they showed (`host::HostHeap::remake`); slots a drain
-/// listed and left to their record's own making, the record naming a view
-/// that is not the registry's (`host::HostHeap::make_from`, review r3 of
-/// #83b, R2; counted by review r4).
+/// kept on what they showed (`host::HostHeap::remake`).
 #[cfg(feature = "diagnostics")]
-pub(crate) static RECORDS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+pub(crate) static RECORDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 #[cfg(feature = "diagnostics")]
 pub(crate) const READS_RETRIED: usize = 0;
 #[cfg(feature = "diagnostics")]
@@ -1408,20 +1405,17 @@ pub(crate) const LINGER_REFUSED: usize = 3;
 pub(crate) const REMADE: usize = 4;
 #[cfg(feature = "diagnostics")]
 pub(crate) const REMADE_KEPT: usize = 5;
-#[cfg(feature = "diagnostics")]
-pub(crate) const REMADE_LEFT: usize = 6;
 
 /// The report's line of [`RECORDS`] (diagnostics builds).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn records_line(frames: f64) {
-    let [retried, events, waited, refused, remade, kept, left] =
+    let [retried, events, waited, refused, remade, kept] =
         RECORDS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     tracing::debug!(
         "  view records per frame: {retried:.2} reads read again for a write under way; {events:.1} written by \
          texture events, {waited:.2} of them after a making of their slot; {refused:.2} ends of a linger refused at \
          the null (the slot held, shown or made again since); {remade:.1} slots made again whatever their record, \
-         {kept:.2} of them kept on what they showed; {left:.2} slots a drain listed left to their record's own making \
-         (it names a view not the registry's)"
+         {kept:.2} of them kept on what they showed"
     );
 }
 

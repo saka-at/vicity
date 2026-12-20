@@ -14211,7 +14211,7 @@ fn wait_long(event: HANDLE, what: &str, started: std::time::Instant) -> bool {
 }
 
 /// Whether the host device is removed (none made: not).
-pub(crate) fn device_removed() -> bool {
+fn device_removed() -> bool {
     // SAFETY: a plain query.
     existing().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
 }
