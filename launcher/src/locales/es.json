@@ -864,7 +864,7 @@
   "ui.saves.slots": "Ranuras",
   "ui.saves.slots_desc": "Leído de las propias partidas: lo que muestra el menú de carga, cuánto has avanzado en la historia y cuándo.",
   "ui.saves.backups": "Copias de seguridad",
-  "ui.saves.backups_desc": "Copias de seguridad antiguas, conservadas tal cual y solo de lectura: compara una para añadir sus ranuras, o abre su carpeta.",
+  "ui.saves.backups_desc": "Copias de seguridad antiguas, aquí solo de lectura: compara una para añadir sus ranuras, o abre su carpeta. Las tuyas se quedan hasta que las borres en su carpeta; las hechas antes de Jugar caducan (abajo).",
   "ui.saves.your_backups": "Tus copias de seguridad",
   "ui.saves.your_backups_desc": "Creadas por las antiguas Copia ahora, Restaurar e Importar.",
   "ui.saves.before_play": "Antes de Jugar",

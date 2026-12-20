@@ -864,7 +864,7 @@
   "ui.saves.slots": "Slots",
   "ui.saves.slots_desc": "Aus den Saves selbst gelesen: was das Lademenü zeigt, wie weit in der Story und wann.",
   "ui.saves.backups": "Backups",
-  "ui.saves.backups_desc": "Ältere Backups, so belassen und nur gelesen: vergleiche eines, um seine Slots hinzuzufügen, oder öffne seinen Ordner.",
+  "ui.saves.backups_desc": "Ältere Backups, hier nur gelesen: vergleiche eines, um seine Slots hinzuzufügen, oder öffne seinen Ordner. Deine bleiben, bis du sie in ihrem Ordner löschst; die vor dem Spielen angelegten verfallen (unten).",
   "ui.saves.your_backups": "Deine Backups",
   "ui.saves.your_backups_desc": "Angelegt vom früheren Jetzt sichern, Wiederherstellen und Importieren.",
   "ui.saves.before_play": "Vor dem Spielen",

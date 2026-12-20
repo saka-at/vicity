@@ -864,7 +864,7 @@
   "ui.saves.slots": "Emplacements",
   "ui.saves.slots_desc": "Lu dans les sauvegardes elles-mêmes : ce que montre le menu de chargement, l'avancement dans l'histoire et la date.",
   "ui.saves.backups": "Copies de sauvegarde",
-  "ui.saves.backups_desc": "Anciennes copies, gardées telles quelles et seulement lues : comparez-en une pour ajouter ses emplacements, ou ouvrez son dossier.",
+  "ui.saves.backups_desc": "Anciennes copies, ici seulement lues : comparez-en une pour ajouter ses emplacements, ou ouvrez son dossier. Les vôtres restent jusqu'à ce que vous les supprimiez dans leur dossier ; celles faites avant Jouer expirent (ci-dessous).",
   "ui.saves.your_backups": "Vos copies",
   "ui.saves.your_backups_desc": "Créées par les anciens Copier maintenant, Restaurer et Importer.",
   "ui.saves.before_play": "Avant Jouer",

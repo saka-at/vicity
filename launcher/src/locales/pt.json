@@ -864,7 +864,7 @@
   "ui.saves.slots": "Slots",
   "ui.saves.slots_desc": "Lido dos próprios saves: o que o menu de carregar mostra, quanto da história e quando.",
   "ui.saves.backups": "Backups",
-  "ui.saves.backups_desc": "Backups antigos, mantidos como estão e só lidos: compare um para adicionar os slots dele, ou abra a pasta dele.",
+  "ui.saves.backups_desc": "Backups antigos, aqui só lidos: compare um para adicionar os slots dele, ou abra a pasta dele. Os seus ficam até você apagá-los na pasta deles; os feitos antes de Jogar expiram (abaixo).",
   "ui.saves.your_backups": "Seus backups",
   "ui.saves.your_backups_desc": "Criados pelos antigos Fazer backup, Restaurar e Importar.",
   "ui.saves.before_play": "Antes de jogar",

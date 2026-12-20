@@ -864,7 +864,7 @@
   "ui.saves.slots": "槽位",
   "ui.saves.slots_desc": "直接从存档中读取：读取菜单显示的内容、剧情进度和时间。",
   "ui.saves.backups": "备份",
-  "ui.saves.backups_desc": "旧备份按原样保留，只读：可比较其中一个来添加它的槽位，或打开它的文件夹。",
+  "ui.saves.backups_desc": "旧备份，这里只读：可比较其中一个来添加它的槽位，或打开它的文件夹。你的备份会一直保留，直到你在它的文件夹里删除；启动游戏前自动做的备份会过期（见下方）。",
   "ui.saves.your_backups": "你的备份",
   "ui.saves.your_backups_desc": "由以前的“立即备份”、恢复和导入创建。",
   "ui.saves.before_play": "开始游戏前",

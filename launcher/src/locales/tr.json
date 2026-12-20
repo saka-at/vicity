@@ -864,7 +864,7 @@
   "ui.saves.slots": "Yuvalar",
   "ui.saves.slots_desc": "Kayıtların kendisinden okunur: yükleme menüsünün gösterdiği, hikâyede ne kadar ilerlendiği ve ne zaman.",
   "ui.saves.backups": "Yedekler",
-  "ui.saves.backups_desc": "Eski yedekler olduğu gibi saklanır ve yalnızca okunur: yuvalarını eklemek için birini karşılaştır ya da klasörünü aç.",
+  "ui.saves.backups_desc": "Eski yedekler, burada yalnızca okunur: yuvalarını eklemek için birini karşılaştır ya da klasörünü aç. Seninkiler klasöründe silene kadar kalır; Oyna'dan önce alınanların süresi dolar (aşağıda).",
   "ui.saves.your_backups": "Yedeklerin",
   "ui.saves.your_backups_desc": "Eski Şimdi yedekle, Geri yükle ve İçe aktar tarafından oluşturuldu.",
   "ui.saves.before_play": "Oyna'dan önce",

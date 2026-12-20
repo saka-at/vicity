@@ -864,7 +864,7 @@
   "ui.saves.slots": "슬롯",
   "ui.saves.slots_desc": "세이브 자체에서 읽은 정보: 불러오기 메뉴에 표시되는 내용, 스토리 진행도, 저장 시각.",
   "ui.saves.backups": "백업",
-  "ui.saves.backups_desc": "이전 백업입니다. 그대로 보관되며 읽기만 합니다. 비교해서 슬롯을 추가하거나 폴더를 열 수 있습니다.",
+  "ui.saves.backups_desc": "이전 백업입니다. 여기서는 읽기만 합니다. 비교해서 슬롯을 추가하거나 폴더를 열 수 있습니다. 내 백업은 폴더에서 지울 때까지 남고, 플레이 전에 만든 백업은 기한이 있습니다(아래).",
   "ui.saves.your_backups": "내 백업",
   "ui.saves.your_backups_desc": "이전의 지금 백업, 복원, 가져오기가 만든 백업입니다.",
   "ui.saves.before_play": "플레이 전",

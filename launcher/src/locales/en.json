@@ -864,7 +864,7 @@
   "ui.saves.slots": "Slots",
   "ui.saves.slots_desc": "Read from the saves themselves: what the load menu shows, how far into the story, and when.",
   "ui.saves.backups": "Backups",
-  "ui.saves.backups_desc": "Older backups, kept as they are and only read: compare one to add its slots, or open its folder.",
+  "ui.saves.backups_desc": "Older backups, only read here: compare one to add its slots, or open its folder. Yours stay until you delete them in their folder; the ones made before a Play expire (below).",
   "ui.saves.your_backups": "Your backups",
   "ui.saves.your_backups_desc": "Made by the earlier Back up now, Restore and Import.",
   "ui.saves.before_play": "Before Play",

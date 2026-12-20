@@ -864,7 +864,7 @@
   "ui.saves.slots": "存檔槽",
   "ui.saves.slots_desc": "直接從存檔讀取：讀取選單中顯示的內容、劇情進度以及時間。",
   "ui.saves.backups": "備份",
-  "ui.saves.backups_desc": "舊備份按原樣保留，唯讀：可比較其中一份來新增它的存檔槽，或開啟它的資料夾。",
+  "ui.saves.backups_desc": "舊備份，這裡唯讀：可比較其中一份來新增它的存檔槽，或開啟它的資料夾。你的備份會一直保留，直到你在它的資料夾裡刪除；啟動遊戲前自動做的備份會過期（見下方）。",
   "ui.saves.your_backups": "你的備份",
   "ui.saves.your_backups_desc": "由以前的「立即備份」、還原和匯入建立。",
   "ui.saves.before_play": "開始前",
