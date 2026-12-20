@@ -14,11 +14,11 @@ mod remove_addon;
 #[path = "../../../crates/vicity-core/src/renamed.rs"]
 mod renamed;
 mod reports;
-/// The file-system calls of Saves' Compare, Back up, Add and Undo (`savesafe`): the only ones that change anything.
+/// The file-system calls of Saves' Compare, Back up and Add (`savesafe`): the only ones that change anything.
 mod safefs;
 mod savecat;
 mod saves;
-/// Saves' Compare, Back up, Add and Undo (#142).
+/// Saves' Compare, Back up and Add (#142).
 mod savesafe;
 mod settings;
 mod shaders;
@@ -708,50 +708,100 @@ async fn export_saves(handle: AppHandle) -> Reply<String> {
     .await
 }
 
-// ---- Compare, Back up, Add and Undo (see `savesafe`): the title is the one the launcher has selected ----
+// ---- Compare, Back up and Add (see `savesafe`) ----
+
+/// Runs a Compare, Back up or Add off the window's thread, for the title the launcher has selected. It only refuses
+/// (`savesafe::gate`): while the Benchmark, a Tune or Play's preparing runs, while work another part of the
+/// launcher left (a Tune's copy, an install) waits, or, for `changes`, while the game runs. Nothing is recovered or
+/// finished from here.
+async fn with_safe<T: Send + 'static>(
+    handle: AppHandle,
+    changes: bool,
+    f: impl FnOnce(&Path, &str) -> Reply<T> + Send + 'static,
+) -> Reply<T> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = handle.state::<App>();
+        let _lock = changes.then(|| app.saves_io.lock());
+        if app.benching.load(Ordering::SeqCst) {
+            return Err(tr!("main.bench.running"));
+        }
+        if app.tuning.load(Ordering::SeqCst) {
+            return Err(tr!("main.tune_running"));
+        }
+        if app.preparing.load(Ordering::SeqCst) {
+            return Err(tr!("main.saves.starting"));
+        }
+        let (root, tid) = save_place(&app)?;
+        savesafe::gate(
+            &root,
+            changes && game::running() && !app.compiling.load(Ordering::SeqCst),
+        )?;
+        f(&root, &tid)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// `title` when it is the one the launcher has selected (the confirmation named it); else refused.
+fn selected(tid: &str, title: &str) -> Reply<()> {
+    if tid.eq_ignore_ascii_case(title) {
+        Ok(())
+    } else {
+        Err(tr!("savesafe.not_selected", title = title, selected = tid))
+    }
+}
 
 /// A source compared with the saves; nothing is written.
 #[tauri::command]
 async fn saves_compare(handle: AppHandle, kind: String, path: String) -> Reply<savesafe::Preview> {
-    with_saves(handle, SaveUse::Look, move |r, t| {
+    with_safe(handle, false, move |r, t| {
         savesafe::compare(r, t, &kind, &path)
     })
     .await
 }
 
-/// The backups made for Add, the versions Add put in, and leftovers; nothing is written.
+/// The backups made for Add, and what is there besides; nothing is written.
 #[tauri::command]
 async fn saves_safe_list(handle: AppHandle) -> Reply<savesafe::SafeList> {
-    with_saves(handle, SaveUse::Look, savesafe::list).await
+    tauri::async_runtime::spawn_blocking(move || {
+        let (root, tid) = save_place(&handle.state::<App>())?;
+        savesafe::list(&root, &tid)
+    })
+    .await
+    .map_err(err)?
 }
 
-/// A new backup of the saves and storage (copied, read back).
+/// A new backup of the saves and storage of `title`, whose folder the window showed as `dest`.
 #[tauri::command]
-async fn saves_safe_backup(handle: AppHandle) -> Reply<savesafe::SafeBackup> {
-    with_saves(handle, SaveUse::Saves, savesafe::backup).await
+async fn saves_safe_backup(
+    handle: AppHandle,
+    title: String,
+    dest: String,
+) -> Reply<savesafe::SafeBackup> {
+    with_safe(handle, true, move |r, t| {
+        selected(t, &title)?;
+        savesafe::backup(r, &title, &dest)
+    })
+    .await
 }
 
-/// The chosen story slots put in as new versions, after the compare `token` and with the backup `backup`.
+/// The chosen story slots put in as new versions, as the confirmation showed them: `title` and its folder `dest`,
+/// the compare `token`, the backup `backup`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn saves_add(
     handle: AppHandle,
+    title: String,
+    dest: String,
     kind: String,
     path: String,
     slots: Vec<String>,
     token: String,
     backup: String,
 ) -> Reply<savesafe::AddResult> {
-    with_saves(handle, SaveUse::Saves, move |r, t| {
-        savesafe::add(r, t, &kind, &path, &slots, &token, &backup)
-    })
-    .await
-}
-
-/// A version Add put in moved out again (kept beside the backups).
-#[tauri::command]
-async fn saves_undo_add(handle: AppHandle, id: String) -> Reply<String> {
-    with_saves(handle, SaveUse::Saves, move |r, t| {
-        savesafe::undo(r, t, &id)
+    with_safe(handle, true, move |r, t| {
+        selected(t, &title)?;
+        savesafe::add(r, &title, &dest, &kind, &path, &slots, &token, &backup)
     })
     .await
 }
@@ -773,12 +823,11 @@ fn open_folder(app: State<'_, App>, which: String, extra: Option<String>) -> Rep
             let (root, tid) = save_place(&app)?;
             root.join("data").join(tid)
         }
-        // The backups Add needs (the title's folder while there are none).
+        // The backups Add needs, when there are any (the folder is never made for this).
         "save-backups" => {
             let (root, tid) = save_place(&app)?;
-            let dir = root.join("data").join(tid);
-            let area = dir.join(savesafe::AREA);
-            if area.is_dir() { area } else { dir }
+            let area = savesafe::backups_folder(&root, &tid)?;
+            return game::show_folder(&area).map_err(err);
         }
         "game" => PathBuf::from(
             extra
@@ -2314,9 +2363,11 @@ fn bench_cli(app: &App, root: &Path, args: &[String]) -> i32 {
     }
 }
 
-/// The classic launcher's Compare, Back up, Add, List and Undo (`savesafe`) as a command line. The title is always
-/// the one it names (`--title`, the one selected in its window), never the saved one. One JSON line on the output;
-/// exit code 0, 1 when refused (`{"error": ...}`), 2 for wrong arguments or no install. Nothing else runs.
+/// The classic launcher's Compare, Back up, Add and List (`savesafe`) as a command line. The title is always the
+/// one it names (`--title`, the one selected in its window), never the saved one; Back up and Add also take the
+/// title's folder the player was shown (`--dest`). One JSON line on the output; exit code 0, 1 when refused
+/// (`{"error": ...}`), 2 for wrong arguments (any other `--saves-...` included) or no install. Nothing else runs,
+/// and nothing is recovered or finished (`savesafe::gate` only refuses).
 fn saves_cli(root: Option<&Path>) -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
     let ops = [
@@ -2324,9 +2375,8 @@ fn saves_cli(root: Option<&Path>) -> Option<i32> {
         "--saves-backup",
         "--saves-add",
         "--saves-list",
-        "--saves-undo",
     ];
-    let op = args.iter().find(|a| ops.contains(&a.as_str()))?.clone();
+    let op = args.iter().find(|a| a.starts_with("--saves-"))?.clone();
     let val = |name: &str| {
         args.iter()
             .position(|a| a == name)
@@ -2338,6 +2388,9 @@ fn saves_cli(root: Option<&Path>) -> Option<i32> {
         say(serde_json::json!({ "error": e }));
         Some(code)
     };
+    if !ops.contains(&op.as_str()) {
+        return refuse(2, tr!("savesafe.cli_unknown", op = op));
+    }
     let Some(root) = root else {
         return refuse(2, tr!("main.no_install"));
     };
@@ -2349,23 +2402,20 @@ fn saves_cli(root: Option<&Path>) -> Option<i32> {
     let Some(title) = val("--title") else {
         return refuse(2, tr!("savesafe.cli_title"));
     };
-    let changes = op != "--saves-compare" && op != "--saves-list";
-    if changes {
-        if game::running() {
-            return refuse(1, tr!("main.saves.game"));
-        }
-        if tune::running_elsewhere(root) || tune::pending(root) {
-            return refuse(1, tr!("main.play_cli.tune"));
+    if op != "--saves-list" {
+        let changes = op != "--saves-compare";
+        if let Err(e) = savesafe::gate(root, changes && game::running()) {
+            return refuse(1, e);
         }
     }
     let need = |name: &str| val(name).ok_or_else(|| tr!("savesafe.cli_missing", name = name));
     let out: Result<serde_json::Value, String> = (|| match op.as_str() {
         "--saves-compare" => savesafe::compare(root, &title, &need("--kind")?, &need("--from")?)
             .map(|p| serde_json::json!(p)),
-        "--saves-backup" => savesafe::backup(root, &title).map(|b| serde_json::json!(b)),
+        "--saves-backup" => {
+            savesafe::backup(root, &title, &need("--dest")?).map(|b| serde_json::json!(b))
+        }
         "--saves-list" => savesafe::list(root, &title).map(|l| serde_json::json!(l)),
-        "--saves-undo" => savesafe::undo(root, &title, &need("--id")?)
-            .map(|m| serde_json::json!({ "message": m })),
         _ => {
             let slots: Vec<String> = need("--slots")?
                 .split(',')
@@ -2376,6 +2426,7 @@ fn saves_cli(root: Option<&Path>) -> Option<i32> {
             savesafe::add(
                 root,
                 &title,
+                &need("--dest")?,
                 &need("--kind")?,
                 &need("--from")?,
                 &slots,
@@ -2613,7 +2664,6 @@ fn main() {
             saves_safe_list,
             saves_safe_backup,
             saves_add,
-            saves_undo_add,
             open_folder,
             update_check,
             update_kept,

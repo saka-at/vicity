@@ -2085,9 +2085,9 @@ function Import-SaveFrom($file, $quiet, $preset) {
 # The saves of the title SELECTED in the form (data\<title id>\saves and storage) are read and changed here only by
 # vicity.exe's saves command line: --saves-compare (read-only), --saves-backup (a new safe backup, a copy checked file
 # by file), --saves-add (each chosen story slot as a new version beside the ones there, only after a fresh safe backup;
-# nothing there is replaced), --saves-list and --saves-undo (removes only a version folder it added). This launcher
-# copies, moves or deletes nothing of the saves itself. launcher\tools\savesmin-classic.ps1 runs the same functions
-# with the dialogs answered.
+# nothing there is replaced; an added version is final) and --saves-list. Back up and add name the title and its folder
+# as the player was shown them (--title, --dest): vicity.exe refuses any other. This launcher copies, moves or deletes
+# nothing of the saves itself. launcher\tools\savesmin-classic.ps1 runs the same functions with the dialogs answered.
 
 # One command of vicity.exe's saves command line. Gives Exit (its exit code), Json (its answer: the last line that reads
 # as JSON, $null when none does), Missing ($true: no vicity.exe beside this script, nothing was run) and TimedOut (no
@@ -2216,12 +2216,18 @@ function Format-SavesPreview($p) {
     if ($ignored.Count) { $L.Add(''); $L.Add((Expand-SavesText (TL 'msg.safeIgnored' '{0} file(s) in the source are no saves and are left out.') $ignored.Count)) }
     $L -join "`r`n"
 }
-# Unfinished folders in the safe backups (a --saves-list answer's leftovers), '' when there are none.
-function Format-SavesLeftovers($list) {
-    $left = @($list.leftovers | Where-Object { $_ })
-    if (-not $left.Count) { return '' }
-    $lines = @($left | ForEach-Object { if ([string]$list.area -and -not [IO.Path]::IsPathRooted([string]$_)) { '  ' + (Join-Path ([string]$list.area) ([string]$_)) } else { "  $_" } })
-    ((@(TL 'msg.safeLeftovers' 'Unfinished folders, safe to delete by hand:') + $lines) -join "`r`n")
+# What else is in the safe backups' folder (a --saves-list answer's unknown and unfinished folders), '' when nothing.
+# A folder that could not be read as a backup is unknown, never called safe to delete.
+function Format-SavesOthers($list) {
+    $L = @()
+    foreach ($k in @(@('unknown', (TL 'msg.safeUnknown' 'Folders that could not be read as a safe backup (unknown: do not delete them):')), @('unfinished', (TL 'msg.safeUnfinished' 'Unfinished folders (a backup or add that was cut short; the launcher leaves them as they are):')))) {
+        $names = @($list.($k[0]) | Where-Object { $_ })
+        if (-not $names.Count) { continue }
+        if ($L.Count) { $L += '' }
+        $L += $k[1]
+        $L += @($names | ForEach-Object { if ([string]$list.area) { '  ' + (Join-Path ([string]$list.area) ([string]$_)) } else { "  $_" } })
+    }
+    $L -join "`r`n"
 }
 # The question before an add: the title id and folder the slots go to, each slot with its new version, and for each
 # slot with versions here the game removes once it reads the new one, that the safe backup keeps them.
@@ -2238,6 +2244,7 @@ function Format-SavesConfirm($p, [string[]]$slots) {
     }
     if ($drops.Count) { $L.Add(''); foreach ($x in $drops) { $L.Add($x) } }
     $L.Add(''); $L.Add((TL 'msg.safeConfirmNote' 'A new safe backup of these saves is made first. Nothing there now is replaced or deleted.'))
+    $L.Add((TL 'msg.safeFinal' 'An added version is final: the launcher never removes it. Your earlier versions stay in the safe backup; to go back, use Open Safe Backups Folder.'))
     $L -join "`n"
 }
 # An add's answer (AddResult) as text.
@@ -2248,7 +2255,7 @@ function Format-SavesAddResult($a, $p) {
     $added = @($a.added | Where-Object { $null -ne $_ })
     if ($added.Count) {
         $L.Add((TL 'msg.safeAdded' 'Added:'))
-        foreach ($x in $added) { $L.Add("  $($x.container) $($x.version)" + $(if ($x.slot) { '  ' + (Format-SavesSlot $x.slot) }) + $(if ([string]$x.reason) { ' - ' + [string]$x.reason })) }
+        foreach ($x in $added) { $L.Add("  $($x.container) $($x.version)" + $(if ($x.slot) { '  ' + (Format-SavesSlot $x.slot) }) + $(if ([string]$x.message) { ' - ' + [string]$x.message })) }
     } else { $L.Add((TL 'msg.safeAddedNone' 'Nothing was added.')) }
     $refused = @($a.refused | Where-Object { $null -ne $_ })
     if ($refused.Count) {
@@ -2277,29 +2284,20 @@ function Invoke-SavesAddFlow($t, $kind, $from, [string[]]$slots, $preview = $nul
     if (-not $slots.Count) { $slots = @($p.slots | Where-Object { $_ -and $_.add } | ForEach-Object { [string]$_.container }) }
     if (-not $slots.Count) { [void](& $say (Expand-SavesText (TL 'msg.safeNothing' 'Nothing in that source can be added to the saves of title {0}. Nothing was changed.') $p.title) 'OK' 'Information'); return $res }
     if ((& $say (Format-SavesConfirm $p $slots) 'YesNo' 'Question') -ne 'Yes') { $res.Cancelled = $true; return $res }
-    $b = Invoke-SavesCli @('--saves-backup', '--title', [string]$t.Id); $res.Calls += $b
+    # The title and folder the question named (the compare's), both times: vicity.exe refuses any other.
+    $b = Invoke-SavesCli @('--saves-backup', '--title', [string]$p.title, '--dest', [string]$p.dest); $res.Calls += $b
     if (-not (Test-SavesOk $b) -or -not [string]$b.Json.id) {
         [void](& $say (Expand-SavesText (TL 'msg.safeBackupFailed' "The safe backup could not be made, so nothing was added:`n{0}") (Get-SavesCliError $b)) 'OK' 'Error')
         return $res
     }
     $res.Backup = $b.Json
-    $a = Invoke-SavesCli @('--saves-add', '--title', [string]$t.Id, '--kind', [string]$kind, '--from', [string]$from, '--slots', ($slots -join ','), '--token', [string]$p.token, '--backup', [string]$b.Json.id)
+    $a = Invoke-SavesCli @('--saves-add', '--title', [string]$p.title, '--dest', [string]$p.dest, '--kind', [string]$kind, '--from', [string]$from, '--slots', ($slots -join ','), '--token', [string]$p.token, '--backup', [string]$b.Json.id)
     $res.Calls += $a
     if (-not (Test-SavesOk $a)) { [void](& $say (Get-SavesCliError $a) 'OK' 'Error'); return $res }
     $res.Add = $a.Json; $res.Ok = $true
-    $icon = if (@($a.Json.refused | Where-Object { $null -ne $_ }).Count) { 'Warning' } else { 'Information' }
+    $icon = if (@($a.Json.refused | Where-Object { $null -ne $_ }).Count -or @($a.Json.added | Where-Object { $_ -and [string]$_.status -ne 'added' }).Count) { 'Warning' } else { 'Information' }
     [void](& $say (Format-SavesAddResult $a.Json $p) 'OK' $icon)
     $res
-}
-# Undo one add (an Added entry of --saves-list) after asking (title id and folder): vicity.exe removes only the version
-# folder it added, and refuses with the reason when that is no longer the newest or was changed. Gives Invoke-SavesCli's
-# result, $null when the player said No.
-function Invoke-SavesUndo($t, $entry) {
-    $q = Expand-SavesText (TL 'msg.safeUndoConfirm' "Remove the version {0} of {1} that was added to the saves of title {2} in`n{3}?`nOnly that version folder is removed. The safe backup made before it ({4}) stays.") $entry.version $entry.container $t.Id $t.Dir $entry.backup
-    if ((Show-Msg $q 'YesNo' 'Question') -ne 'Yes') { return $null }
-    $r = Invoke-SavesCli @('--saves-undo', '--title', [string]$t.Id, '--id', [string]$entry.id)
-    if (Test-SavesOk $r) { Show-Msg ([string]$r.Json.message) | Out-Null } else { Show-Msg (Get-SavesCliError $r) 'OK' 'Error' | Out-Null }
-    $r
 }
 function Show-SavesNoGame { Show-Msg (TL 'msg.safeNoGame' "Pick the game folder first (the one with MicrosoftGame.Config and the game's .exe).") 'OK' 'Warning' | Out-Null }
 # A resizable read-only text (a compare's answer). $action: the caption of a button that gives $true; none without.
@@ -2418,7 +2416,7 @@ function Open-SavesCompare {
     $p = $r.Json
     $text = Format-SavesPreview $p
     $l = Invoke-SavesCli @('--saves-list', '--title', [string]$t.Id)
-    if (Test-SavesOk $l) { $left = Format-SavesLeftovers $l.Json; if ($left) { $text += "`r`n`r`n" + $left } }
+    if (Test-SavesOk $l) { $left = Format-SavesOthers $l.Json; if ($left) { $text += "`r`n`r`n" + $left } }
     $addable = @($p.slots | Where-Object { $_ -and $_.add })
     $go = Show-SavesText (T 'tool.Compare Saves') $text $(if ($addable.Count) { TL 'msg.safeAddBtn' 'Add story slots...' } else { $null })
     if (-not $go) { return }
@@ -2428,45 +2426,27 @@ function Open-SavesCompare {
     $slots = @($pick | ForEach-Object { [string]$addable[$_].container })
     [void](Invoke-SavesAddFlow $t $kind $from $slots $p)
 }
-# Tools > Undo Added Save: one story slot version Compare Saves added, while vicity.exe can still undo it.
-function Undo-SavesAdd {
-    $t = Get-SavesTarget
-    if (-not $t) { Show-SavesNoGame; return }
-    $l = Invoke-SavesCli @('--saves-list', '--title', [string]$t.Id)
-    if (-not (Test-SavesOk $l)) { Show-Msg (Get-SavesCliError $l) 'OK' 'Error' | Out-Null; return }
-    $all = @($l.Json.added | Where-Object { $null -ne $_ })
-    $can = @($all | Where-Object { $_.canUndo })
-    if (-not $can.Count) {
-        $text = Expand-SavesText (TL 'msg.safeNoUndo' 'No added story slot of title {0} can be undone.') $t.Id
-        foreach ($x in $all) { $text += "`n  $($x.container) $($x.version)" + $(if ([string]$x.reason) { ': ' + [string]$x.reason }) }
-        $left = Format-SavesLeftovers $l.Json
-        if ($left) { $text += "`n`n" + $left }
-        Show-Msg $text | Out-Null
-        return
-    }
-    $items = @($can | ForEach-Object { "$($_.container)  $($_.version)" + $(if ($_.slot) { '   ' + (Format-SavesSlot $_.slot) }) + $(if ([string]$_.reason) { '   - ' + [string]$_.reason }) })
-    $pick = @(Show-SavesPick (T 'tool.Undo Added Save') (Expand-SavesText (TL 'msg.safeUndoNote' 'Story slots added to the saves of title {0} that can still be undone:') $t.Id) $items $false (TL 'msg.safeOk' 'OK'))
-    if (-not $pick.Count) { return }
-    [void](Invoke-SavesUndo $t $can[$pick[0]])
-}
 # Tools > Back Up Saves (safe): a new safe backup of the selected title's saves, nothing else.
 function Backup-SavesSafe {
     $t = Get-SavesTarget
     if (-not $t) { Show-SavesNoGame; return }
-    $r = Invoke-SavesCli @('--saves-backup', '--title', [string]$t.Id)
+    $r = Invoke-SavesCli @('--saves-backup', '--title', [string]$t.Id, '--dest', [string]$t.Dir)
     if (-not (Test-SavesOk $r)) { Show-Msg (Get-SavesCliError $r) 'OK' 'Error' | Out-Null; return }
     $text = Expand-SavesText (TL 'msg.safeBackedUp' "Safe backup {0} of the saves of title {1} made and checked ({2} files):`n{3}") $r.Json.id $t.Id $r.Json.files $r.Json.path
     $l = Invoke-SavesCli @('--saves-list', '--title', [string]$t.Id)
-    if (Test-SavesOk $l) { $left = Format-SavesLeftovers $l.Json; if ($left) { $text += "`n`n" + $left } }
+    if (Test-SavesOk $l) { $left = Format-SavesOthers $l.Json; if ($left) { $text += "`n`n" + $left } }
     Show-Msg $text | Out-Null
 }
-# Tools > Open Safe Backups Folder: data\<title id>\save-backups, the title's folder while there is none. Creates nothing.
+# Tools > Open Safe Backups Folder: data\<title id>\save-backups when it is there (a real folder, not a link). Creates
+# nothing; without it, says so.
 function Open-SavesBackupFolder {
     $t = Get-SavesTarget
     if (-not $t) { Show-SavesNoGame; return }
     $dir = Join-Path $t.Dir 'save-backups'
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { $dir = $t.Dir }
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { Show-Msg (Expand-SavesText (TL 'msg.safeNoSaves' 'There are no saves of title {0} here yet ({1}).') $t.Id $t.Dir) | Out-Null; return }
+    $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Show-Msg (Expand-SavesText (TL 'msg.safeNoBackups' 'There is no safe backup of the saves of title {0} yet.') $t.Id) | Out-Null; return
+    }
     Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $dir + '"')
 }
 
@@ -3316,12 +3296,10 @@ tooldesc.Copy Launch Info|Copia al portapapeles tu GPU/VRAM detectada, el perfil
 msg.launchInfoCopied|\u00a1Informaci\u00f3n de inicio copiada al portapapeles!
 tool.Compare Saves|Comparar partidas
 tooldesc.Compare Saves|Compara una carpeta de partida, un zip, otra instalaci\u00f3n o una copia segura con las partidas del juego elegido. No cambia nada hasta que marques ranuras de la historia y confirmes: entonces se a\u00f1aden como versiones nuevas junto a las tuyas, tras una copia segura nueva. No se sustituye ni se borra nada.
-tool.Undo Added Save|Deshacer partida a\u00f1adida
-tooldesc.Undo Added Save|Quita una versi\u00f3n de ranura que a\u00f1adi\u00f3 Comparar partidas, mientras siga siendo la m\u00e1s reciente de su ranura y no haya cambiado. No se toca nada m\u00e1s.
 tool.Back Up Saves (safe)|Copia segura de partidas
 tooldesc.Back Up Saves (safe)|Copia las partidas del juego elegido en una copia segura nueva, comprobada archivo por archivo. No se cambia ni se borra nada; las copias se quedan hasta que las borres en su carpeta.
 tool.Open Safe Backups Folder|Abrir carpeta de copias seguras
-tooldesc.Open Safe Backups Folder|Abre la carpeta con las copias seguras del juego elegido. Borra all\u00ed a mano las copias antiguas o las carpetas sin terminar cuando ya no las necesites.
+tooldesc.Open Safe Backups Folder|Abre la carpeta con las copias seguras del juego elegido, si las hay. Borra all\u00ed a mano las copias antiguas cuando ya no las necesites.
 msg.safeNoGame|Elige antes la carpeta del juego (la que tiene MicrosoftGame.Config y el .exe del juego).
 msg.safeNoExe|Falta vicity.exe junto a este launcher ({0}). No se ha cambiado nada.
 msg.safeTimeout|vicity.exe no respondi\u00f3 en 15 minutos.
@@ -3343,10 +3321,12 @@ msg.safeDrops|En cuanto el juego cargue {0}, quitar\u00e1 {1} de aqu\u00ed. La c
 msg.safeProfiles|Perfiles (nunca se a\u00f1aden):
 msg.safeStorage|Archivos del almacenamiento (nunca se a\u00f1aden):
 msg.safeIgnored|{0} archivo(s) del origen no son partidas y se dejan fuera.
-msg.safeLeftovers|Carpetas sin terminar, puedes borrarlas a mano sin riesgo:
 msg.safeConfirm|\u00bfA\u00f1adir {0} ranura(s) de la historia como versiones nuevas a las partidas del t\u00edtulo {1} en\n{2}?
 msg.safeConfirmDrops|{0}: en cuanto el juego cargue la versi\u00f3n nueva {1}, quitar\u00e1 {2} de aqu\u00ed. La copia segura la conserva.
 msg.safeConfirmNote|Primero se hace una copia segura nueva de estas partidas. No se sustituye ni se borra nada de lo que hay.
+msg.safeUnknown|Carpetas que no se pudieron leer como copia segura (desconocidas: no las borres):
+msg.safeUnfinished|Carpetas sin terminar (una copia o un a\u00f1adido interrumpido; el launcher las deja como est\u00e1n):
+msg.safeFinal|Una versi\u00f3n a\u00f1adida es definitiva: el launcher nunca la quita. Tus versiones anteriores quedan en la copia segura; para volver atr\u00e1s, usa Abrir carpeta de copias seguras.
 msg.safeNothing|No hay nada en ese origen que se pueda a\u00f1adir a las partidas del t\u00edtulo {0}. No se ha cambiado nada.
 msg.safeBackupFailed|No se pudo hacer la copia segura, as\u00ed que no se ha a\u00f1adido nada:\n{0}
 msg.safeAdded|A\u00f1adido:
@@ -3355,10 +3335,6 @@ msg.safeRefused|No a\u00f1adido:
 msg.safeBackupUsed|Copia segura hecha antes: {0}
 msg.safeBackedUp|Copia segura {0} de las partidas del t\u00edtulo {1} hecha y comprobada ({2} archivos):\n{3}
 msg.safeNoBackups|A\u00fan no hay ninguna copia segura de las partidas del t\u00edtulo {0}.
-msg.safeNoSaves|A\u00fan no hay partidas del t\u00edtulo {0} aqu\u00ed ({1}).
-msg.safeUndoConfirm|\u00bfQuitar la versi\u00f3n {0} de {1} que se a\u00f1adi\u00f3 a las partidas del t\u00edtulo {2} en\n{3}?\nSolo se quita esa carpeta de versi\u00f3n. La copia segura hecha antes ({4}) se queda.
-msg.safeNoUndo|Ninguna ranura a\u00f1adida del t\u00edtulo {0} se puede deshacer.
-msg.safeUndoNote|Ranuras de la historia a\u00f1adidas a las partidas del t\u00edtulo {0} que a\u00fan se pueden deshacer:
 msg.safeSourceAsk|\u00bfQu\u00e9 quieres comparar con las partidas del t\u00edtulo {0}?\n{1}
 msg.safeSrcFolder|Una carpeta de partida
 msg.safeSrcZip|Un zip de partida
@@ -3818,12 +3794,10 @@ tooldesc.Copy Launch Info|Copie dans le presse-papiers votre GPU/VRAM d\u00e9tec
 msg.launchInfoCopied|Infos de lancement copi\u00e9es dans le presse-papiers !
 tool.Compare Saves|Comparer les sauvegardes
 tooldesc.Compare Saves|Comparez un dossier de sauvegarde, un zip, une autre installation ou une copie s\u00fbre avec les sauvegardes du jeu choisi. Rien ne change tant que vous n'avez pas coch\u00e9 d'emplacements de l'histoire et confirm\u00e9 : ils sont alors ajout\u00e9s comme nouvelles versions \u00e0 c\u00f4t\u00e9 des v\u00f4tres, apr\u00e8s une nouvelle copie s\u00fbre. Rien n'est remplac\u00e9 ni supprim\u00e9.
-tool.Undo Added Save|Annuler un ajout
-tooldesc.Undo Added Save|Retire une version d'emplacement ajout\u00e9e par Comparer les sauvegardes, tant qu'elle est encore la plus r\u00e9cente de son emplacement et inchang\u00e9e. Rien d'autre n'est touch\u00e9.
 tool.Back Up Saves (safe)|Copie s\u00fbre des sauvegardes
 tooldesc.Back Up Saves (safe)|Copie les sauvegardes du jeu choisi dans une nouvelle copie s\u00fbre, v\u00e9rifi\u00e9e fichier par fichier. Rien n'est modifi\u00e9 ni supprim\u00e9 ; les copies restent jusqu'\u00e0 ce que vous les supprimiez dans leur dossier.
 tool.Open Safe Backups Folder|Dossier des copies s\u00fbres
-tooldesc.Open Safe Backups Folder|Ouvre le dossier des copies s\u00fbres du jeu choisi. Supprimez-y \u00e0 la main les anciennes copies ou les dossiers inachev\u00e9s quand vous n'en avez plus besoin.
+tooldesc.Open Safe Backups Folder|Ouvre le dossier des copies s\u00fbres du jeu choisi, s'il y en a. Supprimez-y \u00e0 la main les anciennes copies quand vous n'en avez plus besoin.
 msg.safeNoGame|Choisissez d'abord le dossier du jeu (celui avec MicrosoftGame.Config et le .exe du jeu).
 msg.safeNoExe|vicity.exe manque \u00e0 c\u00f4t\u00e9 de ce launcher ({0}). Rien n'a \u00e9t\u00e9 modifi\u00e9.
 msg.safeTimeout|vicity.exe n'a pas r\u00e9pondu en 15 minutes.
@@ -3845,10 +3819,12 @@ msg.safeDrops|D\u00e8s que le jeu charge {0}, il retire {1} d'ici. La copie s\u0
 msg.safeProfiles|Profils (jamais ajout\u00e9s) :
 msg.safeStorage|Fichiers du stockage (jamais ajout\u00e9s) :
 msg.safeIgnored|{0} fichier(s) de la source ne sont pas des sauvegardes et sont laiss\u00e9s de c\u00f4t\u00e9.
-msg.safeLeftovers|Dossiers inachev\u00e9s, \u00e0 supprimer \u00e0 la main sans risque :
 msg.safeConfirm|Ajouter {0} emplacement(s) de l'histoire comme nouvelles versions aux sauvegardes du titre {1} dans\n{2} ?
 msg.safeConfirmDrops|{0} : d\u00e8s que le jeu charge la nouvelle version {1}, il retire {2} d'ici. La copie s\u00fbre la garde.
 msg.safeConfirmNote|Une nouvelle copie s\u00fbre de ces sauvegardes est d'abord cr\u00e9\u00e9e. Rien de ce qui s'y trouve n'est remplac\u00e9 ni supprim\u00e9.
+msg.safeUnknown|Dossiers qui n'ont pas pu \u00eatre lus comme copie s\u00fbre (inconnus : ne les supprimez pas) :
+msg.safeUnfinished|Dossiers inachev\u00e9s (une copie ou un ajout interrompu ; le launcher les laisse tels quels) :
+msg.safeFinal|Une version ajout\u00e9e est d\u00e9finitive : le launcher ne la retire jamais. Vos versions pr\u00e9c\u00e9dentes restent dans la copie s\u00fbre ; pour revenir en arri\u00e8re, utilisez Ouvrir le dossier des copies s\u00fbres.
 msg.safeNothing|Rien dans cette source ne peut \u00eatre ajout\u00e9 aux sauvegardes du titre {0}. Rien n'a \u00e9t\u00e9 modifi\u00e9.
 msg.safeBackupFailed|La copie s\u00fbre n'a pas pu \u00eatre cr\u00e9\u00e9e, donc rien n'a \u00e9t\u00e9 ajout\u00e9 :\n{0}
 msg.safeAdded|Ajout\u00e9 :
@@ -3857,10 +3833,6 @@ msg.safeRefused|Non ajout\u00e9 :
 msg.safeBackupUsed|Copie s\u00fbre cr\u00e9\u00e9e avant : {0}
 msg.safeBackedUp|Copie s\u00fbre {0} des sauvegardes du titre {1} cr\u00e9\u00e9e et v\u00e9rifi\u00e9e ({2} fichiers) :\n{3}
 msg.safeNoBackups|Il n'y a encore aucune copie s\u00fbre des sauvegardes du titre {0}.
-msg.safeNoSaves|Il n'y a encore aucune sauvegarde du titre {0} ici ({1}).
-msg.safeUndoConfirm|Retirer la version {0} de {1} ajout\u00e9e aux sauvegardes du titre {2} dans\n{3} ?\nSeul ce dossier de version est retir\u00e9. La copie s\u00fbre cr\u00e9\u00e9e avant ({4}) reste.
-msg.safeNoUndo|Aucun emplacement ajout\u00e9 du titre {0} ne peut \u00eatre annul\u00e9.
-msg.safeUndoNote|Emplacements de l'histoire ajout\u00e9s aux sauvegardes du titre {0} qui peuvent encore \u00eatre annul\u00e9s :
 msg.safeSourceAsk|Que comparer avec les sauvegardes du titre {0} ?\n{1}
 msg.safeSrcFolder|Un dossier de sauvegarde
 msg.safeSrcZip|Un zip de sauvegarde
@@ -4320,12 +4292,10 @@ tooldesc.Copy Launch Info|Copia para a \u00e1rea de transfer\u00eancia sua GPU/V
 msg.launchInfoCopied|Informa\u00e7\u00f5es de in\u00edcio copiadas para a \u00e1rea de transfer\u00eancia!
 tool.Compare Saves|Comparar saves
 tooldesc.Compare Saves|Compare uma pasta de save, um zip, outra instala\u00e7\u00e3o ou uma c\u00f3pia segura com os saves do jogo escolhido. Nada muda at\u00e9 voc\u00ea marcar slots da hist\u00f3ria e confirmar: eles s\u00e3o ent\u00e3o adicionados como novas vers\u00f5es ao lado dos seus, depois de uma nova c\u00f3pia segura. Nada \u00e9 substitu\u00eddo nem apagado.
-tool.Undo Added Save|Desfazer save adicionado
-tooldesc.Undo Added Save|Remove uma vers\u00e3o de slot que Comparar saves adicionou, enquanto ela ainda for a mais recente do slot e n\u00e3o tiver mudado. Nada mais \u00e9 tocado.
 tool.Back Up Saves (safe)|C\u00f3pia segura dos saves
 tooldesc.Back Up Saves (safe)|Copia os saves do jogo escolhido para uma nova c\u00f3pia segura, verificada arquivo por arquivo. Nada \u00e9 alterado nem apagado; as c\u00f3pias ficam at\u00e9 voc\u00ea apag\u00e1-las na pasta delas.
 tool.Open Safe Backups Folder|Abrir pasta de c\u00f3pias seguras
-tooldesc.Open Safe Backups Folder|Abre a pasta com as c\u00f3pias seguras do jogo escolhido. Apague l\u00e1, \u00e0 m\u00e3o, as c\u00f3pias antigas ou pastas inacabadas quando n\u00e3o precisar mais delas.
+tooldesc.Open Safe Backups Folder|Abre a pasta com as c\u00f3pias seguras do jogo escolhido, se houver. Apaga l\u00e1, \u00e0 m\u00e3o, as c\u00f3pias antigas quando j\u00e1 n\u00e3o precisares delas.
 msg.safeNoGame|Escolha antes a pasta do jogo (a que tem o MicrosoftGame.Config e o .exe do jogo).
 msg.safeNoExe|O vicity.exe n\u00e3o est\u00e1 ao lado deste launcher ({0}). Nada foi alterado.
 msg.safeTimeout|O vicity.exe n\u00e3o respondeu em 15 minutos.
@@ -4347,10 +4317,12 @@ msg.safeDrops|Assim que o jogo carregar {0}, ele remove {1} daqui. A c\u00f3pia 
 msg.safeProfiles|Perfis (nunca adicionados):
 msg.safeStorage|Arquivos do armazenamento (nunca adicionados):
 msg.safeIgnored|{0} arquivo(s) da origem n\u00e3o s\u00e3o saves e ficam de fora.
-msg.safeLeftovers|Pastas inacabadas, que podem ser apagadas \u00e0 m\u00e3o sem risco:
 msg.safeConfirm|Adicionar {0} slot(s) da hist\u00f3ria como novas vers\u00f5es aos saves do t\u00edtulo {1} em\n{2}?
 msg.safeConfirmDrops|{0}: assim que o jogo carregar a nova vers\u00e3o {1}, ele remove {2} daqui. A c\u00f3pia segura guarda isso.
 msg.safeConfirmNote|Primeiro \u00e9 feita uma nova c\u00f3pia segura destes saves. Nada do que j\u00e1 est\u00e1 l\u00e1 \u00e9 substitu\u00eddo nem apagado.
+msg.safeUnknown|Pastas que n\u00e3o puderam ser lidas como c\u00f3pia segura (desconhecidas: n\u00e3o as apagues):
+msg.safeUnfinished|Pastas inacabadas (uma c\u00f3pia ou adi\u00e7\u00e3o interrompida; o launcher deixa-as como est\u00e3o):
+msg.safeFinal|Uma vers\u00e3o adicionada \u00e9 definitiva: o launcher nunca a remove. As tuas vers\u00f5es anteriores ficam na c\u00f3pia segura; para voltar atr\u00e1s, usa Abrir pasta das c\u00f3pias seguras.
 msg.safeNothing|Nada nessa origem pode ser adicionado aos saves do t\u00edtulo {0}. Nada foi alterado.
 msg.safeBackupFailed|N\u00e3o foi poss\u00edvel fazer a c\u00f3pia segura, ent\u00e3o nada foi adicionado:\n{0}
 msg.safeAdded|Adicionado:
@@ -4359,10 +4331,6 @@ msg.safeRefused|N\u00e3o adicionado:
 msg.safeBackupUsed|C\u00f3pia segura feita antes: {0}
 msg.safeBackedUp|C\u00f3pia segura {0} dos saves do t\u00edtulo {1} feita e verificada ({2} arquivos):\n{3}
 msg.safeNoBackups|Ainda n\u00e3o h\u00e1 nenhuma c\u00f3pia segura dos saves do t\u00edtulo {0}.
-msg.safeNoSaves|Ainda n\u00e3o h\u00e1 saves do t\u00edtulo {0} aqui ({1}).
-msg.safeUndoConfirm|Remover a vers\u00e3o {0} de {1} que foi adicionada aos saves do t\u00edtulo {2} em\n{3}?\nS\u00f3 essa pasta de vers\u00e3o \u00e9 removida. A c\u00f3pia segura feita antes ({4}) fica.
-msg.safeNoUndo|Nenhum slot adicionado do t\u00edtulo {0} pode ser desfeito.
-msg.safeUndoNote|Slots da hist\u00f3ria adicionados aos saves do t\u00edtulo {0} que ainda podem ser desfeitos:
 msg.safeSourceAsk|O que comparar com os saves do t\u00edtulo {0}?\n{1}
 msg.safeSrcFolder|Uma pasta de save
 msg.safeSrcZip|Um zip de save
@@ -4826,12 +4794,10 @@ tooldesc.Copy Launch Info|\u5c06\u68c0\u6d4b\u5230\u7684 GPU/\u663e\u5b58\u3001\
 msg.launchInfoCopied|\u542f\u52a8\u4fe1\u606f\u5df2\u590d\u5236\u5230\u526a\u8d34\u677f\uff01
 tool.Compare Saves|\u6bd4\u8f83\u5b58\u6863
 tooldesc.Compare Saves|\u5c06\u5b58\u6863\u6587\u4ef6\u5939\u3001zip\u3001\u5176\u4ed6\u5b89\u88c5\u6216\u5b89\u5168\u5907\u4efd\u4e0e\u6240\u9009\u6e38\u620f\u7684\u5b58\u6863\u8fdb\u884c\u6bd4\u8f83\u3002\u5728\u4f60\u52fe\u9009\u5267\u60c5\u5b58\u6863\u4f4d\u5e76\u786e\u8ba4\u4e4b\u524d\u4e0d\u4f1a\u6709\u4efb\u4f55\u6539\u52a8\uff1a\u786e\u8ba4\u540e\uff0c\u5148\u521b\u5efa\u65b0\u7684\u5b89\u5168\u5907\u4efd\uff0c\u518d\u5c06\u5b83\u4eec\u4f5c\u4e3a\u65b0\u7248\u672c\u6dfb\u52a0\u5230\u73b0\u6709\u5b58\u6863\u65c1\u8fb9\u3002\u4e0d\u4f1a\u66ff\u6362\u6216\u5220\u9664\u4efb\u4f55\u5185\u5bb9\u3002
-tool.Undo Added Save|\u64a4\u9500\u6dfb\u52a0\u7684\u5b58\u6863
-tooldesc.Undo Added Save|\u79fb\u9664\u201c\u6bd4\u8f83\u5b58\u6863\u201d\u6dfb\u52a0\u7684\u5b58\u6863\u4f4d\u7248\u672c\uff0c\u524d\u63d0\u662f\u5b83\u4ecd\u662f\u8be5\u5b58\u6863\u4f4d\u7684\u6700\u65b0\u7248\u672c\u4e14\u672a\u88ab\u66f4\u6539\u3002\u4e0d\u4f1a\u89e6\u78b0\u5176\u4ed6\u5185\u5bb9\u3002
 tool.Back Up Saves (safe)|\u5b89\u5168\u5907\u4efd\u5b58\u6863
 tooldesc.Back Up Saves (safe)|\u5c06\u6240\u9009\u6e38\u620f\u7684\u5b58\u6863\u590d\u5236\u5230\u65b0\u7684\u5b89\u5168\u5907\u4efd\u4e2d\uff0c\u5e76\u9010\u4e2a\u6587\u4ef6\u6821\u9a8c\u3002\u4e0d\u4f1a\u66f4\u6539\u6216\u5220\u9664\u4efb\u4f55\u5185\u5bb9\uff1b\u5907\u4efd\u4f1a\u4e00\u76f4\u4fdd\u7559\uff0c\u76f4\u5230\u4f60\u5728\u5176\u6587\u4ef6\u5939\u4e2d\u5220\u9664\u3002
 tool.Open Safe Backups Folder|\u6253\u5f00\u5b89\u5168\u5907\u4efd\u6587\u4ef6\u5939
-tooldesc.Open Safe Backups Folder|\u6253\u5f00\u6240\u9009\u6e38\u620f\u7684\u5b89\u5168\u5907\u4efd\u6240\u5728\u7684\u6587\u4ef6\u5939\u3002\u4e0d\u518d\u9700\u8981\u7684\u65e7\u5907\u4efd\u6216\u672a\u5b8c\u6210\u7684\u6587\u4ef6\u5939\u53ef\u5728\u90a3\u91cc\u624b\u52a8\u5220\u9664\u3002
+tooldesc.Open Safe Backups Folder|\u6253\u5f00\u6240\u9009\u6e38\u620f\u7684\u5b89\u5168\u5907\u4efd\u6240\u5728\u7684\u6587\u4ef6\u5939\uff08\u5982\u679c\u6709\uff09\u3002\u4e0d\u518d\u9700\u8981\u7684\u65e7\u5907\u4efd\u8bf7\u5728\u90a3\u91cc\u624b\u52a8\u5220\u9664\u3002
 msg.safeNoGame|\u8bf7\u5148\u9009\u62e9\u6e38\u620f\u6587\u4ef6\u5939\uff08\u5305\u542b MicrosoftGame.Config \u548c\u6e38\u620f .exe \u7684\u6587\u4ef6\u5939\uff09\u3002
 msg.safeNoExe|\u6b64\u542f\u52a8\u5668\u65c1\u8fb9\u7f3a\u5c11 vicity.exe\uff08{0}\uff09\u3002\u6ca1\u6709\u505a\u4efb\u4f55\u66f4\u6539\u3002
 msg.safeTimeout|vicity.exe \u5728 15 \u5206\u949f\u5185\u6ca1\u6709\u54cd\u5e94\u3002
@@ -4853,10 +4819,12 @@ msg.safeDrops|\u6e38\u620f\u4e00\u65e6\u8bfb\u53d6 {0}\uff0c\u5c31\u4f1a\u79fb\u
 msg.safeProfiles|\u914d\u7f6e\u6587\u4ef6\uff08\u4ece\u4e0d\u6dfb\u52a0\uff09\uff1a
 msg.safeStorage|\u5b58\u50a8\u6587\u4ef6\uff08\u4ece\u4e0d\u6dfb\u52a0\uff09\uff1a
 msg.safeIgnored|\u6765\u6e90\u4e2d\u6709 {0} \u4e2a\u6587\u4ef6\u4e0d\u662f\u5b58\u6863\uff0c\u5df2\u7565\u8fc7\u3002
-msg.safeLeftovers|\u672a\u5b8c\u6210\u7684\u6587\u4ef6\u5939\uff0c\u53ef\u653e\u5fc3\u624b\u52a8\u5220\u9664\uff1a
 msg.safeConfirm|\u5c06 {0} \u4e2a\u5267\u60c5\u5b58\u6863\u4f4d\u4f5c\u4e3a\u65b0\u7248\u672c\u6dfb\u52a0\u5230\u6807\u9898 {1} \u7684\u5b58\u6863\u4e2d\u5417\uff1f\n{2}
 msg.safeConfirmDrops|{0}\uff1a\u6e38\u620f\u4e00\u65e6\u8bfb\u53d6\u65b0\u7248\u672c {1}\uff0c\u5c31\u4f1a\u79fb\u9664\u6b64\u5904\u7684 {2}\u3002\u5b89\u5168\u5907\u4efd\u4e2d\u4ecd\u4fdd\u7559\u5b83\u3002
 msg.safeConfirmNote|\u4f1a\u5148\u4e3a\u8fd9\u4e9b\u5b58\u6863\u521b\u5efa\u65b0\u7684\u5b89\u5168\u5907\u4efd\u3002\u73b0\u6709\u5185\u5bb9\u4e0d\u4f1a\u88ab\u66ff\u6362\u6216\u5220\u9664\u3002
+msg.safeUnknown|\u65e0\u6cd5\u4f5c\u4e3a\u5b89\u5168\u5907\u4efd\u8bfb\u53d6\u7684\u6587\u4ef6\u5939\uff08\u672a\u77e5\uff1a\u8bf7\u52ff\u5220\u9664\uff09\uff1a
+msg.safeUnfinished|\u672a\u5b8c\u6210\u7684\u6587\u4ef6\u5939\uff08\u88ab\u4e2d\u65ad\u7684\u5907\u4efd\u6216\u6dfb\u52a0\uff1b\u542f\u52a8\u5668\u4fdd\u6301\u539f\u6837\uff09\uff1a
+msg.safeFinal|\u6dfb\u52a0\u7684\u7248\u672c\u662f\u6700\u7ec8\u7684\uff1a\u542f\u52a8\u5668\u7edd\u4e0d\u4f1a\u79fb\u9664\u5b83\u3002\u4f60\u4e4b\u524d\u7684\u7248\u672c\u4fdd\u7559\u5728\u5b89\u5168\u5907\u4efd\u4e2d\uff1b\u5982\u9700\u56de\u9000\uff0c\u8bf7\u4f7f\u7528\u201c\u6253\u5f00\u5b89\u5168\u5907\u4efd\u6587\u4ef6\u5939\u201d\u3002
 msg.safeNothing|\u8be5\u6765\u6e90\u4e2d\u6ca1\u6709\u53ef\u6dfb\u52a0\u5230\u6807\u9898 {0} \u5b58\u6863\u7684\u5185\u5bb9\u3002\u6ca1\u6709\u505a\u4efb\u4f55\u66f4\u6539\u3002
 msg.safeBackupFailed|\u65e0\u6cd5\u521b\u5efa\u5b89\u5168\u5907\u4efd\uff0c\u56e0\u6b64\u6ca1\u6709\u6dfb\u52a0\u4efb\u4f55\u5185\u5bb9\uff1a\n{0}
 msg.safeAdded|\u5df2\u6dfb\u52a0\uff1a
@@ -4865,10 +4833,6 @@ msg.safeRefused|\u672a\u6dfb\u52a0\uff1a
 msg.safeBackupUsed|\u4e8b\u5148\u521b\u5efa\u7684\u5b89\u5168\u5907\u4efd\uff1a{0}
 msg.safeBackedUp|\u5df2\u521b\u5efa\u5e76\u6821\u9a8c\u6807\u9898 {1} \u5b58\u6863\u7684\u5b89\u5168\u5907\u4efd {0}\uff08{2} \u4e2a\u6587\u4ef6\uff09\uff1a\n{3}
 msg.safeNoBackups|\u6807\u9898 {0} \u7684\u5b58\u6863\u8fd8\u6ca1\u6709\u5b89\u5168\u5907\u4efd\u3002
-msg.safeNoSaves|\u6b64\u5904\u8fd8\u6ca1\u6709\u6807\u9898 {0} \u7684\u5b58\u6863\uff08{1}\uff09\u3002
-msg.safeUndoConfirm|\u79fb\u9664\u6dfb\u52a0\u5230\u6807\u9898 {2} \u5b58\u6863\u4e2d\u7684 {1} \u7684\u7248\u672c {0} \u5417\uff1f\n{3}\n\u53ea\u4f1a\u79fb\u9664\u8be5\u7248\u672c\u6587\u4ef6\u5939\u3002\u4e8b\u5148\u521b\u5efa\u7684\u5b89\u5168\u5907\u4efd\uff08{4}\uff09\u4f1a\u4fdd\u7559\u3002
-msg.safeNoUndo|\u6807\u9898 {0} \u6ca1\u6709\u53ef\u64a4\u9500\u7684\u5df2\u6dfb\u52a0\u5267\u60c5\u5b58\u6863\u4f4d\u3002
-msg.safeUndoNote|\u5df2\u6dfb\u52a0\u5230\u6807\u9898 {0} \u5b58\u6863\u4e2d\u3001\u4ecd\u53ef\u64a4\u9500\u7684\u5267\u60c5\u5b58\u6863\u4f4d\uff1a
 msg.safeSourceAsk|\u8981\u5c06\u4ec0\u4e48\u4e0e\u6807\u9898 {0} \u7684\u5b58\u6863\u8fdb\u884c\u6bd4\u8f83\uff1f\n{1}
 msg.safeSrcFolder|\u5b58\u6863\u6587\u4ef6\u5939
 msg.safeSrcZip|\u5b58\u6863 zip
@@ -5331,12 +5295,10 @@ tooldesc.Copy Launch Info|\u5c07\u5075\u6e2c\u5230\u7684 GPU/\u986f\u793a\u8a18\
 msg.launchInfoCopied|\u555f\u52d5\u8cc7\u8a0a\u5df2\u8907\u88fd\u5230\u526a\u8cbc\u7c3f\uff01
 tool.Compare Saves|\u6bd4\u8f03\u5b58\u6a94
 tooldesc.Compare Saves|\u5c07\u5b58\u6a94\u8cc7\u6599\u593e\u3001zip\u3001\u5176\u4ed6\u5b89\u88dd\u6216\u5b89\u5168\u5099\u4efd\u8207\u6240\u9078\u904a\u6232\u7684\u5b58\u6a94\u9032\u884c\u6bd4\u8f03\u3002\u5728\u4f60\u52fe\u9078\u5287\u60c5\u5b58\u6a94\u4f4d\u4e26\u78ba\u8a8d\u4e4b\u524d\u4e0d\u6703\u6709\u4efb\u4f55\u8b8a\u66f4\uff1a\u78ba\u8a8d\u5f8c\uff0c\u6703\u5148\u5efa\u7acb\u65b0\u7684\u5b89\u5168\u5099\u4efd\uff0c\u518d\u5c07\u5b83\u5011\u4f5c\u70ba\u65b0\u7248\u672c\u52a0\u5165\u73fe\u6709\u5b58\u6a94\u65c1\u908a\u3002\u4e0d\u6703\u53d6\u4ee3\u6216\u522a\u9664\u4efb\u4f55\u5167\u5bb9\u3002
-tool.Undo Added Save|\u5fa9\u539f\u52a0\u5165\u7684\u5b58\u6a94
-tooldesc.Undo Added Save|\u79fb\u9664\u300c\u6bd4\u8f03\u5b58\u6a94\u300d\u52a0\u5165\u7684\u5b58\u6a94\u4f4d\u7248\u672c\uff0c\u524d\u63d0\u662f\u5b83\u4ecd\u662f\u8a72\u5b58\u6a94\u4f4d\u7684\u6700\u65b0\u7248\u672c\u4e14\u672a\u88ab\u8b8a\u66f4\u3002\u4e0d\u6703\u52d5\u5230\u5176\u4ed6\u5167\u5bb9\u3002
 tool.Back Up Saves (safe)|\u5b89\u5168\u5099\u4efd\u5b58\u6a94
 tooldesc.Back Up Saves (safe)|\u5c07\u6240\u9078\u904a\u6232\u7684\u5b58\u6a94\u8907\u88fd\u5230\u65b0\u7684\u5b89\u5168\u5099\u4efd\u4e2d\uff0c\u4e26\u9010\u4e00\u6a94\u6848\u9a57\u8b49\u3002\u4e0d\u6703\u8b8a\u66f4\u6216\u522a\u9664\u4efb\u4f55\u5167\u5bb9\uff1b\u5099\u4efd\u6703\u4e00\u76f4\u4fdd\u7559\uff0c\u76f4\u5230\u4f60\u5728\u5176\u8cc7\u6599\u593e\u4e2d\u522a\u9664\u3002
 tool.Open Safe Backups Folder|\u958b\u555f\u5b89\u5168\u5099\u4efd\u8cc7\u6599\u593e
-tooldesc.Open Safe Backups Folder|\u958b\u555f\u6240\u9078\u904a\u6232\u7684\u5b89\u5168\u5099\u4efd\u6240\u5728\u7684\u8cc7\u6599\u593e\u3002\u4e0d\u518d\u9700\u8981\u7684\u820a\u5099\u4efd\u6216\u672a\u5b8c\u6210\u7684\u8cc7\u6599\u593e\u53ef\u5728\u90a3\u88e1\u624b\u52d5\u522a\u9664\u3002
+tooldesc.Open Safe Backups Folder|\u958b\u555f\u6240\u9078\u904a\u6232\u7684\u5b89\u5168\u5099\u4efd\u6240\u5728\u7684\u8cc7\u6599\u593e\uff08\u5982\u679c\u6709\uff09\u3002\u4e0d\u518d\u9700\u8981\u7684\u820a\u5099\u4efd\u8acb\u5728\u90a3\u88e1\u624b\u52d5\u522a\u9664\u3002
 msg.safeNoGame|\u8acb\u5148\u9078\u64c7\u904a\u6232\u8cc7\u6599\u593e\uff08\u5305\u542b MicrosoftGame.Config \u548c\u904a\u6232 .exe \u7684\u8cc7\u6599\u593e\uff09\u3002
 msg.safeNoExe|\u6b64\u555f\u52d5\u5668\u65c1\u908a\u7f3a\u5c11 vicity.exe\uff08{0}\uff09\u3002\u6c92\u6709\u505a\u4efb\u4f55\u8b8a\u66f4\u3002
 msg.safeTimeout|vicity.exe \u5728 15 \u5206\u9418\u5167\u6c92\u6709\u56de\u61c9\u3002
@@ -5358,10 +5320,12 @@ msg.safeDrops|\u904a\u6232\u4e00\u65e6\u8b80\u53d6 {0}\uff0c\u5c31\u6703\u79fb\u
 msg.safeProfiles|\u8a2d\u5b9a\u6a94\uff08\u5f9e\u4e0d\u52a0\u5165\uff09\uff1a
 msg.safeStorage|\u5132\u5b58\u7a7a\u9593\u6a94\u6848\uff08\u5f9e\u4e0d\u52a0\u5165\uff09\uff1a
 msg.safeIgnored|\u4f86\u6e90\u4e2d\u6709 {0} \u500b\u6a94\u6848\u4e0d\u662f\u5b58\u6a94\uff0c\u5df2\u7565\u904e\u3002
-msg.safeLeftovers|\u672a\u5b8c\u6210\u7684\u8cc7\u6599\u593e\uff0c\u53ef\u653e\u5fc3\u624b\u52d5\u522a\u9664\uff1a
 msg.safeConfirm|\u5c07 {0} \u500b\u5287\u60c5\u5b58\u6a94\u4f4d\u4f5c\u70ba\u65b0\u7248\u672c\u52a0\u5165\u6a19\u984c {1} \u7684\u5b58\u6a94\u55ce\uff1f\n{2}
 msg.safeConfirmDrops|{0}\uff1a\u904a\u6232\u4e00\u65e6\u8b80\u53d6\u65b0\u7248\u672c {1}\uff0c\u5c31\u6703\u79fb\u9664\u6b64\u8655\u7684 {2}\u3002\u5b89\u5168\u5099\u4efd\u4e2d\u4ecd\u4fdd\u7559\u5b83\u3002
 msg.safeConfirmNote|\u6703\u5148\u70ba\u9019\u4e9b\u5b58\u6a94\u5efa\u7acb\u65b0\u7684\u5b89\u5168\u5099\u4efd\u3002\u73fe\u6709\u5167\u5bb9\u4e0d\u6703\u88ab\u53d6\u4ee3\u6216\u522a\u9664\u3002
+msg.safeUnknown|\u7121\u6cd5\u4f5c\u70ba\u5b89\u5168\u5099\u4efd\u8b80\u53d6\u7684\u8cc7\u6599\u593e\uff08\u672a\u77e5\uff1a\u8acb\u52ff\u522a\u9664\uff09\uff1a
+msg.safeUnfinished|\u672a\u5b8c\u6210\u7684\u8cc7\u6599\u593e\uff08\u88ab\u4e2d\u65b7\u7684\u5099\u4efd\u6216\u52a0\u5165\uff1b\u555f\u52d5\u5668\u4fdd\u6301\u539f\u6a23\uff09\uff1a
+msg.safeFinal|\u52a0\u5165\u7684\u7248\u672c\u662f\u6700\u7d42\u7684\uff1a\u555f\u52d5\u5668\u7d55\u4e0d\u6703\u79fb\u9664\u5b83\u3002\u4f60\u5148\u524d\u7684\u7248\u672c\u4fdd\u7559\u5728\u5b89\u5168\u5099\u4efd\u4e2d\uff1b\u5982\u9700\u5fa9\u539f\uff0c\u8acb\u4f7f\u7528\u300c\u958b\u555f\u5b89\u5168\u5099\u4efd\u8cc7\u6599\u593e\u300d\u3002
 msg.safeNothing|\u8a72\u4f86\u6e90\u4e2d\u6c92\u6709\u53ef\u52a0\u5165\u6a19\u984c {0} \u5b58\u6a94\u7684\u5167\u5bb9\u3002\u6c92\u6709\u505a\u4efb\u4f55\u8b8a\u66f4\u3002
 msg.safeBackupFailed|\u7121\u6cd5\u5efa\u7acb\u5b89\u5168\u5099\u4efd\uff0c\u56e0\u6b64\u6c92\u6709\u52a0\u5165\u4efb\u4f55\u5167\u5bb9\uff1a\n{0}
 msg.safeAdded|\u5df2\u52a0\u5165\uff1a
@@ -5370,10 +5334,6 @@ msg.safeRefused|\u672a\u52a0\u5165\uff1a
 msg.safeBackupUsed|\u4e8b\u5148\u5efa\u7acb\u7684\u5b89\u5168\u5099\u4efd\uff1a{0}
 msg.safeBackedUp|\u5df2\u5efa\u7acb\u4e26\u9a57\u8b49\u6a19\u984c {1} \u5b58\u6a94\u7684\u5b89\u5168\u5099\u4efd {0}\uff08{2} \u500b\u6a94\u6848\uff09\uff1a\n{3}
 msg.safeNoBackups|\u6a19\u984c {0} \u7684\u5b58\u6a94\u9084\u6c92\u6709\u5b89\u5168\u5099\u4efd\u3002
-msg.safeNoSaves|\u6b64\u8655\u9084\u6c92\u6709\u6a19\u984c {0} \u7684\u5b58\u6a94\uff08{1}\uff09\u3002
-msg.safeUndoConfirm|\u79fb\u9664\u52a0\u5165\u6a19\u984c {2} \u5b58\u6a94\u4e2d\u7684 {1} \u7684\u7248\u672c {0} \u55ce\uff1f\n{3}\n\u53ea\u6703\u79fb\u9664\u8a72\u7248\u672c\u8cc7\u6599\u593e\u3002\u4e8b\u5148\u5efa\u7acb\u7684\u5b89\u5168\u5099\u4efd\uff08{4}\uff09\u6703\u4fdd\u7559\u3002
-msg.safeNoUndo|\u6a19\u984c {0} \u6c92\u6709\u53ef\u5fa9\u539f\u7684\u5df2\u52a0\u5165\u5287\u60c5\u5b58\u6a94\u4f4d\u3002
-msg.safeUndoNote|\u5df2\u52a0\u5165\u6a19\u984c {0} \u5b58\u6a94\u4e2d\u3001\u4ecd\u53ef\u5fa9\u539f\u7684\u5287\u60c5\u5b58\u6a94\u4f4d\uff1a
 msg.safeSourceAsk|\u8981\u5c07\u4ec0\u9ebc\u8207\u6a19\u984c {0} \u7684\u5b58\u6a94\u9032\u884c\u6bd4\u8f03\uff1f\n{1}
 msg.safeSrcFolder|\u5b58\u6a94\u8cc7\u6599\u593e
 msg.safeSrcZip|\u5b58\u6a94 zip
@@ -5837,12 +5797,10 @@ tooldesc.Copy Launch Info|\uac10\uc9c0\ub41c GPU/VRAM, \ud65c\uc131 \ud504\ub85c
 msg.launchInfoCopied|\uc2e4\ud589 \uc815\ubcf4\uac00 \ud074\ub9bd\ubcf4\ub4dc\uc5d0 \ubcf5\uc0ac\ub418\uc5c8\uc2b5\ub2c8\ub2e4!
 tool.Compare Saves|\uc138\uc774\ube0c \ube44\uad50
 tooldesc.Compare Saves|\uc138\uc774\ube0c \ud3f4\ub354, zip, \ub2e4\ub978 \uc124\uce58\ubcf8 \ub610\ub294 \uc548\uc804 \ubc31\uc5c5\uc744 \uc120\ud0dd\ud55c \uac8c\uc784\uc758 \uc138\uc774\ube0c\uc640 \ube44\uad50\ud569\ub2c8\ub2e4. \uc2a4\ud1a0\ub9ac \uc2ac\ub86f\uc744 \uccb4\ud06c\ud558\uace0 \ud655\uc778\ud558\uae30 \uc804\uc5d0\ub294 \uc544\ubb34\uac83\ub3c4 \ubc14\ub00c\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4. \ud655\uc778\ud558\uba74 \uc0c8 \uc548\uc804 \ubc31\uc5c5\uc744 \ub9cc\ub4e0 \ub4a4 \uae30\uc874 \uac83 \uc606\uc5d0 \uc0c8 \ubc84\uc804\uc73c\ub85c \ucd94\uac00\ub429\ub2c8\ub2e4. \uc544\ubb34\uac83\ub3c4 \uad50\uccb4\ud558\uac70\ub098 \uc0ad\uc81c\ud558\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4.
-tool.Undo Added Save|\ucd94\uac00\ud55c \uc138\uc774\ube0c \ub418\ub3cc\ub9ac\uae30
-tooldesc.Undo Added Save|\uc138\uc774\ube0c \ube44\uad50\ub85c \ucd94\uac00\ud55c \uc2ac\ub86f \ubc84\uc804\uc774 \uc544\uc9c1 \uadf8 \uc2ac\ub86f\uc758 \ucd5c\uc2e0\uc774\uace0 \ubc14\ub00c\uc9c0 \uc54a\uc558\ub2e4\uba74 \uadf8 \ubc84\uc804\uc744 \uc81c\uac70\ud569\ub2c8\ub2e4. \ub2e4\ub978 \uac83\uc740 \uac74\ub4dc\ub9ac\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4.
 tool.Back Up Saves (safe)|\uc138\uc774\ube0c \uc548\uc804 \ubc31\uc5c5
 tooldesc.Back Up Saves (safe)|\uc120\ud0dd\ud55c \uac8c\uc784\uc758 \uc138\uc774\ube0c\ub97c \uc0c8 \uc548\uc804 \ubc31\uc5c5\uc5d0 \ubcf5\uc0ac\ud558\uace0 \ud30c\uc77c\ub9c8\ub2e4 \ud655\uc778\ud569\ub2c8\ub2e4. \uc544\ubb34\uac83\ub3c4 \ubc14\uafb8\uac70\ub098 \uc0ad\uc81c\ud558\uc9c0 \uc54a\uc73c\uba70, \ubc31\uc5c5\uc740 \ud3f4\ub354\uc5d0\uc11c \uc9c1\uc811 \uc0ad\uc81c\ud560 \ub54c\uae4c\uc9c0 \ub0a8\uc2b5\ub2c8\ub2e4.
 tool.Open Safe Backups Folder|\uc548\uc804 \ubc31\uc5c5 \ud3f4\ub354 \uc5f4\uae30
-tooldesc.Open Safe Backups Folder|\uc120\ud0dd\ud55c \uac8c\uc784\uc758 \uc548\uc804 \ubc31\uc5c5\uc774 \uc788\ub294 \ud3f4\ub354\ub97c \uc5fd\ub2c8\ub2e4. \ub354 \uc774\uc0c1 \ud544\uc694 \uc5c6\ub294 \uc624\ub798\ub41c \ubc31\uc5c5\uc774\ub098 \ub05d\ub098\uc9c0 \uc54a\uc740 \ud3f4\ub354\ub294 \uadf8\uacf3\uc5d0\uc11c \uc9c1\uc811 \uc0ad\uc81c\ud558\uc138\uc694.
+tooldesc.Open Safe Backups Folder|\uc120\ud0dd\ud55c \uac8c\uc784\uc758 \uc548\uc804 \ubc31\uc5c5\uc774 \uc788\uc73c\uba74 \uadf8 \ud3f4\ub354\ub97c \uc5fd\ub2c8\ub2e4. \ub354 \uc774\uc0c1 \ud544\uc694 \uc5c6\ub294 \uc624\ub798\ub41c \ubc31\uc5c5\uc740 \uadf8\uacf3\uc5d0\uc11c \uc9c1\uc811 \uc0ad\uc81c\ud558\uc138\uc694.
 msg.safeNoGame|\uba3c\uc800 \uac8c\uc784 \ud3f4\ub354(MicrosoftGame.Config\uc640 \uac8c\uc784 .exe\uac00 \uc788\ub294 \ud3f4\ub354)\ub97c \uace0\ub974\uc138\uc694.
 msg.safeNoExe|\uc774 \ub7f0\ucc98 \uc606\uc5d0 vicity.exe\uac00 \uc5c6\uc2b5\ub2c8\ub2e4({0}). \uc544\ubb34\uac83\ub3c4 \ubc14\ub00c\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4.
 msg.safeTimeout|vicity.exe\uac00 15\ubd84 \uc548\uc5d0 \uc751\ub2f5\ud558\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4.
@@ -5864,10 +5822,12 @@ msg.safeDrops|\uac8c\uc784\uc774 {0}\uc744(\ub97c) \ubd88\ub7ec\uc624\uba74 \uc7
 msg.safeProfiles|\ud504\ub85c\ud544(\ucd94\uac00\ub418\uc9c0 \uc54a\uc74c):
 msg.safeStorage|\uc800\uc7a5\uc18c \ud30c\uc77c(\ucd94\uac00\ub418\uc9c0 \uc54a\uc74c):
 msg.safeIgnored|\uc6d0\ubcf8\uc758 \ud30c\uc77c {0}\uac1c\ub294 \uc138\uc774\ube0c\uac00 \uc544\ub2c8\uc5b4\uc11c \uc81c\uc678\ub429\ub2c8\ub2e4.
-msg.safeLeftovers|\ub05d\ub098\uc9c0 \uc54a\uc740 \ud3f4\ub354(\uc9c1\uc811 \uc0ad\uc81c\ud574\ub3c4 \uc548\uc804\ud568):
 msg.safeConfirm|\uc2a4\ud1a0\ub9ac \uc2ac\ub86f {0}\uac1c\ub97c \ud0c0\uc774\ud2c0 {1}\uc758 \uc138\uc774\ube0c\uc5d0 \uc0c8 \ubc84\uc804\uc73c\ub85c \ucd94\uac00\ud560\uae4c\uc694?\n{2}
 msg.safeConfirmDrops|{0}: \uac8c\uc784\uc774 \uc0c8 \ubc84\uc804 {1}\uc744(\ub97c) \ubd88\ub7ec\uc624\uba74 \uc774\ucabd\uc758 {2}\uc744(\ub97c) \uc81c\uac70\ud569\ub2c8\ub2e4. \uc548\uc804 \ubc31\uc5c5\uc5d0\ub294 \ub0a8\uc544 \uc788\uc2b5\ub2c8\ub2e4.
 msg.safeConfirmNote|\uba3c\uc800 \uc774 \uc138\uc774\ube0c\uc758 \uc0c8 \uc548\uc804 \ubc31\uc5c5\uc744 \ub9cc\ub4ed\ub2c8\ub2e4. \uc9c0\uae08 \uc788\ub294 \uac83\uc740 \uc544\ubb34\uac83\ub3c4 \uad50\uccb4\ud558\uac70\ub098 \uc0ad\uc81c\ud558\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4.
+msg.safeUnknown|\uc548\uc804 \ubc31\uc5c5\uc73c\ub85c \uc77d\uc9c0 \ubabb\ud55c \ud3f4\ub354(\uc54c \uc218 \uc5c6\uc74c: \uc0ad\uc81c\ud558\uc9c0 \ub9c8\uc138\uc694):
+msg.safeUnfinished|\ub05d\ub098\uc9c0 \uc54a\uc740 \ud3f4\ub354(\uc911\ub2e8\ub41c \ubc31\uc5c5 \ub610\ub294 \ucd94\uac00, \ub7f0\ucc98\ub294 \uadf8\ub300\ub85c \ub461\ub2c8\ub2e4):
+msg.safeFinal|\ucd94\uac00\ud55c \ubc84\uc804\uc740 \ucd5c\uc885\uc785\ub2c8\ub2e4: \ub7f0\ucc98\ub294 \uc808\ub300 \uc9c0\uc6b0\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4. \uc774\uc804 \ubc84\uc804\uc740 \uc548\uc804 \ubc31\uc5c5\uc5d0 \ub0a8\uc2b5\ub2c8\ub2e4. \ub418\ub3cc\ub9ac\ub824\uba74 \uc548\uc804 \ubc31\uc5c5 \ud3f4\ub354 \uc5f4\uae30\ub97c \uc0ac\uc6a9\ud558\uc138\uc694.
 msg.safeNothing|\uc774 \uc6d0\ubcf8\uc5d0\ub294 \ud0c0\uc774\ud2c0 {0}\uc758 \uc138\uc774\ube0c\uc5d0 \ucd94\uac00\ud560 \uc218 \uc788\ub294 \uac83\uc774 \uc5c6\uc2b5\ub2c8\ub2e4. \uc544\ubb34\uac83\ub3c4 \ubc14\ub00c\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4.
 msg.safeBackupFailed|\uc548\uc804 \ubc31\uc5c5\uc744 \ub9cc\ub4e4 \uc218 \uc5c6\uc5b4 \uc544\ubb34\uac83\ub3c4 \ucd94\uac00\ud558\uc9c0 \uc54a\uc558\uc2b5\ub2c8\ub2e4:\n{0}
 msg.safeAdded|\ucd94\uac00\ub428:
@@ -5876,10 +5836,6 @@ msg.safeRefused|\ucd94\uac00\ub418\uc9c0 \uc54a\uc74c:
 msg.safeBackupUsed|\uba3c\uc800 \ub9cc\ub4e0 \uc548\uc804 \ubc31\uc5c5: {0}
 msg.safeBackedUp|\ud0c0\uc774\ud2c0 {1}\uc758 \uc138\uc774\ube0c \uc548\uc804 \ubc31\uc5c5 {0}\uc744(\ub97c) \ub9cc\ub4e4\uace0 \ud655\uc778\ud588\uc2b5\ub2c8\ub2e4(\ud30c\uc77c {2}\uac1c):\n{3}
 msg.safeNoBackups|\ud0c0\uc774\ud2c0 {0}\uc758 \uc138\uc774\ube0c \uc548\uc804 \ubc31\uc5c5\uc774 \uc544\uc9c1 \uc5c6\uc2b5\ub2c8\ub2e4.
-msg.safeNoSaves|\uc5ec\uae30\uc5d0\ub294 \uc544\uc9c1 \ud0c0\uc774\ud2c0 {0}\uc758 \uc138\uc774\ube0c\uac00 \uc5c6\uc2b5\ub2c8\ub2e4({1}).
-msg.safeUndoConfirm|\ud0c0\uc774\ud2c0 {2}\uc758 \uc138\uc774\ube0c\uc5d0 \ucd94\uac00\ud55c {1}\uc758 \ubc84\uc804 {0}\uc744(\ub97c) \uc81c\uac70\ud560\uae4c\uc694?\n{3}\n\uadf8 \ubc84\uc804 \ud3f4\ub354\ub9cc \uc81c\uac70\ub429\ub2c8\ub2e4. \uba3c\uc800 \ub9cc\ub4e0 \uc548\uc804 \ubc31\uc5c5({4})\uc740 \ub0a8\uc2b5\ub2c8\ub2e4.
-msg.safeNoUndo|\ud0c0\uc774\ud2c0 {0}\uc5d0\uc11c \ub418\ub3cc\ub9b4 \uc218 \uc788\ub294 \ucd94\uac00\ub41c \uc2a4\ud1a0\ub9ac \uc2ac\ub86f\uc774 \uc5c6\uc2b5\ub2c8\ub2e4.
-msg.safeUndoNote|\ud0c0\uc774\ud2c0 {0}\uc758 \uc138\uc774\ube0c\uc5d0 \ucd94\uac00\ud588\uace0 \uc544\uc9c1 \ub418\ub3cc\ub9b4 \uc218 \uc788\ub294 \uc2a4\ud1a0\ub9ac \uc2ac\ub86f:
 msg.safeSourceAsk|\ud0c0\uc774\ud2c0 {0}\uc758 \uc138\uc774\ube0c\uc640 \ubb34\uc5c7\uc744 \ube44\uad50\ud560\uae4c\uc694?\n{1}
 msg.safeSrcFolder|\uc138\uc774\ube0c \ud3f4\ub354
 msg.safeSrcZip|\uc138\uc774\ube0c zip
@@ -6342,12 +6298,10 @@ tooldesc.Copy Launch Info|\u691c\u51fa\u3055\u308c\u305fGPU/VRAM\u3001\u6709\u52
 msg.launchInfoCopied|\u8d77\u52d5\u60c5\u5831\u3092\u30af\u30ea\u30c3\u30d7\u30dc\u30fc\u30c9\u306b\u30b3\u30d4\u30fc\u3057\u307e\u3057\u305f\uff01
 tool.Compare Saves|\u30bb\u30fc\u30d6\u3092\u6bd4\u8f03
 tooldesc.Compare Saves|\u30bb\u30fc\u30d6\u30d5\u30a9\u30eb\u30c0\u3001zip\u3001\u5225\u306e\u30a4\u30f3\u30b9\u30c8\u30fc\u30eb\u3001\u307e\u305f\u306f\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3092\u3001\u9078\u629e\u4e2d\u306e\u30b2\u30fc\u30e0\u306e\u30bb\u30fc\u30d6\u3068\u6bd4\u8f03\u3057\u307e\u3059\u3002\u30b9\u30c8\u30fc\u30ea\u30fc\u30b9\u30ed\u30c3\u30c8\u306b\u30c1\u30a7\u30c3\u30af\u3092\u5165\u308c\u3066\u78ba\u8a8d\u3059\u308b\u307e\u3067\u4f55\u3082\u5909\u308f\u308a\u307e\u305b\u3093\u3002\u78ba\u8a8d\u3059\u308b\u3068\u3001\u65b0\u3057\u3044\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306e\u5f8c\u3067\u3001\u4eca\u3042\u308b\u3082\u306e\u306e\u6a2a\u306b\u65b0\u3057\u3044\u30d0\u30fc\u30b8\u30e7\u30f3\u3068\u3057\u3066\u8ffd\u52a0\u3055\u308c\u307e\u3059\u3002\u4f55\u3082\u7f6e\u304d\u63db\u3048\u305f\u308a\u524a\u9664\u3057\u305f\u308a\u3057\u307e\u305b\u3093\u3002
-tool.Undo Added Save|\u8ffd\u52a0\u3057\u305f\u30bb\u30fc\u30d6\u3092\u623b\u3059
-tooldesc.Undo Added Save|\u300c\u30bb\u30fc\u30d6\u3092\u6bd4\u8f03\u300d\u3067\u8ffd\u52a0\u3057\u305f\u30b9\u30ed\u30c3\u30c8\u306e\u30d0\u30fc\u30b8\u30e7\u30f3\u3092\u3001\u305d\u308c\u304c\u307e\u3060\u305d\u306e\u30b9\u30ed\u30c3\u30c8\u3067\u6700\u65b0\u304b\u3064\u672a\u5909\u66f4\u306e\u9593\u3060\u3051\u524a\u9664\u3057\u307e\u3059\u3002\u4ed6\u306b\u306f\u4f55\u3082\u89e6\u308c\u307e\u305b\u3093\u3002
 tool.Back Up Saves (safe)|\u30bb\u30fc\u30d6\u3092\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7
 tooldesc.Back Up Saves (safe)|\u9078\u629e\u4e2d\u306e\u30b2\u30fc\u30e0\u306e\u30bb\u30fc\u30d6\u3092\u65b0\u3057\u3044\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306b\u30b3\u30d4\u30fc\u3057\u3001\u30d5\u30a1\u30a4\u30eb\u3054\u3068\u306b\u78ba\u8a8d\u3057\u307e\u3059\u3002\u4f55\u3082\u5909\u66f4\u30fb\u524a\u9664\u3057\u307e\u305b\u3093\u3002\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306f\u30d5\u30a9\u30eb\u30c0\u3067\u524a\u9664\u3059\u308b\u307e\u3067\u6b8b\u308a\u307e\u3059\u3002
 tool.Open Safe Backups Folder|\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u30d5\u30a9\u30eb\u30c0\u3092\u958b\u304f
-tooldesc.Open Safe Backups Folder|\u9078\u629e\u4e2d\u306e\u30b2\u30fc\u30e0\u306e\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u304c\u3042\u308b\u30d5\u30a9\u30eb\u30c0\u3092\u958b\u304d\u307e\u3059\u3002\u4e0d\u8981\u306b\u306a\u3063\u305f\u53e4\u3044\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3084\u672a\u5b8c\u4e86\u306e\u30d5\u30a9\u30eb\u30c0\u306f\u3001\u305d\u3053\u3067\u624b\u52d5\u3067\u524a\u9664\u3057\u3066\u304f\u3060\u3055\u3044\u3002
+tooldesc.Open Safe Backups Folder|\u9078\u629e\u4e2d\u306e\u30b2\u30fc\u30e0\u306e\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u304c\u3042\u308b\u30d5\u30a9\u30eb\u30c0\u30fc\u3092\u3001\u3042\u308c\u3070\u958b\u304d\u307e\u3059\u3002\u4e0d\u8981\u306b\u306a\u3063\u305f\u53e4\u3044\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306f\u305d\u3053\u3067\u624b\u52d5\u3067\u524a\u9664\u3057\u3066\u304f\u3060\u3055\u3044\u3002
 msg.safeNoGame|\u5148\u306b\u30b2\u30fc\u30e0\u30d5\u30a9\u30eb\u30c0\uff08MicrosoftGame.Config \u3068\u30b2\u30fc\u30e0\u306e .exe \u304c\u3042\u308b\u30d5\u30a9\u30eb\u30c0\uff09\u3092\u9078\u3093\u3067\u304f\u3060\u3055\u3044\u3002
 msg.safeNoExe|\u3053\u306e\u30e9\u30f3\u30c1\u30e3\u30fc\u306e\u6a2a\u306b vicity.exe \u304c\u3042\u308a\u307e\u305b\u3093\uff08{0}\uff09\u3002\u4f55\u3082\u5909\u66f4\u3057\u3066\u3044\u307e\u305b\u3093\u3002
 msg.safeTimeout|vicity.exe \u304c 15 \u5206\u4ee5\u5185\u306b\u5fdc\u7b54\u3057\u307e\u305b\u3093\u3067\u3057\u305f\u3002
@@ -6369,10 +6323,12 @@ msg.safeDrops|\u30b2\u30fc\u30e0\u304c {0} \u3092\u8aad\u307f\u8fbc\u3080\u3068\
 msg.safeProfiles|\u30d7\u30ed\u30d5\u30a1\u30a4\u30eb\uff08\u8ffd\u52a0\u3055\u308c\u307e\u305b\u3093\uff09:
 msg.safeStorage|\u30b9\u30c8\u30ec\u30fc\u30b8\u306e\u30d5\u30a1\u30a4\u30eb\uff08\u8ffd\u52a0\u3055\u308c\u307e\u305b\u3093\uff09:
 msg.safeIgnored|\u6bd4\u8f03\u5143\u306e {0} \u500b\u306e\u30d5\u30a1\u30a4\u30eb\u306f\u30bb\u30fc\u30d6\u3067\u306f\u306a\u3044\u305f\u3081\u9664\u5916\u3057\u307e\u3059\u3002
-msg.safeLeftovers|\u672a\u5b8c\u4e86\u306e\u30d5\u30a9\u30eb\u30c0\uff08\u624b\u52d5\u3067\u524a\u9664\u3057\u3066\u3082\u5b89\u5168\u3067\u3059\uff09:
 msg.safeConfirm|{0} \u500b\u306e\u30b9\u30c8\u30fc\u30ea\u30fc\u30b9\u30ed\u30c3\u30c8\u3092\u3001\u30bf\u30a4\u30c8\u30eb {1} \u306e\u30bb\u30fc\u30d6\u306b\u65b0\u3057\u3044\u30d0\u30fc\u30b8\u30e7\u30f3\u3068\u3057\u3066\u8ffd\u52a0\u3057\u307e\u3059\u304b\uff1f\n{2}
 msg.safeConfirmDrops|{0}: \u30b2\u30fc\u30e0\u304c\u65b0\u3057\u3044\u30d0\u30fc\u30b8\u30e7\u30f3 {1} \u3092\u8aad\u307f\u8fbc\u3080\u3068\u3001\u3053\u3061\u3089\u306e {2} \u3092\u524a\u9664\u3057\u307e\u3059\u3002\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306b\u306f\u6b8b\u308a\u307e\u3059\u3002
 msg.safeConfirmNote|\u6700\u521d\u306b\u3053\u306e\u30bb\u30fc\u30d6\u306e\u65b0\u3057\u3044\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3092\u4f5c\u6210\u3057\u307e\u3059\u3002\u4eca\u3042\u308b\u3082\u306e\u306f\u4f55\u3082\u7f6e\u304d\u63db\u3048\u305f\u308a\u524a\u9664\u3057\u305f\u308a\u3057\u307e\u305b\u3093\u3002
+msg.safeUnknown|\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3068\u3057\u3066\u8aad\u3081\u306a\u304b\u3063\u305f\u30d5\u30a9\u30eb\u30c0\u30fc (\u4e0d\u660e: \u524a\u9664\u3057\u306a\u3044\u3067\u304f\u3060\u3055\u3044):
+msg.safeUnfinished|\u672a\u5b8c\u4e86\u306e\u30d5\u30a9\u30eb\u30c0\u30fc (\u4e2d\u65ad\u3057\u305f\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u307e\u305f\u306f\u8ffd\u52a0\u3002\u30e9\u30f3\u30c1\u30e3\u30fc\u306f\u305d\u306e\u307e\u307e\u306b\u3057\u307e\u3059):
+msg.safeFinal|\u8ffd\u52a0\u3057\u305f\u30d0\u30fc\u30b8\u30e7\u30f3\u306f\u78ba\u5b9a\u3067\u3059: \u30e9\u30f3\u30c1\u30e3\u30fc\u304c\u524a\u9664\u3059\u308b\u3053\u3068\u306f\u3042\u308a\u307e\u305b\u3093\u3002\u4ee5\u524d\u306e\u30d0\u30fc\u30b8\u30e7\u30f3\u306f\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306b\u6b8b\u308a\u307e\u3059\u3002\u5143\u306b\u623b\u3059\u306b\u306f\u300c\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306e\u30d5\u30a9\u30eb\u30c0\u30fc\u3092\u958b\u304f\u300d\u3092\u4f7f\u3063\u3066\u304f\u3060\u3055\u3044\u3002
 msg.safeNothing|\u3053\u306e\u6bd4\u8f03\u5143\u306b\u306f\u3001\u30bf\u30a4\u30c8\u30eb {0} \u306e\u30bb\u30fc\u30d6\u306b\u8ffd\u52a0\u3067\u304d\u308b\u3082\u306e\u304c\u3042\u308a\u307e\u305b\u3093\u3002\u4f55\u3082\u5909\u66f4\u3057\u3066\u3044\u307e\u305b\u3093\u3002
 msg.safeBackupFailed|\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u3092\u4f5c\u6210\u3067\u304d\u306a\u304b\u3063\u305f\u305f\u3081\u3001\u4f55\u3082\u8ffd\u52a0\u3057\u3066\u3044\u307e\u305b\u3093:\n{0}
 msg.safeAdded|\u8ffd\u52a0\u3057\u307e\u3057\u305f:
@@ -6381,10 +6337,6 @@ msg.safeRefused|\u8ffd\u52a0\u3057\u307e\u305b\u3093\u3067\u3057\u305f:
 msg.safeBackupUsed|\u4e8b\u524d\u306b\u4f5c\u6210\u3057\u305f\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7: {0}
 msg.safeBackedUp|\u30bf\u30a4\u30c8\u30eb {1} \u306e\u30bb\u30fc\u30d6\u306e\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7 {0} \u3092\u4f5c\u6210\u3057\u3001\u78ba\u8a8d\u3057\u307e\u3057\u305f\uff08{2} \u30d5\u30a1\u30a4\u30eb\uff09:\n{3}
 msg.safeNoBackups|\u30bf\u30a4\u30c8\u30eb {0} \u306e\u30bb\u30fc\u30d6\u306e\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\u306f\u307e\u3060\u3042\u308a\u307e\u305b\u3093\u3002
-msg.safeNoSaves|\u3053\u3053\u306b\u306f\u307e\u3060\u30bf\u30a4\u30c8\u30eb {0} \u306e\u30bb\u30fc\u30d6\u304c\u3042\u308a\u307e\u305b\u3093\uff08{1}\uff09\u3002
-msg.safeUndoConfirm|\u30bf\u30a4\u30c8\u30eb {2} \u306e\u30bb\u30fc\u30d6\u306b\u8ffd\u52a0\u3057\u305f {1} \u306e\u30d0\u30fc\u30b8\u30e7\u30f3 {0} \u3092\u524a\u9664\u3057\u307e\u3059\u304b\uff1f\n{3}\n\u524a\u9664\u3059\u308b\u306e\u306f\u305d\u306e\u30d0\u30fc\u30b8\u30e7\u30f3\u306e\u30d5\u30a9\u30eb\u30c0\u3060\u3051\u3067\u3059\u3002\u4e8b\u524d\u306b\u4f5c\u6210\u3057\u305f\u5b89\u5168\u30d0\u30c3\u30af\u30a2\u30c3\u30d7\uff08{4}\uff09\u306f\u6b8b\u308a\u307e\u3059\u3002
-msg.safeNoUndo|\u30bf\u30a4\u30c8\u30eb {0} \u3067\u5143\u306b\u623b\u305b\u308b\u8ffd\u52a0\u6e08\u307f\u30b9\u30c8\u30fc\u30ea\u30fc\u30b9\u30ed\u30c3\u30c8\u306f\u3042\u308a\u307e\u305b\u3093\u3002
-msg.safeUndoNote|\u30bf\u30a4\u30c8\u30eb {0} \u306e\u30bb\u30fc\u30d6\u306b\u8ffd\u52a0\u3057\u305f\u3001\u307e\u3060\u5143\u306b\u623b\u305b\u308b\u30b9\u30c8\u30fc\u30ea\u30fc\u30b9\u30ed\u30c3\u30c8:
 msg.safeSourceAsk|\u30bf\u30a4\u30c8\u30eb {0} \u306e\u30bb\u30fc\u30d6\u3068\u4f55\u3092\u6bd4\u8f03\u3057\u307e\u3059\u304b\uff1f\n{1}
 msg.safeSrcFolder|\u30bb\u30fc\u30d6\u30d5\u30a9\u30eb\u30c0
 msg.safeSrcZip|\u30bb\u30fc\u30d6\u306e zip
@@ -6848,12 +6800,10 @@ tooldesc.Copy Launch Info|\u041a\u043e\u043f\u0438\u0440\u0443\u0435\u0442 \u043
 msg.launchInfoCopied|\u0414\u0430\u043d\u043d\u044b\u0435 \u0437\u0430\u043f\u0443\u0441\u043a\u0430 \u0441\u043a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u043d\u044b \u0432 \u0431\u0443\u0444\u0435\u0440 \u043e\u0431\u043c\u0435\u043d\u0430!
 tool.Compare Saves|\u0421\u0440\u0430\u0432\u043d\u0438\u0442\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f
 tooldesc.Compare Saves|\u0421\u0440\u0430\u0432\u043d\u0438\u0432\u0430\u0435\u0442 \u043f\u0430\u043f\u043a\u0443 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439, zip, \u0434\u0440\u0443\u0433\u0443\u044e \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0443 \u0438\u043b\u0438 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0443\u044e \u043a\u043e\u043f\u0438\u044e \u0441 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f\u043c\u0438 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u0439 \u0438\u0433\u0440\u044b. \u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f, \u043f\u043e\u043a\u0430 \u0432\u044b \u043d\u0435 \u043e\u0442\u043c\u0435\u0442\u0438\u0442\u0435 \u0441\u043b\u043e\u0442\u044b \u0441\u044e\u0436\u0435\u0442\u0430 \u0438 \u043d\u0435 \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435: \u0442\u043e\u0433\u0434\u0430 \u043e\u043d\u0438 \u0434\u043e\u0431\u0430\u0432\u043b\u044f\u044e\u0442\u0441\u044f \u043a\u0430\u043a \u043d\u043e\u0432\u044b\u0435 \u0432\u0435\u0440\u0441\u0438\u0438 \u0440\u044f\u0434\u043e\u043c \u0441 \u0432\u0430\u0448\u0438\u043c\u0438, \u043f\u043e\u0441\u043b\u0435 \u043d\u043e\u0432\u043e\u0439 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u043e\u0439 \u043a\u043e\u043f\u0438\u0438. \u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0437\u0430\u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f \u0438 \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0435\u0442\u0441\u044f.
-tool.Undo Added Save|\u041e\u0442\u043c\u0435\u043d\u0438\u0442\u044c \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u0438\u0435
-tooldesc.Undo Added Save|\u0423\u0434\u0430\u043b\u044f\u0435\u0442 \u0432\u0435\u0440\u0441\u0438\u044e \u0441\u043b\u043e\u0442\u0430, \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043d\u0443\u044e \u0447\u0435\u0440\u0435\u0437 \u00ab\u0421\u0440\u0430\u0432\u043d\u0438\u0442\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f\u00bb, \u043f\u043e\u043a\u0430 \u043e\u043d\u0430 \u043e\u0441\u0442\u0430\u0451\u0442\u0441\u044f \u0441\u0430\u043c\u043e\u0439 \u043d\u043e\u0432\u043e\u0439 \u0432 \u0441\u0432\u043e\u0451\u043c \u0441\u043b\u043e\u0442\u0435 \u0438 \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u0438\u043b\u0430\u0441\u044c. \u0411\u043e\u043b\u044c\u0448\u0435 \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0437\u0430\u0442\u0440\u0430\u0433\u0438\u0432\u0430\u0435\u0442\u0441\u044f.
 tool.Back Up Saves (safe)|\u0411\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439
 tooldesc.Back Up Saves (safe)|\u041a\u043e\u043f\u0438\u0440\u0443\u0435\u0442 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u0439 \u0438\u0433\u0440\u044b \u0432 \u043d\u043e\u0432\u0443\u044e \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0443\u044e \u043a\u043e\u043f\u0438\u044e, \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u043d\u0443\u044e \u0444\u0430\u0439\u043b \u0437\u0430 \u0444\u0430\u0439\u043b\u043e\u043c. \u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f \u0438 \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0435\u0442\u0441\u044f; \u043a\u043e\u043f\u0438\u0438 \u043e\u0441\u0442\u0430\u044e\u0442\u0441\u044f, \u043f\u043e\u043a\u0430 \u0432\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u0438\u0442\u0435 \u0438\u0445 \u0432 \u0438\u0445 \u043f\u0430\u043f\u043a\u0435.
 tool.Open Safe Backups Folder|\u041f\u0430\u043f\u043a\u0430 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u0445 \u043a\u043e\u043f\u0438\u0439
-tooldesc.Open Safe Backups Folder|\u041e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442 \u043f\u0430\u043f\u043a\u0443 \u0441 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u043c\u0438 \u043a\u043e\u043f\u0438\u044f\u043c\u0438 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u0439 \u0438\u0433\u0440\u044b. \u0423\u0434\u0430\u043b\u044f\u0439\u0442\u0435 \u0442\u0430\u043c \u0432\u0440\u0443\u0447\u043d\u0443\u044e \u0441\u0442\u0430\u0440\u044b\u0435 \u043a\u043e\u043f\u0438\u0438 \u0438\u043b\u0438 \u043d\u0435\u0437\u0430\u0432\u0435\u0440\u0448\u0451\u043d\u043d\u044b\u0435 \u043f\u0430\u043f\u043a\u0438, \u043a\u043e\u0433\u0434\u0430 \u043e\u043d\u0438 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0435 \u043d\u0443\u0436\u043d\u044b.
+tooldesc.Open Safe Backups Folder|\u041e\u0442\u043a\u0440\u044b\u0432\u0430\u0435\u0442 \u043f\u0430\u043f\u043a\u0443 \u0441 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u043c\u0438 \u043a\u043e\u043f\u0438\u044f\u043c\u0438 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u0439 \u0438\u0433\u0440\u044b, \u0435\u0441\u043b\u0438 \u043e\u043d\u0438 \u0435\u0441\u0442\u044c. \u0421\u0442\u0430\u0440\u044b\u0435 \u043a\u043e\u043f\u0438\u0438 \u0443\u0434\u0430\u043b\u044f\u0439\u0442\u0435 \u0442\u0430\u043c \u0432\u0440\u0443\u0447\u043d\u0443\u044e, \u043a\u043e\u0433\u0434\u0430 \u043e\u043d\u0438 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0435 \u043d\u0443\u0436\u043d\u044b.
 msg.safeNoGame|\u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0432\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043f\u0430\u043f\u043a\u0443 \u0438\u0433\u0440\u044b (\u0442\u0443, \u0433\u0434\u0435 MicrosoftGame.Config \u0438 .exe \u0438\u0433\u0440\u044b).
 msg.safeNoExe|\u0420\u044f\u0434\u043e\u043c \u0441 \u044d\u0442\u0438\u043c \u043b\u0430\u0443\u043d\u0447\u0435\u0440\u043e\u043c \u043d\u0435\u0442 vicity.exe ({0}). \u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u043e.
 msg.safeTimeout|vicity.exe \u043d\u0435 \u043e\u0442\u0432\u0435\u0442\u0438\u043b \u0437\u0430 15 \u043c\u0438\u043d\u0443\u0442.
@@ -6875,10 +6825,12 @@ msg.safeDrops|\u041a\u0430\u043a \u0442\u043e\u043b\u044c\u043a\u043e \u0438\u04
 msg.safeProfiles|\u041f\u0440\u043e\u0444\u0438\u043b\u0438 (\u043d\u0438\u043a\u043e\u0433\u0434\u0430 \u043d\u0435 \u0434\u043e\u0431\u0430\u0432\u043b\u044f\u044e\u0442\u0441\u044f):
 msg.safeStorage|\u0424\u0430\u0439\u043b\u044b \u0445\u0440\u0430\u043d\u0438\u043b\u0438\u0449\u0430 (\u043d\u0438\u043a\u043e\u0433\u0434\u0430 \u043d\u0435 \u0434\u043e\u0431\u0430\u0432\u043b\u044f\u044e\u0442\u0441\u044f):
 msg.safeIgnored|\u0424\u0430\u0439\u043b\u043e\u0432 \u0432 \u0438\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u0435, \u043a\u043e\u0442\u043e\u0440\u044b\u0435 \u043d\u0435 \u044f\u0432\u043b\u044f\u044e\u0442\u0441\u044f \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f\u043c\u0438 \u0438 \u043f\u0440\u043e\u043f\u0443\u0441\u043a\u0430\u044e\u0442\u0441\u044f: {0}.
-msg.safeLeftovers|\u041d\u0435\u0437\u0430\u0432\u0435\u0440\u0448\u0451\u043d\u043d\u044b\u0435 \u043f\u0430\u043f\u043a\u0438, \u0438\u0445 \u043c\u043e\u0436\u043d\u043e \u0441\u043f\u043e\u043a\u043e\u0439\u043d\u043e \u0443\u0434\u0430\u043b\u0438\u0442\u044c \u0432\u0440\u0443\u0447\u043d\u0443\u044e:
 msg.safeConfirm|\u0414\u043e\u0431\u0430\u0432\u0438\u0442\u044c \u0441\u043b\u043e\u0442\u044b \u0441\u044e\u0436\u0435\u0442\u0430 ({0}) \u043a\u0430\u043a \u043d\u043e\u0432\u044b\u0435 \u0432\u0435\u0440\u0441\u0438\u0438 \u0432 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u0438\u0433\u0440\u044b {1} \u0432\n{2}?
 msg.safeConfirmDrops|{0}: \u043a\u0430\u043a \u0442\u043e\u043b\u044c\u043a\u043e \u0438\u0433\u0440\u0430 \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442 \u043d\u043e\u0432\u0443\u044e \u0432\u0435\u0440\u0441\u0438\u044e {1}, \u043e\u043d\u0430 \u0443\u0434\u0430\u043b\u0438\u0442 \u0437\u0434\u0435\u0441\u044c {2}. \u0411\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f \u044d\u0442\u043e \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442.
 msg.safeConfirmNote|\u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0441\u043e\u0437\u0434\u0430\u0451\u0442\u0441\u044f \u043d\u043e\u0432\u0430\u044f \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f \u044d\u0442\u0438\u0445 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439. \u041d\u0438\u0447\u0435\u0433\u043e \u0438\u0437 \u0442\u043e\u0433\u043e, \u0447\u0442\u043e \u0442\u0430\u043c \u0435\u0441\u0442\u044c, \u043d\u0435 \u0437\u0430\u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f \u0438 \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0435\u0442\u0441\u044f.
+msg.safeUnknown|\u041f\u0430\u043f\u043a\u0438, \u043a\u043e\u0442\u043e\u0440\u044b\u0435 \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u0442\u044c \u043a\u0430\u043a \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0443\u044e \u043a\u043e\u043f\u0438\u044e (\u043d\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043d\u043e: \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0439\u0442\u0435 \u0438\u0445):
+msg.safeUnfinished|\u041d\u0435\u0437\u0430\u0432\u0435\u0440\u0448\u0451\u043d\u043d\u044b\u0435 \u043f\u0430\u043f\u043a\u0438 (\u043f\u0440\u0435\u0440\u0432\u0430\u043d\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f \u0438\u043b\u0438 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u0438\u0435; \u043b\u0430\u0443\u043d\u0447\u0435\u0440 \u043e\u0441\u0442\u0430\u0432\u043b\u044f\u0435\u0442 \u0438\u0445 \u043a\u0430\u043a \u0435\u0441\u0442\u044c):
+msg.safeFinal|\u0414\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043d\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f \u043e\u043a\u043e\u043d\u0447\u0430\u0442\u0435\u043b\u044c\u043d\u0430: \u043b\u0430\u0443\u043d\u0447\u0435\u0440 \u043d\u0438\u043a\u043e\u0433\u0434\u0430 \u0435\u0451 \u043d\u0435 \u0443\u0434\u0430\u043b\u044f\u0435\u0442. \u0412\u0430\u0448\u0438 \u043f\u0440\u0435\u0436\u043d\u0438\u0435 \u0432\u0435\u0440\u0441\u0438\u0438 \u043e\u0441\u0442\u0430\u044e\u0442\u0441\u044f \u0432 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u043e\u0439 \u043a\u043e\u043f\u0438\u0438; \u0447\u0442\u043e\u0431\u044b \u0432\u0435\u0440\u043d\u0443\u0442\u044c\u0441\u044f, \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u0443\u0439\u0442\u0435 \u00ab\u041e\u0442\u043a\u0440\u044b\u0442\u044c \u043f\u0430\u043f\u043a\u0443 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u0445 \u043a\u043e\u043f\u0438\u0439\u00bb.
 msg.safeNothing|\u0418\u0437 \u044d\u0442\u043e\u0433\u043e \u0438\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u0430 \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435\u043b\u044c\u0437\u044f \u0434\u043e\u0431\u0430\u0432\u0438\u0442\u044c \u0432 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u0438\u0433\u0440\u044b {0}. \u041d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u043e.
 msg.safeBackupFailed|\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0437\u0434\u0430\u0442\u044c \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0443\u044e \u043a\u043e\u043f\u0438\u044e, \u043f\u043e\u044d\u0442\u043e\u043c\u0443 \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043e:\n{0}
 msg.safeAdded|\u0414\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043e:
@@ -6887,10 +6839,6 @@ msg.safeRefused|\u041d\u0435 \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u0
 msg.safeBackupUsed|\u0411\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f, \u0441\u043e\u0437\u0434\u0430\u043d\u043d\u0430\u044f \u043f\u0435\u0440\u0435\u0434 \u044d\u0442\u0438\u043c: {0}
 msg.safeBackedUp|\u0411\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f {0} \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439 \u0438\u0433\u0440\u044b {1} \u0441\u043e\u0437\u0434\u0430\u043d\u0430 \u0438 \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u0430 (\u0444\u0430\u0439\u043b\u043e\u0432: {2}):\n{3}
 msg.safeNoBackups|\u0411\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u0445 \u043a\u043e\u043f\u0438\u0439 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439 \u0438\u0433\u0440\u044b {0} \u043f\u043e\u043a\u0430 \u043d\u0435\u0442.
-msg.safeNoSaves|\u0421\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439 \u0438\u0433\u0440\u044b {0} \u0437\u0434\u0435\u0441\u044c \u043f\u043e\u043a\u0430 \u043d\u0435\u0442 ({1}).
-msg.safeUndoConfirm|\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u0432\u0435\u0440\u0441\u0438\u044e {0} \u0441\u043b\u043e\u0442\u0430 {1}, \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043d\u0443\u044e \u0432 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u0438\u0433\u0440\u044b {2} \u0432\n{3}?\n\u0423\u0434\u0430\u043b\u044f\u0435\u0442\u0441\u044f \u0442\u043e\u043b\u044c\u043a\u043e \u044d\u0442\u0430 \u043f\u0430\u043f\u043a\u0430 \u0432\u0435\u0440\u0441\u0438\u0438. \u0411\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f, \u0441\u043e\u0437\u0434\u0430\u043d\u043d\u0430\u044f \u043f\u0435\u0440\u0435\u0434 \u044d\u0442\u0438\u043c ({4}), \u043e\u0441\u0442\u0430\u0451\u0442\u0441\u044f.
-msg.safeNoUndo|\u041d\u0438 \u043e\u0434\u0438\u043d \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043d\u044b\u0439 \u0441\u043b\u043e\u0442 \u0441\u044e\u0436\u0435\u0442\u0430 \u0438\u0433\u0440\u044b {0} \u043d\u0435\u043b\u044c\u0437\u044f \u043e\u0442\u043c\u0435\u043d\u0438\u0442\u044c.
-msg.safeUndoNote|\u0421\u043b\u043e\u0442\u044b \u0441\u044e\u0436\u0435\u0442\u0430, \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043d\u044b\u0435 \u0432 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u0438\u0433\u0440\u044b {0}, \u043a\u043e\u0442\u043e\u0440\u044b\u0435 \u0435\u0449\u0451 \u043c\u043e\u0436\u043d\u043e \u043e\u0442\u043c\u0435\u043d\u0438\u0442\u044c:
 msg.safeSourceAsk|\u0421 \u0447\u0435\u043c \u0441\u0440\u0430\u0432\u043d\u0438\u0442\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u0438\u0433\u0440\u044b {0}?\n{1}
 msg.safeSrcFolder|\u041f\u0430\u043f\u043a\u0430 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0439
 msg.safeSrcZip|Zip \u0441 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435\u043c
@@ -7353,12 +7301,10 @@ tooldesc.Copy Launch Info|Kopiert erkannte GPU/VRAM, aktives Profil, Aufl\u00f6s
 msg.launchInfoCopied|Startinfos in die Zwischenablage kopiert!
 tool.Compare Saves|Saves vergleichen
 tooldesc.Compare Saves|Vergleiche einen Save-Ordner, eine zip, eine andere Installation oder ein sicheres Backup mit den Saves des gew\u00e4hlten Spiels. Nichts \u00e4ndert sich, bis du Story-Slots ankreuzt und best\u00e4tigst: Sie kommen dann nach einem neuen sicheren Backup als neue Versionen neben deine. Nichts wird ersetzt oder gel\u00f6scht.
-tool.Undo Added Save|Hinzuf\u00fcgen r\u00fcckg\u00e4ngig
-tooldesc.Undo Added Save|Entfernt eine Slot-Version, die Saves vergleichen hinzugef\u00fcgt hat, solange sie die neueste ihres Slots und unver\u00e4ndert ist. Sonst wird nichts angefasst.
 tool.Back Up Saves (safe)|Saves sicher sichern
 tooldesc.Back Up Saves (safe)|Kopiert die Saves des gew\u00e4hlten Spiels in ein neues sicheres Backup, Datei f\u00fcr Datei gepr\u00fcft. Nichts wird ge\u00e4ndert oder gel\u00f6scht; die Backups bleiben, bis du sie in ihrem Ordner l\u00f6schst.
 tool.Open Safe Backups Folder|Ordner der sicheren Backups
-tooldesc.Open Safe Backups Folder|\u00d6ffnet den Ordner mit den sicheren Backups des gew\u00e4hlten Spiels. L\u00f6sche dort alte Backups oder unfertige Ordner von Hand, wenn du sie nicht mehr brauchst.
+tooldesc.Open Safe Backups Folder|\u00d6ffnet den Ordner mit den sicheren Backups des gew\u00e4hlten Spiels, wenn es welche gibt. L\u00f6sche dort alte Backups von Hand, wenn du sie nicht mehr brauchst.
 msg.safeNoGame|W\u00e4hle zuerst den Spielordner (den mit MicrosoftGame.Config und der .exe des Spiels).
 msg.safeNoExe|vicity.exe fehlt neben diesem Launcher ({0}). Nichts wurde ge\u00e4ndert.
 msg.safeTimeout|vicity.exe hat innerhalb von 15 Minuten nicht geantwortet.
@@ -7380,10 +7326,12 @@ msg.safeDrops|Sobald das Spiel {0} l\u00e4dt, entfernt es hier {1}. Das sichere 
 msg.safeProfiles|Profile (werden nie hinzugef\u00fcgt):
 msg.safeStorage|Dateien des Spielspeichers (werden nie hinzugef\u00fcgt):
 msg.safeIgnored|{0} Datei(en) in der Quelle sind keine Saves und werden ausgelassen.
-msg.safeLeftovers|Unfertige Ordner, gefahrlos von Hand zu l\u00f6schen:
 msg.safeConfirm|{0} Story-Slot(s) als neue Versionen zu den Saves von Titel {1} hinzuf\u00fcgen in\n{2}?
 msg.safeConfirmDrops|{0}: Sobald das Spiel die neue Version {1} l\u00e4dt, entfernt es hier {2}. Das sichere Backup beh\u00e4lt es.
 msg.safeConfirmNote|Zuerst wird ein neues sicheres Backup dieser Saves angelegt. Nichts, was dort ist, wird ersetzt oder gel\u00f6scht.
+msg.safeUnknown|Ordner, die nicht als sicheres Backup gelesen werden konnten (unbekannt: nicht l\u00f6schen):
+msg.safeUnfinished|Unfertige Ordner (ein abgebrochenes Backup oder Hinzuf\u00fcgen; der Launcher l\u00e4sst sie, wie sie sind):
+msg.safeFinal|Eine hinzugef\u00fcgte Version ist endg\u00fcltig: Der Launcher entfernt sie nie. Deine fr\u00fcheren Versionen bleiben im sicheren Backup; zum Zur\u00fcckgehen nutze Ordner der sicheren Backups \u00f6ffnen.
 msg.safeNothing|Aus dieser Quelle kann nichts zu den Saves von Titel {0} hinzugef\u00fcgt werden. Nichts wurde ge\u00e4ndert.
 msg.safeBackupFailed|Das sichere Backup konnte nicht angelegt werden, daher wurde nichts hinzugef\u00fcgt:\n{0}
 msg.safeAdded|Hinzugef\u00fcgt:
@@ -7392,10 +7340,6 @@ msg.safeRefused|Nicht hinzugef\u00fcgt:
 msg.safeBackupUsed|Vorher angelegtes sicheres Backup: {0}
 msg.safeBackedUp|Sicheres Backup {0} der Saves von Titel {1} angelegt und gepr\u00fcft ({2} Dateien):\n{3}
 msg.safeNoBackups|Es gibt noch kein sicheres Backup der Saves von Titel {0}.
-msg.safeNoSaves|Hier gibt es noch keine Saves von Titel {0} ({1}).
-msg.safeUndoConfirm|Die Version {0} von {1} entfernen, die zu den Saves von Titel {2} hinzugef\u00fcgt wurde, in\n{3}?\nNur dieser Versionsordner wird entfernt. Das vorher angelegte sichere Backup ({4}) bleibt.
-msg.safeNoUndo|Kein hinzugef\u00fcgter Story-Slot von Titel {0} kann r\u00fcckg\u00e4ngig gemacht werden.
-msg.safeUndoNote|Zu den Saves von Titel {0} hinzugef\u00fcgte Story-Slots, die sich noch r\u00fcckg\u00e4ngig machen lassen:
 msg.safeSourceAsk|Was soll mit den Saves von Titel {0} verglichen werden?\n{1}
 msg.safeSrcFolder|Ein Save-Ordner
 msg.safeSrcZip|Eine Save-zip
@@ -7856,12 +7800,10 @@ sw.VICITY_THEME|Oyunun F3 / F10 katmanlar\u0131 i\u00e7in koyu g\u00f6r\u00fcn\u
 log.mods|\u00d6ZELLE\u015eT\u0130R\u0130LM\u0130\u015e BA\u015eLATICI S\u00dcR\u00dcM\u00dc (OR\u0130J\u0130NAL JAXE'YE G\u00d6RE)\n------------------------------------------------------------\n\n1. Temalar, Renkler ve Diller\n   - Sistem > Tema alt\u0131nda yedi tema: Purple (sa\u011f altta palmiye sil\u00fcetli g\u00fcn bat\u0131m\u0131 alt\u0131n-turuncu vurgu), Red (hafif karbon dokulu k\u0131z\u0131l), Midnight (mikro nokta \u0131zgaral\u0131 arduvaz lacivert ve elektrik camg\u00f6be\u011fi), Santos (yanlarda Los Santos siluet manzaral\u0131 grafit ve z\u00fcmr\u00fct ye\u015fili), Gold (d\u00f6\u015femeli filigran desenli obsidyen ve l\u00fcks alt\u0131n), Synth (retro \u0131zgara \u00e7izgili outrun erik ve neon g\u00fcl-macenta) ve Slate (so\u011fuk g\u00fcm\u00fc\u015f vurgulu temiz, n\u00f6tr st\u00fcdyo grisi).\n   - Anl\u0131k ge\u00e7i\u015f t\u00fcm pencereyi, kayd\u0131r\u0131c\u0131lar\u0131, kartlar\u0131, arka planlar\u0131, \u00fcst vurgu \u00e7ubu\u011funu ve Windows 11 ba\u015fl\u0131k \u00e7ubu\u011funu tek karede, yeniden ba\u015flatmadan yeniden boyar.\n   - Red, Santos ve Gold oyun i\u00e7i F3/F10 katmanlar\u0131n\u0131 koyu moda e\u015fler (JAXE_THEME=red) ve her tema JAXE_THEME_ACCENT / JAXE_THEME_BG (#RRGGBB) d\u0131\u015fa aktar\u0131r.\n   - Sistemdeki aray\u00fcz \u00f6l\u00e7e\u011fi: Auto veya 75%-150%, 1080p, 1440p ya da 4K ekranlar i\u00e7in yaz\u0131 tiplerini, sat\u0131r y\u00fcksekliklerini, kenar \u00e7ubu\u011funu, kartlar\u0131 ve d\u00fc\u011fmeleri \u00f6l\u00e7ekler. \u0130ste\u011fe ba\u011fl\u0131 Yard\u0131m \u00e7ubu\u011funu gizle (varsay\u0131lan Off), alttaki yard\u0131m \u00e7ubu\u011funu yaln\u0131zca imle\u00e7 bir ayar\u0131n \u00fczerindeyken g\u00f6sterir.\n   - En y\u00fcksek kalite g\u00f6stergeleri: Oyna sayfas\u0131ndaki \u2605 Ultra - Maxed PC profil kart\u0131 ve Grafik ile Ayr\u0131nt\u0131'daki en y\u00fcksek kalite se\u00e7eneklerinde \u2605 i\u015faretleri.\n   - Tema vurgu renginde Jaxe+ ba\u015fl\u0131\u011f\u0131 ve kenar \u00e7ubu\u011fu logosu ile her sayfada temay\u0131 izleyen \u00f6zel koyu kayd\u0131rma \u00e7ubuklar\u0131.\n   - GPU'ya duyarl\u0131 Anahtarlar: Anahtarlar k\u0131lavuzu, alg\u0131lanan GPU'n i\u00e7in \u00f6nemli olan JAXE_ anahtarlar\u0131n\u0131 vurgular.\n   - Ara\u00e7lar'daki Bilgiyi Kopyala, alg\u0131lanan GPU/VRAM, etkin profil, \u00e7\u00f6z\u00fcn\u00fcrl\u00fck, \u00f6l\u00e7ekleyici ve JAXE_ anahtarlar\u0131n\u0131 sorun giderme i\u00e7in panoya kopyalar.\n   - Sistem > Dil alt\u0131nda on bir dil, Espa\u00f1ol (Spanish) gibi iki dilli adlarla: English, Espa\u00f1ol, Portugu\u00eas, Fran\u00e7ais, \u0420\u0443\u0441\u0441\u043a\u0438\u0439, Deutsch, T\u00fcrk\u00e7e, \u7b80\u4f53\u4e2d\u6587, \u7e41\u9ad4\u4e2d\u6587, \ud55c\uad6d\uc5b4, \u65e5\u672c\u8a9e. Se\u00e7im t\u00fcm ba\u015flat\u0131c\u0131y\u0131 an\u0131nda \u00e7evirir, yeniden ba\u015flatma gerekmez.\n\n2. Duyarl\u0131 D\u00fczen, \u00d6l\u00e7ekleme ve Pencere Belle\u011fi\n   - Sayfalar en fazla 1000 px geni\u015fli\u011fe kadar yatayda ortalan\u0131r; pencere b\u00fcy\u00fcd\u00fck\u00e7e yaz\u0131 tipleri 1.20x'e kadar \u00f6l\u00e7eklenir ve denetimler 420'den 540 px'e geni\u015fler.\n   - Alt \u00e7ubuk (92 -> 62 px) ve OYNA - F5 d\u00fc\u011fmesi (56 -> 40 px) ek dikey alan i\u00e7in b\u00fcy\u00fct\u00fcld\u00fc\u011f\u00fcnde kademeli olarak inceltilir; yard\u0131m paneli ise uzun a\u00e7\u0131klamalar asla kesilmesin diye dinamik olarak (260 px'e kadar) b\u00fcy\u00fcr.\n   - Ak\u0131c\u0131 s\u00fcr\u00fckleme i\u00e7in \u00e7ift tamponlu pencere ve ResizeEnd d\u00fczen g\u00fcncellemeleri; ayr\u0131ca pencere boyutu, konumu ve ekran\u0131 kaplama durumu i\u00e7in winpos.json kal\u0131c\u0131l\u0131\u011f\u0131.\n\n3. Sekmeler Aras\u0131 Genel Arama\n   - Ctrl+F ile a\u00e7\u0131lan kenar \u00e7ubu\u011fu arama kutusu ayar adlar\u0131n\u0131 \u00f6nerir ve Grafik, Ayr\u0131nt\u0131 ve Sistem'i [Graphics], [Detail] ve [System] etiketleri ile canl\u0131 denetimler i\u00e7eren tek bir Arama sonu\u00e7lar\u0131 g\u00f6r\u00fcn\u00fcm\u00fcnde birlikte s\u00fczer.\n   - Kutuyu temizlemek, x'e t\u0131klamak veya Esc'ye basmak aramadan \u00e7\u0131kar ve \u00f6nceki sekmene d\u00f6ner.\n\n4. \u00d6zel Kayd\u0131r\u0131c\u0131lar ve Geri Gelen \u00d6l\u00e7ekleyici Oranlar\u0131\n   - Ayr\u0131nt\u0131 sayfas\u0131nda Keskinlik (%0 Off'tan %100'e %10'luk ad\u0131mlarla) ve Pozlama (-1.00 ile +1.00 EV aras\u0131 0.25 ad\u0131mlarla) i\u00e7in temaya uyumlu \u00f6zel kayd\u0131r\u0131c\u0131lar; her birinde bir Profile ge\u00e7i\u015f d\u00fc\u011fmesi var.\n   - \u00d6l\u00e7ekleme kalitesine ve ba\u015flatma \u00f6l\u00e7eklemesine Ultra Quality (0.77x) ve Ultra Performance (0.33x) geri getirildi; ayr\u0131ca geni\u015fletilmi\u015f FSR/\u00f6l\u00e7ekleyici oran ipu\u00e7lar\u0131.\n\n5. De\u011fi\u015ftirilmi\u015f Ayar Takibi ve Sekme Ba\u015f\u0131na S\u0131f\u0131rlama\n   - De\u011fi\u015ftirilen ayarlar vurgu noktas\u0131 ve renkli etiketle g\u00f6r\u00fcn\u00fcr; Grafik, Ayr\u0131nt\u0131 ve Sistem sekmelerinde canl\u0131 de\u011fi\u015fiklik say\u0131lar\u0131 ve ba\u015flatma \u00e7ubu\u011funda [n \u00f6zel ayar] rozeti bulunur.\n   - Sa\u011f \u00fcstteki S\u0131f\u0131rla d\u00fc\u011fmeleri, onaydan sonra yaln\u0131zca o sekmenin ayarlar\u0131n\u0131 varsay\u0131lana d\u00f6nd\u00fcr\u00fcr.\n\n6. Oyna Sekmesi Yenilikleri, \u00d6zel Profil Yuvalar\u0131 ve Otomatik Yedekler\n   - Geni\u015fletilmi\u015f \u2605 Ultra - Maxed PC, High End - Series X ve Low End - Series S haz\u0131r ayar kartlar\u0131, donan\u0131m kart\u0131nda canl\u0131 shader \u00f6nbellek boyutu (GB) ve etkin mod sayac\u0131, ayr\u0131ca Oyun Klas\u00f6r\u00fc ile Kay\u0131tlar/Veriler i\u00e7in h\u0131zl\u0131 a\u00e7ma d\u00fc\u011fmeleri.\n   - Tek t\u0131kla tam kurulum ge\u00e7i\u015fi i\u00e7in kal\u0131c\u0131 iki \u00f6zel profil yuvas\u0131 (Yuva 1 ve Yuva 2, profiles.json i\u00e7inde).\n   - Her a\u00e7\u0131l\u0131\u015ftan \u00f6nce otomatik d\u00f6nen kay\u0131t yedekleri (data\\<title id>\\auto-backups\\, en yeni 3 kopya tutulur).\n\n7. Klavye K\u0131sayollar\u0131, ? Kontroller ve Anahtar Ba\u015fvurular\u0131\n   - OYNA - F5 ba\u015flatma d\u00fc\u011fmesi; 1-6 (veya NumPad 1-6) sekmelere atlar; Ctrl+Tab sekmeler aras\u0131nda dola\u015f\u0131r; F5 veya Ctrl+Enter ba\u015flat\u0131r; Esc metin kutular\u0131ndan \u00e7\u0131kar veya aramay\u0131 temizler.\n   - Sistem'deki ? Kontroller d\u00fc\u011fmesi, temaya uyumlu v2026.12.09.2 klavye, fare, Jaxe tu\u015fu ve ba\u015flat\u0131c\u0131 k\u0131sayol k\u0131lavuzunu tek t\u0131kla bindings.ini a\u00e7 d\u00fc\u011fmesiyle a\u00e7ar.\n   - Sistem'deki di\u015fli Anahtarlar d\u00fc\u011fmesi, ba\u015flat\u0131c\u0131n\u0131n bildi\u011fi her JAXE_ anahtar\u0131n\u0131 stok varsay\u0131lan\u0131, bir sonraki a\u00e7\u0131l\u0131\u015f de\u011feri ve ne yapt\u0131\u011f\u0131yla listeler; Anahtar Ekle onu Geli\u015fmi\u015f anahtarlara ekler. Geli\u015fmi\u015f anahtarlar kutusu ilk giri\u015f i\u00e7in anahtar adlar\u0131 da \u00f6nerir.\n\n8. \u00c7ift G\u00f6r\u00fcn\u00fcml\u00fc De\u011fi\u015fiklik G\u00fcnl\u00fc\u011f\u00fc ve Ara\u00e7lar \u0130yile\u015ftirmesi\n   - Ba\u015flat\u0131c\u0131 Modlar\u0131 ile Resmi S\u00fcr\u00fcm notlar\u0131 aras\u0131nda ge\u00e7i\u015f yap (yerel ya da \u00e7evrimd\u0131\u015f\u0131 yedekli olarak proje deposundan al\u0131n\u0131r).\n   - Uzun etiketler kesilmesin diye daha geni\u015f 176 x 42 Ara\u00e7lar d\u00fc\u011fmeleri ve ba\u015flatma \u00e7ubu\u011funun alt\u0131nda tam alt kayd\u0131rma bo\u015flu\u011fu.
 tool.Compare Saves|Kay\u0131tlar\u0131 kar\u015f\u0131la\u015ft\u0131r
 tooldesc.Compare Saves|Bir kay\u0131t klas\u00f6r\u00fcn\u00fc, bir zip'i, ba\u015fka bir kurulumu veya g\u00fcvenli bir yede\u011fi se\u00e7ili oyunun kay\u0131tlar\u0131yla kar\u015f\u0131la\u015ft\u0131r\u0131n. Hik\u00e2ye yuvalar\u0131n\u0131 i\u015faretleyip onaylayana kadar hi\u00e7bir \u015fey de\u011fi\u015fmez: o zaman yeni bir g\u00fcvenli yedekten sonra sizinkilerin yan\u0131na yeni s\u00fcr\u00fcmler olarak eklenirler. Hi\u00e7bir \u015fey de\u011fi\u015ftirilmez veya silinmez.
-tool.Undo Added Save|Eklenen kayd\u0131 geri al
-tooldesc.Undo Added Save|Kay\u0131tlar\u0131 kar\u015f\u0131la\u015ft\u0131r ile eklenen bir yuva s\u00fcr\u00fcm\u00fcn\u00fc, yuvas\u0131n\u0131n h\u00e2l\u00e2 en yenisi ve de\u011fi\u015fmemi\u015f oldu\u011fu s\u00fcrece kald\u0131r\u0131r. Ba\u015fka hi\u00e7bir \u015feye dokunulmaz.
 tool.Back Up Saves (safe)|Kay\u0131tlar\u0131 g\u00fcvenli yedekle
 tooldesc.Back Up Saves (safe)|Se\u00e7ili oyunun kay\u0131tlar\u0131n\u0131 dosya dosya do\u011frulanan yeni bir g\u00fcvenli yede\u011fe kopyalar. Hi\u00e7bir \u015fey de\u011fi\u015ftirilmez veya silinmez; yedekler siz klas\u00f6r\u00fcnde silene kadar kal\u0131r.
 tool.Open Safe Backups Folder|G\u00fcvenli yedekler klas\u00f6r\u00fc
-tooldesc.Open Safe Backups Folder|Se\u00e7ili oyunun g\u00fcvenli yedeklerinin bulundu\u011fu klas\u00f6r\u00fc a\u00e7ar. Art\u0131k gerekmeyen eski yedekleri veya yar\u0131m kalm\u0131\u015f klas\u00f6rleri orada elle silin.
+tooldesc.Open Safe Backups Folder|Se\u00e7ili oyunun g\u00fcvenli yedeklerinin bulundu\u011fu klas\u00f6r\u00fc, varsa, a\u00e7ar. Art\u0131k gerekmeyen eski yedekleri orada elle sil.
 msg.safeNoGame|\u00d6nce oyun klas\u00f6r\u00fcn\u00fc se\u00e7in (MicrosoftGame.Config ve oyunun .exe dosyas\u0131n\u0131n bulundu\u011fu klas\u00f6r).
 msg.safeNoExe|vicity.exe bu ba\u015flat\u0131c\u0131n\u0131n yan\u0131nda yok ({0}). Hi\u00e7bir \u015fey de\u011fi\u015ftirilmedi.
 msg.safeTimeout|vicity.exe 15 dakika i\u00e7inde yan\u0131t vermedi.
@@ -7883,10 +7825,12 @@ msg.safeDrops|Oyun {0} s\u00fcr\u00fcm\u00fcn\u00fc y\u00fckledi\u011finde burad
 msg.safeProfiles|Profiller (asla eklenmez):
 msg.safeStorage|Depolama dosyalar\u0131 (asla eklenmez):
 msg.safeIgnored|Kaynaktaki {0} dosya kay\u0131t de\u011fil ve d\u0131\u015far\u0131da b\u0131rak\u0131l\u0131yor.
-msg.safeLeftovers|Yar\u0131m kalm\u0131\u015f klas\u00f6rler, elle g\u00fcvenle silinebilir:
 msg.safeConfirm|{0} hik\u00e2ye yuvas\u0131, {1} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131na yeni s\u00fcr\u00fcmler olarak eklensin mi?\n{2}
 msg.safeConfirmDrops|{0}: oyun yeni {1} s\u00fcr\u00fcm\u00fcn\u00fc y\u00fckledi\u011finde buradaki {2} s\u00fcr\u00fcm\u00fcn\u00fc kald\u0131r\u0131r. G\u00fcvenli yedek onu saklar.
 msg.safeConfirmNote|\u00d6nce bu kay\u0131tlar\u0131n yeni bir g\u00fcvenli yede\u011fi al\u0131n\u0131r. Orada olan hi\u00e7bir \u015fey de\u011fi\u015ftirilmez veya silinmez.
+msg.safeUnknown|G\u00fcvenli yedek olarak okunamayan klas\u00f6rler (bilinmiyor: silme):
+msg.safeUnfinished|Yar\u0131m klas\u00f6rler (yar\u0131da kalan bir yedek ya da ekleme; ba\u015flat\u0131c\u0131 onlar\u0131 oldu\u011fu gibi b\u0131rak\u0131r):
+msg.safeFinal|Eklenen bir s\u00fcr\u00fcm kesindir: ba\u015flat\u0131c\u0131 onu asla kald\u0131rmaz. \u00d6nceki s\u00fcr\u00fcmlerin g\u00fcvenli yedekte kal\u0131r; geri d\u00f6nmek i\u00e7in G\u00fcvenli yedek klas\u00f6r\u00fcn\u00fc a\u00e7'\u0131 kullan.
 msg.safeNothing|Bu kaynaktaki hi\u00e7bir \u015fey {0} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131na eklenemez. Hi\u00e7bir \u015fey de\u011fi\u015ftirilmedi.
 msg.safeBackupFailed|G\u00fcvenli yedek al\u0131namad\u0131, bu y\u00fczden hi\u00e7bir \u015fey eklenmedi:\n{0}
 msg.safeAdded|Eklendi:
@@ -7895,10 +7839,6 @@ msg.safeRefused|Eklenmedi:
 msg.safeBackupUsed|\u00d6nce al\u0131nan g\u00fcvenli yedek: {0}
 msg.safeBackedUp|{1} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131n\u0131n g\u00fcvenli yede\u011fi {0} al\u0131nd\u0131 ve do\u011fruland\u0131 ({2} dosya):\n{3}
 msg.safeNoBackups|{0} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131n\u0131n hen\u00fcz g\u00fcvenli yede\u011fi yok.
-msg.safeNoSaves|Burada hen\u00fcz {0} ba\u015fl\u0131\u011f\u0131n\u0131n kayd\u0131 yok ({1}).
-msg.safeUndoConfirm|{2} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131na eklenen {1} yuvas\u0131n\u0131n {0} s\u00fcr\u00fcm\u00fc kald\u0131r\u0131ls\u0131n m\u0131?\n{3}\nYaln\u0131zca o s\u00fcr\u00fcm klas\u00f6r\u00fc kald\u0131r\u0131l\u0131r. \u00d6nce al\u0131nan g\u00fcvenli yedek ({4}) kal\u0131r.
-msg.safeNoUndo|{0} ba\u015fl\u0131\u011f\u0131n\u0131n eklenen hi\u00e7bir hik\u00e2ye yuvas\u0131 geri al\u0131namaz.
-msg.safeUndoNote|{0} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131na eklenen ve h\u00e2l\u00e2 geri al\u0131nabilen hik\u00e2ye yuvalar\u0131:
 msg.safeSourceAsk|{0} ba\u015fl\u0131\u011f\u0131n\u0131n kay\u0131tlar\u0131yla ne kar\u015f\u0131la\u015ft\u0131r\u0131ls\u0131n?\n{1}
 msg.safeSrcFolder|Bir kay\u0131t klas\u00f6r\u00fc
 msg.safeSrcZip|Bir kay\u0131t zip'i
@@ -9939,9 +9879,8 @@ Add-Tool $pTo 'Shader Cache Folder' "Where the compiled shaders are kept (severa
 Add-Tool $pTo 'Import Save Folder' "Pick a folder (not zipped) that holds your save: the SARC0000~... folders, or a folder above them (a whole old install's data folder works). The save you have now is backed up first." { Read-Form; if (-not (Set-Title $s.GameDir)) { Show-Msg 'Pick the game folder first.' 'OK' 'Warning' | Out-Null; return }; $fd = New-Object Windows.Forms.FolderBrowserDialog -Property @{ Description = 'The folder that holds your save (SARC... folders inside)' }; if ($fd.ShowDialog() -eq 'OK') { Import-SaveFrom $fd.SelectedPath $false } }
 Add-Tool $pTo 'Import Save' "Pick a zip holding your save (the SARC0000~... folders, at any depth), or the vicity-engine.exe of another install to copy its save. Your current save is backed up first." { Read-Form; Import-Save }
 Add-Tool $pTo 'Compare Saves' "Compare a save folder, a zip, another install or a safe backup with the saves of the selected game. Nothing changes until you tick story slots and confirm: they are then added as new versions beside yours, after a new safe backup. Nothing is replaced or deleted." { Read-Form; Open-SavesCompare }
-Add-Tool $pTo 'Undo Added Save' "Remove a story slot version that Compare Saves added, while it is still the newest of its slot and unchanged. Nothing else is touched." { Read-Form; Undo-SavesAdd }
 Add-Tool $pTo 'Back Up Saves (safe)' "Copy the saves of the selected game into a new safe backup, checked file by file. Nothing is changed or deleted; the backups stay until you delete them in their folder." { Read-Form; Backup-SavesSafe }
-Add-Tool $pTo 'Open Safe Backups Folder' "Open the folder with the safe backups of the selected game. Delete old backups or unfinished folders there by hand when you no longer need them." { Read-Form; Open-SavesBackupFolder }
+Add-Tool $pTo 'Open Safe Backups Folder' "Open the folder with the safe backups of the selected game, when there are any. Delete old backups there by hand when you no longer need them." { Read-Form; Open-SavesBackupFolder }
 Add-Tool $pTo 'Reset All Settings' "Every launcher setting back to its default (the game folder, cache folder and theme stay). In the game, F10 > Controls > Reset puts the game's own settings back too." { if ((Show-Msg (TL 'msg.resetAll' 'Put every launcher setting back to its default? (Game folder, cache folder and theme stay.)') 'YesNo' 'Question') -ne 'Yes') { return }; $keepK = 'GameDir', 'CacheDir', 'Shortcut', 'SmoothOnce', 'CrashSeen', 'Theme', 'Language', 'ShaderOptSeen'; foreach ($k in $Defaults.Keys) { if ($keepK -notcontains $k) { $s[$k] = $Defaults[$k] } }; if ($boxes) { foreach ($k in @($boxes.Keys)) { if ($s.Contains($k)) { Set-Val $k } } }; if ($xt) { $xt.Text = $s.Extra }; Save-Settings $s; Show-Tier; Show-Msg (TL 'msg.resetAllDone' 'All launcher settings are back to their defaults.') | Out-Null }
 Add-Tool $pTo 'Load Save Preset' "Start from one of the saves shipped with ViCity (saves\presets): two early-story saves, a 70% save or a 100% save. Your save now is backed up first." { Read-Form; Load-SavePreset }
 Add-Tool $pTo 'Open Mods Folder' "Mods: put a mod's .dll or .asi here; it loads the next time the game starts (System > Mods turns them all off). Share mods as these files." { New-Item -ItemType Directory -Force "$Root\mods" | Out-Null; Start-Process "$Root\mods" }

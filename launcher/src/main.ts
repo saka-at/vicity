@@ -124,21 +124,19 @@ function demoSaves() {
     ],
   };
 }
-/** Made-up answers of the Saves page's Compare and add: two safe backups, two added versions, a leftover. */
+/** Made-up answers of the Saves page's Compare and add: two safe backups, an unknown folder, an unfinished one. */
 function demoSafe() {
   const s = demoSaves().slots;
-  const area = "D:\\Games\\ViCity\\data\\1A2B3C4D\\save-backups";
+  const dest = "D:\\Games\\ViCity\\data\\1A2B3C4D";
+  const area = `${dest}\\save-backups`;
   return {
-    area,
+    title: "1A2B3C4D", dest, area,
     backups: [
-      { id: "20261218-201500", path: `${area}\\20261218-201500`, files: 14, bytes: 9_400_000, slots: s },
-      { id: "20261210-101500", path: `${area}\\20261210-101500`, files: 9, bytes: 6_100_000, slots: s.slice(1, 3) },
+      { id: "1A2B3C4D-20261218-201500", path: `${area}\\1A2B3C4D-20261218-201500`, files: 14, bytes: 9_400_000, slots: s },
+      { id: "1A2B3C4D-20261210-101500", path: `${area}\\1A2B3C4D-20261210-101500`, files: 9, bytes: 6_100_000, slots: s.slice(1, 3) },
     ],
-    added: [
-      { id: "add-20261218-201502", container: "SARC0002~0123456789abcdef", version: "v4", slot: s[3], backup: "20261218-201500", status: "active", canUndo: true, reason: "Added by the launcher and still the newest version of this slot: it can be undone." },
-      { id: "add-20261210-101502", container: "SARC0001~0123456789abcdef", version: "v3", slot: s[2], backup: "20261210-101500", status: "notNewest", canUndo: false, reason: "The game saved a newer version of this slot since, so the added one stays." },
-    ],
-    leftovers: ["20261217-093000.part"],
+    unknown: ["old copy"],
+    unfinished: ["1A2B3C4D-20261217-093000.part"],
   };
 }
 /** A made-up compare: one slot the same, one different, one only in yours, one only in the source. */
@@ -245,12 +243,12 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     check_game_dir: { exe: "game.exe", titleId: "1A2B3C4D" },
     list_saves: demoSaves(), backup_saves: "20261210-101500", restore_backup: null, delete_backup: null, import_saves: 3,
     export_saves: "C:\\Users\\you\\Desktop\\ViCity-saves-20261210-101500.zip",
-    saves_safe_list: demoSafe(), saves_compare: demoPreview(), saves_safe_backup: { ...demoSafe().backups[0], id: "20261219-101500" },
+    saves_safe_list: demoSafe(), saves_compare: demoPreview(), saves_safe_backup: { ...demoSafe().backups[0], id: "1A2B3C4D-20261219-101500" },
     saves_add: {
-      added: [{ id: "add-20261219-101502", container: "SARC0001~0123456789abcdef", version: "v4", slot: demoSaves().slots[2], backup: "20261219-101500", status: "active", canUndo: true, reason: "Added by the launcher and still the newest version of this slot: it can be undone." }],
-      refused: [{ container: "SARC0004~0123456789abcdef", reason: "The source changed since the compare: compare again." }], backup: "20261219-101500",
+      title: "1A2B3C4D", dest: demoSafe().dest, backup: "1A2B3C4D-20261219-101500",
+      added: [{ container: "SARC0001~0123456789abcdef", version: "v4", slot: demoSaves().slots[2], backup: "1A2B3C4D-20261219-101500", status: "added", message: "Added as version v4. Your earlier versions are in backup 1A2B3C4D-20261219-101500. To go back, the launcher does not delete anything: use Open folder." }],
+      refused: [{ container: "SARC0004~0123456789abcdef", reason: "The source changed since the compare: compare again." }],
     },
-    saves_undo_add: "Version v4 of Slot 3 removed. Your other versions stay as they were.",
     update_kept: demoState === "kept" ? { from: "2026.12.09.2", to: "2026.12.09.3", state: "started" } : null,
     update_page: null, update_install: null, update_go_back: null,
     setup_checks: demoChecks(), setup_open: null, setup_fix: t("pcsetup.fix.done", { file: "pagefile-before-20261210-101500.txt" }),
@@ -2245,7 +2243,7 @@ interface Saves { slots: Slot[]; backups: Backup[] }
 
 let saves: Saves | null = null;
 let savesErr = "";
-/** The safe backups, the versions added from a compare and the leftovers (`saves_safe_list`), read with the saves. */
+/** The safe backups and what else is in their folder (`saves_safe_list`), read with the saves. */
 let safe: SafeList | null = null;
 let safeErr = "";
 /** What a save action is doing ("" for none): the page's buttons wait meanwhile. */
@@ -2536,27 +2534,17 @@ interface Preview {
   slots: SlotDiff[]; profiles: ItemDiff[]; storage: FileDiff[]; storageNote: string; ignored: string[]; problems: string[];
 }
 interface SafeBackup { id: string; path: string; files: number; bytes: number; slots: Slot[] }
-interface Added {
-  id: string; container: string; version: string; slot: Slot | null; backup: string;
-  status: "active" | "notNewest" | "changed" | "gone" | "notPlaced"; canUndo: boolean; reason: string;
-}
-interface SafeList { area: string; backups: SafeBackup[]; added: Added[]; leftovers: string[] }
-interface AddResult { added: Added[]; refused: { container: string; reason: string }[]; backup: string }
+/** A version Add put in: final ("check": in all the same, `message` says what to look at). */
+interface Added { container: string; version: string; slot: Slot | null; backup: string; status: "added" | "check"; message: string }
+/** `unknown`: folders that could not be read as a backup (never to be deleted on a guess); `unfinished`: cut short. */
+interface SafeList { title: string; dest: string; area: string; backups: SafeBackup[]; unknown: string[]; unfinished: string[] }
+interface AddResult { title: string; dest: string; added: Added[]; refused: { container: string; reason: string }[]; backup: string }
 
 function stateBadge(s: SaveState): string {
   const [cls, text] = s === "same" ? ["dim", t("ui.savesafe.state_same")]
     : s === "different" ? ["bad", t("ui.savesafe.state_different")]
       : s === "onlyHere" ? ["dim", t("ui.savesafe.state_only_here")]
         : ["ok", t("ui.savesafe.state_only_there")];
-  return `<span class="bbadge ${cls}">${esc(text)}</span>`;
-}
-
-function addedBadge(s: Added["status"]): string {
-  const [cls, text] = s === "active" ? ["ok", t("ui.savesafe.status_active")]
-    : s === "notNewest" ? ["dim", t("ui.savesafe.status_not_newest")]
-      : s === "changed" ? ["bad", t("ui.savesafe.status_changed")]
-        : s === "gone" ? ["dim", t("ui.savesafe.status_gone")]
-          : ["bad", t("ui.savesafe.status_not_placed")];
   return `<span class="bbadge ${cls}">${esc(text)}</span>`;
 }
 
@@ -2611,31 +2599,23 @@ function safeCard(i: number): string {
       top ? tn("ui.saves.backup_line", b.slots.length, { mission: mission(top), furthest: pctText(furthest) }) : "",
       tn("ui.savesafe.backup_files", b.files, { size: size(b.bytes) }),
     ].filter(Boolean).join(" · ");
-    // A backup named by its time (yyyyMMdd-HHmmss) says when, as the other backups do.
-    const when = /^\d{8}-\d{6}/.test(b.id) ? ago(stampAt(b.id)) : "";
+    // A backup named by its time (<title>-yyyyMMdd-HHmmss) says when, as the other backups do.
+    const st = /-(\d{8}-\d{6})/.exec(b.id)?.[1];
+    const when = st ? ago(stampAt(st)) : "";
     return `<div class="bk">
       <span class="bi own">${ICON_SHIELD}</span>
       <div class="si"><b title="${esc(b.path)}">${esc(t("ui.savesafe.backup_name", { id: b.id }))}${when ? ` <em>${esc(when)}</em>` : ""}</b><small title="${esc(line)}">${esc(line)}</small></div>
       <div class="bb"><button class="btn sm" data-safe-cmp="${esc(b.id)}" ${busy ? "disabled" : ""}>${esc(t("ui.savesafe.compare"))}</button></div>
     </div>`;
   };
-  const addedRow = (a: Added) => `<div class="bk">
-      <span class="tag ${a.slot?.autosave ? "auto" : ""}">${esc(a.slot ? slotName(a.slot) : "–")}</span>
-      <div class="si"><b title="${esc(a.container)}">${esc(a.slot ? mission(a.slot) : a.container)} <em>${esc(a.version)}</em></b><small title="${esc(a.reason)}">${esc(a.reason)}</small></div>
-      ${addedBadge(a.status)}
-      <div class="bb">${a.canUndo ? `<button class="btn sm" data-safe-undo="${esc(a.id)}" ${lock || busy ? "disabled" : ""}>${ICON_BACK}${esc(t("ui.savesafe.undo"))}</button>` : ""}</div>
-    </div>`;
   const backups = s?.backups.length
     ? `<div class="bks">${s.backups.map(backupRow).join("")}</div>`
     : `<p class="desc">${esc(t("ui.savesafe.backups_none"))}</p>`;
-  const added = s?.added.length
-    ? `<div class="bg-h"><b>${esc(t("ui.savesafe.added"))}</b><span>${esc(t("ui.savesafe.added_desc"))}</span></div><div class="bks">${s.added.map(addedRow).join("")}</div>`
+  const named = (key: "ui.savesafe.unknown" | "ui.savesafe.unfinished", names: string[] | undefined) => names?.length
+    ? `<div class="safe-left"><p class="bproblem">${esc(tn(key, names.length))}</p>
+        <ul>${names.map((l) => `<li><code>${esc(l)}</code></li>`).join("")}</ul></div>`
     : "";
-  const left = s?.leftovers.length
-    ? `<div class="safe-left"><p class="bproblem">${esc(tn("ui.savesafe.leftovers", s.leftovers.length))}</p>
-        <ul>${s.leftovers.map((l) => `<li><code>${esc(l)}</code></li>`).join("")}</ul>
-        <button class="btn sm" data-open="save-backups">${ICON_OPEN}${esc(t("ui.savesafe.open_backups"))}</button></div>`
-    : "";
+  const where = s ? `<p class="fine">${th("ui.savesafe.dest", { title: `<b>${esc(s.title)}</b>`, dest: `<code class="path">${esc(s.dest)}</code>` })}</p>` : "";
   return `<section class="card safe reveal" style="--i:${i}"><div class="ch"><div><h2>${esc(t("ui.savesafe.title"))}</h2><p class="desc">${esc(t("ui.savesafe.desc"))}</p></div></div>
     <div class="btns">
       <button class="btn" data-safe="folder" ${busy ? "disabled" : ""}>${ICON_FOLDER}${esc(t("ui.savesafe.compare_folder"))}</button>
@@ -2646,7 +2626,7 @@ function safeCard(i: number): string {
     </div>
     ${safeErr ? `<p class="bproblem">${esc(t("ui.savesafe.read_failed", { error: safeErr }))}</p>` : ""}
     <div class="bg-h safe-h"><b>${esc(t("ui.savesafe.backups"))}</b><span>${esc(t("ui.savesafe.backups_desc"))}</span></div>
-    ${backups}${left}${added}
+    ${where}${backups}${named("ui.savesafe.unknown", s?.unknown)}${named("ui.savesafe.unfinished", s?.unfinished)}
   </section>`;
 }
 
@@ -2656,10 +2636,13 @@ async function safeAct(a: string) {
   else if (a === "backup") await safeBackupNow();
 }
 
-/** "Back up now (safe)": a new verified copy of the saves and storage, kept until the player deletes it. */
+/** "Back up now (safe)": a new verified copy of the saves and storage, kept until the player deletes it. Of the
+ *  title and folder the card shows (the backend refuses another). */
 async function safeBackupNow() {
   if (savesWork || modalOpen || savesLocked()) return;
-  await savesDo(t("ui.savesafe.backing_up"), () => call<SafeBackup>("saves_safe_backup"))
+  const s = safe;
+  if (!s) { toast(t("ui.savesafe.read_failed", { error: safeErr }), true); return; }
+  await savesDo(t("ui.savesafe.backing_up"), () => call<SafeBackup>("saves_safe_backup", { title: s.title, dest: s.dest }))
     .then((b) => toast(t("ui.savesafe.backed_up", { id: b.id })), (e) => toast(String(e), true));
 }
 
@@ -2757,9 +2740,12 @@ async function confirmAdd(p: Preview, kind: CompareKind, path: string, picked: S
       modalError(box, "");
       try {
         out.result = await savesDo(t("ui.savesafe.adding"), async () => {
-          const b = await call<SafeBackup>("saves_safe_backup");
+          // The title and folder this question named, both times: the backend refuses any other.
+          const b = await call<SafeBackup>("saves_safe_backup", { title: p.title, dest: p.dest });
           out.backup = b.id;
-          return call<AddResult>("saves_add", { kind, path, slots: picked.map((d) => d.container), token: p.token, backup: b.id });
+          return call<AddResult>("saves_add", {
+            title: p.title, dest: p.dest, kind, path, slots: picked.map((d) => d.container), token: p.token, backup: b.id,
+          });
         });
       } catch (e) {
         // Without its safe backup nothing was added: the question stays, with why.
@@ -2784,12 +2770,16 @@ async function confirmAdd(p: Preview, kind: CompareKind, path: string, picked: S
   return "done";
 }
 
-/** What an add did: the versions added and the slots it refused, with why. */
+/** What an add did: the versions added (final; one that looked different after it says what to check) and the slots
+ *  it refused, with why. */
 async function addResultModal(res: AddResult) {
-  const added = res.added.length
-    ? `<p>${esc(tn("ui.savesafe.result_added", res.added.length))}</p><ul class="changes">${res.added.map((a) =>
-      `<li>${esc(t("ui.savesafe.confirm_slot", { slot: slotLabel(a.slot, a.container), version: a.version }))}</li>`).join("")}</ul>`
-    : "";
+  const row = (a: Added) => `<li><b>${esc(slotLabel(a.slot, a.container))}</b>: ${esc(a.message)}</li>`;
+  const fine = res.added.filter((a) => a.status === "added");
+  const check = res.added.filter((a) => a.status !== "added");
+  const added = (fine.length
+    ? `<p>${esc(tn("ui.savesafe.result_added", fine.length))}</p><ul class="changes">${fine.map(row).join("")}</ul>`
+    : "")
+    + (check.length ? `<div class="warnbox" role="alert"><b>${esc(tn("ui.savesafe.result_check", check.length))}</b><ul>${check.map(row).join("")}</ul></div>` : "");
   const refused = res.refused.length
     ? `<div class="warnbox"><b>${esc(tn("ui.savesafe.result_refused", res.refused.length))}</b><ul>${res.refused.map((x) =>
       `<li><b>${esc(x.container)}</b>: ${esc(x.reason)}</li>`).join("")}</ul></div>`
@@ -2800,31 +2790,6 @@ async function addResultModal(res: AddResult) {
     body: `${added}${refused}<p class="fine">${esc(t("ui.savesafe.result_backup", { id: res.backup }))}</p>`,
     buttons: [{ id: "close", label: t("ui.savesafe.close"), kind: "acc" }],
   });
-}
-
-/** Removes a version the launcher added (the backend proves it is still its own, newest and unchanged). */
-async function safeUndo(id: string) {
-  const a = safe?.added.find((x) => x.id === id);
-  if (!a || !a.canUndo || savesLocked() || savesWork || modalOpen) return;
-  let msg = "";
-  const r = await modal({
-    icon: ICON_BACK,
-    title: t("ui.savesafe.undo_title"),
-    body: `<p>${th("ui.savesafe.undo_body", { version: `<b>${esc(a.version)}</b>`, slot: `<b>${esc(slotLabel(a.slot, a.container))}</b>` })}</p>
-      <p class="fine">${esc(t("ui.savesafe.undo_fine", { backup: a.backup }))}</p><div class="err" role="alert"></div>`,
-    buttons: [{ id: "cancel", label: t("ui.saves.cancel") }, { id: "undo", label: t("ui.savesafe.undo"), kind: "acc" }],
-    onAction: async (x, box) => {
-      if (x !== "undo") return;
-      if (savesLocked()) { modalError(box, t("ui.savesafe.running_undo")); return false; }
-      try {
-        msg = await savesDo(t("ui.savesafe.undoing"), () => call<string>("saves_undo_add", { id }));
-      } catch (e) {
-        modalError(box, String(e));
-        return false;
-      }
-    },
-  });
-  if (r === "undo") toast(msg || t("ui.savesafe.undone"));
 }
 
 // ---- mods -------------------------------------------------------------------------
@@ -4332,7 +4297,6 @@ function wire(m: HTMLElement) {
   m.querySelectorAll<HTMLButtonElement>("[data-delete]").forEach((b) => (b.onclick = () => deleteBackup(b.dataset.delete!)));
   m.querySelectorAll<HTMLButtonElement>("[data-safe]").forEach((b) => (b.onclick = () => void safeAct(b.dataset.safe!)));
   m.querySelectorAll<HTMLButtonElement>("[data-safe-cmp]").forEach((b) => (b.onclick = () => void safeCompare("backup", b.dataset.safeCmp!)));
-  m.querySelectorAll<HTMLButtonElement>("[data-safe-undo]").forEach((b) => (b.onclick = () => void safeUndo(b.dataset.safeUndo!)));
   if (page === "mods") bindCatalog(m);
   m.querySelectorAll<HTMLButtonElement>("[data-mods]").forEach((b) => (b.onclick = () => modsAct(b.dataset.mods!)));
   m.querySelectorAll<HTMLButtonElement>("[data-mod-sw]").forEach((b) => (b.onclick = () => modToggle(b.dataset.modSw!)));

@@ -224,13 +224,21 @@ fn slot<'a>(p: &'a Preview, name: &str) -> &'a SlotDiff {
     p.slots.iter().find(|x| x.container == cont(name)).unwrap()
 }
 
-/// The whole flow as the window runs it: compare, back up, add the chosen slots.
+/// The title's folder as the window shows it (the compare's `dest`).
+fn dest(root: &Path) -> String {
+    tdir(root).display().to_string()
+}
+
+/// The whole flow as the window runs it: compare, back up, add the chosen slots (with the title and folder the
+/// compare showed).
 fn flow(root: &Path, src: &Path, names: &[&str]) -> R<(Preview, SafeBackup, AddResult)> {
     let from = src.to_string_lossy().into_owned();
     let p = compare(root, TITLE, "folder", &from)?;
-    let b = backup(root, TITLE)?;
+    let b = backup(root, &p.title, &p.dest)?;
     let chosen: Vec<String> = names.iter().map(|n| cont(n)).collect();
-    let r = add(root, TITLE, "folder", &from, &chosen, &p.token, &b.id)?;
+    let r = add(
+        root, &p.title, &p.dest, "folder", &from, &chosen, &p.token, &b.id,
+    )?;
     Ok((p, b, r))
 }
 
@@ -304,7 +312,7 @@ fn compare_says_what_differs_and_writes_nothing() {
     let pi = compare(&root, TITLE, "install", &other.to_string_lossy()).unwrap();
     assert_eq!(snapshot(&t.0), before);
     assert!(slot(&pi, "SARC0002").add);
-    let b = backup(&root, TITLE).unwrap();
+    let b = backup(&root, TITLE, &dest(&root)).unwrap();
     let before = snapshot(&t.0);
     let pb = compare(&root, TITLE, "backup", &b.id).unwrap();
     assert_eq!(snapshot(&t.0), before);
@@ -425,6 +433,18 @@ fn a_zip_with_an_unsafe_name_is_refused_whole() {
             "file and folder",
             vec![(s("a"), b"x".to_vec()), (s("a/b"), b"y".to_vec())],
         ),
+        (
+            "file and a folder entry below it",
+            vec![(s("d"), b"x".to_vec()), (s("d/u/"), Vec::new())],
+        ),
+        (
+            "deeper than a save",
+            vec![(format!("{}/x", ["d"; MAX_DEPTH].join("/")), b"x".to_vec())],
+        ),
+        (
+            "a folder entry deeper than a save",
+            vec![(format!("{}/", ["d"; MAX_DEPTH + 1].join("/")), Vec::new())],
+        ),
     ];
     for (what, mut entries) in cases {
         entries.extend(ok.iter().cloned());
@@ -464,10 +484,10 @@ fn a_look_never_stops_the_game_tidying() {
     assert!(a.join("v2").is_dir());
 }
 
-// ---- Back up, Add, Undo ----
+// ---- Back up and Add ----
 
 #[test]
-fn back_up_add_and_undo() {
+fn back_up_and_add() {
     let t = Tmp::new("flow");
     let root = t.0.join("install");
     install(&root);
@@ -476,7 +496,18 @@ fn back_up_add_and_undo() {
     let start = snapshot(&t.0);
     let (_, b, r) = flow(&root, &src, &["SARC0001", "SARC0002"]).unwrap();
     assert!(r.refused.is_empty(), "{:?}", r.refused);
+    assert_eq!((r.title.as_str(), r.dest.clone()), (TITLE, dest(&root)));
     assert_eq!(r.added.len(), 2);
+    assert!(b.id.starts_with(&format!("{TITLE}-")), "{}", b.id);
+    for a in &r.added {
+        // Final, and it says where the earlier versions are and that going back is by hand.
+        assert_eq!(a.status, "added", "{a:?}");
+        assert!(
+            a.message.contains(&b.id) && a.message.contains(&a.version),
+            "{a:?}"
+        );
+        assert!(a.message.contains("Open folder"), "{a:?}");
+    }
     // The backup holds the saves and storage as they were, byte for byte.
     let bdir = tdir(&root).join(AREA).join(&b.id);
     let orig = snapshot(&tdir(&root));
@@ -485,7 +516,7 @@ fn back_up_add_and_undo() {
     }
     assert_eq!(b.files, 9);
     assert_eq!(b.slots.len(), 2);
-    // Every original file is as it was; what is new is the two versions and the backups' folder.
+    // Every original file is as it was; what is new is the two versions and the backup.
     let after = snapshot(&t.0);
     for (k, v) in &start {
         assert_eq!(after.get(k), Some(v), "{k} changed");
@@ -494,7 +525,8 @@ fn back_up_add_and_undo() {
     for k in changes(&start, &after) {
         let k = &k[2..];
         assert!(
-            k.starts_with(&format!("install/data/{TITLE}/{AREA}"))
+            k.starts_with(&format!("install/data/{TITLE}/{AREA}/{}", b.id))
+                || k == format!("install/data/{TITLE}/{AREA}")
                 || k.starts_with(&format!("{rel_prov}/{}/v4", cont("SARC0001")))
                 || k.starts_with(&format!("{rel_prov}/{}", cont("SARC0002"))),
             "unexpected {k}"
@@ -512,34 +544,11 @@ fn back_up_add_and_undo() {
             .join("0")
             .is_file()
     );
-    // The window's list: both active, both can be undone, no leftovers.
+    // The window's list: the backup, nothing else (no record of the add: there is nothing to act on).
     let l = list(&root, TITLE).unwrap();
+    assert_eq!((l.title.as_str(), l.dest.clone()), (TITLE, dest(&root)));
     assert_eq!(l.backups.len(), 1);
-    assert!(l.leftovers.is_empty(), "{:?}", l.leftovers);
-    assert_eq!(l.added.len(), 2);
-    assert!(
-        l.added.iter().all(|a| a.status == "active" && a.can_undo),
-        "{:?}",
-        l.added
-    );
-    // Undo both: the saves are as they were; the versions are kept beside the backups.
-    for a in &l.added {
-        undo(&root, TITLE, &a.id).unwrap();
-    }
-    let undone = snapshot(&t.0);
-    for k in changes(&start, &undone) {
-        assert!(
-            k[2..].starts_with(&format!("install/data/{TITLE}/{AREA}")),
-            "unexpected {k}"
-        );
-    }
-    let l = list(&root, TITLE).unwrap();
-    assert!(l.added.iter().all(|a| a.status == "gone" && !a.can_undo));
-    assert_eq!(l.leftovers.len(), 2);
-    // A second Undo of the same record is refused and changes nothing.
-    let before = snapshot(&t.0);
-    assert!(undo(&root, TITLE, &l.added[0].id).is_err());
-    assert_eq!(snapshot(&t.0), before);
+    assert!(l.unknown.is_empty() && l.unfinished.is_empty(), "{l:?}");
 }
 
 #[test]
@@ -550,19 +559,24 @@ fn a_second_backup_gets_its_own_folder_and_taken_names_are_skipped() {
     let area = tdir(&root).join(AREA);
     fs::create_dir_all(&area).unwrap();
     // Names a backup could take in the next few seconds, already there (one of each kind).
-    let stamp = crate::start::stamp();
+    let stamp = format!("{TITLE}-{}", crate::start::stamp());
     fs::create_dir_all(area.join(&stamp)).unwrap();
     fs::write(area.join(&stamp).join("mine.txt"), b"not a backup").unwrap();
     fs::create_dir_all(area.join(format!("{stamp}-2{PART}"))).unwrap();
     let before = snapshot(&area);
-    let a = backup(&root, TITLE).unwrap();
-    let b = backup(&root, TITLE).unwrap();
+    let a = backup(&root, TITLE, &dest(&root)).unwrap();
+    let b = backup(&root, TITLE, &dest(&root)).unwrap();
     assert_ne!(a.id, b.id);
     assert_ne!(a.id, stamp);
     let after = snapshot(&area);
     for (k, v) in &before {
         assert_eq!(after.get(k), Some(v), "{k}");
     }
+    // The folder that is no backup is unknown (never called disposable); the `.part` one unfinished.
+    let l = list(&root, TITLE).unwrap();
+    assert_eq!(l.backups.len(), 2);
+    assert_eq!(l.unknown, std::slice::from_ref(&stamp));
+    assert_eq!(l.unfinished, [format!("{stamp}-2{PART}")]);
 }
 
 #[test]
@@ -573,7 +587,8 @@ fn a_stale_backup_or_a_changed_source_is_refused() {
     let src = t.0.join("src");
     source(&src);
     let from = src.to_string_lossy().into_owned();
-    let b = backup(&root, TITLE).unwrap();
+    let d = dest(&root);
+    let b = backup(&root, TITLE, &d).unwrap();
     // The game saved after the backup (and before the compare: what the window shows is now).
     put(
         &prov(&root),
@@ -586,6 +601,7 @@ fn a_stale_backup_or_a_changed_source_is_refused() {
     let e = add(
         &root,
         TITLE,
+        &d,
         "folder",
         &from,
         &[cont("SARC0001")],
@@ -597,7 +613,7 @@ fn a_stale_backup_or_a_changed_source_is_refused() {
     assert_eq!(snapshot(&t.0), before);
     // A fresh compare and backup; then the source changes before Add.
     let p = compare(&root, TITLE, "folder", &from).unwrap();
-    let b = backup(&root, TITLE).unwrap();
+    let b = backup(&root, TITLE, &d).unwrap();
     put(
         &src.join("saves").join(U).join(CFG),
         "SARC0001",
@@ -609,6 +625,7 @@ fn a_stale_backup_or_a_changed_source_is_refused() {
         add(
             &root,
             TITLE,
+            &d,
             "folder",
             &from,
             &[cont("SARC0001")],
@@ -622,25 +639,467 @@ fn a_stale_backup_or_a_changed_source_is_refused() {
     let p = compare(&root, TITLE, "folder", &from).unwrap();
     for (token, id, name) in [
         ("0".repeat(64), b.id.clone(), cont("SARC0001")),
+        (
+            p.token.clone(),
+            format!("{TITLE}-20200101-000000"),
+            cont("SARC0001"),
+        ),
         (p.token.clone(), s("20200101-000000"), cont("SARC0001")),
         (p.token.clone(), s("..\\..\\x"), cont("SARC0001")),
         (p.token.clone(), b.id.clone(), cont("SARC0009")),
         (p.token.clone(), b.id.clone(), cont("Player")),
     ] {
-        assert!(
-            add(
-                &root,
-                TITLE,
-                "folder",
-                &from,
-                std::slice::from_ref(&name),
-                &token,
-                &id
-            )
-            .is_err(),
-            "{id} {name}"
+        let r = add(
+            &root,
+            TITLE,
+            &d,
+            "folder",
+            &from,
+            std::slice::from_ref(&name),
+            &token,
+            &id,
         );
+        assert!(r.is_err(), "{id} {name}");
         assert_eq!(snapshot(&t.0), before);
+    }
+}
+
+/// Review High 2: every change names the title and its folder as the player was shown them; another title's backup
+/// id, another title's folder, or a title not selected is refused, and nothing changes.
+#[test]
+fn every_change_is_bound_to_its_title() {
+    let t = Tmp::new("bound");
+    let root = t.0.join("install");
+    install(&root);
+    let src = t.0.join("src");
+    source(&src);
+    let from = src.to_string_lossy().into_owned();
+    let d = dest(&root);
+    let other_dest = root.join("data").join(OTHER_TITLE).display().to_string();
+    // Another title's backup in the same install (its saves hold a file: it backs up fine).
+    let ob = backup(&root, OTHER_TITLE, &other_dest).unwrap();
+    assert!(ob.id.starts_with(OTHER_TITLE));
+    let p = compare(&root, TITLE, "folder", &from).unwrap();
+    let before = snapshot(&t.0);
+    // Back up or Add with the other title's folder, or this title's folder under the other title.
+    assert!(backup(&root, TITLE, &other_dest).is_err());
+    assert!(backup(&root, OTHER_TITLE, &d).is_err());
+    assert!(
+        add(
+            &root,
+            TITLE,
+            &other_dest,
+            "folder",
+            &from,
+            &[cont("SARC0001")],
+            &p.token,
+            &ob.id
+        )
+        .is_err()
+    );
+    // The other title's backup id with this title.
+    assert!(
+        add(
+            &root,
+            TITLE,
+            &d,
+            "folder",
+            &from,
+            &[cont("SARC0001")],
+            &p.token,
+            &ob.id
+        )
+        .is_err()
+    );
+    assert_eq!(snapshot(&t.0), before);
+    // The other title's backup copied in under a name of this title: its manifest names the other title.
+    let area = tdir(&root).join(AREA);
+    let forged = format!("{TITLE}-20200101-000000");
+    copy_tree(
+        &root.join("data").join(OTHER_TITLE).join(AREA).join(&ob.id),
+        &area.join(&forged),
+    );
+    let before = snapshot(&t.0);
+    assert!(
+        add(
+            &root,
+            TITLE,
+            &d,
+            "folder",
+            &from,
+            &[cont("SARC0001")],
+            &p.token,
+            &forged
+        )
+        .is_err()
+    );
+    assert!(compare(&root, TITLE, "backup", &forged).is_err());
+    assert_eq!(snapshot(&t.0), before);
+    assert_eq!(list(&root, TITLE).unwrap().unknown, [forged]);
+    // The window's check of the selected title (`backend::selected`).
+    assert!(crate::selected(TITLE, OTHER_TITLE).is_err());
+    assert!(crate::selected(TITLE, &TITLE.to_lowercase()).is_ok());
+    // The folder as shown with other separators, letter case or a trailing one is the same folder.
+    let same = format!("{}\\", d.to_uppercase().replace('\\', "/"));
+    let b = backup(&root, TITLE, &same).unwrap();
+    let r = add(
+        &root,
+        TITLE,
+        &same,
+        "folder",
+        &from,
+        &[cont("SARC0001")],
+        &p.token,
+        &b.id,
+    )
+    .unwrap();
+    assert_eq!(r.added.len(), 1, "{:?}", r.refused);
+}
+
+/// Review Critical 3: the gate before Compare, Back up and Add only refuses. A Tune's copy waiting to be put back,
+/// a Tune running, an install cut short: refused, and nothing anywhere changes (nothing is recovered from here).
+#[test]
+fn the_gate_only_refuses() {
+    let t = Tmp::new("gate");
+    let root = t.0.join("install");
+    install(&root);
+    assert!(gate(&root, false).is_ok());
+    assert!(gate(&root, true).is_err(), "the game runs");
+    // A Tune's journal and its copy of a save.
+    let work = crate::tune::work_dir(&root);
+    fs::create_dir_all(work.join("copy")).unwrap();
+    fs::write(work.join("journal.json"), b"{\"files\":[]}").unwrap();
+    fs::write(work.join("copy").join("0"), b"old save").unwrap();
+    let before = snapshot(&t.0);
+    assert!(gate(&root, false).is_err());
+    assert_eq!(snapshot(&t.0), before);
+    fs::remove_file(work.join("journal.json")).unwrap();
+    // A Tune running in another launcher (its lock held unshared).
+    let lock = {
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create(true).truncate(false);
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+        o.open(work.join("lock")).unwrap()
+    };
+    // (The lock itself cannot be read while held: the title's folder and the Tune's folder's names are compared.)
+    let names = |d: &Path| -> Vec<String> {
+        fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let (before, work_before) = (snapshot(&tdir(&root)), names(&work));
+    assert!(gate(&root, false).is_err());
+    assert_eq!(
+        (snapshot(&tdir(&root)), names(&work)),
+        (before, work_before)
+    );
+    drop(lock);
+    assert!(gate(&root, false).is_ok(), "a lock no one holds");
+    // An install cut short.
+    fs::write(root.join(".vicity-pending"), b"x").unwrap();
+    let before = snapshot(&t.0);
+    assert!(gate(&root, false).is_err());
+    assert_eq!(snapshot(&t.0), before);
+    // The window's own check runs the gate and nothing else: no Tune recovery, no other check that recovers.
+    let backend = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("backend.rs"),
+    )
+    .unwrap();
+    let body = fn_body(&backend, "async fn with_safe");
+    assert!(body.contains("savesafe::gate("), "{body}");
+    for bad in ["tune_free", "saves_free", "recover", "transaction::"] {
+        assert!(!body.contains(bad), "with_safe calls {bad}");
+    }
+    for cmd in ["fn saves_compare", "fn saves_safe_backup", "fn saves_add"] {
+        assert!(fn_body(&backend, cmd).contains("with_safe("), "{cmd}");
+    }
+}
+
+/// The text of the function that starts with `head` in `src`, up to its closing brace at the start of a line.
+fn fn_body(src: &str, head: &str) -> String {
+    let src = src.replace("\r\n", "\n");
+    let i = src
+        .find(head)
+        .unwrap_or_else(|| panic!("{head} is missing"));
+    let j = src[i..].find("\n}\n").unwrap();
+    src[i..i + j].to_owned()
+}
+
+/// Undo is gone from every launcher: the command, its IPC command, its window button, the classic launcher's tool
+/// and handlers, and the classic test driver's switch.
+#[test]
+fn undo_is_gone_from_every_route() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |p: &Path| fs::read_to_string(p).unwrap();
+    let backend = read(&base.join("src").join("backend.rs"));
+    let savesafe = read(&base.join("src").join("savesafe.rs"));
+    let main_ts = read(&base.parent().unwrap().join("src").join("main.ts"));
+    let repo = base.parent().unwrap().parent().unwrap();
+    let classic = read(&repo.join("release").join("vicity.ps1"));
+    let driver = read(
+        &repo
+            .join("launcher")
+            .join("tools")
+            .join("savesmin-classic.ps1"),
+    );
+    for (file, text, gone) in [
+        (
+            "backend.rs",
+            &backend,
+            &["saves_undo_add", "\"--saves-undo\"", "savesafe::undo"][..],
+        ),
+        (
+            "savesafe.rs",
+            &savesafe,
+            &[
+                "pub fn undo",
+                "fn move_out",
+                "REMOVED",
+                "ADDED",
+                "struct Record",
+            ][..],
+        ),
+        (
+            "main.ts",
+            &main_ts,
+            &["saves_undo_add", "data-safe-undo", "safeUndo", "canUndo"][..],
+        ),
+        (
+            "vicity.ps1",
+            &classic,
+            &[
+                "Undo-SavesAdd",
+                "Invoke-SavesUndo",
+                "--saves-undo",
+                "Undo Added Save",
+                "msg.safeLeftovers",
+            ][..],
+        ),
+        (
+            "savesmin-classic.ps1",
+            &driver,
+            &["Invoke-SavesUndo", "$Undo"][..],
+        ),
+    ] {
+        for g in gone {
+            assert!(!text.contains(g), "{file} still has {g}");
+        }
+    }
+    // The IPC commands the window can call (tauri::generate_handler!): the four left, no undo.
+    let handler = {
+        let i = backend
+            .find("tauri::generate_handler![")
+            .expect("the handler list");
+        let j = backend[i..].find("])").unwrap();
+        backend[i..i + j].to_owned()
+    };
+    for c in [
+        "saves_compare",
+        "saves_safe_list",
+        "saves_safe_backup",
+        "saves_add",
+    ] {
+        assert!(handler.contains(c), "{c} is not registered");
+    }
+    assert!(!handler.contains("undo"));
+    // Nothing reads anything back to act on it: no "safe to delete" either.
+    assert!(!main_ts.contains("leftovers"));
+}
+
+/// Review Critical 2: after the move the version is in for good. Whatever the game does then (it reads the slot and
+/// tidies: removes the older versions, stages its next save), nothing is moved or removed by Add, and what looks
+/// different is reported, not acted on.
+#[test]
+fn an_added_version_is_final() {
+    let t = Tmp::new("final");
+    let root = t.0.join("install");
+    install(&root);
+    let src = t.0.join("src");
+    source(&src);
+    let from = src.to_string_lossy().into_owned();
+    let d = dest(&root);
+    let p = compare(&root, TITLE, "folder", &from).unwrap();
+    let b = backup(&root, TITLE, &d).unwrap();
+    let removed_while_held = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = removed_while_held.clone();
+    set_hook(Some(Box::new(move |when: &str, c: &Path, _: &Path| {
+        if when != "after" {
+            return;
+        }
+        // The game, as `xgamesave::current` reads the slot: the older version goes, its next save is staged.
+        seen.set(Some(fs::remove_dir_all(c.join("v3")).is_ok()));
+        fs::create_dir_all(c.join("v5.new")).unwrap();
+        fs::write(c.join("v5.new").join("0"), b"next").unwrap();
+    })));
+    let r = add(
+        &root,
+        TITLE,
+        &d,
+        "folder",
+        &from,
+        &[cont("SARC0001")],
+        &p.token,
+        &b.id,
+    );
+    set_hook(None);
+    let r = r.unwrap();
+    assert_eq!(
+        removed_while_held.get(),
+        Some(false),
+        "the saves Add checked were not held"
+    );
+    assert_eq!(r.added.len(), 1, "{:?}", r.refused);
+    let a = &r.added[0];
+    assert_eq!(a.status, "check", "{a:?}");
+    assert!(
+        a.message.contains("v5.new") && a.message.contains(&b.id),
+        "{}",
+        a.message
+    );
+    // In, as compared; the player's v3 and the game's staging untouched; nothing moved anywhere.
+    let c = prov(&root).join(cont("SARC0001"));
+    assert_eq!(
+        fs::read(c.join("v4").join("0")).unwrap(),
+        header("SARC0001", 0, "Mission B", 30.0, 3000)
+    );
+    assert!(c.join("v3").join("0").is_file());
+    assert!(c.join("v5.new").join("0").is_file());
+    // The game removes v3 now (Add holds nothing any more): the slot keeps v4, and v3 is in the backup.
+    fs::remove_dir_all(c.join("v3")).unwrap();
+    let names: Vec<String> = fs::read_dir(&c)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.contains(&s("v4")), "{names:?}");
+    let backed = tdir(&root)
+        .join(AREA)
+        .join(&b.id)
+        .join(format!("saves/{U}/{CFG}/{}/v3/0", cont("SARC0001")));
+    assert_eq!(
+        fs::read(backed).unwrap(),
+        header("SARC0001", 0, "Mission A", 10.0, 1000)
+    );
+    let area: Vec<String> = fs::read_dir(tdir(&root).join(AREA))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        area,
+        std::slice::from_ref(&b.id),
+        "something was put beside the backups"
+    );
+}
+
+/// Review High 1: what Add checked is what goes in. From the checks to the move, the backup, the saves and the
+/// sealed version are held: nobody renames or edits them; a sealed version changed anyway is never moved in.
+#[test]
+fn what_add_checked_is_what_goes_in() {
+    let t = Tmp::new("held");
+    let root = t.0.join("install");
+    install(&root);
+    let src = t.0.join("src");
+    source(&src);
+    let from = src.to_string_lossy().into_owned();
+    let d = dest(&root);
+    let p = compare(&root, TITLE, "folder", &from).unwrap();
+    let b = backup(&root, TITLE, &d).unwrap();
+    let bdir = tdir(&root).join(AREA).join(&b.id);
+    let tries = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = tries.clone();
+    let (bd, td) = (bdir.clone(), tdir(&root));
+    set_hook(Some(Box::new(move |when: &str, c: &Path, _: &Path| {
+        if when != "before" {
+            return;
+        }
+        let mut l = log.borrow_mut();
+        l.push((
+            "rename the backup",
+            fs::rename(&bd, bd.with_extension("moved")).is_ok(),
+        ));
+        let blob = bd.join(format!("saves/{U}/{CFG}/{}/v3/0", cont("SARC0001")));
+        l.push(("edit the backup", fs::write(&blob, b"edited").is_ok()));
+        l.push((
+            "edit the manifest",
+            fs::write(bd.join(MANIFEST), b"{}").is_ok(),
+        ));
+        l.push((
+            "edit storage",
+            fs::write(td.join("storage").join("s.bin"), b"edited").is_ok(),
+        ));
+        l.push((
+            "edit v3",
+            fs::write(c.join("v3").join("0"), b"edited").is_ok(),
+        ));
+        l.push((
+            "rename the container",
+            fs::rename(c, c.with_extension("moved")).is_ok(),
+        ));
+    })));
+    let r = add(
+        &root,
+        TITLE,
+        &d,
+        "folder",
+        &from,
+        &[cont("SARC0001")],
+        &p.token,
+        &b.id,
+    );
+    set_hook(None);
+    for (what, done) in tries.borrow().iter() {
+        assert!(!done, "{what} was possible while Add held it");
+    }
+    assert_eq!(r.unwrap().added.len(), 1);
+    // A sealed version changed before the move (a file gone, bytes changed): refused, nothing in the slot.
+    for case in ["a file gone", "bytes changed", "a file more"] {
+        let t = Tmp::new("seal");
+        let root = t.0.join("install");
+        install(&root);
+        let src = t.0.join("src");
+        source(&src);
+        let from = src.to_string_lossy().into_owned();
+        let d = dest(&root);
+        let p = compare(&root, TITLE, "folder", &from).unwrap();
+        let b = backup(&root, TITLE, &d).unwrap();
+        set_hook(Some(Box::new(move |when: &str, _: &Path, stage: &Path| {
+            if when != "before" {
+                return;
+            }
+            match case {
+                "a file gone" => fs::remove_file(stage.join("manifest")).unwrap(),
+                "bytes changed" => fs::write(stage.join("0"), b"not what was compared").unwrap(),
+                _ => fs::write(stage.join("extra"), b"x").unwrap(),
+            }
+        })));
+        let r = add(
+            &root,
+            TITLE,
+            &d,
+            "folder",
+            &from,
+            &[cont("SARC0001")],
+            &p.token,
+            &b.id,
+        );
+        set_hook(None);
+        let r = r.unwrap();
+        assert!(r.added.is_empty(), "{case}: {:?}", r.added);
+        assert_eq!(r.refused.len(), 1, "{case}");
+        assert!(
+            !prov(&root).join(cont("SARC0001")).join("v4").exists(),
+            "{case}"
+        );
+        // What was left is unfinished, not a version and not a backup.
+        let l = list(&root, TITLE).unwrap();
+        assert_eq!(l.unfinished.len(), 1, "{case}: {l:?}");
+        assert!(l.unfinished[0].ends_with(ADD_PART));
     }
 }
 
@@ -676,10 +1135,6 @@ fn links_are_refused_at_every_level() {
             "backups",
             Box::new(|t: &Path| tdir(&t.join("install")).join(AREA)),
         ),
-        (
-            "records",
-            Box::new(|t: &Path| tdir(&t.join("install")).join(AREA).join(ADDED)),
-        ),
         ("source", Box::new(|t: &Path| t.join("src"))),
         (
             "source saves",
@@ -713,7 +1168,7 @@ fn links_are_refused_at_every_level() {
         install(&root);
         let src = t.0.join("src");
         source(&src);
-        fs::create_dir_all(tdir(&root).join(AREA).join(ADDED)).unwrap();
+        fs::create_dir_all(tdir(&root).join(AREA)).unwrap();
         link_in_place(&at(&t.0));
         let before = snapshot(&t.0);
         let r = flow(&root, &src, &["SARC0001"]);
@@ -733,11 +1188,28 @@ fn links_are_refused_at_every_level() {
     let f = tdir(&root).join("storage").join("link.bin");
     if std::os::windows::fs::symlink_file(&outside, &f).is_ok() {
         let before = snapshot(&t.0);
-        assert!(backup(&root, TITLE).is_err());
+        assert!(backup(&root, TITLE, &dest(&root)).is_err());
         assert_eq!(snapshot(&t.0), before);
     } else {
         eprintln!("file symbolic links cannot be made here: that case was skipped");
     }
+    // Open folder: only a backups' folder that is there, never one made, never through a link.
+    let t = Tmp::new("open");
+    let root = t.0.join("install");
+    install(&root);
+    let before = snapshot(&t.0);
+    assert!(backups_folder(&root, TITLE).is_err());
+    assert_eq!(snapshot(&t.0), before, "Open folder made something");
+    let elsewhere = t.0.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    junction(&tdir(&root).join(AREA), &elsewhere);
+    assert!(backups_folder(&root, TITLE).is_err());
+    fs::remove_dir(tdir(&root).join(AREA)).unwrap();
+    fs::create_dir_all(tdir(&root).join(AREA)).unwrap();
+    assert_eq!(
+        backups_folder(&root, TITLE).unwrap(),
+        tdir(&root).join(AREA)
+    );
 }
 
 #[test]
@@ -776,147 +1248,126 @@ fn hard_links_are_refused_where_they_matter() {
         )
         .add
     );
+    // The same blob also under a folder of that container that is no version: refused.
+    fs::create_dir_all(c.join("notes")).unwrap();
+    fs::hard_link(c.join("v1").join("0"), c.join("notes").join("0")).unwrap();
+    assert!(compare(&root, TITLE, "folder", &src.to_string_lossy()).is_err());
+    fs::remove_dir_all(c.join("notes")).unwrap();
     // A file of the saves with a second name outside them: no backup.
     let mine = prov(&root).join(cont("Player")).join("v2").join("0");
     fs::hard_link(&mine, t.0.join("outside-alias.bin")).unwrap();
     let before = snapshot(&t.0);
-    assert!(backup(&root, TITLE).is_err());
+    assert!(backup(&root, TITLE, &dest(&root)).is_err());
     assert_eq!(snapshot(&t.0), before);
     fs::remove_file(t.0.join("outside-alias.bin")).unwrap();
-    // A version Add put in, given a second name later: Undo refuses.
-    let (_, _, r) = flow(&root, &src, &["SARC0001"]).unwrap();
-    let v = prov(&root).join(cont("SARC0001")).join("v4").join("0");
-    fs::hard_link(&v, t.0.join("later.bin")).unwrap();
-    let before = snapshot(&t.0);
-    assert!(undo(&root, TITLE, &r.added[0].id).is_err());
-    assert_eq!(snapshot(&t.0), before);
 }
 
+/// Medium: named streams are data a copy would leave behind: refused in the saves, in storage, on a folder.
 #[test]
-fn undo_refuses_what_is_not_as_add_left_it() {
-    let t = Tmp::new("undo");
+fn named_streams_are_refused() {
+    let blob = format!("saves/{U}/{CFG}/{}/v3/0", cont("SARC0001"));
+    for (what, at) in [
+        ("storage file", "storage/s.bin"),
+        ("save blob", blob.as_str()),
+        ("folder", "saves"),
+    ] {
+        let t = Tmp::new("streams");
+        let root = t.0.join("install");
+        install(&root);
+        let p = join(&tdir(&root), at);
+        fs::write(format!("{}:hidden", p.display()), b"more").unwrap();
+        assert_eq!(
+            safefs::named_streams(&p).unwrap(),
+            [s(":hidden:$DATA")],
+            "{what}"
+        );
+        let before = snapshot(&t.0);
+        assert!(backup(&root, TITLE, &dest(&root)).is_err(), "{what}");
+        assert_eq!(snapshot(&t.0), before, "{what}");
+    }
+}
+
+/// Review High 5 and Medium: a backup is read and its manifest checked before anything in it is used. What cannot
+/// be read so is unknown in the list (never "safe to delete") and refused as a source or a backup for Add.
+#[test]
+fn a_backup_is_checked_before_use_and_unreadable_is_unknown() {
+    let t = Tmp::new("manifest");
     let root = t.0.join("install");
     install(&root);
     let src = t.0.join("src");
     source(&src);
-    let (_, _, r) = flow(&root, &src, &["SARC0001"]).unwrap();
-    let id = r.added[0].id.clone();
-    let c = prov(&root).join(cont("SARC0001"));
-    // Read-only.
-    let f = c.join("v4").join("0");
-    let mut perm = fs::metadata(&f).unwrap().permissions();
-    perm.set_readonly(true);
-    fs::set_permissions(&f, perm.clone()).unwrap();
-    let before = snapshot(&t.0);
-    assert!(undo(&root, TITLE, &id).is_err());
-    assert_eq!(snapshot(&t.0), before);
-    #[allow(clippy::permissions_set_readonly_false)]
-    perm.set_readonly(false);
-    fs::set_permissions(&f, perm).unwrap();
-    // A file more.
-    fs::write(c.join("v4").join("extra"), b"x").unwrap();
-    let before = snapshot(&t.0);
-    assert!(undo(&root, TITLE, &id).is_err());
-    assert_eq!(snapshot(&t.0), before);
-    fs::remove_file(c.join("v4").join("extra")).unwrap();
-    // Changed bytes.
-    let orig = fs::read(&f).unwrap();
-    fs::write(&f, b"changed").unwrap();
-    let before = snapshot(&t.0);
-    assert!(undo(&root, TITLE, &id).is_err());
-    assert_eq!(snapshot(&t.0), before);
-    fs::write(&f, &orig).unwrap();
-    // The same bytes in another folder of that name: not the folder Add made.
-    let moved = t.0.join("v4-moved");
-    fs::rename(c.join("v4"), &moved).unwrap();
-    copy_tree(&moved, &c.join("v4"));
-    let before = snapshot(&t.0);
-    assert!(undo(&root, TITLE, &id).is_err());
-    assert_eq!(snapshot(&t.0), before);
-    fs::remove_dir_all(c.join("v4")).unwrap();
-    fs::rename(&moved, c.join("v4")).unwrap();
-    // Not the newest any more (the game saved after it).
-    put(
-        &prov(&root),
-        "SARC0001",
-        9,
-        &header("SARC0001", 0, "Mission E", 60.0, 6000),
-    );
-    let before = snapshot(&t.0);
-    assert!(undo(&root, TITLE, &id).is_err());
-    assert_eq!(snapshot(&t.0), before);
-    fs::remove_dir_all(c.join("v9")).unwrap();
-    // The only version left (the game removed v3 when it read v4): Undo would empty the slot.
-    fs::remove_dir_all(c.join("v3")).unwrap();
-    let before = snapshot(&t.0);
-    let e = undo(&root, TITLE, &id).unwrap_err();
-    assert!(e.contains(&r.backup), "{e}");
-    assert_eq!(snapshot(&t.0), before);
-    let l = list(&root, TITLE).unwrap();
-    assert!(!l.added[0].can_undo);
-}
-
-#[test]
-fn a_record_naming_something_add_did_not_make_is_refused() {
-    let t = Tmp::new("record");
-    let root = t.0.join("install");
-    install(&root);
-    let src = t.0.join("src");
-    source(&src);
-    let (_, _, r) = flow(&root, &src, &["SARC0001"]).unwrap();
-    let id = &r.added[0].id;
-    let rec_path = tdir(&root)
-        .join(AREA)
-        .join(ADDED)
-        .join(format!("{id}.json"));
-    let rec: Record = serde_json::from_slice(&fs::read(&rec_path).unwrap()).unwrap();
-    let c = format!("saves/{U}/{CFG}/{}", cont("SARC0001"));
-    // Point it at the player's own version (with its real bytes), outside the saves, at a profile, above the saves.
-    let v3 = |f: &str| format!("{c}/v3/{f}");
-    let real = |f: &str| {
-        let d = fs::read(join(&tdir(&root), &v3(f))).unwrap();
-        Rec {
-            path: v3(f),
-            size: d.len() as u64,
-            sha256: sha(&d),
-        }
+    let from = src.to_string_lossy().into_owned();
+    let d = dest(&root);
+    let b = backup(&root, TITLE, &d).unwrap();
+    let mf = tdir(&root).join(AREA).join(&b.id).join(MANIFEST);
+    let good = fs::read(&mf).unwrap();
+    // Locked by another program: unknown, not safe to delete.
+    {
+        let mut o = fs::OpenOptions::new();
+        o.read(true);
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+        let _locked = o.open(&mf).unwrap();
+        let l = list(&root, TITLE).unwrap();
+        assert!(l.backups.is_empty(), "{l:?}");
+        assert_eq!(l.unknown, std::slice::from_ref(&b.id));
+    }
+    let m: serde_json::Value = serde_json::from_slice(&good).unwrap();
+    let with = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut v = m.clone();
+        f(&mut v);
+        serde_json::to_vec(&v).unwrap()
     };
-    let forged = [
-        Record {
-            at: format!("{c}/v3"),
-            top: format!("{c}/v3"),
-            version: s("v3"),
-            files: vec![real("0"), real("manifest")],
-            ..rec.clone()
-        },
-        Record {
-            at: s("storage/v1"),
-            top: s("storage"),
-            ..rec.clone()
-        },
-        Record {
-            container: cont("Player"),
-            at: format!("saves/{U}/{CFG}/{}/v2", cont("Player")),
-            ..rec.clone()
-        },
-        Record {
-            top: s("saves"),
-            ..rec.clone()
-        },
-        Record {
-            at: format!("{c}/../v4"),
-            ..rec.clone()
-        },
+    let first = m["files"][0].clone();
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("another title", with(&|v| v["title"] = OTHER_TITLE.into())),
+        ("another format", with(&|v| v["format"] = 7.into())),
+        ("no files", with(&|v| v["files"] = serde_json::json!([]))),
+        (
+            "a size past every limit",
+            with(&|v| v["files"][0]["size"] = u64::MAX.into()),
+        ),
+        (
+            "a file twice",
+            with(&|v| v["files"].as_array_mut().unwrap().push(first.clone())),
+        ),
+        (
+            "a path out of the backup",
+            with(&|v| v["files"][0]["path"] = "../x".into()),
+        ),
+        (
+            "a file left out",
+            with(&|v| {
+                v["files"].as_array_mut().unwrap().pop();
+            }),
+        ),
+        ("not JSON", b"{".to_vec()),
     ];
-    for (i, f) in forged.iter().enumerate() {
-        fs::write(&rec_path, serde_json::to_vec(f).unwrap()).unwrap();
+    let p = compare(&root, TITLE, "folder", &from).unwrap();
+    for (what, bytes) in cases {
+        fs::write(&mf, &bytes).unwrap();
         let before = snapshot(&t.0);
         assert!(
-            undo(&root, TITLE, id).is_err(),
-            "forged record {i} was followed"
+            compare(&root, TITLE, "backup", &b.id).is_err(),
+            "{what}: compared"
         );
-        assert_eq!(snapshot(&t.0), before, "forged record {i}");
+        let r = add(
+            &root,
+            TITLE,
+            &d,
+            "folder",
+            &from,
+            &[cont("SARC0001")],
+            &p.token,
+            &b.id,
+        );
+        assert!(r.is_err(), "{what}: added");
+        let l = list(&root, TITLE).unwrap();
+        assert_eq!(l.unknown, std::slice::from_ref(&b.id), "{what}");
+        assert_eq!(snapshot(&t.0), before, "{what}");
     }
+    fs::write(&mf, &good).unwrap();
+    assert_eq!(list(&root, TITLE).unwrap().backups.len(), 1);
 }
 
 #[test]
@@ -940,13 +1391,8 @@ fn what_cannot_be_added_says_why() {
     .unwrap();
     let p = compare(&root, TITLE, "folder", &src.to_string_lossy()).unwrap();
     assert!(!slot(&p, "SARC0001").add);
-    fs::rename(
-        c.join(format!("v{}", u64::MAX - 1)),
-        c.join(format!("v{}", u64::MAX)),
-    )
-    .unwrap();
     // A version folder the game reads by another spelling (`v03` is version 3 too).
-    fs::rename(c.join(format!("v{}", u64::MAX)), c.join("v03")).unwrap();
+    fs::rename(c.join(format!("v{}", u64::MAX - 1)), c.join("v03")).unwrap();
     let p = compare(&root, TITLE, "folder", &src.to_string_lossy()).unwrap();
     assert!(!slot(&p, "SARC0001").add);
     fs::rename(c.join("v03"), c.join("v3")).unwrap();
@@ -966,33 +1412,22 @@ fn what_cannot_be_added_says_why() {
         .unwrap();
     assert!(!s1.add, "{s1:?}");
     fs::rename(sc.join(&upper), sc.join(cont("SARC0001"))).unwrap();
-    // A source version that is not as the game writes it: a missing manifest, a file more, a wrong name.
+    // A source version that is not as the game writes it: a file more, a wrong name, a missing manifest.
     let v5 = sc.join(cont("SARC0001")).join("v5");
-    fs::write(v5.join("extra"), b"x").unwrap();
-    assert!(
+    let not_added = || {
         !slot(
             &compare(&root, TITLE, "folder", &src.to_string_lossy()).unwrap(),
-            "SARC0001"
+            "SARC0001",
         )
         .add
-    );
+    };
+    fs::write(v5.join("extra"), b"x").unwrap();
+    assert!(not_added());
     fs::remove_file(v5.join("extra")).unwrap();
     fs::write(v5.join("manifest"), engine_manifest("SARC0009", &["data"])).unwrap();
-    assert!(
-        !slot(
-            &compare(&root, TITLE, "folder", &src.to_string_lossy()).unwrap(),
-            "SARC0001"
-        )
-        .add
-    );
+    assert!(not_added());
     fs::remove_file(v5.join("manifest")).unwrap();
-    assert!(
-        !slot(
-            &compare(&root, TITLE, "folder", &src.to_string_lossy()).unwrap(),
-            "SARC0001"
-        )
-        .add
-    );
+    assert!(not_added());
     // Two copies of one slot in the source: neither is taken.
     put(
         &src.join("elsewhere"),
@@ -1005,6 +1440,110 @@ fn what_cannot_be_added_says_why() {
     assert!(!p.problems.is_empty());
 }
 
+/// Review High 4: only a save the game would read as that slot, of its one user, in the layout it reads without
+/// converting, is added; anything else is shown as not added, with why.
+#[test]
+fn a_save_of_another_slot_user_or_layout_is_not_added() {
+    // (what, how the source or the saves are changed, a word the reason has)
+    type Change = Box<dyn Fn(&Path, &Path)>;
+    let cases: Vec<(&str, Change, &str, &str)> = vec![
+        (
+            "the autosave's header in slot 1's folder",
+            Box::new(|src: &Path, _: &Path| {
+                put(
+                    &src.join("saves").join(U).join(CFG),
+                    "SARC0001",
+                    5,
+                    &header("SARC0015", 15, "(Autosave) X", 1.0, 1),
+                )
+            }),
+            "SARC0001",
+            "not slot",
+        ),
+        (
+            "slot 1's header saying autosave",
+            Box::new(|src: &Path, _: &Path| {
+                put(
+                    &src.join("saves").join(U).join(CFG),
+                    "SARC0001",
+                    5,
+                    &header("SARC0001", 15, "X", 1.0, 1),
+                )
+            }),
+            "SARC0001",
+            "not slot",
+        ),
+        (
+            "a source version spelled v05",
+            Box::new(|src: &Path, _: &Path| {
+                let c = src.join("saves").join(U).join(CFG).join(cont("SARC0001"));
+                fs::rename(c.join("v5"), c.join("v05")).unwrap();
+            }),
+            "SARC0001",
+            "v05",
+        ),
+        (
+            "another user's save",
+            Box::new(|src: &Path, _: &Path| {
+                let s = src.join("saves");
+                fs::rename(s.join(U), s.join("0009000000000002")).unwrap();
+            }),
+            "SARC0002",
+            "0009000000000002",
+        ),
+        (
+            "the slot in the game's old layout beside",
+            Box::new(|_: &Path, root: &Path| {
+                fs::create_dir_all(prov(root).join("SARC0002")).unwrap();
+                fs::write(prov(root).join("SARC0002").join("data"), b"old").unwrap();
+            }),
+            "SARC0002",
+            "SARC0002",
+        ),
+        (
+            "the player's slot outside the game's place",
+            Box::new(|_: &Path, root: &Path| {
+                let s = tdir(root).join("saves");
+                fs::rename(s.join(U), s.join("0009000000000003")).unwrap();
+            }),
+            "SARC0001",
+            "0009000000000003",
+        ),
+    ];
+    for (what, change, name, word) in cases {
+        let t = Tmp::new("identity");
+        let root = t.0.join("install");
+        install(&root);
+        let src = t.0.join("src");
+        source(&src);
+        change(&src, &root);
+        let p = compare(&root, TITLE, "folder", &src.to_string_lossy()).unwrap();
+        let sd = p
+            .slots
+            .iter()
+            .find(|x| x.container == cont(name))
+            .unwrap_or_else(|| panic!("{what}: {:?}", p.slots));
+        assert!(!sd.add, "{what}: offered: {sd:?}");
+        assert!(sd.reason.contains(word), "{what}: {}", sd.reason);
+        // And Add refuses it too, writing nothing in the saves.
+        let d = dest(&root);
+        let b = backup(&root, TITLE, &d).unwrap();
+        let before = snapshot(&tdir(&root).join("saves"));
+        let r = add(
+            &root,
+            TITLE,
+            &d,
+            "folder",
+            &src.to_string_lossy(),
+            &[cont(name)],
+            &p.token,
+            &b.id,
+        );
+        assert!(r.is_err(), "{what}: {r:?}");
+        assert_eq!(snapshot(&tdir(&root).join("saves")), before, "{what}");
+    }
+}
+
 #[test]
 fn a_version_that_appears_before_the_move_is_never_touched() {
     for case in ["same number", "higher number"] {
@@ -1014,10 +1553,14 @@ fn a_version_that_appears_before_the_move_is_never_touched() {
         let src = t.0.join("src");
         source(&src);
         let from = src.to_string_lossy().into_owned();
+        let d = dest(&root);
         let p = compare(&root, TITLE, "folder", &from).unwrap();
-        let b = backup(&root, TITLE).unwrap();
+        let b = backup(&root, TITLE, &d).unwrap();
         let n = if case == "same number" { 4 } else { 9 };
-        set_before_move(Some(Box::new(move |c: &Path| {
+        set_hook(Some(Box::new(move |when: &str, c: &Path, _: &Path| {
+            if when != "before" {
+                return;
+            }
             let d = c.join(format!("v{n}"));
             fs::create_dir_all(&d).unwrap();
             fs::write(d.join("0"), header("SARC0001", 0, "The game's", 70.0, 7000)).unwrap();
@@ -1026,13 +1569,14 @@ fn a_version_that_appears_before_the_move_is_never_touched() {
         let r = add(
             &root,
             TITLE,
+            &d,
             "folder",
             &from,
             &[cont("SARC0001")],
             &p.token,
             &b.id,
         );
-        set_before_move(None);
+        set_hook(None);
         let r = r.unwrap();
         assert!(r.added.is_empty(), "{case}");
         assert_eq!(r.refused.len(), 1, "{case}");
@@ -1046,22 +1590,21 @@ fn a_version_that_appears_before_the_move_is_never_touched() {
             fs::read(c.join("v3").join("0")).unwrap(),
             header("SARC0001", 0, "Mission A", 10.0, 1000)
         );
-        let names: Vec<String> = fs::read_dir(&c)
+        let mut names: Vec<String> = fs::read_dir(&c)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
+        names.sort();
         let mut want = vec![s("v3"), format!("v{n}")];
         want.sort();
-        let mut names = names;
-        names.sort();
         assert_eq!(names, want, "{case}");
     }
 }
 
 /// Cuts every change of Back up and Add in turn (before it, and with the file half written): the original files
 /// stay byte for byte, and the slot has either no new version or a complete one; anything else new is in the
-/// backups' folder.
+/// backups' folder, listed as a backup or as unfinished (never unknown).
 #[test]
 fn an_interruption_at_any_change_leaves_the_old_saves_or_a_complete_new_version() {
     let t = Tmp::new("cuts");
@@ -1112,14 +1655,9 @@ fn an_interruption_at_any_change_leaves_the_old_saves_or_a_complete_new_version(
                 assert_eq!(fs::read_dir(&c2).unwrap().count(), 1, "cut {k}");
                 assert_eq!(fs::read_dir(c2.join("v1")).unwrap().count(), 2, "cut {k}");
             }
-            // The list reads whatever was left, and says what is a leftover.
+            // The list reads whatever was left: a backup or unfinished, nothing unknown.
             let l = list(&root, TITLE).unwrap();
-            for a in &l.added {
-                assert!(
-                    a.status == "active" || a.status == "notPlaced",
-                    "cut {k}: {a:?}"
-                );
-            }
+            assert!(l.unknown.is_empty(), "cut {k} (torn {torn}): {l:?}");
             let _ = fs::remove_dir_all(&run);
             if seen < k {
                 assert!(r.is_ok(), "the whole flow without a cut: {r:?}");
@@ -1129,17 +1667,6 @@ fn an_interruption_at_any_change_leaves_the_old_saves_or_a_complete_new_version(
         }
     }
     assert!(runs > 40, "only {runs} runs");
-    // Undo cut at its one change: the version stays.
-    let run = t.0.join("undo");
-    copy_tree(&template, &run);
-    let root = run.join("install");
-    let (_, _, r) = flow(&root, &run.join("src"), &["SARC0001"]).unwrap();
-    let before = snapshot(&run);
-    safefs::cut_at(Some(1), false);
-    let u = undo(&root, TITLE, &r.added[0].id);
-    safefs::cut_at(None, false);
-    assert!(u.is_err());
-    assert_eq!(snapshot(&run), before);
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -1249,13 +1776,10 @@ fn a_writer_at_the_same_time_loses_nothing() {
     }
 }
 
-// ---- both launchers on one fixture ----
+// ---- both launchers on one fixture, and the command line ----
 
-/// The window's path (the title the launcher has selected, read as `with_saves` reads it) and the classic
-/// launcher's (`vicity.ps1`'s functions calling a built `vicity.exe --saves-*`, with the title selected in its form
-/// while another is saved) on identical installs: the same trees after, nothing new outside the title's folder.
-#[test]
-fn both_launchers_leave_the_same_tree() {
+/// The built `vicity.exe` (beside the test binary's folder, or `VICITY_EXE`).
+fn built_exe() -> PathBuf {
     let exe = std::env::var_os("VICITY_EXE")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -1272,6 +1796,33 @@ fn both_launchers_leave_the_same_tree() {
         "build vicity.exe first (cargo build): {} is missing",
         exe.display()
     );
+    exe
+}
+
+/// `vicity.exe <args>` on the install `root` as the classic launcher runs it: exit code and its JSON answer.
+fn cli(root: &Path, args: &[&str]) -> (i32, serde_json::Value) {
+    let o = Command::new(root.join("vicity.exe"))
+        .args(args)
+        .env("VICITY_ROOT", root)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let json = text
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str(l).ok())
+        .unwrap_or(serde_json::Value::Null);
+    (o.status.code().unwrap_or(-1), json)
+}
+
+/// The window's path (the title the launcher has selected, read as `with_safe` reads it) and the classic
+/// launcher's (`vicity.ps1`'s functions calling a built `vicity.exe --saves-*`, with the title selected in its form
+/// while another is saved) on identical installs: the same trees after, nothing new outside the title's folder.
+/// Then the command line's routes: no Undo, the gate refusing without touching anything, the folder bound.
+#[test]
+fn both_launchers_leave_the_same_tree() {
+    let exe = built_exe();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -1312,13 +1863,16 @@ fn both_launchers_leave_the_same_tree() {
     .unwrap();
     let chosen = [cont("SARC0001"), cont("SARC0002")];
 
-    // The window's path.
+    // The window's path: the title and folder the confirmation showed (the compare's).
     let tid = crate::saved(&a).1.unwrap();
     assert_eq!(tid, TITLE);
     let from = src.to_string_lossy().into_owned();
     let p = compare(&a, &tid, "folder", &from).unwrap();
-    let bk = backup(&a, &tid).unwrap();
-    let ra = add(&a, &tid, "folder", &from, &chosen, &p.token, &bk.id).unwrap();
+    let bk = backup(&a, &p.title, &p.dest).unwrap();
+    let ra = add(
+        &a, &p.title, &p.dest, "folder", &from, &chosen, &p.token, &bk.id,
+    )
+    .unwrap();
     assert_eq!(ra.added.len(), 2);
 
     // The classic launcher's.
@@ -1357,11 +1911,26 @@ fn both_launchers_leave_the_same_tree() {
         prompts.contains(&dest_b.replace('\\', "\\\\")),
         "the prompt does not name {dest_b}: {prompts}"
     );
-    assert_eq!(
-        classic["add"]["added"].as_array().map(Vec::len),
-        Some(2),
-        "{classic}"
-    );
+    assert!(prompts.contains("An added version is final"), "{prompts}");
+    let added = classic["add"]["added"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(added.len(), 2, "{classic}");
+    assert!(added.iter().all(|x| x["status"] == "added"), "{classic}");
+    // Both of its changing calls named the folder it showed.
+    for c in classic["calls"].as_array().unwrap() {
+        let args: Vec<String> = c["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect();
+        if args[0] == "--saves-backup" || args[0] == "--saves-add" {
+            let i = args.iter().position(|x| x == "--dest").expect("--dest");
+            assert_eq!(args[i + 1], dest_b);
+        }
+    }
 
     // The same trees (ids from the time aside), the settings file aside (it names another title in b).
     let norm = |m: BTreeMap<String, String>, root: &Path| -> BTreeMap<String, String> {
@@ -1369,14 +1938,8 @@ fn both_launchers_leave_the_same_tree() {
             .filter(|(k, _)| k != "vicity.ini")
             .map(|(k, v)| {
                 let v = if v.starts_with(|c: char| c.is_ascii_digit()) && k.ends_with(".json") {
-                    // Records and manifests name ids, and records the folder's place on the volume: compared
-                    // with those taken out.
                     let text = fs::read_to_string(join(root, &k)).unwrap();
-                    let mut j: serde_json::Value = serde_json::from_str(&unstamp(&text)).unwrap();
-                    if let Some(o) = j.as_object_mut() {
-                        o.remove("volume");
-                        o.remove("index");
-                    }
+                    let j: serde_json::Value = serde_json::from_str(&unstamp(&text)).unwrap();
                     format!("json {}", sha(j.to_string().as_bytes()))
                 } else {
                     v
@@ -1404,6 +1967,73 @@ fn both_launchers_leave_the_same_tree() {
             );
         }
     }
+
+    // The command line has no Undo (nor any other `--saves-...` it does not know): wrong arguments, nothing runs,
+    // nothing changes (the window does not open either: the process ends).
+    let d = tdir(&b).display().to_string();
+    let before = snapshot(&b);
+    for args in [
+        &["--saves-undo", "--title", TITLE, "--id", bk.id.as_str()][..],
+        &["--saves-undo-add", "--title", TITLE][..],
+        &["--saves-restore", "--title", TITLE][..],
+    ] {
+        let (code, j) = cli(&b, args);
+        assert_eq!(code, 2, "{args:?}: {j}");
+        assert!(j["error"].is_string(), "{args:?}: {j}");
+        assert_eq!(snapshot(&b), before, "{args:?}");
+    }
+    // Back up and Add name the folder: without it, or with another title's, refused.
+    let da = tdir(&a).display().to_string();
+    for args in [
+        &["--saves-backup", "--title", TITLE][..],
+        &["--saves-backup", "--title", TITLE, "--dest", da.as_str()][..],
+    ] {
+        let (code, j) = cli(&b, args);
+        assert_eq!(code, 1, "{args:?}: {j}");
+        assert_eq!(snapshot(&b), before, "{args:?}");
+    }
+    let (code, j) = cli(&b, &["--saves-list", "--title", TITLE]);
+    assert_eq!(code, 0, "{j}");
+    assert_eq!(j["backups"].as_array().map(Vec::len), Some(1), "{j}");
+    // The gate: a Tune's copy waiting and an install cut short are refused, and left exactly as they are.
+    let work = crate::tune::work_dir(&b);
+    fs::create_dir_all(work.join("copy")).unwrap();
+    fs::write(work.join("journal.json"), b"{\"files\":[]}").unwrap();
+    fs::write(work.join("copy").join("0"), b"old save").unwrap();
+    let before = snapshot(&b);
+    for op in ["--saves-backup", "--saves-compare"] {
+        let (code, j) = cli(
+            &b,
+            &[
+                op,
+                "--title",
+                TITLE,
+                "--dest",
+                d.as_str(),
+                "--kind",
+                "folder",
+                "--from",
+                from.as_str(),
+            ],
+        );
+        assert_eq!(code, 1, "{op}: {j}");
+        assert_eq!(snapshot(&b), before, "{op}: the pending Tune was touched");
+    }
+    fs::remove_dir_all(&work).unwrap();
+    fs::write(b.join(".vicity-pending"), b"x").unwrap();
+    let before = snapshot(&b);
+    let (code, j) = cli(
+        &b,
+        &["--saves-backup", "--title", TITLE, "--dest", d.as_str()],
+    );
+    assert_eq!(code, 1, "{j}");
+    assert_eq!(snapshot(&b), before);
+    fs::remove_file(b.join(".vicity-pending")).unwrap();
+    let (code, j) = cli(
+        &b,
+        &["--saves-backup", "--title", TITLE, "--dest", d.as_str()],
+    );
+    assert_eq!(code, 0, "{j}");
 }
 
 /// `s` with every id from the time (`yyyyMMdd-HHmmss`, `-<n>`) replaced by `ID`.
@@ -1414,7 +2044,10 @@ fn unstamp(s: &str) -> String {
     while i < b.len() {
         let is =
             |j: usize, n: usize| b.len() >= j + n && b[j..j + n].iter().all(u8::is_ascii_digit);
-        if is(i, 8) && b.get(i + 8) == Some(&b'-') && is(i + 9, 6) {
+        // (A whole stamp: no digit just before or after it, so the title's own digits in `<title>-<stamp>` stay.)
+        let whole = (i == 0 || !b[i - 1].is_ascii_digit())
+            && !b.get(i + 15).is_some_and(u8::is_ascii_digit);
+        if whole && is(i, 8) && b.get(i + 8) == Some(&b'-') && is(i + 9, 6) {
             i += 15;
             if b.get(i) == Some(&b'-') && is(i + 1, 1) {
                 i += 1;

@@ -1,21 +1,21 @@
-//! Saves: Compare, Back up, Add and Undo (#142, kept small on purpose).
+//! Saves: Compare, Back up and Add (#142, kept small on purpose).
 //!
 //! - **Compare** reads a source (a folder, a zip, another install's saves or one of the backups made here) and the
 //!   title's saves and says, per story slot, profile and storage file, what is the same, different or only on one
 //!   side. It writes nothing (a zip is read into memory).
-//! - **Back up** copies the title's `saves` and `storage` into a new folder `save-backups\<id>` beside them, with a
-//!   `manifest.json` (path, size, SHA-256 of every file), read back before it gets its name.
+//! - **Back up** copies the title's `saves` and `storage` into a new folder `save-backups\<title>-<time>` beside
+//!   them, with a `manifest.json` (path, size, SHA-256 of every file), read back before it gets its name.
 //! - **Add** puts the chosen story slots in as a NEW version of each (`v<highest + 1>`), as the game writes one: a
-//!   finished folder moved in under a free name in one step. Only with a backup that holds exactly the saves as they
-//!   are now: once the game reads a slot it removes that slot's older versions (`xgamesave::current`), and the
-//!   backup is where they stay. Nothing there is replaced, moved, renamed or deleted; profiles and storage are never
-//!   added (they would replace the player's own).
-//! - **Undo** moves the version an Add made out of the saves again (into `save-backups`, kept there), only while it
-//!   is the newest version, exactly as Add made it, and not the slot's only one.
+//!   finished, sealed folder moved in under a free name in one step. Only with a backup that holds exactly the saves
+//!   as they are now, held open (with the saves) from that check through the move: once the game reads a slot it
+//!   removes that slot's older versions (`xgamesave::current`), and the backup is where they stay. The move is
+//!   final: nothing Add put in is ever moved or removed by the launcher again (a doubt after it is reported, not
+//!   acted on). Nothing there is replaced, moved, renamed or deleted; profiles and storage are never added.
 //!
 //! Every change goes through `safefs`'s three functions (new folder, new file, move without replacing). Nothing
-//! here deletes anything; nothing runs on its own (at start, on Play, on opening Saves); an interrupted Add leaves
-//! either a `.part` folder in `save-backups` (a leftover, safe to delete by hand) or a complete new version.
+//! here deletes anything; nothing runs on its own (at start, on Play, on opening Saves), and [`gate`] only refuses:
+//! work another part of the launcher left pending (Tune, an install) is never finished from here. An interrupted Add
+//! leaves either an unfinished `.add.part` folder in `save-backups` or a complete new version.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -29,20 +29,22 @@ use crate::i18n::tr;
 use crate::safefs::{self, F, Fail};
 use crate::saves::{self, Slot};
 
-/// The folder beside `saves` (in the title's data folder) the backups, records and leftovers are kept in.
+/// The folder beside `saves` (in the title's data folder) the backups and unfinished copies are kept in.
 pub const AREA: &str = "save-backups";
-/// The records of what Add put in, in `AREA`.
-const ADDED: &str = "added";
 /// A backup's list of its files.
 const MANIFEST: &str = "manifest.json";
 /// The game's own list in each version of a container (`xgamesave`).
 const ENGINE_MANIFEST: &str = "manifest";
-/// The suffix of a folder being made (a leftover when it stays).
+/// The suffix of a backup being made (unfinished when it stays).
 const PART: &str = ".part";
-/// The suffix of a version Undo (or a refused Add) moved out of the saves.
-const REMOVED: &str = ".removed";
+/// The suffix of a version being made for Add (unfinished when it stays).
+const ADD_PART: &str = ".add.part";
+/// The only user's folder under `saves`: `{xuser::XUID:016X}` (`xgamesave::Provider::open`).
+const ENGINE_USER: &str = "0009000000000001";
 /// A file larger than this is not a save's.
 const MAX_FILE: u64 = 256 << 20;
+/// What a backup may hold in all.
+const MAX_TOTAL: u64 = 4 << 30;
 /// Entries a folder walked may have in all, and how deep it is walked.
 const MAX_ENTRIES: usize = 20_000;
 const MAX_DEPTH: usize = 10;
@@ -125,26 +127,30 @@ pub struct SafeBackup {
     pub slots: Vec<Slot>,
 }
 
+/// A version Add put in. `status`: "added", or "check" when something looked different after the move (it is in
+/// all the same, and stays: `message` says what to look at).
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Added {
-    pub id: String,
     pub container: String,
     pub version: String,
     pub slot: Option<Slot>,
     pub backup: String,
     pub status: String,
-    pub can_undo: bool,
-    pub reason: String,
+    pub message: String,
 }
 
+/// The backups' folder as the window lists it. `unknown`: folders there that could not be read as a backup made
+/// here (never to be taken for disposable); `unfinished`: copies a Back up or Add did not finish (`.part`).
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeList {
+    pub title: String,
+    pub dest: String,
     pub area: String,
     pub backups: Vec<SafeBackup>,
-    pub added: Vec<Added>,
-    pub leftovers: Vec<String>,
+    pub unknown: Vec<String>,
+    pub unfinished: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -157,6 +163,8 @@ pub struct Refused {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AddResult {
+    pub title: String,
+    pub dest: String,
     pub added: Vec<Added>,
     pub refused: Vec<Refused>,
     pub backup: String,
@@ -176,29 +184,6 @@ struct BackupManifest {
     format: u32,
     title: String,
     files: Vec<Rec>,
-}
-
-/// What Add put in, written before it is put in (`AREA\added\<id>.json`): what Undo may move out again.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-struct Record {
-    format: u32,
-    title: String,
-    container: String,
-    version: String,
-    /// The new version's folder, relative to the title's data folder.
-    at: String,
-    /// The folder the one move put in: the version's, or the first of the folders above it Add made too.
-    top: String,
-    /// Every file under `top`, relative to the title's data folder.
-    files: Vec<Rec>,
-    /// The backup made before it.
-    backup: String,
-    /// The container's entries when the number was chosen (empty: a new container).
-    before: Vec<String>,
-    slot: Option<Slot>,
-    /// The folder Add made and moved in (`top`), as its volume knows it: Undo moves that folder or none.
-    volume: u32,
-    index: u64,
 }
 
 // ---- messages ----
@@ -257,11 +242,15 @@ fn valid_title(t: &str) -> bool {
     (1..=16).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// An id of a backup or record made here (`yyyyMMdd-HHmmss`, then `-<n>`).
-fn valid_id(id: &str) -> bool {
-    (15..=24).contains(&id.len())
-        && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-        && id.as_bytes().get(8) == Some(&b'-')
+/// An id of a backup made here for `title` (`<title>-yyyyMMdd-HHmmss`, then `-<n>`): another title's never passes.
+fn valid_id(id: &str, title: &str) -> bool {
+    let Some(stamp) = id.strip_prefix(title).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    (15..=18).contains(&stamp.len())
+        && stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && stamp.as_bytes().get(8) == Some(&b'-')
+        && !stamp.ends_with('-')
 }
 
 fn title_dir(root: &Path, title: &str) -> R<PathBuf> {
@@ -327,6 +316,36 @@ fn engine_version(entry: &str) -> Option<u64> {
         return None;
     }
     entry.strip_prefix('v')?.parse::<u64>().ok()
+}
+
+/// `xgamesave::decode`: the container name an old-layout folder (no `~`) stands for; None for other folders.
+fn engine_decode(file: &str) -> Option<String> {
+    if file.contains('.') || file.contains('~') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut bytes = file.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The slot a story container's folder is for (`SARC0001` of `SARC0001~<hash>`).
+fn base_name(container: &str) -> &str {
+    container.split_once('~').map_or(container, |(n, _)| n)
+}
+
+/// Whether a story save's header is the slot its folder is for: the same slot, and the autosave only in the
+/// autosave's folder.
+fn slot_agrees(container: &str, s: &Slot) -> bool {
+    let name = base_name(container);
+    s.slot == name && s.autosave == (name == "SARC0015")
 }
 
 fn is_story(name: &str) -> bool {
@@ -459,10 +478,11 @@ fn walk_dir(
 
 /// Whether every name of the file `p` is in a version folder of the same container as `p` itself.
 fn links_are_siblings(p: &Path) -> F<bool> {
+    // The container folder a name lies in, when it lies in one of its versions (`v<n>`) and nowhere else.
     let grand = |s: &str| -> Option<String> {
         let mut it = s.rsplitn(3, '\\');
         it.next()?;
-        it.next()?;
+        engine_version(it.next()?)?;
         Some(it.next()?.to_lowercase())
     };
     // Both as the volume names them (no drive, long names): the same container folder, exactly.
@@ -758,6 +778,7 @@ struct Source {
     tree: Tree,
     shown: String,
     _held: Option<safefs::Pin>,
+    _backup: Option<Held>,
 }
 
 fn open_source(root: &Path, title: &str, tdir: &Path, kind: &str, from: &str) -> R<Source> {
@@ -779,6 +800,7 @@ fn open_source(root: &Path, title: &str, tdir: &Path, kind: &str, from: &str) ->
                 shown: p.display().to_string(),
                 tree: Tree::Dir(p),
                 _held: Some(held),
+                _backup: None,
             })
         }
         "zip" => {
@@ -796,25 +818,18 @@ fn open_source(root: &Path, title: &str, tdir: &Path, kind: &str, from: &str) ->
                 shown: p.display().to_string(),
                 tree: Tree::Zip(read_zip(&raw, &p)?),
                 _held: Some(held),
+                _backup: None,
             })
         }
         "backup" => {
-            if !valid_id(from) {
-                return Err(tr!("savesafe.no_backup", id = from));
-            }
+            // Read whole and checked as Add checks it, and held while it is compared.
+            let (_, held) = verify_backup(tdir, title, from)?;
             let dir = tdir.join(AREA).join(from);
-            let held = safefs::pin(&dir).map_err(|e| {
-                if e.not_found() {
-                    tr!("savesafe.no_backup", id = from)
-                } else {
-                    why(e)
-                }
-            })?;
-            verify_backup(tdir, from)?;
             Ok(Source {
                 shown: dir.display().to_string(),
                 tree: Tree::Dir(dir),
-                _held: Some(held),
+                _held: None,
+                _backup: Some(held),
             })
         }
         _ => Err(tr!("savesafe.bad_kind", kind = kind)),
@@ -908,6 +923,7 @@ fn read_zip(raw: &[u8], p: &Path) -> R<BTreeMap<String, Vec<u8>>> {
         )));
     }
     let mut seen = BTreeSet::new();
+    let mut files = BTreeSet::new();
     let mut declared = 0u64;
     for i in 0..a.len() {
         let e = a.by_index_raw(i).map_err(|_| broken())?;
@@ -919,12 +935,36 @@ fn read_zip(raw: &[u8], p: &Path) -> R<BTreeMap<String, Vec<u8>>> {
             .trim_end_matches('/')
             .to_uppercase()
             .to_lowercase();
-        if link || bad_zip_name(e.name()) || !seen.insert(key) {
+        // Bounded as a folder walked is: so deep at most, and names no longer than Windows keeps.
+        let deep = key.split('/').count() > MAX_DEPTH || key.len() > 1024;
+        if link || deep || bad_zip_name(e.name()) || !seen.insert(key.clone()) {
             return Err(bad(e.name()));
+        }
+        if !e.is_dir() {
+            files.insert(key);
         }
     }
     if declared > ZIP_MAX {
         return Err(tr!("savesafe.zip_too_big", path = p.display()));
+    }
+    // Every folder the names imply, with them: bounded too, and no file's name is also a folder on another entry's
+    // path (folders named on their own included).
+    let mut implied = BTreeSet::new();
+    let mut path_bytes = 0usize;
+    for k in &seen {
+        let mut acc = String::new();
+        for c in k.split('/') {
+            if !acc.is_empty() && files.contains(&acc) {
+                return Err(bad(k));
+            }
+            acc = sub(&acc, c);
+            if implied.insert(acc.clone()) {
+                path_bytes += acc.len();
+            }
+        }
+        if implied.len() > MAX_ENTRIES || path_bytes > (1 << 20) {
+            return Err(tr!("savesafe.zip_too_big", path = p.display()));
+        }
     }
     let mut out = BTreeMap::new();
     let mut left = ZIP_MAX;
@@ -945,22 +985,159 @@ fn read_zip(raw: &[u8], p: &Path) -> R<BTreeMap<String, Vec<u8>>> {
         left -= data.len() as u64;
         out.insert(name, data);
     }
-    // A file's name is not also a folder on another entry's path.
-    let keys: BTreeSet<String> = out.keys().map(|k| k.to_lowercase()).collect();
-    for k in out.keys() {
-        let mut acc = String::new();
-        for c in parent_rel(k).split('/').filter(|c| !c.is_empty()) {
-            acc = sub(&acc, &c.to_lowercase());
-            if keys.contains(&acc) {
-                return Err(bad(k));
-            }
-        }
-    }
     Ok(out)
 }
 
 fn fetch_entries() -> usize {
     crate::fetch::SAVE_ENTRIES
+}
+
+// ---- the gate and the title ----
+
+/// Whether Compare, Back up or Add may run now. It only refuses, and touches nothing: while an install waits to be
+/// completed or rolled back, while a Tune runs or its copy waits to be put back, or (`game_runs`, for what changes
+/// the saves) while the game runs. What is pending is left for the part of the launcher it belongs to.
+pub fn gate(root: &Path, game_runs: bool) -> R<()> {
+    if taken(&root.join(".vicity-pending")) {
+        return Err(tr!("savesafe.install_pending"));
+    }
+    if crate::tune::pending(root) {
+        return Err(tr!("main.tune_pending"));
+    }
+    if held_elsewhere(&crate::tune::work_dir(root).join("lock")) {
+        return Err(tr!("main.tune_running"));
+    }
+    if game_runs {
+        return Err(tr!("main.saves.game"));
+    }
+    Ok(())
+}
+
+/// Whether another handle holds `lock` without sharing (opened here for reading only: nothing is written).
+fn held_elsewhere(lock: &Path) -> bool {
+    if !taken(lock) {
+        return false;
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+    }
+    o.open(lock).is_err()
+}
+
+/// The title's data folder, when it is `dest`, the folder the confirmation showed (Windows ignores letter case);
+/// else refused: what the player agreed to is what is changed, or nothing is.
+fn bound(root: &Path, title: &str, dest: &str) -> R<PathBuf> {
+    let tdir = title_dir(root, title)?;
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    if norm(dest) != norm(&tdir.display().to_string()) {
+        return Err(tr!(
+            "savesafe.not_this_title",
+            title = title,
+            dest = dest,
+            here = tdir.display()
+        ));
+    }
+    Ok(tdir)
+}
+
+// ---- holding what was checked ----
+
+/// Files as read: each with its bytes.
+type Files = Vec<(Rec, Vec<u8>)>;
+
+/// Folders and files held open (no delete sharing; files shared for reading only): until dropped nothing of them
+/// is written, renamed or removed.
+#[derive(Default)]
+struct Held {
+    _pins: Vec<safefs::Pin>,
+    _handles: Vec<safefs::Handle>,
+}
+
+fn no_streams(p: &Path) -> R<()> {
+    let s = safefs::named_streams(p).map_err(why)?;
+    if s.is_empty() {
+        Ok(())
+    } else {
+        Err(tr!(
+            "savesafe.streams",
+            path = p.display(),
+            names = s.join(", ")
+        ))
+    }
+}
+
+/// Every file under `base` (only below the top folders `tops`; empty: all) read and held open, with every folder
+/// they lie in, then each held folder listed again: what is held is what was read, or it fails. `siblings(rel)`:
+/// that file may share its data with other versions of its container (see [`Tree::read`]); any other second name
+/// is refused, as are named streams. The caller holds `base`.
+fn hold_tree(base: &Path, tops: &[&str], siblings: &dyn Fn(&str) -> bool) -> R<(Files, Held)> {
+    let top_ok = |name: &str| tops.is_empty() || tops.iter().any(|t| t.eq_ignore_ascii_case(name));
+    let skip = |parent: &str, name: &str| parent.is_empty() && !top_ok(name);
+    let ents: Vec<Ent> = Tree::Dir(base.to_path_buf())
+        .walk(&skip)?
+        .into_iter()
+        .filter(|e| top_ok(e.rel.split('/').next().unwrap_or("")))
+        .collect();
+    let mut held = Held::default();
+    for e in ents.iter().filter(|e| e.dir) {
+        let p = join(base, &e.rel);
+        held._handles
+            .push(safefs::open_dir(&p, false).map_err(why)?);
+        no_streams(&p)?;
+    }
+    let mut out = Vec::new();
+    for e in ents.iter().filter(|e| !e.dir) {
+        let p = join(base, &e.rel);
+        let (data, h) = safefs::hold_file(&p, MAX_FILE).map_err(why)?;
+        if h.info.links > 1 && !(siblings(&e.rel) && links_are_siblings(&p).map_err(why)?) {
+            return Err(why(Fail::HardLinked(p)));
+        }
+        no_streams(&p)?;
+        held._handles.push(h);
+        out.push((
+            Rec {
+                path: e.rel.clone(),
+                size: data.len() as u64,
+                sha256: sha(&data),
+            },
+            data,
+        ));
+    }
+    // Listed again now that all is held: nothing came or went between the walk and the holding.
+    let folders =
+        std::iter::once(String::new()).chain(ents.iter().filter(|e| e.dir).map(|e| e.rel.clone()));
+    for f in folders {
+        let mut was: Vec<(String, bool)> = ents
+            .iter()
+            .filter(|e| parent_rel(&e.rel) == f && e.rel.len() > f.len())
+            .map(|e| (leaf(&e.rel).to_owned(), e.dir))
+            .collect();
+        let mut now: Vec<(String, bool)> = safefs::list(&join(base, &f))
+            .map_err(why)?
+            .into_iter()
+            .filter(|(n, _)| !f.is_empty() || top_ok(n))
+            .collect();
+        was.sort();
+        now.sort();
+        if was != now {
+            return Err(tr!("savesafe.changed", path = join(base, &f).display()));
+        }
+    }
+    out.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    Ok((out, held))
+}
+
+/// The title's saves and storage, read and held (see [`hold_tree`]).
+fn hold_live(tdir: &Path) -> R<(Files, Held)> {
+    hold_tree(tdir, &["saves", "storage"], &|rel| {
+        rel.split('/')
+            .next()
+            .is_some_and(|t| t.eq_ignore_ascii_case("saves"))
+    })
 }
 
 // ---- Compare ----
@@ -979,27 +1156,55 @@ fn read_here(tdir: &Path) -> R<(safefs::Pin, Tree, Scan)> {
     Ok((held, tree, sc))
 }
 
-/// Where a container `name` the saves do not have yet would go: beside the containers there (one folder), else
-/// where the source keeps it if that is the game's layout (`<user>\<configuration>`). None: not known.
-fn new_parent(here: &Scan, there_at: &str) -> Option<String> {
+/// Whether a configuration folder's name is one the game makes (`xgamesave::file_name` of the id).
+fn engine_config(name: &str) -> bool {
+    !name.is_empty() && engine_file_name(name) == name
+}
+
+/// Whether a container's folder (relative to the title's data folder) is where the game keeps containers: under
+/// the only user's folder, in a configuration's (`saves\<user>\<configuration>\<container>`).
+fn engine_place(at: &str) -> bool {
+    let parts: Vec<&str> = at.split('/').collect();
+    parts.len() == 4 && parts[0] == "saves" && parts[1] == ENGINE_USER && engine_config(parts[2])
+}
+
+/// A user's folder name other than the game's one user on the source's path to a container (another account's
+/// saves).
+fn other_user(there_at: &str) -> Option<&str> {
+    there_at.split('/').find(|c| {
+        c.len() == 16
+            && c.bytes().all(|b| b.is_ascii_hexdigit())
+            && !c.eq_ignore_ascii_case(ENGINE_USER)
+    })
+}
+
+/// Where a container the saves do not have yet goes: beside the containers there (one configuration folder of the
+/// one user), else the configuration the source keeps it in (under that user), else the one configuration folder
+/// the user's folder holds. None: not known.
+fn new_parent(tdir: &Path, here: &Scan, there_at: &str) -> R<Option<String>> {
     let parents: BTreeSet<String> = here
         .conts
         .values()
         .map(|c| parent_rel(&c.at).to_owned())
         .collect();
+    let fits = |p: &str| engine_place(&sub(p, "x"));
     match parents.len() {
-        1 => parents.into_iter().next(),
+        1 => Ok(parents.into_iter().next().filter(|p| fits(p))),
         0 => {
             let parts: Vec<&str> = there_at.split('/').collect();
-            if parts.len() < 3 {
-                return None;
+            if parts.len() >= 3 && parts[parts.len() - 3].eq_ignore_ascii_case(ENGINE_USER) {
+                let p = format!("saves/{ENGINE_USER}/{}", parts[parts.len() - 2]);
+                return Ok(fits(&p).then_some(p));
             }
-            let (user, config) = (parts[parts.len() - 3], parts[parts.len() - 2]);
-            let ok_user = user.len() == 16 && user.bytes().all(|b| b.is_ascii_hexdigit());
-            let ok_config = !config.is_empty() && engine_file_name(config) == config;
-            (ok_user && ok_config).then(|| format!("saves/{}/{config}", user.to_ascii_uppercase()))
+            let configs: Vec<String> = listing(tdir, &format!("saves/{ENGINE_USER}"))?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(n, d)| *d && engine_config(n))
+                .map(|(n, _)| format!("saves/{ENGINE_USER}/{n}"))
+                .collect();
+            Ok((configs.len() == 1).then(|| configs[0].clone()))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -1093,43 +1298,58 @@ fn plan(root: &Path, title: &str, kind: &str, from: &str) -> R<(Preview, Vec<Slo
         let mut add_plan: Option<SlotPlan> = None;
         let mut new_version = None;
         let mut drops = Vec::new();
-        let reason = (|| -> String {
+        let reason = (|| -> R<String> {
             let Some(t) = t else {
-                return tr!("savesafe.slot_only_here");
+                return Ok(tr!("savesafe.slot_only_here"));
             };
             let Some(tv) = &tv else {
-                return tr!("savesafe.slot_no_version");
+                return Ok(tr!("savesafe.slot_no_version"));
             };
             if let Some(b) = &tv.bad {
-                return tr!("savesafe.slot_source_bad", why = b);
+                return Ok(tr!("savesafe.slot_source_bad", why = b));
             }
             if state == State::Same {
-                return tr!("savesafe.slot_same");
+                return Ok(tr!("savesafe.slot_same"));
             }
             if case_clash {
-                return tr!(
+                return Ok(tr!(
                     "savesafe.case_clash",
                     here = h.map(|c| c.name.as_str()).unwrap_or(""),
                     there = t.name
-                );
+                ));
+            }
+            // The source as the game writes it: its own user, its versions named one way each, and a header that
+            // is the slot its folder is for.
+            if let Some(u) = other_user(&t.at) {
+                return Ok(tr!("savesafe.other_user", user = u));
+            }
+            let tvs = versions(t);
+            if let Some((n, _)) = tvs.iter().find(|(n, x)| *n != format!("v{x}")) {
+                return Ok(tr!("savesafe.source_odd_version", version = n));
+            }
+            if !tv.slot.as_ref().is_some_and(|s| slot_agrees(&t.name, s)) {
+                return Ok(tr!("savesafe.slot_mismatch", name = base_name(&t.name)));
             }
             let (at, exists, number, before) = match h {
                 Some(h) => {
+                    if !engine_place(&h.at) {
+                        return Ok(tr!("savesafe.not_engine_place", path = h.at));
+                    }
                     let vs = versions(h);
                     if let Some((n, _)) = vs.iter().find(|(n, x)| *n != format!("v{x}")) {
-                        return tr!("savesafe.odd_version", version = n);
+                        return Ok(tr!("savesafe.odd_version", version = n));
                     }
                     let nums: BTreeSet<u64> = vs.iter().map(|v| v.1).collect();
                     if nums.len() != vs.len() {
-                        return tr!(
+                        return Ok(tr!(
                             "savesafe.version_twice",
                             version = vs.last().map_or(0, |v| v.1)
-                        );
+                        ));
                     }
                     // (The game numbers its next save one above: that one must fit too.)
                     let next = vs.last().map_or(Some(1), |v| v.1.checked_add(1));
                     let Some(next) = next.filter(|n| *n < u64::MAX) else {
-                        return tr!("savesafe.version_full");
+                        return Ok(tr!("savesafe.version_full"));
                     };
                     drops = vs.iter().map(|v| v.0.clone()).collect();
                     (
@@ -1140,12 +1360,23 @@ fn plan(root: &Path, title: &str, kind: &str, from: &str) -> R<(Preview, Vec<Slo
                     )
                 }
                 None => {
-                    let Some(parent) = new_parent(&here, &t.at) else {
-                        return tr!("savesafe.no_place");
+                    let Some(parent) = new_parent(&tdir, &here, &t.at)? else {
+                        return Ok(tr!("savesafe.no_place"));
                     };
                     (sub(&parent, &t.name), false, 1, Vec::new())
                 }
             };
+            // A folder of this slot in the game's old layout beside it: the game would convert it, or remove it
+            // once a version in the new one is there.
+            let old: Vec<String> = listing(&tdir, parent_rel(&at))?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(n, d)| *d && engine_decode(n).as_deref() == Some(base_name(&t.name)))
+                .map(|(n, _)| n)
+                .collect();
+            if let Some(o) = old.first() {
+                return Ok(tr!("savesafe.old_layout", path = sub(parent_rel(&at), o)));
+            }
             new_version = Some(format!("v{number}"));
             add_plan = Some(SlotPlan {
                 container: t.name.clone(),
@@ -1156,7 +1387,7 @@ fn plan(root: &Path, title: &str, kind: &str, from: &str) -> R<(Preview, Vec<Slo
                 number,
                 before,
             });
-            if drops.is_empty() {
+            Ok(if drops.is_empty() {
                 tr!("savesafe.slot_add_new", version = format!("v{number}"))
             } else {
                 tr!(
@@ -1164,9 +1395,9 @@ fn plan(root: &Path, title: &str, kind: &str, from: &str) -> R<(Preview, Vec<Slo
                     version = format!("v{number}"),
                     old = drops.join(", ")
                 )
-            }
-        })();
-        token.update(format!("S {name} {}\n", add_plan.is_some()));
+            })
+        })()?;
+        token.update(format!("S {name} {} {reason}\n", add_plan.is_some()));
         slots.push(SlotDiff {
             container: name,
             state,
@@ -1220,36 +1451,6 @@ fn plan(root: &Path, title: &str, kind: &str, from: &str) -> R<(Preview, Vec<Slo
 
 // ---- Back up ----
 
-/// The title's saves and storage, every file read (`siblings` links allowed only inside a container).
-fn current_files(tdir: &Path) -> R<Vec<(Rec, Vec<u8>)>> {
-    let tree = Tree::Dir(tdir.to_path_buf());
-    let skip = |parent: &str, name: &str| {
-        parent.is_empty()
-            && !(name.eq_ignore_ascii_case("saves") || name.eq_ignore_ascii_case("storage"))
-    };
-    let mut out = Vec::new();
-    for e in tree.walk(&skip)? {
-        let top = e.rel.split('/').next().unwrap_or("");
-        if e.dir
-            || !e.rel.contains('/')
-            || !(top.eq_ignore_ascii_case("saves") || top.eq_ignore_ascii_case("storage"))
-        {
-            continue;
-        }
-        let data = tree.read(&e.rel, top.eq_ignore_ascii_case("saves"))?;
-        out.push((
-            Rec {
-                path: e.rel.clone(),
-                size: data.len() as u64,
-                sha256: sha(&data),
-            },
-            data,
-        ));
-    }
-    out.sort_by(|a, b| a.0.path.cmp(&b.0.path));
-    Ok(out)
-}
-
 /// The folder `p`: there, or made (then opened again without delete access, as every other folder held here).
 fn ensure_dir(p: &Path) -> R<safefs::Handle> {
     match safefs::open_dir(p, false) {
@@ -1265,22 +1466,14 @@ fn ensure_dir(p: &Path) -> R<safefs::Handle> {
     }
 }
 
-/// `AREA\ADDED` (the records of Add) in the title's data folder, there or made, held with `AREA`.
-fn area(tdir: &Path) -> R<(PathBuf, Vec<safefs::Handle>)> {
-    let p = tdir.join(AREA);
-    let mut held = vec![ensure_dir(&p)?];
-    held.push(ensure_dir(&p.join(ADDED))?);
-    Ok((p.join(ADDED), held))
-}
-
 /// Whether anything (a link included) has the name `p`.
 fn taken(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
-/// An id from the time now for which none of the names `<dir>\<id><suffix>` is taken.
-fn free_id(names: &[(&Path, &str)]) -> R<String> {
-    let stamp = crate::start::stamp();
+/// An id `<title>-<time now>` for which none of the names `<dir>\<id><suffix>` is taken.
+fn free_id(title: &str, names: &[(&Path, &str)]) -> R<String> {
+    let stamp = format!("{title}-{}", crate::start::stamp());
     for n in 1..=99 {
         let id = if n == 1 {
             stamp.clone()
@@ -1316,8 +1509,9 @@ fn make_dirs(base: &Path, rel: &str, made: &mut BTreeMap<String, safefs::Handle>
     Ok(())
 }
 
-pub fn backup(root: &Path, title: &str) -> R<SafeBackup> {
-    let tdir = title_dir(root, title)?;
+/// A new backup of the title's saves and storage. `dest`: the title's folder as the player was shown it.
+pub fn backup(root: &Path, title: &str, dest: &str) -> R<SafeBackup> {
+    let tdir = bound(root, title, dest)?;
     let _held = safefs::pin(&tdir).map_err(|e| {
         if e.not_found() {
             tr!("savesafe.no_title_dir", path = tdir.display())
@@ -1325,11 +1519,14 @@ pub fn backup(root: &Path, title: &str) -> R<SafeBackup> {
             why(e)
         }
     })?;
-    let files = current_files(&tdir)?;
-    // (The records' folder too: one Add will need, refused now when it is a link, before anything is written.)
-    let (_, _area_held) = area(&tdir)?;
+    // Held while they are copied: what the backup holds is what the saves held.
+    let (files, _live) = hold_live(&tdir)?;
+    if files.is_empty() {
+        return Err(tr!("savesafe.nothing_to_back_up", path = tdir.display()));
+    }
     let area = tdir.join(AREA);
-    let id = free_id(&[(&area, ""), (&area, PART)])?;
+    let _area_held = ensure_dir(&area)?;
+    let id = free_id(title, &[(&area, ""), (&area, PART), (&area, ADD_PART)])?;
     let part = area.join(format!("{id}{PART}"));
     let made_err = |e: Fail| {
         tr!(
@@ -1352,18 +1549,20 @@ pub fn backup(root: &Path, title: &str) -> R<SafeBackup> {
         };
         let text = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
         safefs::create_file_new(&part.join(MANIFEST), &text).map_err(made_err)?;
-        // Read back whole, as the backup will be read: what is there is exactly what was copied.
-        check_files(&part, &want(&manifest.files, ""), false, &[MANIFEST]).map_err(|what| {
-            tr!(
-                "savesafe.backup_damaged",
-                path = part.display(),
-                what = what
-            )
-        })?;
+        // (Its folders let go: a folder with anything in it open cannot move.)
     }
+    // Read back whole, as the backup will be read: what is there is exactly what was copied.
+    let listed: Vec<Rec> = files.iter().map(|f| f.0.clone()).collect();
+    check_files(&part, &want(&listed, ""), false, &[MANIFEST]).map_err(|what| {
+        tr!(
+            "savesafe.backup_damaged",
+            path = part.display(),
+            what = what
+        )
+    })?;
     safefs::move_dir_no_replace(&top, &area.join(&id)).map_err(made_err)?;
     drop(top);
-    let recs = verify_backup(&tdir, &id)?;
+    let (recs, _) = verify_backup(&tdir, title, &id)?;
     Ok(SafeBackup {
         path: area.join(&id).display().to_string(),
         files: recs.len(),
@@ -1416,9 +1615,9 @@ fn want(files: &[Rec], top: &str) -> BTreeMap<String, Rec> {
 }
 
 /// The folder `dir` holds exactly the files `want` (relative to it; `extra` besides), each with those bytes, one
-/// name, not read-only, and no folder that holds none of them. `pinned`: each folder is held while read (a folder of
-/// the saves or a finished backup); else the caller holds every folder of it with delete access (one being made).
-/// Err: the first path that differs.
+/// name, not read-only, no named streams, and no folder that holds none of them. `pinned`: each folder is held
+/// while read (a finished folder); else the caller holds `dir` with delete access (one being made, or just moved
+/// in). Err: the first path that differs.
 fn check_files(
     dir: &Path,
     want: &BTreeMap<String, Rec>,
@@ -1450,6 +1649,10 @@ fn check_files(
     };
     let mut seen = 0;
     for e in ents {
+        let streams = safefs::named_streams(&join(dir, &e.rel)).map_err(|_| e.rel.clone())?;
+        if !streams.is_empty() {
+            return Err(e.rel);
+        }
         if e.dir {
             if !want.keys().any(|k| k.starts_with(&format!("{}/", e.rel))) {
                 return Err(e.rel);
@@ -1488,17 +1691,42 @@ fn check_files(
 /// Whether a backup manifest's path is one a backup holds: plain names under `saves` or `storage`.
 fn backed_path(path: &str) -> bool {
     let top = path.split('/').next().unwrap_or("");
-    (top == "saves" || top == "storage")
+    (top.eq_ignore_ascii_case("saves") || top.eq_ignore_ascii_case("storage"))
+        && path.split('/').count() <= MAX_DEPTH + 1
         && path.split('/').all(|c| !c.is_empty() && !bad_zip_name(c))
 }
 
-/// A backup made here, read whole and checked against its manifest; its files.
-fn verify_backup(tdir: &Path, id: &str) -> R<Vec<Rec>> {
-    if !valid_id(id) {
+/// A backup manifest read and checked before anything in it is used: this title's, the one format, files listed
+/// (each a backup's path, once, within the sizes a save has).
+fn read_manifest(raw: &[u8], title: &str) -> Result<BackupManifest, String> {
+    let m: BackupManifest = serde_json::from_slice(raw).map_err(|_| MANIFEST.to_owned())?;
+    if m.format != 1 || m.title != title || m.files.is_empty() || m.files.len() > MAX_ENTRIES {
+        return Err(MANIFEST.to_owned());
+    }
+    let mut keys = BTreeSet::new();
+    let mut total = 0u64;
+    for r in &m.files {
+        total = total.checked_add(r.size).ok_or_else(|| r.path.clone())?;
+        if r.size > MAX_FILE
+            || total > MAX_TOTAL
+            || r.sha256.len() != 64
+            || !backed_path(&r.path)
+            || !keys.insert(r.path.to_lowercase())
+        {
+            return Err(r.path.clone());
+        }
+    }
+    Ok(m)
+}
+
+/// A backup made here for `title`, read whole and checked against its manifest; its files, and the backup held
+/// (see [`Held`]) for as long as the caller keeps it.
+fn verify_backup(tdir: &Path, title: &str, id: &str) -> R<(Vec<Rec>, Held)> {
+    if !valid_id(id, title) {
         return Err(tr!("savesafe.no_backup", id = id));
     }
     let dir = tdir.join(AREA).join(id);
-    let _held = safefs::pin(&dir).map_err(|e| {
+    let pin = safefs::pin(&dir).map_err(|e| {
         if e.not_found() {
             tr!("savesafe.no_backup", id = id)
         } else {
@@ -1506,41 +1734,63 @@ fn verify_backup(tdir: &Path, id: &str) -> R<Vec<Rec>> {
         }
     })?;
     let damaged = |what: &str| tr!("savesafe.backup_damaged", path = dir.display(), what = what);
-    let (raw, info) =
-        safefs::read_file(&dir.join(MANIFEST), MAX_FILE).map_err(|_| damaged(MANIFEST))?;
-    if info.links != 1 {
+    let (files, mut held) = hold_tree(&dir, &[], &|_| false).map_err(|e| damaged(&e))?;
+    let Some((_, raw)) = files.iter().find(|(r, _)| r.path == MANIFEST) else {
         return Err(damaged(MANIFEST));
+    };
+    let m = read_manifest(raw, title).map_err(|what| damaged(&what))?;
+    let mut listed = m.files.clone();
+    listed.sort_by(|a, b| a.path.cmp(&b.path));
+    let found: Vec<Rec> = files
+        .into_iter()
+        .map(|f| f.0)
+        .filter(|r| r.path != MANIFEST)
+        .collect();
+    if found != listed {
+        let first = found
+            .iter()
+            .zip(listed.iter())
+            .find(|(a, b)| a != b)
+            .map_or_else(|| MANIFEST.to_owned(), |(a, _)| a.path.clone());
+        return Err(damaged(&first));
     }
-    let m: BackupManifest = serde_json::from_slice(&raw).map_err(|_| damaged(MANIFEST))?;
-    let mut keys = BTreeSet::new();
-    for r in &m.files {
-        if m.format != 1 || !backed_path(&r.path) || !keys.insert(r.path.to_lowercase()) {
-            return Err(damaged(&r.path));
-        }
-    }
-    check_files(&dir, &want(&m.files, ""), true, &[MANIFEST]).map_err(|what| damaged(&what))?;
-    Ok(m.files)
+    held._pins.push(pin);
+    Ok((listed, held))
 }
 
 // ---- Add ----
 
-/// Test only: called just before a version is moved in (another writer at that moment).
+/// Test only: called just before a version is sealed and moved in ("before", with the container's and the
+/// staged folder's paths) and just after it went in ("after"): another writer at that moment.
 #[cfg(test)]
-type Hook = Option<Box<dyn Fn(&Path)>>;
+type Hook = Option<Box<dyn Fn(&str, &Path, &Path)>>;
 
 thread_local! {
     #[cfg(test)]
-    static BEFORE_MOVE: std::cell::RefCell<Hook> = const { std::cell::RefCell::new(None) };
+    static HOOK: std::cell::RefCell<Hook> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-fn set_before_move(f: Hook) {
-    BEFORE_MOVE.with(|b| *b.borrow_mut() = f);
+fn set_hook(f: Hook) {
+    HOOK.with(|b| *b.borrow_mut() = f);
 }
 
+#[cfg(test)]
+fn hook(when: &str, container: &Path, staged: &Path) {
+    HOOK.with(|b| {
+        if let Some(f) = b.borrow().as_ref() {
+            f(when, container, staged);
+        }
+    });
+}
+
+/// Adds the chosen story slots as new versions. `title` and `dest` as the confirmation showed them; `token` from
+/// the compare it showed; `backup_id` the backup made for it (it must hold the saves exactly as they are).
+#[allow(clippy::too_many_arguments)]
 pub fn add(
     root: &Path,
     title: &str,
+    dest: &str,
     kind: &str,
     from: &str,
     chosen: &[String],
@@ -1550,7 +1800,7 @@ pub fn add(
     if chosen.is_empty() {
         return Err(tr!("savesafe.none_chosen"));
     }
-    let tdir = title_dir(root, title)?;
+    let tdir = bound(root, title, dest)?;
     let _held = safefs::pin(&tdir).map_err(why)?;
     let (preview, plans) = plan(root, title, kind, from)?;
     if preview.token != token {
@@ -1561,19 +1811,23 @@ pub fn add(
             return Err(tr!("savesafe.cannot_add", name = c));
         }
     }
-    // The backup holds exactly the saves and storage as they are now.
-    let backed = verify_backup(&tdir, backup_id)?;
-    let now: Vec<Rec> = current_files(&tdir)?.into_iter().map(|f| f.0).collect();
+    // The backup and the saves held from here through the last move: the backup holds exactly the saves as they
+    // are, and neither changes before the new versions are in.
+    let (backed, _backup_held) = verify_backup(&tdir, title, backup_id)?;
+    let (live, _live_held) = hold_live(&tdir)?;
+    let now: Vec<Rec> = live.into_iter().map(|f| f.0).collect();
     if now != backed {
         return Err(tr!("savesafe.backup_stale", id = backup_id));
     }
     let mut result = AddResult {
+        title: title.to_owned(),
+        dest: tdir.display().to_string(),
         added: Vec::new(),
         refused: Vec::new(),
         backup: backup_id.to_owned(),
     };
     for p in plans.iter().filter(|p| chosen.contains(&p.container)) {
-        match place(&tdir, title, p, backup_id, &backed) {
+        match place(&tdir, title, p, backup_id) {
             Ok(a) => result.added.push(a),
             Err(reason) => result.refused.push(Refused {
                 container: p.container.clone(),
@@ -1584,24 +1838,26 @@ pub fn add(
     Ok(result)
 }
 
-/// The entries of the folder `rel` under the title's data folder (none when it is not there).
-fn entries(tdir: &Path, rel: &str) -> R<Option<Vec<String>>> {
-    let dirs: Vec<&str> = rel.split('/').collect();
+/// The entries of the folder `rel` under the title's data folder, with whether each is a folder (none when it is
+/// not there).
+fn listing(tdir: &Path, rel: &str) -> R<Option<Vec<(String, bool)>>> {
+    let dirs: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
     let _held = match safefs::pin_under(tdir, &dirs) {
         Ok(h) => h,
         Err(e) if e.not_found() => return Ok(None),
         Err(e) => return Err(why(e)),
     };
-    Ok(Some(
-        safefs::list(&join(tdir, rel))
-            .map_err(why)?
-            .into_iter()
-            .map(|e| e.0)
-            .collect(),
-    ))
+    Ok(Some(safefs::list(&join(tdir, rel)).map_err(why)?))
 }
 
-fn place(tdir: &Path, title: &str, p: &SlotPlan, backup_id: &str, backed: &[Rec]) -> R<Added> {
+/// The names in the folder `rel` under the title's data folder (none when it is not there).
+fn entries(tdir: &Path, rel: &str) -> R<Option<Vec<String>>> {
+    Ok(listing(tdir, rel)?.map(|l| l.into_iter().map(|e| e.0).collect()))
+}
+
+/// One slot put in: staged in `AREA`, sealed (read whole again), moved in under a name nothing has. After the move
+/// nothing is undone: what looks different then is reported with the version ("check").
+fn place(tdir: &Path, title: &str, p: &SlotPlan, backup_id: &str) -> R<Added> {
     let version = format!("v{}", p.number);
     let at = sub(&p.at, &version);
     // The first folder of the new version's path that is not there yet: the one moved in.
@@ -1616,309 +1872,113 @@ fn place(tdir: &Path, title: &str, p: &SlotPlan, backup_id: &str, backed: &[Rec]
             }
         }
     }
-    let (records, _area_held) = area(tdir)?;
-    let base = tdir.join(AREA);
-    let id = free_id(&[(&base, ".add.part"), (&base, REMOVED), (&records, ".json")])?;
-    let part = base.join(format!("{id}.add.part"));
+    let area = tdir.join(AREA);
+    let id = free_id(title, &[(&area, ADD_PART), (&area, ""), (&area, PART)])?;
+    let part = area.join(format!("{id}{ADD_PART}"));
     let fail = |e: Fail| tr!("savesafe.add_failed", error = why(e), path = part.display());
-    // The files as the source holds them now: the ones compared.
-    let mut files = Vec::new();
+    // The files as the source held them at the compare checked again (they were read into memory then).
     let inner = at[top.len()..].trim_start_matches('/').to_owned();
+    let mut files = Vec::new();
     for (r, data) in &p.files {
         if sha(data) != r.sha256 {
             return Err(tr!("savesafe.compare_again"));
         }
         files.push((sub(&inner, &r.path), data));
     }
+    let sealed: BTreeMap<String, Rec> = files
+        .iter()
+        .map(|(rel, data)| {
+            (
+                rel.clone(),
+                Rec {
+                    path: rel.clone(),
+                    size: data.len() as u64,
+                    sha256: sha(data),
+                },
+            )
+        })
+        .collect();
     let staged = safefs::create_dir_new(&part).map_err(fail)?;
-    let mut made = BTreeMap::new();
-    for (rel, data) in &files {
-        make_dirs(&part, rel, &mut made).map_err(fail)?;
-        safefs::create_file_new(&join(&part, rel), data).map_err(fail)?;
-    }
-    let record = Record {
-        format: 1,
-        title: title.to_owned(),
-        container: p.container.clone(),
-        version: version.clone(),
-        at: at.clone(),
-        top: top.clone(),
-        files: files
-            .iter()
-            .map(|(rel, data)| Rec {
-                path: sub(&top, rel),
-                size: data.len() as u64,
-                sha256: sha(data),
-            })
-            .collect(),
-        backup: backup_id.to_owned(),
-        before: p.before.clone(),
-        slot: p.slot.clone(),
-        volume: staged.info.volume,
-        index: staged.info.index,
-    };
-    let text = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
-    safefs::create_file_new(&records.join(format!("{id}.json")), &text).map_err(fail)?;
-    // Read back before it goes in (every folder of it held since it was made).
-    check_files(&part, &want(&record.files, &top), false, &[])
-        .map_err(|what| changed(&record, &what))?;
-    drop(made);
-    // Nothing came into the container since the number was chosen.
-    let parent = parent_rel(&top).to_owned();
-    let target_held =
-        safefs::pin_under(tdir, &parent.split('/').collect::<Vec<_>>()).map_err(why)?;
-    let now = entries(tdir, &p.at)?.unwrap_or_default();
-    if now != p.before {
-        return Err(tr!("savesafe.container_changed", name = p.container));
+    {
+        let mut made = BTreeMap::new();
+        for (rel, data) in &files {
+            make_dirs(&part, rel, &mut made).map_err(fail)?;
+            safefs::create_file_new(&join(&part, rel), data).map_err(fail)?;
+        }
+        // (Its folders let go: a folder with anything in it open cannot move.)
     }
     #[cfg(test)]
-    BEFORE_MOVE.with(|b| {
-        if let Some(f) = b.borrow().as_ref() {
-            f(&join(tdir, &p.at));
-        }
-    });
+    hook("before", &join(tdir, &p.at), &part);
+    // Sealed: read whole again just before the move, while `staged` keeps anyone from renaming it. What would go in
+    // is exactly what was compared, or nothing goes in.
+    check_files(&part, &sealed, false, &[])
+        .map_err(|what| tr!("savesafe.stage_changed", what = what, path = part.display()))?;
+    // Nothing came into the container since the number was chosen.
+    let parent = parent_rel(&top).to_owned();
+    let parent_dirs: Vec<&str> = parent.split('/').filter(|c| !c.is_empty()).collect();
+    let target_held = safefs::pin_under(tdir, &parent_dirs).map_err(why)?;
+    let mut now = entries(tdir, &p.at)?.unwrap_or_default();
+    let mut before = p.before.clone();
+    now.sort();
+    before.sort();
+    if now != before {
+        return Err(tr!("savesafe.container_changed", name = p.container));
+    }
     safefs::move_dir_no_replace(&staged, &join(tdir, &top)).map_err(|e| match e {
         Fail::Exists(_) => tr!("savesafe.container_changed", name = p.container),
         e => fail(e),
     })?;
-    // In: the container holds what it held plus this version, and what it held is what the backup holds. The folder
-    // moved in stays held by `staged` (nobody renames it meanwhile), so it is read without pins of its own.
-    let ok = (|| -> R<()> {
-        check_files(&join(tdir, &top), &want(&record.files, &top), false, &[])
-            .map_err(|what| changed(&record, &what))?;
-        let mut want = p.before.clone();
-        want.push(version.clone());
-        want.sort();
-        let now: Vec<String> = if p.exists {
-            entries(tdir, &p.at)?.unwrap_or_default()
-        } else {
-            // (Inside the folder moved in: listed, not pinned.)
-            safefs::list(&join(tdir, &p.at))
-                .map_err(why)?
-                .into_iter()
-                .map(|e| e.0)
-                .collect()
-        };
-        if now != want {
-            return Err(tr!("savesafe.container_changed", name = p.container));
-        }
-        if p.exists {
-            // The container's other versions, ours left out, against the backup.
-            let tree = Tree::Dir(join(tdir, &p.at));
-            let mut held = Vec::new();
-            for e in tree.walk(&|parent, name| parent.is_empty() && name == version)? {
-                if !e.dir {
-                    let data = tree.read(&e.rel, true)?;
-                    held.push(Rec {
-                        path: sub(&p.at, &e.rel),
-                        size: data.len() as u64,
-                        sha256: sha(&data),
-                    });
-                }
-            }
-            held.sort_by(|a, b| a.path.cmp(&b.path));
-            let prefix = format!("{}/", p.at);
-            let kept: Vec<Rec> = backed
-                .iter()
-                .filter(|r| r.path.starts_with(&prefix))
-                .cloned()
-                .collect();
-            if held != kept {
-                return Err(tr!("savesafe.container_changed", name = p.container));
-            }
-        }
-        Ok(())
-    })();
-    drop(target_held);
-    if let Err(reason) = ok {
-        // Out again through the handle it went in by (kept in the backups' folder), the rest left as it is.
-        let to = tdir.join(AREA).join(format!("{id}{REMOVED}"));
-        return Err(match safefs::move_dir_no_replace(&staged, &to) {
-            Ok(()) => tr!("savesafe.add_taken_back", why = reason, path = to.display()),
-            Err(e) => tr!("savesafe.add_not_taken_back", why = reason, error = why(e)),
-        });
+    // In, and final. Looked at once more (the folder moved in still held by `staged`), only to tell.
+    #[cfg(test)]
+    hook("after", &join(tdir, &p.at), &join(tdir, &top));
+    let mut facts = Vec::new();
+    if let Err(what) = check_files(&join(tdir, &top), &sealed, false, &[]) {
+        facts.push(tr!("savesafe.fact_files", what = sub(&top, &what)));
     }
-    drop(staged);
-    Ok(added_of(
-        &id,
-        &record,
-        "active",
-        true,
-        tr!("savesafe.status_active"),
-    ))
-}
-
-fn changed(rec: &Record, what: &str) -> String {
-    tr!(
-        "savesafe.version_changed",
-        version = rec.version,
-        what = what
-    )
-}
-
-/// Moves what the record put in (`top`) out of the saves into `AREA\<id>.removed`, as one move of that folder:
-/// only the very folder Add made (the same volume and index), holding exactly the record's files.
-fn move_out(tdir: &Path, rec: &Record, id: &str) -> R<PathBuf> {
-    let to = tdir.join(AREA).join(format!("{id}{REMOVED}"));
-    let top = join(tdir, &rec.top);
-    let parent: Vec<&str> = parent_rel(&rec.top).split('/').collect();
-    let _held = safefs::pin_under(tdir, &parent).map_err(why)?;
-    let h = safefs::open_dir(&top, true).map_err(why)?;
-    if h.info.volume != rec.volume || h.info.index != rec.index {
-        return Err(changed(rec, &rec.top));
-    }
-    // Read again while held (nobody renames it now): what moves is what the record names.
-    check_files(&top, &want(&rec.files, &rec.top), false, &[])
-        .map_err(|what| changed(rec, &what))?;
-    safefs::move_dir_no_replace(&h, &to).map_err(why)?;
-    Ok(to)
-}
-
-fn added_of(id: &str, rec: &Record, status: &str, can_undo: bool, reason: String) -> Added {
-    Added {
-        id: id.to_owned(),
-        container: rec.container.clone(),
-        version: rec.version.clone(),
-        slot: rec.slot.clone(),
-        backup: rec.backup.clone(),
-        status: status.to_owned(),
-        can_undo,
-        reason,
-    }
-}
-
-// ---- Undo and the list ----
-
-/// A record of Add, read and checked to name only what Add could have made: a version folder `v<n>` of the
-/// container it names, under `saves`, and `top` that folder or one above it within the saves.
-fn read_record(tdir: &Path, title: &str, id: &str) -> R<Record> {
-    if !valid_id(id) {
-        return Err(tr!("savesafe.no_record", id = id));
-    }
-    let dir = tdir.join(AREA).join(ADDED);
-    let _held = safefs::pin(&dir).map_err(|e| {
-        if e.not_found() {
-            tr!("savesafe.no_record", id = id)
-        } else {
-            why(e)
-        }
-    })?;
-    let bad = || tr!("savesafe.bad_record", id = id);
-    let (raw, info) =
-        safefs::read_file(&dir.join(format!("{id}.json")), MAX_FILE).map_err(|e| {
-            if e.not_found() {
-                tr!("savesafe.no_record", id = id)
-            } else {
-                why(e)
-            }
-        })?;
-    if info.links != 1 {
-        return Err(bad());
-    }
-    let r: Record = serde_json::from_slice(&raw).map_err(|_| bad())?;
-    let parts: Vec<&str> = r.at.split('/').collect();
-    let n = parts.len();
-    let ok = r.format == 1
-        && r.title.eq_ignore_ascii_case(title)
-        && n >= 3
-        && parts[0] == "saves"
-        && parts.iter().all(|c| !c.is_empty() && !bad_zip_name(c))
-        && parts[n - 2] == r.container
-        && is_story(&r.container)
-        && parts[n - 1] == r.version
-        && engine_version(&r.version).is_some_and(|x| format!("v{x}") == r.version)
-        && (r.top == r.at || r.at.starts_with(&format!("{}/", r.top)))
-        && (r.top == "saves" || r.top.starts_with("saves/"))
-        && !r.files.is_empty()
-        && r.files
-            .iter()
-            .all(|f| f.path.starts_with(&format!("{}/", r.at)));
-    if !ok {
-        return Err(bad());
-    }
-    Ok(r)
-}
-
-/// Where a record's version stands now (read only): status, whether Undo may take it out, why.
-fn status(tdir: &Path, id: &str, rec: &Record) -> (String, bool, String) {
-    let cont = parent_rel(&rec.at);
-    let present = match entries(tdir, cont) {
-        Ok(Some(e)) => e,
-        Ok(None) => Vec::new(),
-        Err(e) => return ("changed".into(), false, e),
+    let mut expected = p.before.clone();
+    expected.push(version.clone());
+    expected.sort();
+    let now: Result<Vec<String>, String> = if p.exists {
+        entries(tdir, &p.at).map(Option::unwrap_or_default)
+    } else {
+        // (Inside the folder moved in: listed, not pinned.)
+        safefs::list(&join(tdir, &p.at))
+            .map(|l| l.into_iter().map(|e| e.0).collect())
+            .map_err(why)
     };
-    if !present.contains(&rec.version) {
-        return if taken(&tdir.join(AREA).join(format!("{id}{REMOVED}"))) {
-            ("gone".into(), false, tr!("savesafe.status_gone"))
-        } else if taken(&tdir.join(AREA).join(format!("{id}.add.part"))) {
-            ("notPlaced".into(), false, tr!("savesafe.status_not_placed"))
-        } else {
-            (
-                "gone".into(),
-                false,
-                tr!("savesafe.status_removed_elsewhere"),
+    match now.map(|mut n| {
+        n.sort();
+        n
+    }) {
+        Ok(now) if now == expected => {}
+        Ok(now) => facts.push(tr!("savesafe.fact_entries", entries = now.join(", "))),
+        Err(e) => facts.push(e),
+    }
+    drop(target_held);
+    drop(staged);
+    let check = !facts.is_empty();
+    Ok(Added {
+        container: p.container.clone(),
+        version: version.clone(),
+        slot: p.slot.clone(),
+        backup: backup_id.to_owned(),
+        status: if check { "check" } else { "added" }.into(),
+        message: if check {
+            tr!(
+                "savesafe.added_check",
+                version = version,
+                backup = backup_id,
+                facts = facts.join("; ")
             )
-        };
-    }
-    let mine = engine_version(&rec.version).unwrap_or(0);
-    let others: Vec<u64> = present
-        .iter()
-        .filter(|e| **e != rec.version)
-        .filter_map(|e| engine_version(e))
-        .collect();
-    if others.iter().any(|&x| x >= mine) {
-        return ("notNewest".into(), false, tr!("savesafe.status_not_newest"));
-    }
-    if let Err(what) = check_files(
-        &join(tdir, &rec.top),
-        &want(&rec.files, &rec.top),
-        true,
-        &[],
-    ) {
-        return ("changed".into(), false, changed(rec, &what));
-    }
-    // A container Add made itself goes as a whole; else an older version must stay, or the slot would be empty.
-    let made_container = rec.top != rec.at;
-    if made_container {
-        let only = present.len() == 1;
-        if !only {
-            return (
-                "changed".into(),
-                false,
-                tr!("savesafe.status_container_used"),
-            );
-        }
-        return ("active".into(), true, tr!("savesafe.status_active"));
-    }
-    if others.is_empty() {
-        return (
-            "active".into(),
-            false,
-            tr!("savesafe.status_only_version", backup = rec.backup),
-        );
-    }
-    ("active".into(), true, tr!("savesafe.status_active"))
+        } else {
+            tr!("savesafe.added_as", version = version, backup = backup_id)
+        },
+    })
 }
 
-pub fn undo(root: &Path, title: &str, id: &str) -> R<String> {
-    let tdir = title_dir(root, title)?;
-    let _held = safefs::pin(&tdir).map_err(why)?;
-    let rec = read_record(&tdir, title, id)?;
-    let (_, can, why_not) = status(&tdir, id, &rec);
-    if !can {
-        return Err(tr!("savesafe.undo_refused", why = why_not));
-    }
-    let to = move_out(&tdir, &rec, id)?;
-    Ok(tr!(
-        "savesafe.undone",
-        version = rec.version,
-        name = rec.container,
-        path = to.display()
-    ))
-}
+// ---- the list and the folder ----
 
-/// The backups, the leftovers and what Add put in, with where each stands. Only reads, sharing everything it
-/// opens (`safefs::looking`): it may run while the game does. Undo checks again without that.
+/// The backups' folder as it is (read only, sharing everything it opens: it may run while the game does).
 pub fn list(root: &Path, title: &str) -> R<SafeList> {
     safefs::looking(|| list_now(root, title))
 }
@@ -1927,10 +1987,12 @@ fn list_now(root: &Path, title: &str) -> R<SafeList> {
     let tdir = title_dir(root, title)?;
     let area = tdir.join(AREA);
     let mut out = SafeList {
+        title: title.to_owned(),
+        dest: tdir.display().to_string(),
         area: area.display().to_string(),
         backups: Vec::new(),
-        added: Vec::new(),
-        leftovers: Vec::new(),
+        unknown: Vec::new(),
+        unfinished: Vec::new(),
     };
     let _held = match safefs::pin(&area) {
         Ok(h) => h,
@@ -1941,76 +2003,72 @@ fn list_now(root: &Path, title: &str) -> R<SafeList> {
         if !dir {
             continue;
         }
-        if name.ends_with(PART) || name.ends_with(REMOVED) {
-            out.leftovers.push(name);
+        if name.ends_with(PART) {
+            out.unfinished.push(name);
             continue;
         }
-        if !valid_id(&name) {
-            continue;
-        }
-        // The list is read from the manifest (the slots from the files it names); Compare and Add check it whole.
-        let dir = area.join(&name);
-        let read = (|| -> R<SafeBackup> {
-            let _h = safefs::open_dir(&dir, false).map_err(why)?;
-            let (raw, _) = safefs::read_file(&dir.join(MANIFEST), MAX_FILE).map_err(why)?;
-            let m: BackupManifest = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-            let tree = Tree::Dir(dir.clone());
-            let mut heads = Vec::new();
-            if m.files.iter().any(|r| !backed_path(&r.path)) {
-                return Err(name.clone());
-            }
-            for r in m.files.iter().filter(|r| r.path.ends_with("/0")) {
-                if let Ok(d) = tree.read(&r.path, false) {
-                    heads.push((r.clone(), d));
-                }
-            }
-            Ok(SafeBackup {
-                id: name.clone(),
-                path: dir.display().to_string(),
-                files: m.files.len(),
-                bytes: m.files.iter().map(|r| r.size).sum(),
-                slots: slots_of(&heads),
-            })
-        })();
-        match read {
+        // What cannot be read as a backup made here for this title is unknown: never called disposable.
+        match backup_info(&area, title, &name) {
             Ok(b) => out.backups.push(b),
-            Err(_) => out.leftovers.push(name),
+            Err(_) => out.unknown.push(name),
         }
     }
     out.backups.sort_by(|a, b| b.id.cmp(&a.id));
-    if let Ok(recs) = safefs::list(&area.join(ADDED)) {
-        for (name, dir) in recs {
-            let Some(id) = name.strip_suffix(".json").filter(|_| !dir) else {
-                continue;
-            };
-            match read_record(&tdir, title, id) {
-                Ok(rec) => {
-                    let (st, can, reason) = status(&tdir, id, &rec);
-                    out.added.push(added_of(id, &rec, &st, can, reason));
-                }
-                Err(e) => {
-                    // A record cut short as it was written: that Add stopped before anything went in.
-                    let unplaced = taken(&area.join(format!("{id}.add.part")));
-                    out.added.push(Added {
-                        id: id.to_owned(),
-                        container: String::new(),
-                        version: String::new(),
-                        slot: None,
-                        backup: String::new(),
-                        status: if unplaced { "notPlaced" } else { "changed" }.into(),
-                        can_undo: false,
-                        reason: if unplaced {
-                            tr!("savesafe.status_not_placed")
-                        } else {
-                            e
-                        },
-                    })
-                }
-            }
-        }
-    }
-    out.added.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(out)
+}
+
+/// A backup as the list shows it, from its manifest (checked as Add checks it), the names of its files and its
+/// slots' first blobs. Add and Compare read it whole again.
+fn backup_info(area: &Path, title: &str, name: &str) -> R<SafeBackup> {
+    if !valid_id(name, title) {
+        return Err(tr!("savesafe.no_backup", id = name));
+    }
+    let dir = area.join(name);
+    let _h = safefs::open_dir(&dir, false).map_err(why)?;
+    let (raw, _) = safefs::read_file(&dir.join(MANIFEST), MAX_FILE).map_err(why)?;
+    let m = read_manifest(&raw, title)?;
+    let tree = Tree::Dir(dir.clone());
+    // The files there are the files listed (names only here: Add and Compare read every byte).
+    let mut there: Vec<String> = tree
+        .walk(&|_, _| false)?
+        .into_iter()
+        .filter(|e| !e.dir && e.rel != MANIFEST)
+        .map(|e| e.rel.to_lowercase())
+        .collect();
+    let mut listed: Vec<String> = m.files.iter().map(|r| r.path.to_lowercase()).collect();
+    there.sort();
+    listed.sort();
+    if there != listed {
+        return Err(tr!(
+            "savesafe.backup_damaged",
+            path = dir.display(),
+            what = MANIFEST
+        ));
+    }
+    let mut heads = Vec::new();
+    for r in m.files.iter().filter(|r| r.path.ends_with("/0")) {
+        heads.push((r.clone(), tree.read(&r.path, false)?));
+    }
+    Ok(SafeBackup {
+        id: name.to_owned(),
+        path: dir.display().to_string(),
+        files: m.files.len(),
+        bytes: m.files.iter().map(|r| r.size).sum(),
+        slots: slots_of(&heads),
+    })
+}
+
+/// The backups' folder to show the player, when it is there (it is never made for that).
+pub fn backups_folder(root: &Path, title: &str) -> R<PathBuf> {
+    let area = title_dir(root, title)?.join(AREA);
+    safefs::pin(&area).map_err(|e| {
+        if e.not_found() {
+            tr!("savesafe.no_backups_yet")
+        } else {
+            why(e)
+        }
+    })?;
+    Ok(area)
 }
 
 #[cfg(test)]

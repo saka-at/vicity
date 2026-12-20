@@ -1,4 +1,4 @@
-//! The file-system calls of Saves' Compare, Back up, Add and Undo (`savesafe`). Every change those make is one of
+//! The file-system calls of Saves' Compare, Back up and Add (`savesafe`). Every change those make is one of
 //! the three functions marked CHANGE here, and nothing else in the launcher calls them:
 //!
 //! - [`create_dir_new`]: a new folder where nothing is (`CreateDirectoryW`).
@@ -209,6 +209,17 @@ pub fn read_file(p: &Path, max: u64) -> F<(Vec<u8>, Info)> {
     } else {
         imp::SHARE_READ
     };
+    let (data, h) = read_open(p, max, share)?;
+    Ok((data, h.info))
+}
+
+/// [`read_file`] with the file kept open: until the handle is dropped nobody writes, renames or removes it (it is
+/// shared for reading only). What was read stays what is there.
+pub fn hold_file(p: &Path, max: u64) -> F<(Vec<u8>, Handle)> {
+    read_open(p, max, imp::SHARE_READ)
+}
+
+fn read_open(p: &Path, max: u64, share: u32) -> F<(Vec<u8>, Handle)> {
     let f = imp::open(p, imp::READ, share, imp::OPEN_EXISTING, 0)?;
     let info = imp::info(&f, p)?;
     if info.reparse() {
@@ -224,7 +235,20 @@ pub fn read_file(p: &Path, max: u64) -> F<(Vec<u8>, Info)> {
     if data.len() as u64 != info.size {
         return Err(Fail::Changed(p.to_path_buf()));
     }
-    Ok((data, info))
+    Ok((
+        data,
+        Handle {
+            file: f,
+            info,
+            path: p.to_path_buf(),
+        },
+    ))
+}
+
+/// The named data streams of the file or folder `p` (`:name:$DATA`), its own data aside. A copy would leave them
+/// out, so what has any is refused where it matters.
+pub fn named_streams(p: &Path) -> F<Vec<String>> {
+    imp::streams(p)
 }
 
 /// The name of the file `p` and all its names (hard links, itself among them), each as the volume knows it
@@ -465,6 +489,54 @@ mod imp {
         Ok(())
     }
 
+    pub fn streams(p: &Path) -> F<Vec<String>> {
+        let w = plain(p)?;
+        let mut data = fs::WIN32_FIND_STREAM_DATA::default();
+        let eof = |e: &io::Error| e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32);
+        // SAFETY: `w` is NUL-terminated; `data` is the struct this level fills.
+        let h = unsafe {
+            fs::FindFirstStreamW(
+                w.as_ptr(),
+                fs::FindStreamInfoStandard,
+                std::ptr::addr_of_mut!(data).cast(),
+                0,
+            )
+        };
+        let mut out = Vec::new();
+        if h == INVALID_HANDLE_VALUE {
+            // (A folder without streams has none at all to list.)
+            let e = io::Error::last_os_error();
+            return if eof(&e) {
+                Ok(out)
+            } else {
+                Err(Fail::Io(p.to_path_buf(), e))
+            };
+        }
+        let done = loop {
+            let n = data
+                .cStreamName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.cStreamName.len());
+            let name = String::from_utf16_lossy(&data.cStreamName[..n]);
+            if name != "::$DATA" {
+                out.push(name);
+            }
+            // SAFETY: the search handle opened above and the same struct.
+            if unsafe { fs::FindNextStreamW(h, std::ptr::addr_of_mut!(data).cast()) } == 0 {
+                let e = io::Error::last_os_error();
+                break if eof(&e) {
+                    Ok(out)
+                } else {
+                    Err(Fail::Io(p.to_path_buf(), e))
+                };
+            }
+        };
+        // SAFETY: the search handle opened above.
+        unsafe { fs::FindClose(h) };
+        done
+    }
+
     pub fn final_name(f: &File, p: &Path) -> F<String> {
         let mut buf = vec![0u16; 1024];
         loop {
@@ -566,6 +638,9 @@ mod imp {
         Err(no(to))
     }
     pub fn final_name(_: &File, p: &Path) -> F<String> {
+        Err(no(p))
+    }
+    pub fn streams(p: &Path) -> F<Vec<String>> {
         Err(no(p))
     }
     pub fn link_names(p: &Path) -> F<Vec<String>> {
