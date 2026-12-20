@@ -152,6 +152,8 @@ pub mod conv {
         partitions: usize,
         work: Vec<C>,
         acc: Vec<C>,
+        /// The unscaled tail of the previous inverse transform.
+        overlap: Vec<f32>,
     }
 
     impl Convolver {
@@ -169,6 +171,7 @@ pub mod conv {
                 partitions,
                 work: vec![(0.0, 0.0); N],
                 acc: vec![(0.0, 0.0); BLOCK],
+                overlap: vec![0.0; BLOCK],
             })
         }
 
@@ -209,14 +212,139 @@ pub mod conv {
             }
             fft.run(work, true);
 
+            // The input is zero-padded, so add the previous transform's
+            // tail to this head before applying this output block's gain.
             let scale = 2.0 / N as f32;
             let [g0, g1] = gains;
             for (i, out) in output[..BLOCK].iter_mut().enumerate() {
                 let g = g0 + (g1 - g0) * i as f32 / BLOCK as f32;
-                *out = work[BLOCK + i].0 * scale * g;
+                *out = (work[i].0 + self.overlap[i]) * scale * g;
+                self.overlap[i] = work[BLOCK + i].0;
             }
             self.pos = (self.pos + 1) % self.partitions;
         }
+    }
+}
+
+#[cfg(test)]
+mod conv_tests {
+    use super::conv::{BLOCK, Convolver};
+
+    const N: usize = 2 * BLOCK;
+
+    // Equal adjacent taps cancel the intentionally omitted Nyquist bin.
+    // Encode half-amplitude bins to preserve the existing 2/N convention.
+    fn spectrum(taps: &[(usize, f32)], parts: usize) -> Vec<f32> {
+        let mut h = vec![0.0; parts * N];
+        for p in 0..parts {
+            for k in 0..BLOCK {
+                let (mut re, mut im) = (0.0, 0.0);
+                for &(at, a) in taps {
+                    if at / BLOCK == p {
+                        let phase =
+                            -2.0 * std::f64::consts::PI * (k * (at % BLOCK)) as f64 / N as f64;
+                        re += phase.cos() * a as f64 * 0.5;
+                        im += phase.sin() * a as f64 * 0.5;
+                    }
+                }
+                h[p * N + 2 * k] = re as f32;
+                h[p * N + 2 * k + 1] = im as f32;
+            }
+        }
+        h
+    }
+
+    fn check_fir(
+        taps: &[(usize, f32)],
+        impulses: &[(usize, f32)],
+        parts: usize,
+        blocks: usize,
+        varied: bool,
+    ) {
+        let mut c = Convolver::new(&spectrum(taps, parts)).unwrap();
+        let mut expect = vec![0.0; blocks * BLOCK];
+        for &(i, a) in impulses {
+            for &(j, b) in taps {
+                if i + j < expect.len() {
+                    expect[i + j] += a * b;
+                }
+            }
+        }
+        for n in 0..blocks {
+            let gains = if varied {
+                if n == 1 {
+                    [0.0, 0.0]
+                } else {
+                    [0.25 + (n % 4) as f32 * 0.125, 0.75 - (n % 4) as f32 * 0.125]
+                }
+            } else {
+                [1.0, 1.0]
+            };
+            let mut input = [0.0; BLOCK];
+            for &(i, a) in impulses {
+                if i / BLOCK == n {
+                    input[i % BLOCK] = a;
+                }
+            }
+            let mut out = [0.0; BLOCK];
+            c.process(&input, gains, &mut out);
+            for (i, &sample) in out.iter().enumerate() {
+                let index = n * BLOCK + i;
+                let [lo, hi] = gains;
+                let target = expect[index] * (lo + (hi - lo) * i as f32 / BLOCK as f32);
+                assert!(
+                    (sample - target).abs() <= 2e-5,
+                    "sample {index}: {sample} vs {target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn places_a_tail_in_the_next_block() {
+        check_fir(&[(300, 0.25), (301, 0.25)], &[(900, 1.0)], 1, 3, false);
+    }
+
+    #[test]
+    fn matches_direct_fir_after_partition_wrap_and_muted_block() {
+        check_fir(
+            &[
+                (0, 0.5),
+                (1, 0.5),
+                (520, -0.125),
+                (521, -0.125),
+                (1088, 0.25),
+                (1089, 0.25),
+                (3942, -0.0625),
+                (3943, -0.0625),
+            ],
+            &[
+                (17, 1.0),
+                (970, -0.25),
+                (1024, 0.5),
+                (1131, 0.125),
+                (2046, -1.0),
+                (3012, 0.25),
+            ],
+            4,
+            8,
+            true,
+        );
+    }
+
+    #[test]
+    fn a_new_stream_does_not_inherit_the_previous_tail() {
+        let h = spectrum(&[(300, 0.25), (301, 0.25)], 1);
+        let mut out = [0.0; BLOCK];
+        let mut input = [0.0; BLOCK];
+        input[900] = 1.0;
+        Convolver::new(&h)
+            .unwrap()
+            .process(&input, [1.0; 2], &mut out);
+        Convolver::new(&h)
+            .unwrap()
+            .process(&[0.0; BLOCK], [1.0; 2], &mut out);
+        assert!(out.iter().all(|sample| *sample == 0.0));
     }
 }
 
