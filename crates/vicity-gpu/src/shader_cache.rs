@@ -7,7 +7,8 @@
 //! through a rebuild, and a rule by hash edited, added or removed translates
 //! again only the programs it applies to. Entries go through
 //! `vicity-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
+//! atomically. An unreadable entry is a miss. Failure to save a valid
+//! translation leaves it available to the caller in memory.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
@@ -15,9 +16,9 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use vicity_pipeline::{Cache, CacheKey, Converter};
+use vicity_pipeline::{Cache, CacheKey};
 use vicity_shader::emit::{HostShader, StaticSampler, UserData};
 use vicity_shader::resource::RootIndexedView;
 use vicity_shader::{HwStage, RootType};
@@ -25,6 +26,7 @@ use vicity_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 mod stage_keys {
@@ -34,43 +36,209 @@ mod stage_keys {
         finish_keys(blake3::Hasher::new(), |n| (setting == n).then(|| "exact".into()), 200959)
     }
 
+    const CURRENT: [u8; 32] = [8; 32];
+    const LEGACY: [u8; 32] = [7; 32];
+    const RULES: [u8; 32] = [4; 32];
+    const ID: &str = "shader.dxil";
+    const QUAD: &str = "shader-quad-mask.dxil";
+    const PROGRAM: &[u8] = b"synthetic";
+
+    fn with_cache(test: impl FnOnce(&Cache)) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vicity-shader-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        test(&Cache::open(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn shader() -> HostShader {
+        let words = [1, 2, 3, 4];
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: vec![1, 2, 3],
+            user_data: vec![UserData { index: 1, slot: 2, root: RootType::Table, dword: 3 }],
+            samplers: vec![words],
+            static_samplers: vec![StaticSampler::from_words(words)],
+            root_cbvs: vec![1],
+            root_srvs: vec![2],
+            root_uavs: vec![3],
+            root_indexed_views: vec![RootIndexedView {
+                table_slot: 1, constant_slot: 2, constant_dword: 3, byte_offset: 4, shift: 5,
+            }],
+            half_views: vec![(2, 4)],
+            half_accesses: 6,
+            lds_meetings: [7, 8],
+            constant_reads: vec![(1, 2, 3, 4)],
+            slot_views: vec![(5, 6)],
+        }
+    }
+
+    fn dest(cache: &Cache, build: &[u8; 32]) -> PathBuf {
+        cache.path_for(&key(ID, build, true, false, &RULES, PROGRAM))
+    }
+
+    fn load(
+        cache: &Cache,
+        full: &[u8; 32],
+        translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
+    ) -> Result<HostShader, String> {
+        cached(cache, ID, &CURRENT, full, true, false, &RULES, PROGRAM, translate)
+    }
+
+    fn unexpected(_: &[u8]) -> Result<HostShader, String> {
+        panic!("cache hit retranslated")
+    }
+
     #[test]
     fn existing_full_key_migrates_on_miss_and_respects_the_other_inputs() {
-        let dir = std::env::temp_dir().join(format!(
-            "vicity-shader-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        let cache = Cache::open(&dir).unwrap();
-        let keys = keys("VICITY_MESH_COUNTS");
-        fn shader(_: &[u8]) -> Result<HostShader, String> {
-            Ok(HostShader {
-                stage: HwStage::Ps,
-                dxil: vec![1, 2, 3],
-                user_data: vec![],
-                samplers: vec![],
-                static_samplers: vec![],
-                root_cbvs: vec![],
-                root_srvs: vec![],
-                root_uavs: vec![],
-                root_indexed_views: vec![],
-                half_views: vec![],
-                half_accesses: 0,
-                lds_meetings: [0; 2],
-                constant_reads: vec![],
-                slot_views: vec![],
-            })
+        with_cache(|cache| {
+            let keys = keys("VICITY_MESH_COUNTS");
+            let load = |build, wave, f: fn(&[u8]) -> Result<HostShader, String>| {
+                cached(cache, ID, build, &keys.all, wave, false, &RULES, PROGRAM, f)
+            };
+            load(&keys.all, true, |_| Ok(shader())).unwrap();
+            assert_eq!(load(&keys.non_mesh, true, unexpected).unwrap(), shader());
+            std::fs::remove_file(dest(cache, &keys.all)).unwrap();
+            assert_eq!(load(&keys.non_mesh, true, unexpected).unwrap(), shader());
+            assert!(load(&keys.non_mesh, false, |_| Err("different wave".into())).is_err());
+        });
+    }
+
+    #[test]
+    fn blocked_shard_or_destination_keeps_one_translation_and_recovers() {
+        for block_shard in [true, false] {
+            with_cache(|cache| {
+                let path = dest(cache, &CURRENT);
+                let shard = path.parent().unwrap();
+                if block_shard {
+                    std::fs::write(shard, b"blocked").unwrap();
+                } else {
+                    std::fs::create_dir_all(&path).unwrap();
+                }
+                let cold = || {
+                    let mut calls = 0;
+                    let result = load(cache, &CURRENT, |input| {
+                        calls += 1;
+                        assert_eq!(input, PROGRAM);
+                        Ok(shader())
+                    });
+                    assert_eq!(calls, 1);
+                    assert_eq!(result.unwrap(), shader());
+                };
+                cold();
+                if block_shard {
+                    assert_eq!(std::fs::read(shard).unwrap(), b"blocked");
+                    std::fs::remove_file(shard).unwrap();
+                } else {
+                    std::fs::remove_dir(&path).unwrap();
+                    assert_eq!(std::fs::read_dir(shard).unwrap().count(), 0);
+                }
+                cold();
+                assert_eq!(load(cache, &CURRENT, unexpected).unwrap(), shader());
+            });
         }
-        let fail = |_: &[u8]| Err("unexpected translation".to_owned());
-        let load = |build, legacy, wave, f: fn(&[u8]) -> Result<HostShader, String>| {
-            cached(&cache, "test.dxil", build, legacy, wave, false, &[4; 32], b"program", f)
-        };
-        load(&keys.all, &keys.all, true, shader).unwrap();
-        let migrated = load(&keys.non_mesh, &keys.all, true, fail).unwrap();
-        assert_eq!(migrated.dxil, [1, 2, 3]);
-        assert!(load(&keys.non_mesh, &keys.non_mesh, true, fail).is_ok());
-        assert!(load(&keys.non_mesh, &keys.all, false, fail).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_migration_keeps_legacy_hit_without_translation() {
+        with_cache(|cache| {
+            let previous = dest(cache, &LEGACY);
+            let current = dest(cache, &CURRENT);
+            let bytes = encode(&shader());
+            std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
+            std::fs::write(&previous, &bytes).unwrap();
+            std::fs::create_dir_all(&current).unwrap();
+            assert_eq!(load(cache, &LEGACY, unexpected).unwrap(), shader());
+            assert_eq!(std::fs::read(&previous).unwrap(), bytes);
+            std::fs::remove_dir(&current).unwrap();
+            assert_eq!(load(cache, &LEGACY, unexpected).unwrap(), shader());
+            assert_eq!(std::fs::read(&current).unwrap(), bytes);
+            assert_eq!(load(cache, &CURRENT, unexpected).unwrap(), shader());
+        });
+    }
+
+    #[test]
+    fn corrupt_entries_require_successful_translation_before_replacement() {
+        with_cache(|cache| {
+            let path = dest(cache, &CURRENT);
+            let mut truncated = encode(&shader());
+            truncated.truncate(truncated.len() - 1);
+            for entry in [&path, &dest(cache, &LEGACY)] {
+                std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+                std::fs::write(entry, &truncated).unwrap();
+            }
+            let failed = load(cache, &LEGACY, |_| Err("invalid shader".into()));
+            assert_eq!(failed.unwrap_err(), "converter shader.dxil v2: invalid shader");
+            assert_eq!(std::fs::read(&path).unwrap(), truncated);
+            assert_eq!(load(cache, &LEGACY, |_| Ok(shader())).unwrap(), shader());
+            assert_eq!(load(cache, &LEGACY, unexpected).unwrap(), shader());
+        });
+    }
+
+    #[test]
+    fn both_variants_round_trip_distinct_shaders_with_metadata() {
+        with_cache(|cache| {
+            for id in [ID, QUAD] {
+                let mut expected = shader();
+                if id == QUAD {
+                    expected.dxil.push(4);
+                }
+                let cold = cached(cache, id, &CURRENT, &CURRENT, true, false, &RULES, PROGRAM, |_| Ok(expected.clone()));
+                assert_eq!(cold.unwrap(), expected);
+                let warm = cached(cache, id, &CURRENT, &CURRENT, true, false, &RULES, PROGRAM, unexpected);
+                assert_eq!(warm.unwrap(), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn concurrent_publishers_leave_one_complete_entry() {
+        with_cache(|cache| {
+            let barrier = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let result = load(cache, &CURRENT, |_| {
+                            barrier.wait();
+                            Ok(shader())
+                        });
+                        assert_eq!(result.unwrap(), shader());
+                    });
+                }
+            });
+            assert_eq!(load(cache, &CURRENT, unexpected).unwrap(), shader());
+            let path = dest(cache, &CURRENT);
+            assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        });
+    }
+
+    #[test]
+    fn historical_v2_keys_are_unchanged() {
+        // Fixed hashes of the original converter's id, NUL, little-endian v2
+        // and concatenated build, wave32, diagnostics, rules and container.
+        for (id, expected) in [
+            (ID, "310f9c5b071ef261610d72ec6433f56f106632b13e74f9645f6581ba268a20d2"),
+            (QUAD, "debfcf1e6d761e091f28532573628aacd000284fee50bcd64fd2ce88b56bab77"),
+        ] {
+            assert_eq!(key(id, &CURRENT, true, false, &RULES, PROGRAM).to_hex(), expected);
+            for wave in [false, true] {
+                for diagnostics in [false, true] {
+                    let old = [
+                        id.as_bytes(), &[0, 2, 0, 0, 0], &CURRENT, &[u8::from(wave), u8::from(diagnostics)],
+                        &RULES, PROGRAM,
+                    ].concat();
+                    assert_eq!(
+                        key(id, &CURRENT, wave, diagnostics, &RULES, PROGRAM).to_hex(),
+                        blake3::hash(&old).to_hex().to_string()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -272,7 +440,7 @@ fn translation(
     container: &[u8],
     programs: &[vicity_shader::NativeProgram],
     id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
         Some(cache) => cached(
@@ -290,48 +458,23 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<'a, F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-    previous: Option<(&'a Cache, &'a [u8; 32])>,
+/// Version 1 did not distinguish translations made for 32-lane hosts.
+const CACHE_VERSION: u32 = 2;
+
+fn key(id: &str, build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> CacheKey {
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
+    CacheKey::from_parts(id, CACHE_VERSION, [&build[..], &flags, &rules[..], container])
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        // A player may already have the identical non-mesh translation under
-        // the full key. Probe only on a miss and preserve every other key byte.
-        // The cache atomically publishes a validated hit under the shared key.
-        if let Some((cache, full)) = self.previous {
-            let mut old = input.to_vec();
-            old[..full.len()].copy_from_slice(full);
-            if let Ok(bytes) = std::fs::read(cache.path_for(&CacheKey::new(self, &old))) {
-                if decode(&bytes).is_some() {
-                    return Ok(bytes);
-                }
-            }
+fn publish(cache: &Cache, key: &CacheKey, bytes: &[u8]) {
+    if let Err(error) = cache.publish(key, bytes) {
+        // A full drive may fail every write. Count both translations and migrations.
+        let failures = WRITE_FAILURES.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if failures.is_power_of_two() {
+            tracing::warn!(%error, failures, key = %key.to_hex(), "shader cache: save failed, using shader in memory");
         }
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = vicity_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
     }
 }
-
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -348,47 +491,39 @@ fn cached(
     diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-        previous: (build != full).then_some((cache, full)),
-    };
+    let current = key(id, build, wave32, diagnostics, rules, container);
     // Warm launches read thousands of translations. Open each once, avoiding
-    // a separate file-attribute query. Keep repair and atomic writes below.
-    let path = cache.path_for(&CacheKey::new(&converter, &input));
+    // a separate file-attribute query. Replace corrupt entries atomically.
+    let path = cache.path_for(&current);
     if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
         HITS.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(path = %path.display(), "shader cache: from the cache");
         return Ok(shader);
     }
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = vicity_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+
+    // Only the build bytes differ for a legacy non-mesh translation.
+    // Validate it once and copy the original encoding to the shared key.
+    if build != full {
+        let previous = key(id, full, wave32, diagnostics, rules, container);
+        if let Ok(bytes) = std::fs::read(cache.path_for(&previous))
+            && let Some(shader) = decode(&bytes)
+        {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            publish(cache, &current, &bytes);
             return Ok(shader);
         }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
     }
+
+    let shader = translate(container).map_err(|error| format!("converter {id} v{CACHE_VERSION}: {error}"))?;
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    let bytes = {
+        let _zone = vicity_tracy::zone!("shader cache: encode");
+        encode(&shader)
+    };
+    publish(cache, &current, &bytes);
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
