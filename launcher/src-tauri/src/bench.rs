@@ -1920,7 +1920,9 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
     if tune::held_elsewhere(&root.join(crate::update::WORK).join("lock")) {
         return Err(tr!("bench.updating"));
     }
-    let held = tune::lock(root).map_err(|_| tr!("bench.elsewhere"))?;
+    // Held until everything is put back, with the save-change lock taken first (`tune::admit`): no Add of either
+    // launcher runs between the copy and the put-back.
+    let (saves, held) = tune::admit(root, || tr!("bench.elsewhere"))?;
     if let Some(p) = tune::recover_held(root, game::running)
         && !p.is_empty()
     {
@@ -2090,6 +2092,8 @@ pub fn run(cx: &Ctx, yours: bool, on: &dyn Fn(&Progress)) -> R<Report> {
     };
     drop(held);
     let _ = tune::let_go(root);
+    // Everything is put back (or what was not is pending, which every save change refuses): Add may run again.
+    drop(saves);
     let _ = fs::remove_file(&live);
     let _ = fs::remove_file(&recorded);
 

@@ -1082,8 +1082,11 @@ pub const LOCK_NAME: &str = r"Local\ViCity.SaveChange";
 
 /// Held by Compare, Back up and Add for their whole run (both launchers run them here: the window and vicity.exe's
 /// command line), and by every start of the game (Play, Tune, the Benchmark: `start::start_observed`; the classic
-/// launcher's Start-Game) from its own preparing up to the game's start. So no game starts while saves change, and
-/// what checks that the game does not run checks it under this lock. Dropped on the thread that took it.
+/// launcher's Start-Game) from its own preparing up to the game's start. A Tune and the Benchmark hold it from before
+/// their copy of the saves (or the put-back of an earlier one) until everything is put back (`tune::admit`), and the
+/// put-back of a Tune cut short takes it too (`tune::recover`): what they put back never undoes an Add. So no game
+/// starts while saves change, and what checks that the game does not run checks it under this lock. Dropped on the
+/// thread that took it; that thread may take it again (a Tune's own starts of the game).
 pub struct SaveLock(#[allow(dead_code)] safefs::NamedLock);
 
 impl SaveLock {
@@ -1210,8 +1213,19 @@ fn hold_tree(
     siblings: &dyn Fn(&str) -> bool,
     max_total: u64,
 ) -> R<Held> {
-    let top_ok = |name: &str| tops.is_empty() || tops.iter().any(|t| t.eq_ignore_ascii_case(name));
     let ents = walk_under(base, tops)?;
+    hold_listed(base, ents, tops, siblings, max_total)
+}
+
+/// [`hold_tree`] of the entries `ents` already listed under `base`.
+fn hold_listed(
+    base: &Path,
+    ents: Vec<Ent>,
+    tops: &[&str],
+    siblings: &dyn Fn(&str) -> bool,
+    max_total: u64,
+) -> R<Held> {
+    let top_ok = |name: &str| tops.is_empty() || tops.iter().any(|t| t.eq_ignore_ascii_case(name));
     let mut held = Held::default();
     for e in ents.iter().filter(|e| e.dir) {
         let p = join(base, &e.rel);
@@ -1272,6 +1286,34 @@ fn hold_tree(
     held.files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
     held.names = ents.into_iter().map(|e| (e.rel, e.dir)).collect();
     Ok(held)
+}
+
+/// Every entry under an Add's stage `part`, listed without opening `part` itself: its own handle (`staged`) holds it
+/// with the right to move it, and a second handle that does not share that right would be refused.
+fn stage_listing(part: &Path) -> R<Vec<Ent>> {
+    fn walk(base: &Path, rel: &str, depth: usize, out: &mut Vec<Ent>) -> R<()> {
+        let dir = join(base, rel);
+        for (name, is_dir) in safefs::list(&dir).map_err(why)? {
+            let r = sub(rel, &name);
+            out.push(Ent {
+                rel: r.clone(),
+                dir: is_dir,
+            });
+            if out.len() > lim().entries {
+                return Err(tr!("savesafe.too_many", path = base.display()));
+            }
+            if is_dir {
+                if depth + 1 > MAX_DEPTH {
+                    return Err(tr!("savesafe.too_deep", path = dir.join(&name).display()));
+                }
+                walk(base, &r, depth + 1, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(part, "", 0, &mut out)?;
+    Ok(out)
 }
 
 /// The title's saves and storage, read and held (see [`hold_tree`]).
@@ -2034,11 +2076,12 @@ fn entries(tdir: &Path, rel: &str) -> R<Option<Vec<String>>> {
     Ok(listing(tdir, rel)?.map(|l| l.into_iter().map(|e| e.0).collect()))
 }
 
-/// One slot put in: staged in `AREA`, then, in this order and with nothing in between, the stage read whole again
-/// against what was compared, the container and all the saves listed again against `names` (what they held when
-/// the backup was checked, with what this Add put in since), the game asked whether it runs, and one move under a
-/// name nothing has. Any difference, or a move that fails (something holds a file), and nothing goes in. After the
-/// move nothing is undone: what looks different then is reported with the version ("check").
+/// One slot put in: staged in `AREA`, then, in this order and with nothing in between, the stage sealed (every file
+/// of it held and read whole against what was compared; held from here up to the move), the container and all the
+/// saves listed again against `names` (what they held when the backup was checked, with what this Add put in
+/// since), the game asked whether it runs, the stage listed once more, its handles let go and one move under a name
+/// nothing has. Any difference, or a move that fails (something holds a file), and nothing goes in. After the move
+/// nothing is undone: what looks different then is reported with the version ("check").
 fn place(
     tdir: &Path,
     title: &str,
@@ -2100,11 +2143,26 @@ fn place(
     }
     #[cfg(test)]
     hook("before", &join(tdir, &p.at), &part);
-    // The last checks, then the move, with nothing in between (no wait, no second try).
-    // 1. The stage read whole again (every file's size and SHA-256, the game's manifest among them, and nothing
-    //    else), while `staged` keeps anyone from renaming it: what goes in is exactly what was compared.
-    check_files(&part, &sealed, false, &[])
-        .map_err(|what| tr!("savesafe.stage_changed", what = what, path = part.display()))?;
+    // The checks, then the move, with no wait and no second try. `staged` keeps anyone from renaming the stage.
+    // 1. The stage sealed: every file and folder of it held (files shared for reading only: nobody writes, renames
+    //    or removes them while held), then each file read whole against what was compared (size and SHA-256, the
+    //    game's manifest among them), and nothing else in it. Held from here through the checks below.
+    let stage_changed =
+        |what: &str| tr!("savesafe.stage_changed", what = what, path = part.display());
+    let stage = stage_listing(&part)
+        .and_then(|ents| hold_listed(&part, ents, &[], &|_| false, lim().total))
+        .map_err(|e| stage_changed(&e))?;
+    let held_recs = stage.recs();
+    let want: Vec<Rec> = sealed.values().cloned().collect();
+    if held_recs != want {
+        let what = want
+            .iter()
+            .find(|r| !held_recs.contains(r))
+            .or_else(|| held_recs.iter().find(|r| !want.contains(r)))
+            .map(|r| r.path.clone())
+            .unwrap_or_default();
+        return Err(stage_changed(&what));
+    }
     // 2. Nothing came into the container since the number was chosen (no new version, no `.new` folder the game is
     //    committing), and nothing came or went anywhere in the saves and storage since the backup was checked.
     let parent = parent_rel(&top).to_owned();
@@ -2134,7 +2192,25 @@ fn place(
     if game_runs() {
         return Err(tr!("main.saves.game"));
     }
-    // 4. The one move.
+    // 4. The stage listed once more (nothing can be added beside its held files unseen): what is there is what was
+    //    sealed.
+    let now: BTreeSet<(String, bool)> = stage_listing(&part)?
+        .into_iter()
+        .map(|e| (e.rel, e.dir))
+        .collect();
+    if now != stage.names {
+        let what = now
+            .symmetric_difference(&stage.names)
+            .next()
+            .map(|(n, _)| n.clone())
+            .unwrap_or_default();
+        return Err(stage_changed(&what));
+    }
+    // 5. The one move. Windows does not rename a folder while anything inside it is open, so the stage's files and
+    //    folders are let go right before it, with nothing else in between. In that interval (the handles closing,
+    //    then the rename) another program can still remove or change a file of the stage: it is not closed. What
+    //    went in is read again after the move and reported ("check") if it differs; nothing is undone.
+    drop(stage);
     safefs::move_dir_no_replace(&staged, &join(tdir, &top)).map_err(|e| match e {
         Fail::Exists(_) => tr!("savesafe.container_changed", name = p.container),
         e => tr!("savesafe.move_refused", name = p.container, error = why(e)),
