@@ -1102,6 +1102,21 @@ impl Guard {
 /// alone. Gone with the process.
 pub struct Lock(#[allow(dead_code)] fs::File);
 
+/// Tune's and the Benchmark's start: the save-change lock (`savesafe::SaveLock`, the one every Compare, Back up and
+/// Add of either launcher holds for its whole run, and every start of the game takes) first, then Tune's own lock,
+/// before anything is put back (`recover_held`) or copied (`Guard::take`). The caller keeps both until everything
+/// is put back (`Guard::restore`): no Add runs between the copy and the put-back, which would undo it, and a Tune
+/// or Benchmark never starts while an Add runs. The run's own starts of the game (`start::start_with`, on this
+/// thread) take the save-change lock again: a Windows mutex is taken again by the thread that owns it.
+pub(crate) fn admit(
+    root: &Path,
+    elsewhere: impl FnOnce() -> String,
+) -> R<(crate::savesafe::SaveLock, Lock)> {
+    let saves = crate::savesafe::SaveLock::take()?;
+    let held = lock(root).map_err(|_| elsewhere())?;
+    Ok((saves, held))
+}
+
 pub(crate) fn lock(root: &Path) -> io::Result<Lock> {
     let dir = work_dir(root);
     fs::create_dir_all(&dir)?;
@@ -1153,6 +1168,11 @@ pub fn pending(root: &Path) -> bool {
 /// was nothing to do or another launcher holds the lock (its Tune runs, or it puts the copy back now);
 /// Some(problems) else (empty: all put back).
 pub fn recover(root: &Path) -> Option<Vec<String>> {
+    if !work_dir(root).exists() {
+        return None;
+    }
+    // Under the save-change lock, as a Tune's start (`admit`): nothing is put back while an Add runs (None then).
+    let _saves = crate::savesafe::SaveLock::take().ok()?;
     recover_if(root, game::running)
 }
 
@@ -1302,8 +1322,9 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
     if held_elsewhere(&root.join(crate::update::WORK).join("lock")) {
         return Err(tr!("main.tune.updating"));
     }
-    // Held until everything is put back: another launcher leaves the copy alone meanwhile.
-    let held = lock(root).map_err(|_| tr!("tune.elsewhere"))?;
+    // Held until everything is put back: another launcher leaves the copy alone meanwhile, and no save change of
+    // either launcher runs (`admit`).
+    let (saves, held) = admit(root, || tr!("tune.elsewhere"))?;
     if let Some(p) = recover_held(root, game::running)
         && !p.is_empty()
     {
@@ -1487,6 +1508,8 @@ pub fn run(cx: &Ctx, target: u32, save: Option<&str>, on: &dyn Fn(&Progress)) ->
     );
     drop(held);
     let _ = let_go(root);
+    // Everything is put back (or what was not is pending, which every save change refuses): Add may run again.
+    drop(saves);
     let _ = fs::remove_file(&script);
     let picks = outcome
         .kept

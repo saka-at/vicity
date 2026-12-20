@@ -58,7 +58,8 @@ interface VerifyProgress { done: number; total: number; filesDone: number; files
 // The browser and macOS preview share mock data. Both Tauri shells have native window controls.
 // ?demo=running, ?demo=preparing, ?demo=compiling, ?demo=crash and ?demo=nofolder show those states; ?demo=update a
 // newer release, ?demo=update-error a failed check, ?demo=kept an update's previous version kept and ?demo=nomods
-// an empty mods folder; ?demo=files game files that differ, ?demo=fullcheck the full check running.
+// an empty mods folder; ?demo=files game files that differ, ?demo=fullcheck the full check running; ?demo=add-error
+// the Saves page's Compare and add refused after its safe backup.
 // ?support=0: no PayPal link set (no Support button).
 const nativeWindow = isTauri();
 const demo = !nativeWindow || "__VICITY_PREVIEW__" in window;
@@ -123,6 +124,44 @@ function demoSaves() {
       { id: `save-${stamp(86400)}`, kind: "play", note: "", stamp: stamp(86400), slots: slots.slice(1) },
       { id: stamp(5 * 86400), kind: "own", note: "", stamp: stamp(5 * 86400), slots: slots.slice(2) },
     ],
+  };
+}
+/** Made-up answers of the Saves page's Compare and add: two safe backups, an unknown folder, an unfinished one. */
+function demoSafe() {
+  const s = demoSaves().slots;
+  const dest = "D:\\Games\\ViCity\\data\\1A2B3C4D";
+  const area = `${dest}\\save-backups`;
+  return {
+    title: "1A2B3C4D", dest, area,
+    backups: [
+      { id: "1A2B3C4D-20261218-201500", path: `${area}\\1A2B3C4D-20261218-201500`, files: 14, bytes: 9_400_000, slots: s },
+      { id: "1A2B3C4D-20261210-101500", path: `${area}\\1A2B3C4D-20261210-101500`, files: 9, bytes: 6_100_000, slots: s.slice(1, 3) },
+    ],
+    unknown: ["old copy"],
+    unfinished: ["1A2B3C4D-20261217-093000.part"],
+  };
+}
+/** A made-up compare: one slot the same, one different, one only in yours, one only in the source. */
+function demoPreview() {
+  const s = demoSaves().slots;
+  const f = (path: string, state: string, here: number | null, there: number | null) => ({ path, state, here, there });
+  return {
+    title: "1A2B3C4D", dest: "D:\\Games\\ViCity\\data\\1A2B3C4D", source: "C:\\Users\\you\\Downloads\\saves.zip", kind: "zip", token: "demo-1",
+    slots: [
+      { container: "SARC0000~0123456789abcdef", state: "same", here: { slot: s[1], version: "v5" }, there: { slot: s[1], version: "v5" },
+        files: [f("v5/data.sav", "same", 2_097_152, 2_097_152)], add: false, reason: "The same as yours: nothing to add.", newVersion: null, dropsHere: [] },
+      { container: "SARC0001~0123456789abcdef", state: "different", here: { slot: s[2], version: "v3" }, there: { slot: { ...s[2], title: "Back in Town", percent: 74.1 }, version: "v2" },
+        files: [f("v3/data.sav", "onlyHere", 2_310_144, null), f("v2/data.sav", "onlyThere", null, 2_402_304)], add: true, reason: "The source's save is added as v4 next to your v3.", newVersion: "v4", dropsHere: ["v3"] },
+      { container: "SARC0002~0123456789abcdef", state: "onlyHere", here: { slot: s[3], version: "v4" }, there: null,
+        files: [f("v4/data.sav", "onlyHere", 1_980_416, null)], add: false, reason: "Only in your saves: it stays as it is.", newVersion: null, dropsHere: [] },
+      { container: "SARC0004~0123456789abcdef", state: "onlyThere", here: null, there: { slot: { ...s[2], slot: "SARC0004", index: 4, title: "Night Market", percent: 55.0 }, version: "v1" },
+        files: [f("v1/data.sav", "onlyThere", null, 2_150_400)], add: true, reason: "Not in your saves: it is added as v1.", newVersion: "v1", dropsHere: [] },
+    ],
+    profiles: [{ name: "Player~0123456789abcdef", state: "different", files: [f("v9/data.sav", "different", 65_536, 61_440)], reason: "Profiles hold your controls and stats: they are never imported." }],
+    storage: [f("settings.bin", "different", 4_096, 3_980)],
+    storageNote: "Storage holds this PC's game settings, so it is never imported.",
+    ignored: ["readme.txt", "screenshots\\1.png"],
+    problems: ["Two folders for slot SARC0005 in the source: it is left out."],
   };
 }
 const demoUpdate: UpdateInfo = {
@@ -196,6 +235,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     else demoDownloads[id] = !args?.remove;
     if (cmd === "play") return { warnings: [] } as T;
   }
+  if (demoState === "add-error" && cmd === "saves_add") throw "Your saves changed since the compare. Compare again.";
   const fake: Record<string, unknown> = {
     boot: demoBoot(), status: ["running", "preparing", "compiling"].includes(demoState) ? demoState : "idle", save_settings: null, play: null, open_folder: null,
     compile_shaders: null, stop_compile: null,
@@ -203,8 +243,13 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     save_logs: "C:\\Users\\you\\Desktop\\vicity-logs-20261210-101500.zip",
     cache_info: { path: "C:\\Users\\you\\AppData\\Local\\vicity\\cache", bytes: demoState === "newcache" ? 0 : 2.3e9, files: demoState === "newcache" ? 0 : 41000, hasPipelines: demoState !== "newcache" },
     check_game_dir: { exe: "game.exe", titleId: "1A2B3C4D" },
-    list_saves: demoSaves(), backup_saves: "20261210-101500", restore_backup: null, delete_backup: null, import_saves: 3,
-    export_saves: "C:\\Users\\you\\Desktop\\ViCity-saves-20261210-101500.zip",
+    list_saves: demoSaves(),
+    saves_safe_list: demoSafe(), saves_compare: demoPreview(), saves_safe_backup: { ...demoSafe().backups[0], id: "1A2B3C4D-20261219-101500" },
+    saves_add: {
+      title: "1A2B3C4D", dest: demoSafe().dest, backup: "1A2B3C4D-20261219-101500",
+      added: [{ container: "SARC0001~0123456789abcdef", version: "v4", slot: demoSaves().slots[2], backup: "1A2B3C4D-20261219-101500", status: "added", message: "Added as version v4. Your earlier versions are in backup 1A2B3C4D-20261219-101500. To go back, the launcher does not delete anything: use Open folder." }],
+      refused: [{ container: "SARC0004~0123456789abcdef", reason: "The source changed since the compare: compare again." }],
+    },
     update_kept: demoState === "kept" ? { from: "2026.12.09.2", to: "2026.12.09.3", state: "started" } : null,
     update_page: null, update_install: null, update_go_back: null,
     setup_checks: demoChecks(), setup_open: null, setup_fix: t("pcsetup.fix.done", { file: "pagefile-before-20261210-101500.txt" }),
@@ -221,8 +266,6 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
       { file: "Prologue.zip", name: "Prologue", size: 1_850_000 }, { file: "Chapter 2.zip", name: "Chapter 2", size: 2_410_000 },
       { file: "70 Percent.zip", name: "70 Percent", size: 6_200_000 }, { file: "100 Percent.zip", name: "100 Percent", size: 7_900_000 },
     ],
-    load_preset: 3,
-    other_install: { from: "D:\\Games\\vicity-old\\data\\1A2B3C4D", slots: demoSaves().slots, storage: true }, import_other: "D:\\Games\\vicity-old\\data\\1A2B3C4D",
     cache_move_plan: { from: "C:\\Users\\you\\AppData\\Local\\vicity\\cache", to: "D:\\Games\\vicity-cache", bytes: 2.3e9, files: 41000, same: false, existing: 0 },
     cache_move: "D:\\Games\\vicity-cache",
     downloads_state: demoDownloads, get_download: "",
@@ -1247,7 +1290,6 @@ function toolsPage(): string {
 interface SlotInfo { num: number; saved: string; profile: string }
 interface SlotLoad { values: Record<string, string>; profile: string | null; extra: string }
 interface Preset { file: string; name: string; size: number }
-interface OtherSaves { from: string; slots: Slot[]; storage: boolean }
 interface CachePlan { from: string; to: string; bytes: number; files: number; same: boolean; existing: number }
 type Addon = "xess" | "dlss" | "anr" | "sixm";
 interface Downloads { xess: boolean; dlss: boolean; anr: boolean; sixm: string; sixmInstalled: boolean }
@@ -1688,72 +1730,6 @@ async function copyLaunchInfo() {
 
 async function openAmdSoftware() {
   try { await call("open_amd_software"); } catch (e) { toast(String(e), true); }
-}
-
-// -- saves: presets and another install --
-
-async function loadPreset() {
-  if (savesWork || modalOpen || savesLocked()) return;
-  let list: Preset[];
-  try { list = await call<Preset[]>("list_presets"); } catch (e) { toast(String(e), true); return; }
-  if (!list.length) { toast(t("ui.presets.none"), true); return; }
-  // A save downloaded from the catalogue by its name there (as the saves' list and Tune show it), not its file's.
-  const named = cat?.status === "ready" ? cat.saves : [];
-  list = list.map((p) => ({ ...p, name: named.find((e) => e.id === p.name)?.name ?? p.name }));
-  let pick = "";
-  const r = await modal({
-    icon: ICON_IN,
-    title: t("ui.presets.title"),
-    body: `<p>${esc(t("ui.presets.body"))}</p>
-      <div class="presets" role="radiogroup">${list.map((p) => `<button class="preset" role="radio" aria-checked="false" data-preset="${esc(p.file)}"><b>${esc(p.name)}</b><small>${esc(size(p.size))}</small></button>`).join("")}</div>
-      <p class="fine">${esc(t("ui.presets.fine"))}</p><div class="err" role="alert"></div>`,
-    buttons: [{ id: "cancel", label: t("ui.presets.cancel") }, { id: "load", label: t("ui.presets.load"), kind: "acc" }],
-    onOpen: (box) => {
-      const go = box.querySelector<HTMLButtonElement>('[data-m="load"]')!;
-      go.disabled = true;
-      box.querySelectorAll<HTMLButtonElement>("[data-preset]").forEach((b) => (b.onclick = () => {
-        pick = b.dataset.preset!;
-        box.querySelectorAll<HTMLButtonElement>("[data-preset]").forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-checked", String(x === b)); });
-        go.disabled = false;
-        go.textContent = t("ui.presets.load_name", { name: list.find((p) => p.file === pick)?.name ?? "" });
-      }));
-    },
-    onAction: async (id, box) => {
-      if (id !== "load" || !pick) return;
-      if (savesLocked()) { modalError(box, t("ui.presets.running")); return false; }
-      try {
-        await savesDo(t("ui.presets.loading"), () => call<number>("load_preset", { file: pick }));
-      } catch (e) { modalError(box, String(e)); return false; }
-    },
-  });
-  if (r === "load") toast(t("ui.presets.loaded", { name: list.find((p) => p.file === pick)?.name ?? pick }));
-}
-
-async function importOtherInstall() {
-  if (savesWork || modalOpen || savesLocked()) return;
-  const path = demo ? "D:\\Games\\vicity-old" : await openDialog({ directory: true, title: t("ui.other.pick_title") });
-  if (typeof path !== "string") return;
-  let o: OtherSaves;
-  try { o = await call<OtherSaves>("other_install", { path }); } catch (e) { toast(String(e), true); return; }
-  const top = newest(o.slots);
-  const what = o.slots.length
-    ? tn("ui.other.what", o.slots.length, { mission: mission(top!), pct: pctText(top!.percent) })
-    : t("ui.other.what_none");
-  const r = await modal({
-    icon: ICON_IN,
-    title: t("ui.other.title"),
-    body: `<p>${esc(o.storage ? t("ui.other.from_storage", { from: o.from, what }) : t("ui.other.from", { from: o.from, what }))}</p>
-      <p class="fine">${esc(o.storage ? t("ui.other.fine_storage") : t("ui.other.fine"))}</p><div class="err" role="alert"></div>`,
-    buttons: [{ id: "cancel", label: t("ui.other.cancel") }, { id: "import", label: t("ui.other.import"), kind: "acc" }],
-    onAction: async (id, box) => {
-      if (id !== "import") return;
-      if (savesLocked()) { modalError(box, t("ui.saves.running_import")); return false; }
-      try {
-        await savesDo(t("ui.saves.importing"), () => call<string>("import_other", { path, from: o.from }));
-      } catch (e) { modalError(box, String(e)); return false; }
-    },
-  });
-  if (r === "import") toast(t("ui.other.imported", { from: o.from }));
 }
 
 // -- the Switches guide --
@@ -2201,13 +2177,15 @@ interface Saves { slots: Slot[]; backups: Backup[] }
 
 let saves: Saves | null = null;
 let savesErr = "";
+/** The safe backups and what else is in their folder (`saves_safe_list`), read with the saves. */
+let safe: SafeList | null = null;
+let safeErr = "";
 /** What a save action is doing ("" for none): the page's buttons wait meanwhile. */
 let savesWork = "";
 let savesGen = 0;
 
 const ICON_SHIELD = '<svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>';
 const ICON_IN = '<svg viewBox="0 0 24 24"><path d="M12 15V3M7.5 10.5L12 15l4.5-4.5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>';
-const ICON_OUT = '<svg viewBox="0 0 24 24"><path d="M12 15V3M7.5 7.5L12 3l4.5 4.5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>';
 const ICON_TRASH = '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>';
 const ICON_BACK = '<svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>';
 
@@ -2242,15 +2220,20 @@ const savesLocked = () => running || starting();
 
 /** Reads the slots and backups again (they change while the game runs, and by the buttons here). */
 async function loadSaves() {
-  if (!ready()) { saves = null; savesErr = ""; return; }
+  if (!ready()) { saves = null; savesErr = ""; safe = null; safeErr = ""; return; }
   const gen = ++savesGen;
   let next: Saves | null = null;
   let err = "";
   try { next = await call<Saves>("list_saves"); } catch (e) { err = String(e); }
+  let nextSafe: SafeList | null = null;
+  let safeE = "";
+  try { nextSafe = await call<SafeList>("saves_safe_list"); } catch (e) { safeE = String(e); }
   if (gen !== savesGen) return;
-  if (JSON.stringify(next) === JSON.stringify(saves) && err === savesErr) return;
+  if (JSON.stringify(next) === JSON.stringify(saves) && err === savesErr && JSON.stringify(nextSafe) === JSON.stringify(safe) && safeE === safeErr) return;
   saves = next;
   savesErr = err;
+  safe = nextSafe;
+  safeErr = safeE;
   if (page === "saves") render();
 }
 
@@ -2263,6 +2246,8 @@ function slotRow(s: Slot, i: number): string {
   </div>`;
 }
 
+/** An older backup (the earlier Back up now's, Restore's and Import's, or Play's): read only. It can be compared with
+ *  the saves (and its slots added as new versions) or shown in its folder; the launcher never changes or deletes it. */
 function backupRow(b: Backup): string {
   const at = stampAt(b.stamp);
   const top = newest(b.slots);
@@ -2271,13 +2256,13 @@ function backupRow(b: Backup): string {
   const line = b.slots.length
     ? tn("ui.saves.backup_line", b.slots.length, { mission: mission(top!), furthest: pctText(furthest) })
     : t("ui.saves.backup_empty");
-  const lock = savesLocked() || !!savesWork;
+  const ref = `${b.kind}:${esc(b.id)}`;
   return `<div class="bk">
     <span class="bi ${b.kind}">${b.kind === "play" ? ICON_PLAY : ICON_SHIELD}</span>
     <div class="si"><b title="${esc(`${what} ${fullDate(at)}`)}">${esc(what)} <em title="${esc(fullDate(at))}">${esc(ago(at))}</em></b><small title="${esc(line)}">${esc(line)}</small></div>
     <div class="bb">
-      <button class="btn sm" data-restore="${b.kind}:${esc(b.id)}" ${lock ? "disabled" : ""}>${ICON_BACK}${esc(t("ui.saves.restore"))}</button>
-      ${b.kind === "own" ? `<button class="btn sm icon" data-delete="${esc(b.id)}" title="${esc(t("ui.saves.delete_tip"))}" aria-label="${esc(t("ui.saves.delete_tip"))}" ${savesWork ? "disabled" : ""}>${ICON_TRASH}</button>` : ""}
+      <button class="btn sm" data-older-cmp="${ref}" ${savesWork ? "disabled" : ""}>${esc(t("ui.savesafe.compare"))}</button>
+      <button class="btn sm" data-older-open="${ref}">${ICON_OPEN}${esc(t("ui.saves.open_folder"))}</button>
     </div>
   </div>`;
 }
@@ -2291,7 +2276,6 @@ function savesPage(): string {
     return `${head}<section class="card reveal" style="--i:1"><div class="ch"><div><h2>${esc(savesErr ? t("ui.saves.read_failed") : t("ui.saves.reading"))}</h2>
       <p class="desc">${esc(savesErr)}</p></div></div></section>`;
   const lock = savesLocked();
-  const busy = !!savesWork;
   const top = newest(saves.slots);
   const furthest = saves.slots.reduce((m, s) => Math.max(m, s.percent), 0);
   const pct = top ? Math.min(100, Math.max(0, top.percent)) : 0;
@@ -2319,13 +2303,10 @@ function savesPage(): string {
       </div>
     </div>
     <div class="btns">
-      <button class="btn acc" data-saves="backup" ${lock || busy || !top ? "disabled" : ""}>${ICON_SHIELD}${esc(t("ui.saves.back_up_now"))}</button>
-      <button class="btn" data-saves="import" ${lock || busy ? "disabled" : ""}>${ICON_IN}${esc(t("ui.saves.import"))}</button>
-      <button class="btn" data-saves="preset" ${lock || busy ? "disabled" : ""}>${ICON_RESTART}${esc(t("ui.saves.load_preset"))}</button>
-      <button class="btn" data-saves="export" ${lock || busy || !top ? "disabled" : ""}>${ICON_OUT}${esc(t("ui.saves.export"))}</button>
       <button class="btn" data-open="saves">${ICON_OPEN}${esc(t("ui.saves.open_folder"))}</button>
       <span class="snote">${note}</span>
     </div>
+    <p class="fine">${esc(t("ui.saves.retired"))}</p>
   </section>`;
   const slots = saves.slots.length
     ? `<section class="card reveal" style="--i:2"><div class="ch"><div><h2>${esc(t("ui.saves.slots"))}</h2><p class="desc">${esc(t("ui.saves.slots_desc"))}</p></div></div>
@@ -2340,7 +2321,7 @@ function savesPage(): string {
       ? group(t("ui.saves.your_backups"), t("ui.saves.your_backups_desc"), own) + group(t("ui.saves.before_play"), t("ui.saves.before_play_desc"), play)
       : `<p class="desc">${esc(t("ui.saves.backups_none"))}</p>`}
   </section>`;
-  return `${head}${overview}${catCard(2)}${slots}${backups}`;
+  return `${head}${overview}${catCard(2)}${slots}${backups}${safeCard(4)}`;
 }
 
 /** Runs a save action: its buttons wait meanwhile, the page is read again after. */
@@ -2357,100 +2338,296 @@ async function savesDo<T>(say: string, f: () => Promise<T>): Promise<T> {
   }
 }
 
-async function savesAct(a: string) {
+/** Shows an older backup in its folder: only one that is there, reached through no link (nothing is made). */
+async function openOlder(ref: string) {
+  try { await call("open_folder", { which: "older", extra: ref }); } catch (e) { toast(String(e), true); }
+}
+
+// -- saves: compare and add (#142) --
+// A source (a folder, a zip, another install, a safe backup, an older backup) is compared with the saves, read only.
+// A slot picked from the compare is added as a new version beside the player's own, after a fresh safe backup; nothing is
+// replaced or deleted, and an add can be undone while its version is still the newest. Profiles and storage are shown,
+// never imported. The launcher never deletes a safe backup: the player does that in the folder.
+
+/** How an item or a file of the source stands against the player's saves. */
+type SaveState = "same" | "different" | "onlyHere" | "onlyThere";
+type CompareKind = "folder" | "zip" | "install" | "backup" | "own" | "play";
+/** A file of an item, sizes in bytes (null: not on that side). */
+interface FileDiff { path: string; state: SaveState; here: number | null; there: number | null }
+/** One side of a story slot: its newest version folder ("v7") and the slot it holds. */
+interface SlotSide { slot: Slot | null; version: string }
+interface SlotDiff {
+  container: string; state: SaveState; here: SlotSide | null; there: SlotSide | null; files: FileDiff[];
+  /** It can be added as a new version (the player may pick it). */
+  add: boolean;
+  /** What adding does, or why it cannot be added (in the picked language). */
+  reason: string;
+  newVersion: string | null;
+  /** The player's versions the game removes once it reads the added one (the safe backup keeps them). */
+  dropsHere: string[];
+}
+/** A profile container: shown, never imported. */
+interface ItemDiff { name: string; state: SaveState; files: FileDiff[]; reason: string }
+interface Preview {
+  title: string; dest: string; source: string; kind: CompareKind; token: string;
+  slots: SlotDiff[]; profiles: ItemDiff[]; storage: FileDiff[]; storageNote: string; ignored: string[]; problems: string[];
+}
+interface SafeBackup { id: string; path: string; files: number; bytes: number; slots: Slot[] }
+/** A version Add put in: final ("check": in all the same, `message` says what to look at). */
+interface Added { container: string; version: string; slot: Slot | null; backup: string; status: "added" | "check"; message: string }
+/** `unknown`: folders that could not be read as a backup (never to be deleted on a guess); `unfinished`: cut short. */
+interface SafeList { title: string; dest: string; area: string; backups: SafeBackup[]; unknown: string[]; unfinished: string[] }
+interface AddResult { title: string; dest: string; added: Added[]; refused: { container: string; reason: string }[]; backup: string }
+
+function stateBadge(s: SaveState): string {
+  const [cls, text] = s === "same" ? ["dim", t("ui.savesafe.state_same")]
+    : s === "different" ? ["bad", t("ui.savesafe.state_different")]
+      : s === "onlyHere" ? ["dim", t("ui.savesafe.state_only_here")]
+        : ["ok", t("ui.savesafe.state_only_there")];
+  return `<span class="bbadge ${cls}">${esc(text)}</span>`;
+}
+
+/** The slot a compared container holds (the source's, else the player's). */
+const slotOf = (d: SlotDiff) => d.there?.slot ?? d.here?.slot ?? null;
+/** "Slot 3 · Night Shift", or the container's name without a readable slot. */
+const slotLabel = (slot: Slot | null, container: string) => (slot ? `${slotName(slot)} · ${mission(slot)}` : container);
+const sideSize = (b: number | null) => (b === null ? "–" : size(b));
+
+function fileList(files: FileDiff[]): string {
+  if (!files.length) return "";
+  return `<details class="sfiles"><summary>${esc(tn("ui.savesafe.files", files.length))}</summary><ul>${files.map((f) =>
+    `<li><code>${esc(f.path)}</code>${stateBadge(f.state)}<span>${esc(t("ui.savesafe.sizes", { here: sideSize(f.here), there: sideSize(f.there) }))}</span></li>`).join("")}</ul></details>`;
+}
+
+function slotDiffRow(d: SlotDiff): string {
+  const s = slotOf(d);
+  const vers = [
+    d.here ? t("ui.savesafe.ver_here", { version: d.here.version }) : "",
+    d.there ? t("ui.savesafe.ver_there", { version: d.there.version }) : "",
+    s ? pctText(s.percent) : "",
+    d.container,
+  ].filter(Boolean).join(" · ");
+  const pick = d.add
+    ? `<label class="check"><input type="checkbox" data-add="${esc(d.container)}"><i></i><span>${esc(d.newVersion ? t("ui.savesafe.add_as", { version: d.newVersion }) : t("ui.savesafe.add_slot"))}</span></label>`
+    : "";
+  const drop = d.add && d.dropsHere.length
+    ? `<p class="sd-drop" hidden>${esc(t("ui.savesafe.drops", { versions: d.dropsHere.join(", ") }))}</p>`
+    : "";
+  return `<div class="sd">
+    <div class="sd-h"><span class="tag ${s?.autosave ? "auto" : ""}">${esc(s ? slotName(s) : "–")}</span>
+      <div class="si"><b title="${esc(s?.title ?? d.container)}">${esc(s ? mission(s) : d.container)}</b><small title="${esc(vers)}">${esc(vers)}</small></div>
+      ${stateBadge(d.state)}</div>
+    <p class="sd-why">${esc(d.reason)}</p>${pick}${drop}${fileList(d.files)}
+  </div>`;
+}
+
+function itemRow(i: ItemDiff): string {
+  return `<div class="sd"><div class="sd-h"><div class="si"><b title="${esc(i.name)}">${esc(i.name)}</b></div>${stateBadge(i.state)}</div>
+    <p class="sd-why">${esc(i.reason)}</p>${fileList(i.files)}</div>`;
+}
+
+/** The Saves page's Compare and add card. */
+function safeCard(i: number): string {
+  const lock = savesLocked();
+  const busy = !!savesWork;
+  const s = safe;
+  const backupRow = (b: SafeBackup) => {
+    const top = newest(b.slots);
+    const furthest = b.slots.reduce((m, x) => Math.max(m, x.percent), 0);
+    const line = [
+      top ? tn("ui.saves.backup_line", b.slots.length, { mission: mission(top), furthest: pctText(furthest) }) : "",
+      tn("ui.savesafe.backup_files", b.files, { size: size(b.bytes) }),
+    ].filter(Boolean).join(" · ");
+    // A backup named by its time (<title>-yyyyMMdd-HHmmss) says when, as the other backups do.
+    const st = /-(\d{8}-\d{6})/.exec(b.id)?.[1];
+    const when = st ? ago(stampAt(st)) : "";
+    return `<div class="bk">
+      <span class="bi own">${ICON_SHIELD}</span>
+      <div class="si"><b title="${esc(b.path)}">${esc(t("ui.savesafe.backup_name", { id: b.id }))}${when ? ` <em>${esc(when)}</em>` : ""}</b><small title="${esc(line)}">${esc(line)}</small></div>
+      <div class="bb"><button class="btn sm" data-safe-cmp="${esc(b.id)}" ${busy ? "disabled" : ""}>${esc(t("ui.savesafe.compare"))}</button></div>
+    </div>`;
+  };
+  const backups = s?.backups.length
+    ? `<div class="bks">${s.backups.map(backupRow).join("")}</div>`
+    : `<p class="desc">${esc(t("ui.savesafe.backups_none"))}</p>`;
+  const named = (key: "ui.savesafe.unknown" | "ui.savesafe.unfinished", names: string[] | undefined) => names?.length
+    ? `<div class="safe-left"><p class="bproblem">${esc(tn(key, names.length))}</p>
+        <ul>${names.map((l) => `<li><code>${esc(l)}</code></li>`).join("")}</ul></div>`
+    : "";
+  const where = s ? `<p class="fine">${th("ui.savesafe.dest", { title: `<b>${esc(s.title)}</b>`, dest: `<code class="path">${esc(s.dest)}</code>` })}</p>` : "";
+  return `<section class="card safe reveal" style="--i:${i}"><div class="ch"><div><h2>${esc(t("ui.savesafe.title"))}</h2><p class="desc">${esc(t("ui.savesafe.desc"))}</p></div></div>
+    <div class="btns">
+      <button class="btn" data-safe="folder" ${busy ? "disabled" : ""}>${ICON_FOLDER}${esc(t("ui.savesafe.compare_folder"))}</button>
+      <button class="btn" data-safe="zip" ${busy ? "disabled" : ""}>${ICON_IN}${esc(t("ui.savesafe.compare_zip"))}</button>
+      <button class="btn" data-safe="install" ${busy ? "disabled" : ""}>${ICON_IN}${esc(t("ui.savesafe.compare_install"))}</button>
+      <button class="btn" data-safe="backup" ${lock || busy ? "disabled" : ""}>${ICON_SHIELD}${esc(t("ui.savesafe.back_up"))}</button>
+      <button class="btn" data-open="save-backups">${ICON_OPEN}${esc(t("ui.savesafe.open_backups"))}</button>
+    </div>
+    ${safeErr ? `<p class="bproblem">${esc(t("ui.savesafe.read_failed", { error: safeErr }))}</p>` : ""}
+    <div class="bg-h safe-h"><b>${esc(t("ui.savesafe.backups"))}</b><span>${esc(t("ui.savesafe.backups_desc"))}</span></div>
+    ${where}${backups}${named("ui.savesafe.unknown", s?.unknown)}${named("ui.savesafe.unfinished", s?.unfinished)}
+  </section>`;
+}
+
+async function safeAct(a: string) {
   if (savesWork || modalOpen) return;
-  if (a === "backup") {
-    if (savesLocked()) return;
-    await savesDo(t("ui.saves.backing_up"), () => call<string>("backup_saves"))
-      .then(() => toast(t("ui.saves.backed_up")), (e) => toast(String(e), true));
-  } else if (a === "export") {
-    if (savesLocked()) return;
-    await savesDo(t("ui.saves.exporting"), () => call<string>("export_saves"))
-      .then((p) => toast(t("ui.saves.exported", { file: p.split(/[\\/]/).pop() ?? "" })), (e) => toast(String(e), true));
-  } else if (a === "import") {
-    if (savesLocked()) return;
-    await importSaves();
-  } else if (a === "preset") {
-    if (savesLocked()) return;
-    await loadPreset();
+  if (a === "folder" || a === "zip" || a === "install") await safeCompare(a);
+  else if (a === "backup") await safeBackupNow();
+}
+
+/** "Back up now (safe)": a new verified copy of the saves and storage, kept until the player deletes it. Of the
+ *  title and folder the card shows (the backend refuses another). */
+async function safeBackupNow() {
+  if (savesWork || modalOpen || savesLocked()) return;
+  const s = safe;
+  if (!s) { toast(t("ui.savesafe.read_failed", { error: safeErr }), true); return; }
+  await savesDo(t("ui.savesafe.backing_up"), () => call<SafeBackup>("saves_safe_backup", { title: s.title, dest: s.dest }))
+    .then((b) => toast(t("ui.savesafe.backed_up", { id: b.id })), (e) => toast(String(e), true));
+}
+
+/** Compares `path` (asked for when not given) with the player's saves, then offers to add the slots picked. */
+async function safeCompare(kind: CompareKind, given?: string) {
+  if (savesWork || modalOpen) return;
+  let path = given;
+  if (!path) {
+    const picked = demo
+      ? (kind === "zip" ? "C:\\Users\\you\\Downloads\\saves.zip" : "D:\\Games\\vicity-old") // i18n-ignore: the preview's made-up pick
+      : await openDialog(kind === "zip"
+        ? { title: t("ui.saves.pick_zip"), filters: [{ name: t("ui.saves.zip_filter"), extensions: ["zip"] }] }
+        : { directory: true, title: kind === "install" ? t("ui.other.pick_title") : t("ui.saves.pick_dir") });
+    if (typeof picked !== "string") return;
+    path = picked;
+  }
+  const from = path;
+  let p: Preview;
+  try {
+    p = await savesDo(t("ui.savesafe.comparing"), () => call<Preview>("saves_compare", { kind, path: from }));
+  } catch (e) { toast(String(e), true); return; }
+  // The slots picked, kept when the player goes back from the question to the compare.
+  const chosen = new Set<string>();
+  for (;;) {
+    if (await previewModal(p, chosen) !== "add" || !chosen.size) return;
+    if (await confirmAdd(p, kind, from, p.slots.filter((d) => d.add && chosen.has(d.container))) !== "back") return;
   }
 }
 
-async function importSaves() {
-  const r = await modal({
+/** The compare: where it would go, what is different, the slots that can be added (none picked at first). */
+function previewModal(p: Preview, chosen: Set<string>): Promise<string | null> {
+  const problems = p.problems.length
+    ? `<div class="warnbox safe-problems" role="alert"><b>${esc(t("ui.savesafe.problems"))}</b><ul>${p.problems.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`
+    : "";
+  const slots = p.slots.length ? `<div class="sds">${p.slots.map(slotDiffRow).join("")}</div>` : `<p class="fine">${esc(t("ui.savesafe.slots_none"))}</p>`;
+  const profiles = p.profiles.length
+    ? `<h3 class="sp-h">${esc(t("ui.savesafe.profiles"))}</h3><p class="fine">${esc(t("ui.savesafe.profiles_desc"))}</p><div class="sds">${p.profiles.map(itemRow).join("")}</div>`
+    : "";
+  const storage = p.storage.length || p.storageNote
+    ? `<h3 class="sp-h">${esc(t("ui.savesafe.storage"))}</h3><p class="fine">${esc(p.storageNote || t("ui.savesafe.storage_desc"))}</p>${fileList(p.storage)}`
+    : "";
+  const ignored = p.ignored.length
+    ? `<details class="sfiles"><summary>${esc(tn("ui.savesafe.ignored", p.ignored.length))}</summary><ul>${p.ignored.map((x) => `<li><code>${esc(x)}</code></li>`).join("")}</ul></details>`
+    : "";
+  return modal({
     icon: ICON_IN,
-    title: t("ui.saves.import_title"),
-    body: `<p>${th("ui.saves.import_body", { sarc: "<b>SARC…~</b>", player: "<b>Player~…</b>" })}</p>
-      <p class="fine">${esc(t("ui.saves.replace_fine"))}</p>
-      <p class="fine">${esc(t("ui.saves.import_other_fine"))}</p><div class="err" role="alert"></div>`,
-    buttons: [{ id: "folder", label: t("ui.saves.import_folder"), kind: "lead" }, { id: "other", label: t("ui.saves.import_other") }, { id: "cancel", label: t("ui.saves.cancel") }, { id: "zip", label: t("ui.saves.import_zip"), kind: "acc" }],
+    wide: true,
+    title: t("ui.savesafe.preview_title"),
+    body: `<p>${th("ui.savesafe.dest", { title: `<b>${esc(p.title)}</b>`, dest: `<code class="path">${esc(p.dest)}</code>` })}</p>
+      <p>${th("ui.savesafe.source", { source: `<code class="path">${esc(p.source)}</code>` })}</p>
+      ${problems}<h3 class="sp-h">${esc(t("ui.savesafe.slots"))}</h3>${slots}${profiles}${storage}${ignored}
+      <p class="fine">${esc(t("ui.savesafe.preview_fine"))}</p><div class="err" role="alert"></div>`,
+    buttons: [{ id: "close", label: t("ui.savesafe.close") }, { id: "add", label: t("ui.savesafe.add_selected"), kind: "acc" }],
+    onOpen: (box) => {
+      const go = box.querySelector<HTMLButtonElement>('[data-m="add"]')!;
+      const boxes = [...box.querySelectorAll<HTMLInputElement>("input[data-add]")];
+      const sync = () => {
+        chosen.clear();
+        for (const c of boxes) {
+          if (c.checked) chosen.add(c.dataset.add!);
+          c.closest(".sd")?.querySelector<HTMLElement>(".sd-drop")?.toggleAttribute("hidden", !c.checked);
+        }
+        go.disabled = !chosen.size;
+      };
+      for (const c of boxes) { c.checked = chosen.has(c.dataset.add!); c.onchange = sync; }
+      sync();
+    },
+    onAction: (id, box) => {
+      if (id !== "add") return;
+      if (!chosen.size) return false;
+      if (savesLocked()) { modalError(box, t("ui.savesafe.running")); return false; }
+    },
+  });
+}
+
+/** The question before an add (it names where, what, and what the game drops), then the safe backup and the add.
+ *  "back" returns to the compare. */
+async function confirmAdd(p: Preview, kind: CompareKind, path: string, picked: SlotDiff[]): Promise<"back" | "done"> {
+  const drops = picked.filter((d) => d.dropsHere.length).map((d) =>
+    `<li>${esc(t("ui.savesafe.drops_slot", { slot: slotLabel(slotOf(d), d.container), versions: d.dropsHere.join(", ") }))}</li>`).join("");
+  const out: { result?: AddResult; failed?: string; backup?: string } = {};
+  const r = await modal({
+    icon: ICON_SHIELD,
+    title: t("ui.savesafe.confirm_title"),
+    body: `<p>${th("ui.savesafe.confirm_body", { title: `<b>${esc(p.title)}</b>`, dest: `<code class="path">${esc(p.dest)}</code>` })}</p>
+      <ul class="changes">${picked.map((d) => `<li>${esc(d.newVersion
+        ? t("ui.savesafe.confirm_slot", { slot: slotLabel(slotOf(d), d.container), version: d.newVersion })
+        : slotLabel(slotOf(d), d.container))}</li>`).join("")}</ul>
+      ${drops ? `<div class="warnbox"><b>${esc(t("ui.savesafe.drops_title"))}</b><ul>${drops}</ul></div>` : ""}
+      <p class="fine">${esc(t("ui.savesafe.confirm_fine"))}</p><div class="err" role="alert"></div>`,
+    buttons: [{ id: "back", label: t("ui.savesafe.back") }, { id: "add", label: t("ui.savesafe.confirm_add"), kind: "acc" }],
     onAction: async (id, box) => {
-      if (id === "cancel" || id === "other") return;
-      const path = demo
-        ? "C:\\Users\\you\\Downloads\\saves.zip"
-        : await openDialog(id === "zip" ? { title: t("ui.saves.pick_zip"), filters: [{ name: t("ui.saves.zip_filter"), extensions: ["zip"] }] } : { directory: true, title: t("ui.saves.pick_dir") });
-      if (typeof path !== "string") return false;
-      if (savesLocked()) { modalError(box, t("ui.saves.running_import")); return false; }
+      if (id !== "add") return;
+      if (savesLocked()) { modalError(box, t("ui.savesafe.running")); return false; }
       modalError(box, "");
       try {
-        const n = await savesDo(t("ui.saves.importing"), () => call<number>("import_saves", { path }));
-        toast(tn("ui.saves.imported", n));
+        out.result = await savesDo(t("ui.savesafe.adding"), async () => {
+          // The title and folder this question named, both times: the backend refuses any other.
+          const b = await call<SafeBackup>("saves_safe_backup", { title: p.title, dest: p.dest });
+          out.backup = b.id;
+          return call<AddResult>("saves_add", {
+            title: p.title, dest: p.dest, kind, path, slots: picked.map((d) => d.container), token: p.token, backup: b.id,
+          });
+        });
       } catch (e) {
-        modalError(box, String(e));
-        return false;
+        // Without its safe backup nothing was added: the question stays, with why.
+        if (!out.backup) { modalError(box, t("ui.savesafe.backup_failed", { error: String(e) })); return false; }
+        out.failed = String(e);
       }
     },
   });
-  if (r === "other") await importOtherInstall();
+  if (r === "back") return "back";
+  if (r !== "add") return "done";
+  if (out.failed !== undefined) {
+    const again = await modal({
+      icon: ICON_IN,
+      title: t("ui.savesafe.add_failed_title"),
+      body: `<p>${esc(out.failed)}</p><p class="fine">${esc(t("ui.savesafe.add_failed_fine", { id: out.backup ?? "" }))}</p>`,
+      buttons: [{ id: "close", label: t("ui.savesafe.close") }, { id: "again", label: t("ui.savesafe.compare_again"), kind: "acc" }],
+    });
+    if (again === "again") await safeCompare(kind, path);
+    return "done";
+  }
+  if (out.result) await addResultModal(out.result);
+  return "done";
 }
 
-async function restoreBackup(kind: string, id: string) {
-  const b = saves?.backups.find((x) => x.kind === kind && x.id === id);
-  if (!b || savesLocked() || savesWork) return;
-  const top = newest(b.slots);
-  const at = ago(stampAt(b.stamp));
+/** What an add did: the versions added (final; one that looked different after it says what to check) and the slots
+ *  it refused, with why. */
+async function addResultModal(res: AddResult) {
+  const row = (a: Added) => `<li><b>${esc(slotLabel(a.slot, a.container))}</b>: ${esc(a.message)}</li>`;
+  const fine = res.added.filter((a) => a.status === "added");
+  const check = res.added.filter((a) => a.status !== "added");
+  const added = (fine.length
+    ? `<p>${esc(tn("ui.savesafe.result_added", fine.length))}</p><ul class="changes">${fine.map(row).join("")}</ul>`
+    : "")
+    + (check.length ? `<div class="warnbox" role="alert"><b>${esc(tn("ui.savesafe.result_check", check.length))}</b><ul>${check.map(row).join("")}</ul></div>` : "");
+  const refused = res.refused.length
+    ? `<div class="warnbox"><b>${esc(tn("ui.savesafe.result_refused", res.refused.length))}</b><ul>${res.refused.map((x) =>
+      `<li><b>${esc(x.container)}</b>: ${esc(x.reason)}</li>`).join("")}</ul></div>`
+    : "";
   await modal({
-    icon: ICON_BACK,
-    title: t("ui.saves.restore_title"),
-    body: `<p>${top
-      ? th("ui.saves.restore_body_newest", { when: `<b>${esc(at)}</b>`, mission: `<b>${esc(mission(top))}</b>`, pct: esc(pctText(top.percent)) })
-      : th("ui.saves.restore_body", { when: `<b>${esc(at)}</b>` })}</p>
-      <p class="fine">${esc(t("ui.saves.restore_fine"))}</p><div class="err" role="alert"></div>`,
-    buttons: [{ id: "cancel", label: t("ui.saves.cancel") }, { id: "restore", label: t("ui.saves.restore"), kind: "acc" }],
-    onAction: async (a, box) => {
-      if (a !== "restore") return;
-      if (savesLocked()) { modalError(box, t("ui.saves.running_restore")); return false; }
-      try {
-        await savesDo(t("ui.saves.restoring"), () => call<string | null>("restore_backup", { kind, id }));
-        toast(t("ui.saves.restored", { when: at }));
-      } catch (e) {
-        modalError(box, String(e));
-        return false;
-      }
-    },
-  });
-}
-
-async function deleteBackup(id: string) {
-  const b = saves?.backups.find((x) => x.kind === "own" && x.id === id);
-  if (!b || savesWork) return;
-  await modal({
-    icon: ICON_TRASH,
-    title: t("ui.saves.delete_title"),
-    body: `<p>${b.note
-      ? th("ui.saves.delete_body_note", { when: `<b>${esc(ago(stampAt(b.stamp)))}</b>`, note: esc(b.note) })
-      : th("ui.saves.delete_body", { when: `<b>${esc(ago(stampAt(b.stamp)))}</b>` })}</p><div class="err" role="alert"></div>`,
-    buttons: [{ id: "cancel", label: t("ui.saves.cancel") }, { id: "delete", label: t("ui.saves.delete"), kind: "acc" }],
-    onAction: async (a, box) => {
-      if (a !== "delete") return;
-      try {
-        await savesDo(t("ui.saves.deleting"), () => call("delete_backup", { id }));
-        toast(t("ui.saves.deleted"));
-      } catch (e) {
-        modalError(box, String(e));
-        return false;
-      }
-    },
+    icon: ICON_SHIELD,
+    title: res.added.length ? t("ui.savesafe.result_title") : t("ui.savesafe.result_none_title"),
+    body: `${added}${refused}<p class="fine">${esc(t("ui.savesafe.result_backup", { id: res.backup }))}</p>`,
+    buttons: [{ id: "close", label: t("ui.savesafe.close"), kind: "acc" }],
   });
 }
 
@@ -4033,15 +4210,16 @@ function wire(m: HTMLElement) {
   m.querySelectorAll<HTMLButtonElement>("[data-act]").forEach((b) => (b.onclick = () => act(b.dataset.act!)));
   m.querySelectorAll<HTMLButtonElement>("[data-pick]").forEach((b) => (b.onclick = pickFolder));
   m.querySelectorAll<HTMLButtonElement>("[data-files]").forEach((b) => (b.onclick = () => (b.dataset.files === "stop" ? stopFullCheck() : fullFilesCheck())));
-  m.querySelectorAll<HTMLButtonElement>("[data-saves]").forEach((b) => (b.onclick = () => savesAct(b.dataset.saves!)));
   m.querySelectorAll<HTMLButtonElement>("[data-cat-dl]").forEach((b) => (b.onclick = () => void catDownload(b.dataset.catDl!)));
   m.querySelectorAll<HTMLButtonElement>("[data-cat-rm]").forEach((b) => (b.onclick = () => void catRemove(b.dataset.catRm!)));
   m.querySelectorAll<HTMLButtonElement>("[data-cat-retry]").forEach((b) => (b.onclick = () => void catRead(true)));
-  m.querySelectorAll<HTMLButtonElement>("[data-restore]").forEach((b) => (b.onclick = () => {
-    const [kind, ...id] = b.dataset.restore!.split(":");
-    restoreBackup(kind, id.join(":"));
+  m.querySelectorAll<HTMLButtonElement>("[data-older-cmp]").forEach((b) => (b.onclick = () => {
+    const [kind, ...id] = b.dataset.olderCmp!.split(":");
+    if (kind === "own" || kind === "play") void safeCompare(kind, id.join(":"));
   }));
-  m.querySelectorAll<HTMLButtonElement>("[data-delete]").forEach((b) => (b.onclick = () => deleteBackup(b.dataset.delete!)));
+  m.querySelectorAll<HTMLButtonElement>("[data-older-open]").forEach((b) => (b.onclick = () => void openOlder(b.dataset.olderOpen!)));
+  m.querySelectorAll<HTMLButtonElement>("[data-safe]").forEach((b) => (b.onclick = () => void safeAct(b.dataset.safe!)));
+  m.querySelectorAll<HTMLButtonElement>("[data-safe-cmp]").forEach((b) => (b.onclick = () => void safeCompare("backup", b.dataset.safeCmp!)));
   if (page === "mods") bindCatalog(m);
   m.querySelectorAll<HTMLButtonElement>("[data-mods]").forEach((b) => (b.onclick = () => modsAct(b.dataset.mods!)));
   m.querySelectorAll<HTMLButtonElement>("[data-mod-sw]").forEach((b) => (b.onclick = () => modToggle(b.dataset.modSw!)));
@@ -4840,10 +5018,10 @@ async function start() {
   // ?open=feedback (or tester, or mods:add; play with ?demo=files: the game files' warning): a dialog opened, to work
   // on its look.
   const open = demo ? new URLSearchParams(location.search).get("open") : null;
-  // The ported tools' dialogs too: ?open=switches, controls, changelog, preset, other, importset, resetall, resetgame,
+  // The ported tools' dialogs too: ?open=switches, controls, changelog, importset, resetall, resetgame,
   // cachemove, sixm, slotload, slotsave.
   const at: Record<string, () => unknown> = {
-    play: doPlay, preset: loadPreset, other: importOtherInstall, importset: importSettings, resetall: resetAllSettings,
+    play: doPlay, importset: importSettings, resetall: resetAllSettings,
     resetgame: resetGameSettings, cachemove: moveCache, sixm: () => getDownload("sixm"), slotload: () => slotAct("load:1"), slotsave: () => slotAct("save:1"),
   };
   if (open) setTimeout(() => (at[open] ?? (() => act(open)))(), 700);

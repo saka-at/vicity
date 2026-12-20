@@ -1,6 +1,6 @@
 //! Play: everything `vicity.ps1` Start-Game does before and when it starts the
 //! game, in the same order: the engine's update put in place, old mods out,
-//! the mod menu and multiplayer in or out, the shader cache, a bundled save,
+//! the mod menu and multiplayer in or out, the shader cache,
 //! the launch plan, what the plan needs fetched (with the same fallbacks when
 //! a download fails), OptiScaler, the game's own settings file, logs, a save
 //! backup, and `bin\vicity-engine.exe` started with the plan's environment.
@@ -204,110 +204,13 @@ pub(crate) fn initialize_cache(inp: &Input, s: &mut Settings, say: &dyn Fn(&str)
 }
 
 // ---------- saves ----------
-
-fn is_slot(name: &str) -> bool {
-    let Some((head, _)) = name.split_once('~') else {
-        return false;
-    };
-    let head = head.to_ascii_uppercase();
-    head == "PLAYER"
-        || head
-            .strip_prefix("SARC")
-            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Every folder under `dir`, parents before their children.
-fn all_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut subs: Vec<PathBuf> = rd
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect();
-    subs.sort();
-    for d in subs {
-        out.push(d.clone());
-        all_dirs(&d, out);
-    }
-}
+// (Play no longer puts a save shipped in saves\*.zip in place of missing saves: Compare and Add on the Saves page
+// bring saves in, and only as new versions beside the player's own.)
 
 fn name_of(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// `Install-BundledSave` with `Import-SaveFrom` (quiet): a save shipped in
-/// saves\*.zip, put in place at the first start of an install that has none.
-fn install_bundled_save(root: &Path, title_id: &str) -> R<()> {
-    if title_id.is_empty() {
-        return Ok(());
-    }
-    let here = root.join("data").join(title_id);
-    let saves = here.join("saves");
-    let mut dirs = Vec::new();
-    all_dirs(&saves, &mut dirs);
-    if dirs.iter().any(|d| is_slot(&name_of(d))) {
-        return Ok(());
-    }
-    let mut zips: Vec<PathBuf> = fs::read_dir(root.join("saves"))
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    zips.sort();
-    let Some(zip) = zips.first() else {
-        return Ok(());
-    };
-    let t = crate::fetch::TempDir::new("save")?;
-    let x = t.join("x");
-    crate::fetch::unzip(zip, &x)?;
-    let mut found = Vec::new();
-    all_dirs(&x, &mut found);
-    let slots: Vec<&PathBuf> = found.iter().filter(|d| is_slot(&name_of(d))).collect();
-    if slots.is_empty() {
-        return Ok(());
-    }
-    let backup = root.join("data").join(format!("save-backup-{}", stamp()));
-    let replace = |src: &Path, part: &Path| -> R<()> {
-        let to = here.join(part);
-        if to.exists() {
-            fs::create_dir_all(&backup).map_err(|e| e.to_string())?;
-            fs::rename(&to, backup.join(part.file_name().unwrap_or_default()))
-                .map_err(|e| e.to_string())?;
-        }
-        crate::fetch::copy_tree(src, &to, crate::fetch::Existing::Replace, &[])
-            .map_err(|e| e.to_string())
-    };
-    let slot = t.join("slot");
-    for d in &slots {
-        crate::fetch::copy_tree(
-            d,
-            &slot.join(name_of(d)),
-            crate::fetch::Existing::Replace,
-            &[],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let part = PathBuf::from("saves")
-        .join("0009000000000001")
-        .join(format!(
-            "00000000-0000-0000-0000-0000{}",
-            title_id.to_ascii_lowercase()
-        ));
-    replace(&slot, &part)?;
-    if let Some(storage) = found
-        .iter()
-        .find(|d| name_of(d).eq_ignore_ascii_case("storage"))
-    {
-        replace(storage, Path::new("storage"))?;
-    }
-    Ok(())
 }
 
 /// A copy of data\<title id>\saves before every start; the 3 newest kept.
@@ -599,6 +502,9 @@ pub fn start_observed(
     let title = game::read_title(&game_dir)
         .filter(|t| !s.get("GameDir").is_empty() && game_dir.join(&t.exe).is_file())
         .ok_or_else(|| tr!("start.pick_game_dir"))?;
+    // The save-change lock (`savesafe::SaveLock`) from here up to the game's start: no Compare, Back up or Add of
+    // either launcher runs meanwhile, and while one runs the game is not started. Nothing else changes here.
+    let _saves = crate::savesafe::SaveLock::take_for_start()?;
     let on = |k: &str| s.get(k).eq_ignore_ascii_case("On");
 
     say(&tr!("start.checking_mods"));
@@ -623,7 +529,6 @@ pub fn start_observed(
     }
     say(&tr!("start.preparing_cache"));
     let cache = initialize_cache(inp, &mut s, say);
-    let _ = install_bundled_save(root, &title.title_id);
 
     let mut p = launch::plan(hw, &s, &ctx(root, hw));
     if p.env
@@ -999,44 +904,44 @@ mod tests {
     }
 
     #[test]
-    fn slots_and_words() {
-        assert!(is_slot("SARC0001~abc"));
-        assert!(is_slot("Player~x"));
-        assert!(!is_slot("SARC~x"));
-        assert!(!is_slot("SARC12"));
+    fn words() {
         assert_eq!(
             replace_word("High end | DLSS Quality, DLSSx", "DLSS", "FSR"),
             "High end | FSR Quality, DLSSx"
         );
     }
 
+    /// Play's backup before each start (kept as it was): a copy of the saves, the newest 3 kept, the saves as they
+    /// were. A save shipped in saves\*.zip is never put in place (Play on an install with one and no saves is
+    /// `savesafe::tests::retired::play_never_brings_a_save_in`).
     #[test]
-    fn bundled_save_and_backups() {
+    fn play_backs_up_the_saves_and_keeps_three() {
         let t = tmp("save");
         let root = t.0.clone();
-        fs::create_dir_all(root.join("saves")).unwrap();
-        let zip_path = root.join("saves").join("start.zip");
-        {
-            let f = fs::File::create(&zip_path).unwrap();
-            let mut z = zip::ZipWriter::new(f);
-            let o: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            z.start_file("pack/SARC0001~slot/data.bin", o).unwrap();
-            std::io::Write::write_all(&mut z, b"save").unwrap();
-            z.start_file("pack/storage/s.bin", o).unwrap();
-            std::io::Write::write_all(&mut z, b"st").unwrap();
-            z.finish().unwrap();
+        let slot = root.join("data/1A2B/saves/0009000000000001/00000000-0000-0000-0000-00001a2b/SARC0001~slot/v1");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("0"), b"save").unwrap();
+        for i in 0..5 {
+            let old = root.join(format!("data/1A2B/auto-backups/save-20260101-00000{i}"));
+            fs::create_dir_all(&old).unwrap();
         }
-        install_bundled_save(&root, "1A2B").unwrap();
-        let slot = root.join("data/1A2B/saves/0009000000000001/00000000-0000-0000-0000-00001a2b/SARC0001~slot/data.bin");
-        assert_eq!(fs::read_to_string(&slot).unwrap(), "save");
-        assert!(root.join("data/1A2B/storage/s.bin").is_file());
-        for _ in 0..2 {
-            backup_saves(&root, "1A2B");
-        }
-        let n = fs::read_dir(root.join("data/1A2B/auto-backups"))
+        backup_saves(&root, "1A2B");
+        let mut left: Vec<String> = fs::read_dir(root.join("data/1A2B/auto-backups"))
             .unwrap()
-            .count();
-        assert!((1..=3).contains(&n));
+            .flatten()
+            .map(|e| name_of(&e.path()))
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 3, "{left:?}");
+        assert_eq!(left[..2], ["save-20260101-000003", "save-20260101-000004"]);
+        let copy = root
+            .join("data/1A2B/auto-backups")
+            .join(&left[2])
+            .join("0009000000000001/00000000-0000-0000-0000-00001a2b/SARC0001~slot/v1/0");
+        assert_eq!(fs::read(copy).unwrap(), b"save");
+        assert_eq!(fs::read(slot.join("0")).unwrap(), b"save");
+        // No saves: nothing is made.
+        backup_saves(&root, "FFFF");
+        assert!(!root.join("data/FFFF").exists());
     }
 }

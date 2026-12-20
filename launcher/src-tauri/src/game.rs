@@ -138,6 +138,14 @@ pub fn open_folder(dir: &Path) -> std::io::Result<()> {
     Command::new("explorer.exe").arg(dir).spawn().map(drop)
 }
 
+/// Shows a folder that is there in Explorer (nothing is made: one that is not there is refused).
+pub fn show_folder(dir: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    Command::new("explorer.exe").arg(dir).spawn().map(drop)
+}
+
 /// A message box with OK (for `--play`, which has no window of its own).
 #[cfg(windows)]
 pub fn message(title: &str, text: &str) {

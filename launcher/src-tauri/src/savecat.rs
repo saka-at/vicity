@@ -1,7 +1,7 @@
-//! The saves offered for download (the Benchmark's, Tune's choice, Load Save Preset): never in the release zip,
+//! The saves offered for download (the Benchmark's and Tune's choice): never in the release zip,
 //! but on one release of the project's repository kept for saves alone ([`TAG`]): a manifest ([`MANIFEST`],
-//! [`SCHEMA`]) and the save zips beside it. A save is downloaded into the install's `saves\presets` (where Load
-//! Save Preset reads them) and kept only if its size and SHA-256 are the manifest's.
+//! [`SCHEMA`]) and the save zips beside it. A save is downloaded into the install's `saves\presets` (where the
+//! Benchmark and Tune read them) and kept only if its size and SHA-256 are the manifest's.
 //!
 //! Trust: the manifest is trusted because it is served by the project's repository over HTTPS (GitHub's hosts
 //! only, each redirect checked: [`crate::update::allowed`]), the same trust the updater gives a release's
@@ -38,8 +38,8 @@ pub const MAX_SAVE: u64 = 1 << 30;
 pub struct Entry {
     /// What it is called by: the scenarios' `save` line, `--save`, the report's `save_id`.
     pub id: String,
-    /// The zip's name on the release and in `saves\presets`: always `<id>.zip`, so that the Benchmark, Tune
-    /// (`--save <id>`) and Load Save Preset find the save by its id.
+    /// The zip's name on the release and in `saves\presets`: always `<id>.zip`, so that the Benchmark
+    /// and Tune (`--save <id>`) find the save by its id.
     pub file: String,
     pub size: u64,
     /// Lower or upper case hex.
@@ -209,7 +209,7 @@ pub fn fetch() -> Fetched {
     fetch_from(&source())
 }
 
-/// Where downloaded saves go: Load Save Preset's folder.
+/// Where downloaded saves go: `saves\presets`, where the Benchmark and Tune look.
 pub fn presets_dir(root: &Path) -> PathBuf {
     root.join("saves").join("presets")
 }
