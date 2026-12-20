@@ -2491,6 +2491,34 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .is_some_and(|end| end <= width)
 }
 
+/// The first element of a typed or element-aligned buffer view on its host
+/// buffer: the title's `first`, plus the view's bytes `start` into that
+/// buffer in whole `element`s (`element` > 0). `None` where the sum passes
+/// `u64::MAX`: the title's description holds a full 64-bit first element,
+/// and a sum that wrapped named a small element that [`buffer_view_ok`]
+/// would take, a view of other bytes of the buffer than the title's.
+fn view_first(first: u64, start: u64, element: u64) -> Option<u64> {
+    first.checked_add(start / element)
+}
+
+/// A buffer view whose first element passed `u64::MAX` on its host buffer
+/// ([`view_first`]): left null, as a view past its buffer's end is, and
+/// said once.
+fn first_wrapped(unordered: bool, address: u64, len: u64, first: u64, start: u64, element: u64) {
+    use buffer_null as w;
+    REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LEFT_NULL.set(true);
+    left_null(w::PAST_END, unordered, address, len, element, first);
+    null_buffer(w::PAST_END);
+    once!(
+        unordered,
+        first,
+        start,
+        element,
+        "buffer view: its first element passes the host's range, left null"
+    );
+}
+
 /// How many of `count` elements of `element` bytes from `first` on lie in
 /// `width` bytes: the console lets a view reach past its buffer's end, the
 /// host refuses one (and the slot was left null: every read of it zero). A
@@ -2900,7 +2928,11 @@ fn buffer_srv_on(
             start = at;
             on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += start / element;
+        let Some(first) = view_first(buffer.FirstElement, start, element) else {
+            first_wrapped(false, address, len, buffer.FirstElement, start, element);
+            return None;
+        };
+        buffer.FirstElement = first;
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
@@ -3008,7 +3040,11 @@ fn buffer_uav(
             null_buffer(w::OFF_ELEMENT);
             return None;
         }
-        buffer.FirstElement += offset / element;
+        let Some(first) = view_first(buffer.FirstElement, offset, element) else {
+            first_wrapped(true, address, len, buffer.FirstElement, offset, element);
+            return None;
+        };
+        buffer.FirstElement = first;
     }
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
@@ -3940,6 +3976,25 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    #[test]
+    fn view_first_element_never_wraps() {
+        // As views are made: the title's first element plus the bytes
+        // the view lies into its host buffer, in elements.
+        assert_eq!(view_first(0, 0, 12), Some(0));
+        assert_eq!(view_first(5, 120, 12), Some(15));
+        assert_eq!(view_first(u64::MAX - 10, 120, 12), Some(u64::MAX));
+        // A title first element near the top of 64 bits: the wrapped sum
+        // (the old `+=` in a release build) was element 2 of a 64 KiB
+        // buffer, a view the host check takes, of bytes the title's view
+        // does not name. Now no first element: the view is left null.
+        let (title, start, element) = (u64::MAX - 1, 48, 12);
+        let wrapped = title.wrapping_add(start / element);
+        assert_eq!(wrapped, 2);
+        assert!(buffer_view_ok(DXGI_FORMAT_R32G32B32_FLOAT, wrapped, 1, 0, false, 1 << 16));
+        assert_eq!(view_first(title, start, element), None);
+        assert_eq!(view_first(u64::MAX, 4, 4), None);
+    }
 
     #[test]
     fn blackbox_null_views_said_once_each_then_full() {
