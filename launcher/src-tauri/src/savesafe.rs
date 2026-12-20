@@ -435,6 +435,35 @@ fn beside(name: &str) -> bool {
         || n.contains(".jaxe-")
 }
 
+/// The first folder on the path `p` that is one of the launcher's own copies of the saves or work folders: a
+/// title's older backups and safe backups (`backups`, `auto-backups`, `save-backups` in `data\<title>`), Tune's
+/// copy, what an older import set aside, a copy being made ([`beside`]). Picked as a folder to compare (it or
+/// anything in it), it is refused: an older backup is compared only as one (`own`, `play`), a safe backup only as
+/// a backup.
+fn managed_at(p: &Path) -> Option<String> {
+    let names: Vec<String> = p
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    names
+        .iter()
+        .enumerate()
+        .find(|(i, n)| {
+            let l = n.to_ascii_lowercase();
+            if l == "backups" || l == "auto-backups" || l == AREA {
+                // (Only beside a title's saves, `data\<title>\<name>`: elsewhere a folder of that name is the
+                // player's own.)
+                *i >= 2 && valid_title(&names[i - 1]) && names[i - 2].eq_ignore_ascii_case("data")
+            } else {
+                beside(n)
+            }
+        })
+        .map(|(_, n)| n.clone())
+}
+
 // ---- trees: a folder (walked without following links, every folder held while walked) or a zip in memory ----
 
 enum Tree {
@@ -867,6 +896,17 @@ fn open_source(root: &Path, title: &str, tdir: &Path, kind: &str, from: &str) ->
             } else {
                 PathBuf::from(from)
             };
+            // (Whole, with `.` and `..` worked out as Windows works them out, so no relative path slips by.)
+            if kind == "folder"
+                && let Some(name) =
+                    managed_at(&std::path::absolute(&p).unwrap_or_else(|_| p.clone()))
+            {
+                return Err(tr!(
+                    "savesafe.managed_folder",
+                    path = p.display(),
+                    name = name
+                ));
+            }
             let held = safefs::pin(&p).map_err(why)?;
             Ok(Source {
                 shown: p.display().to_string(),

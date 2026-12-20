@@ -203,6 +203,30 @@ pub fn list(dir: &Path) -> F<Vec<(String, bool)>> {
     Ok(out)
 }
 
+/// The first `n` bytes of the file `p` (all of it when shorter; its folders pinned by the caller), read with
+/// writers shut out (within `looking`, shared with all), and what its handle says. A reparse point or folder there is
+/// refused.
+pub fn read_head(p: &Path, n: u64) -> F<(Vec<u8>, Info)> {
+    let share = if is_looking() {
+        imp::SHARE_ALL
+    } else {
+        imp::SHARE_READ
+    };
+    let f = imp::open(p, imp::READ, share, imp::OPEN_EXISTING, 0)?;
+    let info = imp::info(&f, p)?;
+    if info.reparse() {
+        return Err(Fail::Linked(p.to_path_buf()));
+    }
+    if info.dir() {
+        return Err(Fail::Changed(p.to_path_buf()));
+    }
+    let mut data = Vec::new();
+    (&f).take(n)
+        .read_to_end(&mut data)
+        .map_err(|e| Fail::Io(p.to_path_buf(), e))?;
+    Ok((data, info))
+}
+
 /// The bytes of the file `p` (its folders pinned by the caller), read with writers shut out, and what its handle
 /// says. A reparse point or folder there is refused.
 pub fn read_file(p: &Path, max: u64) -> F<(Vec<u8>, Info)> {

@@ -27,11 +27,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::tr;
+use crate::safefs;
 
 const HEADER: usize = 0x170;
 const STORY: u32 = 1;
 /// The note an older own backup keeps beside the saves (what it was made for).
 const NOTE: &str = "vicity-backup.txt";
+/// A note longer than this is not one the launcher wrote: not read.
+const NOTE_MAX: u64 = 4096;
 /// The notes the launcher wrote there (English in the file; the window gets them in the player's language).
 const NOTE_RESTORE: &str = "Before restoring"; // i18n-ignore
 const NOTE_IMPORT: &str = "Before an import"; // i18n-ignore
@@ -196,16 +199,91 @@ fn container_dirs(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 pub fn slots_in(dir: &Path) -> Vec<Slot> {
     let mut dirs = Vec::new();
     container_dirs(dir, 4, &mut dirs);
-    let mut slots: Vec<Slot> = Vec::new();
-    for d in dirs {
-        let name = d
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if !is_slot_dir(&name) {
+    newest_slots(
+        dirs.iter()
+            .filter(|d| is_slot_dir(&leaf_name(d)))
+            .filter_map(|d| read_slot(d)),
+    )
+}
+
+fn leaf_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// [`slots_in`] of an older backup's folder `dir` (held by the caller with every folder above it): every folder
+/// below it held while it is walked and read, none followed through a link. A linked folder, or a header that is a
+/// link or has another name (a hard link), is left out.
+fn slots_held(dir: &Path) -> Vec<Slot> {
+    let mut held = Vec::new();
+    let mut dirs = Vec::new();
+    container_dirs_held(dir, 4, &mut dirs, &mut held);
+    let found: Vec<Slot> = dirs
+        .iter()
+        .filter(|d| is_slot_dir(&leaf_name(d)))
+        .filter_map(|d| read_slot_held(d, &mut held))
+        .collect();
+    newest_slots(found)
+}
+
+/// [`container_dirs`], each folder opened (and kept in `held`) before it is looked into: a link is not a folder.
+fn container_dirs_held(
+    dir: &Path,
+    depth: u32,
+    out: &mut Vec<PathBuf>,
+    held: &mut Vec<safefs::Handle>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if beside_saves(&name) {
             continue;
         }
-        let Some(s) = read_slot(&d) else { continue };
+        let p = e.path();
+        let Ok(h) = safefs::open_dir(&p, false) else {
+            continue;
+        };
+        held.push(h);
+        if is_slot_dir(&name) || name.starts_with("Player~") {
+            out.push(p);
+        } else if depth > 0 {
+            container_dirs_held(&p, depth - 1, out, held);
+        }
+    }
+}
+
+/// [`read_slot`] of a container folder held by the caller: each version folder held, its header read through no
+/// link.
+fn read_slot_held(dir: &Path, held: &mut Vec<safefs::Handle>) -> Option<Slot> {
+    let mut versions: Vec<(u32, PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let n = e
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix('v')?
+                .parse()
+                .ok()?;
+            Some((n, e.path()))
+        })
+        .collect();
+    versions.sort_by_key(|v| std::cmp::Reverse(v.0));
+    versions.into_iter().find_map(|(_, v)| {
+        held.push(safefs::open_dir(&v, false).ok()?);
+        let (raw, info) = safefs::read_head(&v.join("0"), HEADER as u64).ok()?;
+        if info.links > 1 || raw.len() < HEADER {
+            return None;
+        }
+        parse(&raw)
+    })
+}
+
+/// One slot each (the newest), the Autosave first, then by number.
+fn newest_slots(found: impl IntoIterator<Item = Slot>) -> Vec<Slot> {
+    let mut slots: Vec<Slot> = Vec::new();
+    for s in found {
         match slots.iter_mut().find(|x| x.slot == s.slot) {
             Some(x) if x.saved < s.saved => *x = s,
             Some(_) => {}
@@ -245,32 +323,46 @@ pub fn list(root: &Path, title_id: &str) -> Saves {
     let dir = title_dir(root, title_id);
     let mut backups = Vec::new();
     for (folder, kind) in [("auto-backups", "play"), ("backups", "own")] {
-        let Ok(rd) = fs::read_dir(dir.join(folder)) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let id = e.file_name().to_string_lossy().into_owned();
-            let stamp = id.strip_prefix("save-").unwrap_or(&id).to_owned();
-            if !e.file_type().is_ok_and(|t| t.is_dir()) || older_area(kind, &id) != Some(folder) {
-                continue;
-            }
-            backups.push(Backup {
-                note: note_shown(
-                    fs::read_to_string(e.path().join(NOTE))
-                        .unwrap_or_default()
-                        .trim(),
-                ),
-                slots: slots_in(&e.path()),
-                kind: kind.to_owned(),
-                id,
-                stamp,
-            });
-        }
+        older_in(&dir.join(folder), folder, kind, &mut backups);
     }
     backups.sort_by(|a, b| b.stamp.cmp(&a.stamp));
     Saves {
         slots: slots_in(&dir.join("saves")),
         backups,
+    }
+}
+
+/// The older backups in `area` (the title's `auto-backups` or `backups`), read as Compare and Open folder reach
+/// them (`savesafe::older`): every folder from the volume's root down to each backup held while it is read, none a
+/// link. A backup reached through a link is left out, so are a linked or hard-linked note or header in one; a note
+/// longer than `NOTE_MAX` is not read.
+fn older_in(area: &Path, folder: &str, kind: &str, out: &mut Vec<Backup>) {
+    let Ok(_area) = safefs::pin(area) else {
+        return;
+    };
+    let Ok(rd) = fs::read_dir(area) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let id = e.file_name().to_string_lossy().into_owned();
+        if older_area(kind, &id) != Some(folder) {
+            continue;
+        }
+        let p = e.path();
+        let Ok(_held) = safefs::open_dir(&p, false) else {
+            continue;
+        };
+        let note = match safefs::read_file(&p.join(NOTE), NOTE_MAX) {
+            Ok((data, info)) if info.links <= 1 => String::from_utf8_lossy(&data).trim().to_owned(),
+            _ => String::new(),
+        };
+        out.push(Backup {
+            note: note_shown(&note),
+            slots: slots_held(&p),
+            kind: kind.to_owned(),
+            stamp: id.strip_prefix("save-").unwrap_or(&id).to_owned(),
+            id,
+        });
     }
 }
 

@@ -2798,4 +2798,5 @@ fn open_folder_opens_only_a_real_backups_folder_with_no_link_above() {
 // ---- the retired save actions ----
 
 mod last_checks;
+mod r5;
 mod retired;

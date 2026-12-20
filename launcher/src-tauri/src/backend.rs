@@ -2291,7 +2291,9 @@ fn saves_cli(root: Option<&Path>) -> Option<i32> {
         "--saves-list",
         "--saves-older",
     ];
-    let op = args.iter().find(|a| a.starts_with("--saves-"))?.clone();
+    // Every `--saves-` switch on the line, wherever it stands: one command, and none other than these.
+    let named: Vec<&String> = args.iter().filter(|a| a.starts_with("--saves-")).collect();
+    let op = (*named.first()?).clone();
     let val = |name: &str| {
         args.iter()
             .position(|a| a == name)
@@ -2303,8 +2305,12 @@ fn saves_cli(root: Option<&Path>) -> Option<i32> {
         say(serde_json::json!({ "error": e }));
         Some(code)
     };
-    if !ops.contains(&op.as_str()) {
-        return refuse(2, tr!("savesafe.cli_unknown", op = op));
+    if let Some(bad) = named.iter().find(|a| !ops.contains(&a.as_str())) {
+        return refuse(2, tr!("savesafe.cli_unknown", op = bad));
+    }
+    if named.len() > 1 {
+        let all: Vec<&str> = named.iter().map(|a| a.as_str()).collect();
+        return refuse(2, tr!("savesafe.cli_one_op", ops = all.join(" ")));
     }
     let Some(root) = root else {
         return refuse(2, tr!("main.no_install"));
