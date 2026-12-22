@@ -1193,6 +1193,54 @@ input.text::placeholder { color: var(--faint); }
 .modal.bench .actions { position: sticky; bottom: 0; z-index: 1; background: var(--surface); padding: 14px 0 18px; margin-top: 16px; border-top: 1px solid var(--edge); flex-wrap: wrap; }
 .modal.bench .btrack i { transition: none; }
 
+/* the Benchmark's history (history.rs): the runs at the left, the one picked beside them */
+.bbadge.plain { color: var(--dim); background: rgba(255, 255, 255, 0.07); }
+.modal.history .mi { display: inline-grid; width: 32px; height: 32px; margin: 0 12px 0 0; vertical-align: middle; }
+.modal.history h2 { display: inline; vertical-align: middle; }
+.modal.history > p.fine { margin: 10px 0 0; }
+.history .warnbox { margin-bottom: 14px; }
+.hist { margin-top: 16px; display: grid; grid-template-columns: 276px minmax(0, 1fr); gap: 18px; height: min(64vh, 640px); }
+.hlist, .hdetail { overflow-y: auto; min-height: 0; min-width: 0; }
+.hlist { display: flex; flex-direction: column; gap: 4px; padding-right: 6px; }
+.hlist button { flex: none; display: block; padding: 9px 11px; border: 1px solid transparent; border-radius: 8px; background: none; color: var(--sub); font: inherit; text-align: left; cursor: pointer; }
+.hlist button:hover { background: rgba(255, 255, 255, 0.04); }
+.hlist button[aria-pressed="true"] { background: var(--well); border-color: var(--edge-hi); }
+.hlist button > span { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; }
+.hlist b { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.hlist small { display: block; margin-top: 3px; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+.hdetail { padding-right: 8px; }
+.hdetail > p.fine { margin: 6px 0 0; }
+.hmeta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 14px; margin: 0 0 12px; font-size: 12.5px; }
+.hmeta dt { color: var(--dim); }
+.hmeta dd { margin: 0; color: var(--sub); overflow-wrap: anywhere; }
+.history .bcell .hdelta { margin-top: 2px; font-variant-numeric: tabular-nums; }
+.hcompare { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; font-size: 12.5px; color: var(--sub); }
+.hcompare select { width: auto; flex: 1; min-width: 200px; }
+.hbox { margin-top: 14px; padding: 14px 16px; border-radius: 10px; background: var(--well); border: 1px solid var(--edge); }
+.hbox b { font-size: 13px; font-weight: 600; color: var(--ink); }
+.hbox p.fine { margin: 3px 0 0; }
+.hwait { height: 236px; }
+.hchart { margin: 16px 0 10px 30px; }
+.hseg { display: block; margin-bottom: 8px; }
+.hplot { position: relative; height: 170px; outline: none; cursor: crosshair; }
+.hplot:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--acc) 65%, transparent); }
+.hplot svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.hplot path { fill: none; stroke: var(--acc); stroke-width: 1.25; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.hgrid { position: absolute; left: 0; right: 0; height: 1px; background: var(--edge); }
+.hgrid span { position: absolute; right: calc(100% + 7px); top: -8px; font: 500 11px/16px "Inter", sans-serif; color: var(--dim); font-variant-numeric: tabular-nums; }
+.hcross { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--faint); pointer-events: none; }
+.hdot { position: absolute; width: 8px; height: 8px; margin: 0 0 -4px -4px; border-radius: 50%; background: var(--acc); box-shadow: 0 0 0 2px var(--well); pointer-events: none; }
+.hcross[hidden], .hdot[hidden] { display: none; }
+.haxis { position: relative; height: 18px; margin-top: 4px; font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
+.haxis span { position: absolute; transform: translateX(-50%); }
+.hfoot { display: flex; justify-content: space-between; gap: 12px; min-height: 18px; font-size: 12px; color: var(--dim); }
+.hfoot output { color: var(--ink); font-variant-numeric: tabular-nums; }
+.hset { max-height: 190px; overflow-y: auto; margin: 8px 0 0; font-size: 12.5px; columns: 2; column-gap: 24px; }
+.hset div { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; break-inside: avoid; }
+.hset dt { color: var(--dim); overflow-wrap: anywhere; }
+.hset dd { margin: 0; color: var(--sub); text-align: right; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .hist { grid-template-columns: minmax(0, 1fr); height: auto; } .hlist { max-height: 180px; } .hset { columns: 1; } }
+
 /* The saves to download (Saves page, the Benchmark's card, Tune's choice). */
 .catlist { display: flex; flex-direction: column; margin: 4px -10px -6px; }
 .catrow { display: flex; align-items: center; gap: 14px; padding: 10px; border-radius: 8px; }

@@ -81,6 +81,13 @@ The preview uses the same tables as Play. Store a setup under **Profile slots** 
   and Remove; a download goes to `saves\presets` and is kept only with the manifest's SHA-256. The Benchmark's card
   offers its save (`chapter-3-car-service`) the same way, and Tune asks which save to play on: the player's own or a preset,
   swapped in under Tune's copy of the files and put back with them.
+- **Benchmark history** (**History** on the Benchmark's card) lists the reports the Benchmark left in
+  `%LOCALAPPDATA%\vicity\benchmark` (`src-tauri/src/history.rs`, `src/history.ts`). It only reads them. Each run has its
+  build, recorded settings, average FPS, 1% low and p99, and a chart of the **title frame intervals**: the time between
+  the game's own frames, not display FPS or latency. Rejected runs stay in the list with the gate's reasons. **Compare
+  with** offers only runs of the same pass and scenario that the launcher found comparable and whose intervals the gate
+  verified. A report without intervals shows its summary only and is not compared. Time without recorded frames, and
+  figures a report does not have, stay blank. Preview it with `pnpm dev` and `?open=benchhistory`.
 - **Mods:** every `.dll` and `.asi` mod the engine loads at its start (the top of `mods\`, `bin\mods\` and
   `%LOCALAPPDATA%\vicity\mods\`, as `apps/vicity/src/mods.rs` reads them), with its size, date, version and product name
   (from its version resource) and SHA-256, and the `Mods` setting as the master switch. A mod is turned off by moving

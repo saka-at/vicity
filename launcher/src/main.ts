@@ -15,6 +15,7 @@ import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-
 import { detailState, type Presets } from "./detail";
 import { noPickHeading, noPickReason, tuneRow, type TuneReport, type TuneRun } from "./tune";
 import { displayPlan, outputModes, outputPatch } from "./display";
+import { delta, differences, frameAt, path, plot, rivals, runId, step, ticks, type Frame, type HistRow, type HistRun, type HistSegment, type History } from "./history";
 import { logo } from "./logo";
 import guides from "./guides.json";
 import catalog from "./discover.json";
@@ -279,7 +280,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     } : { running: false, progress: null, last: null, recovered: null },
     tune_stop: null, tune_forget: null,
     bench_state: { running: demoState === "bench-running", progress: demoState === "bench-running" ? { pass: "standard", index: 0, passes: 2, attempt: 1, phase: "measuring", secs: 34, measureS: 60 } : null, last: demoState === "bench-done" ? demoBench() : null, check: { problem: null, cold: false, save: "chapter-3-car-service", saveMissing: demoState === "bench-nosave" } },
-    bench_stop: null, bench_forget: null,
+    bench_stop: null, bench_forget: null, bench_history: demoHistory(), bench_history_frames: demoFrames(String(args?.report ?? "")),
     saves_catalogue: demoCat(), saves_download: demoCat(true), saves_remove: demoCat(),
     switch_values: { stock: { VICITY_FRAME_RATE: "60", VICITY_UPSCALER: "fsr", VICITY_UPSCALER_SCALE: "0.5" }, active: { VICITY_FRAME_RATE: "120", VICITY_UPSCALER: "fsr", VICITY_UPSCALER_SCALE: "0.6667", VICITY_FRAME_GENERATION: "2" } },
   };
@@ -3075,6 +3076,7 @@ const TUNE_STEPS = [
   () => t("ui.tune.step.upscaler_quality"),
 ];
 const TUNE_TARGETS = ["30", "40", "45", "50", "60", "75", "90", "120"];
+const ICON_HISTORY = '<svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 3v5h5M12 7.5V12l3.2 2"/></svg>';
 const ICON_GAUGE = '<svg viewBox="0 0 24 24"><path d="M4.5 18a9 9 0 1 1 15 0"/><path d="M12 13.5l4-5"/><circle cx="12" cy="14" r="1.6"/></svg>';
 
 let tuneTarget = "60";
@@ -3534,7 +3536,7 @@ function benchCard(i: number): string {
   }
   return `<section class="card reveal" data-section="bench" style="--i:${i}">
     <div class="ch"><div><h2>${esc(t("ui.bench.title"))}</h2><p class="desc">${esc(t("ui.bench.desc"))}</p></div></div>
-    <div class="tune-row">${seg}<button class="btn acc" data-bench="start" ${can ? "" : "disabled"}>${ICON_GAUGE}${esc(t("ui.bench.button"))}</button></div>
+    <div class="tune-row">${seg}<button class="btn acc" data-bench="start" ${can ? "" : "disabled"}>${ICON_GAUGE}${esc(t("ui.bench.button"))}</button><button class="btn" data-bench="history">${ICON_HISTORY}${esc(t("ui.hist.open"))}</button></div>
     ${problem ? `<p class="bproblem">${esc(problem)}</p>` : ""}${missing ? save : ""}
     ${last}
   </section>`;
@@ -3615,11 +3617,185 @@ async function benchCopy() {
   }
 }
 
+// ---- the Benchmark's history (see src-tauri/src/history.rs): the reports on this PC, only read ------------------
+
+const HIST_ISSUES = ["stopped", "no_frames", "no_world", "device_lost", "crashed", "shaders", "short", "touched", "verdict"];
+const histIssue = (i: { code: string; text: string }) =>
+  HIST_ISSUES.includes(i.code) ? benchIssue(i.code) : i.code === "restore" ? t("ui.hist.restore") : i.text || i.code;
+
+/** When the run was made; a report that does not say is named by its folder. */
+function histWhen(r: HistRun): string {
+  const d = new Date(r.made ?? "");
+  return Number.isNaN(d.getTime()) ? r.report : d.toLocaleString(dateLocale(), { dateStyle: "medium", timeStyle: "short" });
+}
+
+const histBadge = (r: HistRun) => {
+  const text = r.state === "comparable" ? t("ui.bench.comparable") : r.state === "rejected" ? t("ui.hist.rejected") : r.state === "summary" ? t("ui.hist.summary") : t("ui.hist.unverified");
+  return `<span class="bbadge ${r.state === "comparable" ? "ok" : r.state === "summary" ? "plain" : "bad"}">${esc(text)}</span>`;
+};
+
+const histBuild = (r: HistRun) => [r.version, r.engine?.slice(0, 12)].filter(Boolean).join(" · ");
+
+/** The figures; one the report does not have is a blank cell. With `base`, each one's difference from it. */
+function histFigures(r: HistRun, base: HistRun | null): string {
+  const cell = (label: string, v: number | null, b: number | null | undefined, show: (v: string) => string) => {
+    const d = base ? delta(v, b ?? null) : null;
+    const sign = d === null ? "" : d > 0 ? "+" : d < 0 ? "\u2212" : "\u00b1";
+    return `<div class="bcell"><small>${esc(label)}</small><b>${v === null ? "&nbsp;" : esc(show(fps1(v)))}</b>${
+      d === null ? "" : `<small class="hdelta">${esc(t("ui.hist.delta", { delta: sign + fps1(Math.abs(d)), value: show(fps1(b!)) }))}</small>`}</div>`;
+  };
+  const fps = (v: string) => t("ui.bench.fps", { fps: v });
+  const ms = (v: string) => t("ui.bench.ms", { ms: v });
+  return `<div class="bfig">${cell(t("ui.bench.average"), r.fpsAverage, base?.fpsAverage, fps)}${cell(t("ui.bench.low1"), r.low1pct, base?.low1pct, fps)}${cell(t("ui.hist.p99"), r.msP99, base?.msP99, ms)}</div>`;
+}
+
+/** What the run may be compared with, or why it may not. */
+function histCompare(r: HistRun, all: HistRun[], base: HistRun | null): string {
+  if (r.state !== "comparable") {
+    return `<p class="fine">${esc(r.state === "rejected" ? t("ui.hist.out_rejected") : r.state === "summary" ? t("ui.hist.out_summary") : t("ui.hist.out_unverified"))}</p>`;
+  }
+  const others = rivals(r, all);
+  if (!others.length) return `<p class="fine">${esc(t("ui.hist.alone"))}</p>`;
+  const names: Record<string, string> = { build: t("ui.hist.build"), cpu: "CPU", gpu: "GPU", driver: "driver" };
+  const what = base ? differences(r, base).map((k) => names[k] ?? k) : [];
+  return `<label class="hcompare find-value"><span>${esc(t("ui.hist.compare"))}</span><select data-hist-base><option value="">${esc(t("ui.hist.compare_none"))}</option>${
+    others.map((o) => `<option value="${esc(runId(o))}" ${base === o ? "selected" : ""}>${esc([histWhen(o), histBuild(o)].filter(Boolean).join(" · "))}</option>`).join("")}</select></label>
+    ${base ? `<p class="fine">${esc(what.length ? t("ui.hist.differs", { what: what.join(", ") }) : t("ui.hist.same"))}</p><p class="fine">${esc(t("ui.hist.single"))}</p>` : ""}`;
+}
+
+const HIST_W = 700;
+const HIST_H = 170;
+
+function histChart(s: HistSegment, i: number, many: boolean): string {
+  const p = plot(s);
+  const marks = ticks(p.max);
+  const top = marks[marks.length - 1];
+  const secs = p.duration / 1000;
+  const every = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find((n) => secs / n <= 7) ?? secs;
+  const along = Array.from({ length: Math.floor(secs / every) + 1 }, (_, n) => n * every);
+  return `<div class="hchart">${many ? `<b class="hseg">${esc(s.name)}</b>` : ""}
+    <div class="hplot" data-hist-plot="${i}" tabindex="0" role="img" aria-label="${esc(t("ui.hist.keys"))}">
+      ${marks.map((v) => `<i class="hgrid" style="bottom:${(v / top) * 100}%"><span>${v}</span></i>`).join("")}
+      <svg viewBox="0 0 ${HIST_W} ${HIST_H}" preserveAspectRatio="none" aria-hidden="true"><path d="${path(p, top, HIST_W, HIST_H)}"/></svg>
+      <i class="hcross" hidden></i><i class="hdot" hidden></i>
+    </div>
+    <div class="haxis">${along.map((v) => `<span style="left:${(v / secs) * 100}%">${v}</span>`).join("")}</div>
+    <div class="hfoot"><span>${esc(t("ui.hist.axis"))}</span><output data-hist-read="${i}"></output></div></div>`;
+}
+
+/** The crosshair: the frame under the pointer, or nothing where the report has none; the arrow keys step. */
+function bindHistChart(box: HTMLElement, segs: HistSegment[]) {
+  box.querySelectorAll<HTMLElement>("[data-hist-plot]").forEach((el) => {
+    const i = Number(el.dataset.histPlot);
+    const p = plot(segs[i]);
+    const top = ticks(p.max).at(-1)!;
+    const out = box.querySelector<HTMLElement>(`[data-hist-read="${i}"]`)!;
+    const cross = el.querySelector<HTMLElement>(".hcross")!;
+    const dot = el.querySelector<HTMLElement>(".hdot")!;
+    let at: number | null = null;
+    const show = (t0: number, f: Frame | null) => {
+      const x = `${((f?.t ?? t0) / p.duration) * 100}%`;
+      cross.hidden = false;
+      cross.style.left = x;
+      dot.hidden = !f;
+      if (f) { dot.style.left = x; dot.style.bottom = `${(f.ms / top) * 100}%`; }
+      out.textContent = f ? t("ui.hist.read", { secs: (f.t / 1000).toFixed(2), ms: f.ms.toFixed(1) }) : t("ui.hist.read_gap", { secs: (t0 / 1000).toFixed(2) });
+    };
+    const hide = () => { cross.hidden = dot.hidden = true; out.textContent = ""; at = null; };
+    el.onpointermove = (e) => {
+      const r = el.getBoundingClientRect();
+      const t0 = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * p.duration;
+      const f = frameAt(p, t0);
+      at = f?.t ?? t0;
+      show(t0, f);
+    };
+    el.onpointerleave = hide;
+    el.onblur = hide;
+    el.onkeydown = (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      const f = step(p, at, e.key === "ArrowRight" ? 1 : -1);
+      if (f) { at = f.t; show(f.t, f); }
+    };
+  });
+}
+
+let histOpening = false;
+async function benchHistory() {
+  if (modalOpen || histOpening) return;
+  histOpening = true;
+  let h: History;
+  try {
+    h = await call<History>("bench_history");
+  } catch (e) {
+    toast(String(e), true);
+    return;
+  } finally {
+    histOpening = false;
+  }
+  if (!h.runs.length && !h.unreadable) { toast(t("ui.hist.empty")); return; }
+  const kept = new Map<string, HistSegment[]>();
+  let picked: HistRun | null = h.runs[0] ?? null;
+  let base: HistRun | null = null;
+  const chart = (r: HistRun, segs: HistSegment[] | undefined) => !r.hasFrames ? `<p class="fine">${esc(t("ui.hist.no_frames"))}</p>`
+    : !segs ? `<div class="hwait"></div>`
+    : `<div class="hhead"><b>${esc(t("ui.hist.chart"))}</b><p class="fine">${esc(t("ui.hist.chart_note"))}</p></div>${segs.map((s, i) => histChart(s, i, segs.length > 1)).join("")}<p class="fine">${esc(t("ui.hist.gaps"))}</p>`;
+  const detail = (r: HistRun) => {
+    const why = [...r.issues.map(histIssue), ...r.reasons];
+    const set = Object.entries(r.settings);
+    const pc = [r.cpu, r.gpu, r.driver].filter(Boolean).join(" · ");
+    return `<div class="bhead"><b>${esc(histWhen(r))}</b>${histBadge(r)}</div>
+      <dl class="hmeta"><dt>${esc(t("ui.hist.build"))}</dt><dd>${esc(histBuild(r))}</dd><dt>${esc(t("ui.bench.pc"))}</dt><dd>${esc(pc)}</dd></dl>
+      ${why.length ? `<div class="warnbox"><p>${esc(t("ui.hist.why"))}</p><ul class="changes">${why.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+      ${histFigures(r, base)}
+      ${r.estimated ? `<p class="fine">${esc(t("ui.hist.estimated"))}</p>` : ""}
+      ${histCompare(r, h.runs, base)}
+      <div class="hbox">${chart(r, kept.get(runId(r)))}</div>
+      <div class="hbox"><b>${esc(t("ui.hist.settings"))}</b>${r.playedWith ? `<p class="fine">${esc(r.playedWith)}</p>` : ""}
+        ${set.length ? `<dl class="hset" tabindex="0">${set.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>` : r.playedWith ? "" : `<p class="fine">${esc(t("ui.hist.no_settings"))}</p>`}</div>`;
+  };
+  const notes = [h.reports > h.shown ? t("ui.hist.newest", { shown: h.shown, total: h.reports }) : "", h.unreadable ? tn("ui.hist.unreadable", h.unreadable) : ""].filter(Boolean);
+  await modal({
+    icon: ICON_HISTORY,
+    title: t("ui.hist.title"),
+    wide: true,
+    body: `${notes.map((n) => `<p class="fine">${esc(n)}</p>`).join("")}<div class="hist"><div class="hlist" role="group" aria-label="${esc(t("ui.hist.list"))}">${h.runs.map((r, i) =>
+      `<button type="button" data-hist-run="${i}"><span><b>${esc(histWhen(r))}</b>${histBadge(r)}</span><small>${esc([benchPassName(r.pass), r.fpsAverage === null ? "" : t("ui.bench.fps", { fps: fps1(r.fpsAverage) })].filter(Boolean).join(" · "))}</small></button>`).join("")}</div><div class="hdetail"></div></div>`,
+    buttons: [{ id: "close", label: t("ui.dlg.close") }],
+    onOpen: (box) => {
+      box.classList.add("bench", "history");
+      const host = box.querySelector<HTMLElement>(".hdetail")!;
+      const show = () => {
+        box.querySelectorAll<HTMLElement>("[data-hist-run]").forEach((b, i) => b.setAttribute("aria-pressed", String(h.runs[i] === picked)));
+        if (!picked) return;
+        const run = picked;
+        host.innerHTML = detail(run);
+        const segs = kept.get(runId(run));
+        if (segs) bindHistChart(host, segs);
+        const sel = host.querySelector<HTMLSelectElement>("[data-hist-base]");
+        if (sel) sel.onchange = () => {
+          base = h.runs.find((r) => runId(r) === sel.value) ?? null;
+          show();
+          host.querySelector<HTMLElement>("[data-hist-base]")?.focus();
+        };
+        if (run.hasFrames && !segs) {
+          call<HistSegment[]>("bench_history_frames", { report: run.report, pass: run.pass })
+            .catch((e) => { toast(String(e), true); return [] as HistSegment[]; })
+            .then((got) => { kept.set(runId(run), got); if (picked === run && box.isConnected) show(); });
+        }
+      };
+      box.querySelectorAll<HTMLButtonElement>("[data-hist-run]").forEach((b, i) => (b.onclick = () => { picked = h.runs[i]; base = null; host.scrollTop = 0; show(); }));
+      show();
+    },
+  });
+}
+
 function benchAct(a: string) {
   if (a === "start") benchStart();
   else if (a === "stop") benchStop();
   else if (a === "copy") benchCopy();
   else if (a === "folder") openFolder("benchmark");
+  else if (a === "history") void benchHistory();
   else if (a === "show") { benchView = true; render(); }
   else if (a === "close") { benchView = false; render(); }
 }
@@ -3788,6 +3964,31 @@ function demoBench(): BenchReport {
     pc: { cpu: "AMD Ryzen 7 9800X3D 8-Core Processor", logical_processors: 16, gpu: "AMD Radeon RX 9070 XT", gpu_memory_gb: 16, driver: "32.0.21025.10016", ram_gb: 32, windows: "10.0.26300.0", display: "2560x1440 165 Hz" },
     version: "2026.12.11.2", stopped: false, restoreProblems: [], notWritten: null, text: "ViCity Benchmark 2026.12.11.2", dir: "",
   };
+}
+/** Made-up reports for the preview: a pair to compare, a rejected run and one with a summary only. */
+function demoHistory(): History {
+  const run: HistRun = {
+    report: "20261220-101500", pass: "standard", made: "2026-12-20T10:15:00Z", version: "2026.12.12.1", engine: "a1".repeat(32),
+    cpu: "AMD Ryzen 7 9800X3D 8-Core Processor", gpu: "AMD Radeon RX 9070 XT", driver: "32.0.21025.10016", scenario: "c3",
+    playedWith: "High end | Series X, 1080p, FSR Quality, Uncapped fps", settings: { Profile: "High end", Resolution: "1080p", Upscaler: "FSR", FrameRate: "Uncapped" },
+    fpsAverage: 55.9, low1pct: 43, msP99: 23.3, estimated: false, state: "comparable", issues: [], reasons: [], hasFrames: true,
+  };
+  return { reports: 4, shown: 4, unreadable: 0, runs: [
+    { ...run, report: "20261221-184000", made: "2026-12-21T18:40:00Z", version: "2026.12.20.2", engine: "b2".repeat(32), fpsAverage: 57.4, low1pct: 44.1, msP99: 22.7 },
+    { ...run, report: "20261221-120500", made: "2026-12-21T12:05:00Z", fpsAverage: 41.2, low1pct: 24, msP99: 41.7, state: "rejected", issues: [{ code: "shaders", text: "" }] },
+    run,
+    { ...run, report: "20261211-090000", made: "2026-12-11T09:00:00Z", msP99: null, settings: {}, state: "summary", hasFrames: false },
+  ] };
+}
+function demoFrames(report: string): HistSegment[] {
+  const mean = report === "20261221-120500" ? 24 : 17.6;
+  const rows: HistRow[] = Array.from({ length: 60 }, (_, s) => {
+    const n = Math.round(1000 / mean);
+    const raw = Array.from({ length: n }, (_, i) => mean + 2 * Math.sin(s / 5) + 1.5 * Math.sin(i * 7.3 + s) + (s === 22 && i === 9 ? 18 : 0));
+    const sum = raw.reduce((a, b) => a + b, 0);
+    return { from: s * 1000, to: (s + 1) * 1000, us: s === 0 || s === 59 || s === 37 || s === 38 ? null : raw.map((v) => Math.round((v / sum) * 1e6)) };
+  });
+  return [{ name: "spin", durationMs: 60000, rows }];
 }
 // i18n-ignore-end
 
@@ -4348,7 +4549,7 @@ function modal(o: ModalOpts): Promise<string | null> {
       if (e.key === "F5" || (e.ctrlKey && (e.key === "r" || e.key === "R"))) { e.preventDefault(); return; }
       if (e.key === "Escape") { e.preventDefault(); if (!busy) done(null); return; }
       if (e.key !== "Tab") return;
-      const f = [...box.querySelectorAll<HTMLElement>("button, textarea, input, select")].filter(el => !el.matches(":disabled") && el.getClientRects().length); // i18n-ignore: CSS selector
+      const f = [...box.querySelectorAll<HTMLElement>("button, textarea, input, select, [tabindex='0']")].filter(el => !el.matches(":disabled") && el.getClientRects().length); // i18n-ignore: CSS selector
       if (!f.length) return;
       const i = f.indexOf(document.activeElement as HTMLElement);
       const next = e.shiftKey ? (i <= 0 ? f.length - 1 : i - 1) : (i === f.length - 1 ? 0 : i + 1);
@@ -5021,7 +5222,7 @@ async function start() {
   // The ported tools' dialogs too: ?open=switches, controls, changelog, importset, resetall, resetgame,
   // cachemove, sixm, slotload, slotsave.
   const at: Record<string, () => unknown> = {
-    play: doPlay, importset: importSettings, resetall: resetAllSettings,
+    benchhistory: benchHistory, play: doPlay, importset: importSettings, resetall: resetAllSettings,
     resetgame: resetGameSettings, cachemove: moveCache, sixm: () => getDownload("sixm"), slotload: () => slotAct("load:1"), slotsave: () => slotAct("save:1"),
   };
   if (open) setTimeout(() => (at[open] ?? (() => act(open)))(), 700);

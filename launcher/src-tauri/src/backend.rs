@@ -4,6 +4,7 @@ mod discover;
 mod fetch;
 mod game;
 mod hardware;
+mod history;
 mod i18n;
 mod launch;
 mod mods;
@@ -2057,6 +2058,32 @@ async fn bench_state(handle: AppHandle) -> BenchState {
     }
 }
 
+/// The reports the Benchmark left on this PC (`history`): read, never changed.
+#[tauri::command]
+async fn bench_history(handle: AppHandle) -> Reply<history::History> {
+    let root = handle.state::<App>().install()?.to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        history::history(&bench::report_dir(&root, "x"))
+    })
+    .await
+    .map_err(err)
+}
+
+/// The title's frame intervals of one run in that history.
+#[tauri::command]
+async fn bench_history_frames(
+    handle: AppHandle,
+    report: String,
+    pass: String,
+) -> Reply<Vec<history::Segment>> {
+    let root = handle.state::<App>().install()?.to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        history::frames(&bench::report_dir(&root, "x"), &report, &pass)
+    })
+    .await
+    .map_err(err)
+}
+
 /// The Benchmark: Standard, and Your settings with `yours` (`bench::run`), telling the window how far it is
 /// (`bench-progress`). Nothing is changed for good; the report is written to `%LOCALAPPDATA%\vicity\benchmark`.
 #[tauri::command]
@@ -2649,6 +2676,8 @@ fn main() {
             tune_stop,
             tune_forget,
             bench_state,
+            bench_history,
+            bench_history_frames,
             bench_start,
             bench_stop,
             bench_forget,
