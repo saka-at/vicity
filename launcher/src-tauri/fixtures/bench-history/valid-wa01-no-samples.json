@@ -1,0 +1,102 @@
+{
+ "schema": "vicity-benchmark/1",
+ "made": "2026-12-22T01:37:53Z",
+ "vicity": {
+  "version": "2026.12.12.1",
+  "engine_sha256": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+ },
+ "pc": {
+  "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor",
+  "logical_processors": 16,
+  "gpu": "AMD Radeon RX 9070 XT",
+  "gpu_memory_gb": 16,
+  "driver": "32.0.32029.2010",
+  "ram_gb": 32,
+  "windows": "",
+  "display": ""
+ },
+ "scenario": {
+  "name": "s93-v2-full7",
+  "sha256": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+  "measured_s": 210
+ },
+ "stopped": false,
+ "restore_problems": 0,
+ "passes": [
+  {
+   "pass": "yours",
+   "comparable": true,
+   "issues": [],
+   "attempts": 1,
+   "played_with": "Ultra | Series X, 1440p, Native, Uncapped fps",
+   "settings": {},
+   "failed": null,
+   "result": {
+    "verdict": "PASS",
+    "reasons": [],
+    "seconds": 204.0,
+    "frames": 7159,
+    "fps_average": 35.1,
+    "fps_median": 36.7,
+    "low_1pct": 27.0,
+    "low_01pct": 26.1,
+    "ms_p99": 37.1,
+    "longest_ms": 39.8
+   },
+   "summary": {
+    "schema": "vicity-gate-summary/1",
+    "verdict": "PASS",
+    "reasons": [],
+    "settings": {
+     "game.bvh_quality": "default",
+     "game.directional_shadow_quality": "ultra",
+     "game.frame_generation": "off",
+     "game.global_illumination_quality": "high",
+     "game.grass_lod": "1.5",
+     "game.hair_gpu_memory_budget": "ultra",
+     "game.lod_scale": "1.5",
+     "game.motion_blur": "off",
+     "game.particle_quality": "ultra",
+     "game.reflection_quality": "ultra",
+     "game.rt_directional_shadows": "ultra",
+     "game.rt_dynamic_shadows": "on",
+     "game.rt_local_shadows": "default",
+     "game.rt_lod_light_shadows": "default",
+     "game.scaling_mode": "1/1",
+     "game.small_cull_threshold": "0",
+     "game.taa": "default",
+     "game.texture_detail": "full",
+     "game.texture_streaming_quality": "ultra",
+     "game.upscaler_sharpening": "default",
+     "game.volumetrics_quality": "ultra",
+     "VICITY_ANISOTROPY": "16",
+     "VICITY_DISPLAY_MODE": "windowed",
+     "VICITY_FRAME_RATE": "0",
+     "VICITY_HDR": "0",
+     "VICITY_RESOLUTION": "2560x1440",
+     "VICITY_UPSCALER": "off"
+    },
+    "board": {
+     "measured": "segments yard, wet-street, metro, mixer, underwater, interior, low-flyover",
+     "min_draws": 1000,
+     "figures": {
+      "frame_times": "per frame",
+      "seconds": 204.0,
+      "frames": 7159,
+      "fps": {
+       "average": 35.1,
+       "median": 36.7,
+       "low_1pct": 27.0,
+       "low_0_1pct": 26.1
+      },
+      "frame_ms": {
+       "p95": 35.2,
+       "p99": 37.1,
+       "longest": 39.8
+      }
+     }
+    }
+   }
+  }
+ ]
+}

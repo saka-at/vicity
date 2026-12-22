@@ -1,0 +1,55 @@
+{
+ "schema": "vicity-benchmark/1",
+ "made": null,
+ "vicity": {
+  "version": "",
+  "engine_sha256": "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6"
+ },
+ "pc": {
+  "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor",
+  "logical_processors": 16,
+  "gpu": "AMD Radeon RX 9070 XT",
+  "gpu_memory_gb": 16,
+  "driver": "32.0.32029.2010",
+  "ram_gb": 32,
+  "windows": "",
+  "display": ""
+ },
+ "scenario": {
+  "name": "s93-v2-full7",
+  "sha256": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+  "measured_s": 30
+ },
+ "stopped": false,
+ "restore_problems": 0,
+ "passes": [
+  {
+   "pass": "yours",
+   "comparable": true,
+   "issues": [],
+   "attempts": 1,
+   "played_with": "",
+   "settings": {},
+   "failed": null,
+   "result": {
+    "verdict": "PASS",
+    "reasons": [],
+    "fps_average": 29.8,
+    "low_1pct": 26.8
+   },
+   "summary": {
+    "schema": "vicity-gate-summary/1",
+    "verdict": "PASS",
+    "reasons": [],
+    "board": {
+     "figures": {
+      "frame_times": "per frame",
+      "frame_ms": {
+       "p99": 37.3
+      }
+     }
+    }
+   }
+  }
+ ]
+}
